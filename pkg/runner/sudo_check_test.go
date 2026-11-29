@@ -16,6 +16,7 @@ func TestCheckedSudoApproval(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		check, end   bool
+		replace      bool
 		delay        time.Duration
 		wantApproved bool
 	}{
@@ -24,6 +25,7 @@ func TestCheckedSudoApproval(t *testing.T) {
 		{name: "no prior check", end: true, wantApproved: true},
 		{name: "delayed live session", check: true, delay: time.Hour, wantApproved: true},
 		{name: "delayed ended session", check: true, end: true, delay: time.Hour},
+		{name: "session replaced", check: true, end: true, replace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -42,13 +44,18 @@ func TestCheckedSudoApproval(t *testing.T) {
 				if tc.end {
 					am.RemovePIDSessionMapping(holdTestPPID)
 				}
+				if tc.replace {
+					am.AddPIDSessionMapping(holdTestPPID, &SessionInfo{SessionID: "replacement", Username: req.Username})
+				}
 				time.Sleep(tc.delay)
 				req.Type = "sudo_approval"
 				client, _ := startPAMClient(t, am, req)
 				synctest.Wait()
 				posts := server.postsTo("/sudo-approval/")
 				if tc.end {
-					assert.Empty(t, posts)
+					if !assert.Empty(t, posts) {
+						require.NoError(t, am.HandleSudoApprovalResponse(SudoApprovalResponse{RequestID: req.RequestID, SessionID: "replacement"}))
+					}
 				} else {
 					require.Len(t, posts, 1)
 					assert.Equal(t, "/api/websh/sessions/"+holdTestSession+"/sudo-approval/", posts[0].path)
@@ -72,37 +79,69 @@ func TestCheckedSudoApproval(t *testing.T) {
 func TestCheckedSudoProcessIdentityAndCapacity(t *testing.T) {
 	am := newTestAuthManager()
 	lookup := func(int) (uint64, bool) { return 10, false }
-	require.False(t, am.rememberCheckedSudoLocked(1, 0, lookup))
-	for pid := 1; pid <= maxCheckedSudo; pid++ {
-		require.True(t, am.rememberCheckedSudoLocked(pid, 10, lookup))
+	owner := &SessionInfo{}
+	require.False(t, am.rememberCheckedSudoLocked(1, 0, owner, lookup))
+	for pid := 1; pid <= maxCheckedSudoPerOwner; pid++ {
+		require.True(t, am.rememberCheckedSudoLocked(pid, 10, owner, lookup))
 	}
-	assert.False(t, am.rememberCheckedSudoLocked(maxCheckedSudo+1, 20, lookup))
+	require.False(t, am.rememberCheckedSudoLocked(maxCheckedSudo+1, 20, owner, lookup))
+	other := &SessionInfo{}
+	require.True(t, am.rememberCheckedSudoLocked(maxCheckedSudo+1, 20, other, lookup))
+	for pid := maxCheckedSudoPerOwner + 1; pid < maxCheckedSudo; pid++ {
+		require.True(t, am.rememberCheckedSudoLocked(pid, 10, &SessionInfo{}, lookup))
+	}
 	unreadable := func(int) (uint64, bool) { return 0, false }
-	assert.False(t, am.rememberCheckedSudoLocked(maxCheckedSudo+1, 20, unreadable))
-	for _, tc := range []struct {
-		name    string
-		pid     int
-		current uint64
-		absent  bool
-	}{
-		{"absent", 1, 0, true},
-		{"reused", 2, 11, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			probe := func(pid int) (uint64, bool) {
-				if pid == tc.pid {
-					return tc.current, tc.absent
-				}
-				return am.checkedSudo[pid], false
-			}
-			assert.True(t, am.rememberCheckedSudoLocked(maxCheckedSudo+tc.pid, 20, probe))
-			assert.NotContains(t, am.checkedSudo, tc.pid)
-			assert.Len(t, am.checkedSudo, maxCheckedSudo)
-		})
+	assert.False(t, am.rememberCheckedSudoLocked(maxCheckedSudo+2, 20, other, unreadable))
+	absent := func(pid int) (uint64, bool) {
+		if pid == 1 {
+			return 0, true
+		}
+		return am.checkedSudo[pid].start, false
 	}
-	assert.True(t, am.wasCheckedSudoLocked(3, 0))
-	assert.True(t, am.wasCheckedSudoLocked(3, 10))
-	assert.True(t, am.wasCheckedSudoLocked(3, 10))
-	assert.False(t, am.wasCheckedSudoLocked(4, 20))
-	assert.NotContains(t, am.checkedSudo, 4)
+	assert.True(t, am.rememberCheckedSudoLocked(maxCheckedSudo+2, 20, owner, absent))
+	assert.NotContains(t, am.checkedSudo, 1)
+	assert.Len(t, am.checkedSudo, maxCheckedSudo)
+	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 0))
+	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 10))
+	assert.Nil(t, am.checkedSudoOwnerLocked(3, 20))
+	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 10))
+}
+
+func TestSudoRememberedOwnershipAfterReadFailure(t *testing.T) {
+	const pid = 30
+	const start = 42
+	for _, positive := range []bool{false, true} {
+		am := newTestAuthManager()
+		owner := &SessionInfo{PID: 10, groupPath: "/agent/cmd"}
+		am.commandOwners = map[string]*SessionInfo{owner.groupPath: owner}
+		lookup := func(int) (uint64, bool) { return start, false }
+		require.True(t, am.rememberSudoOwnerLocked(pid, start, owner, positive, nil, lookup))
+		unreadable := sudoIdentity{invalid: true, peerState: func() sudoPeerState { return sudoPeerUnknown }}
+		route, owned := am.applyCheckedOwnerLocked(pid, unreadable, nil, false)
+		assert.Nil(t, route)
+		assert.True(t, owned)
+		delete(am.commandOwners, owner.groupPath)
+		route, owned = am.applyCheckedOwnerLocked(pid, unreadable, nil, false)
+		assert.Nil(t, route)
+		assert.Equal(t, positive, owned)
+	}
+}
+
+func TestCheckedSudoWitnessDistinguishesSameTickReplacement(t *testing.T) {
+	am := newTestAuthManager()
+	const pid, start = 30, 42
+	old, replacement := &SessionInfo{}, &SessionInfo{}
+	lookup := func(int) (uint64, bool) { return start, false }
+	live, released := sudoPeerLive, false
+	retain := func() (sudoPeerWitness, bool) {
+		return sudoPeerWitness{
+			state:   func() sudoPeerState { return live },
+			release: func() { released = true },
+		}, true
+	}
+	require.True(t, am.rememberSudoOwnerLocked(pid, start, old, true, retain, lookup))
+	live = sudoPeerGone
+	require.True(t, am.rememberCheckedSudoLocked(pid, start, replacement, lookup))
+	assert.True(t, released)
+	assert.Same(t, replacement, am.checkedSudoOwnerLocked(pid, start))
 }

@@ -20,12 +20,23 @@ func BeginStart(ctx context.Context, cmd *exec.Cmd) func() {
 	return func() {}
 }
 
+type groupFallbackKey struct{}
+
+// WithGroupFallback lets the tracker retire a reservation before a launch
+// retries without its cgroup.
+func WithGroupFallback(ctx context.Context, fallback func()) context.Context {
+	return context.WithValue(ctx, groupFallbackKey{}, fallback)
+}
+
 // A failed Start consumes exec.Cmd. A kernel without clone-into-cgroup
 // support can still launch under the synchronized PID and ancestor tracker.
 func StartCommand(ctx context.Context, cmd *exec.Cmd, start func(*exec.Cmd) error) (*exec.Cmd, error) {
 	err := start(cmd)
 	if !Unsupported(cmd, err) {
 		return cmd, err
+	}
+	if fallback, ok := ctx.Value(groupFallbackKey{}).(func()); ok {
+		fallback()
 	}
 	retry := exec.CommandContext(ctx, cmd.Path)
 	retry.Path, retry.Args, retry.Dir, retry.Env = cmd.Path, cmd.Args, cmd.Dir, cmd.Env

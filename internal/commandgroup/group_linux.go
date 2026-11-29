@@ -2,6 +2,7 @@ package commandgroup
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
 	"os/exec"
@@ -19,15 +20,6 @@ type groupKey struct{}
 const ownershipAttribute = "trusted.alpamon.command"
 
 const prefix = "alpamon-command-"
-
-func Owned(group string) bool {
-	parent := Path(os.Getpid())
-	if group == "" || parent == "" {
-		return false
-	}
-	relative, err := filepath.Rel(parent, group)
-	return err == nil && strings.HasPrefix(relative, prefix)
-}
 
 func RealUID(pid int) string {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
@@ -114,7 +106,7 @@ func prepare(ctx context.Context, parent, root, attribute string, mkdir func(str
 		}
 		return true
 	})
-	dir, err := mkdir(base, prefix)
+	dir, err := mkdir(base, prefix+rand.Text()+"-")
 	if err != nil {
 		return ctx, "", func() {}
 	}

@@ -89,3 +89,16 @@ func TestCleanupEmptyOwnedGroups(t *testing.T) {
 	assert.DirExists(t, busy)
 	assert.DirExists(t, foreign)
 }
+
+func TestRetiredGroupNameIsNotReused(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "cgroup.controllers"), nil, 0600))
+	_, oldGroup, retire := prepare(t.Context(), "/", root, "", os.MkdirTemp)
+	require.NotEmpty(t, oldGroup)
+	retire()
+
+	_, newGroup, finish := prepare(t.Context(), "/", root, "", os.MkdirTemp)
+	defer finish()
+	require.NotEmpty(t, newGroup)
+	assert.NotEqual(t, oldGroup, newGroup)
+}

@@ -302,7 +302,7 @@ func TestHandleSudoApprovalRequest_RetryFailureAnswersOnce(t *testing.T) {
 		require.NoError(t, err)
 		client, server := net.Pipe()
 
-		go am.handleSudoApprovalRequest(data, server)
+		go am.handleBoundSudoApprovalRequest(t.Context(), data, server, sudoPeerBinding{}, sudoIdentityFor)
 
 		want := SudoApprovalResponse{
 			RequestID:    "424242",
