@@ -175,7 +175,7 @@ func TestSessionObserverContinuesWithRecordedMembers(t *testing.T) {
 		}
 		go observeSessionWithTable(session, pin, table, func(int) (procState, error) { return procRunning, nil })
 		synctest.Wait()
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(observeRunningLeader + observeExitedLeader)
 		synctest.Wait()
 
 		sessionPins.mu.Lock()

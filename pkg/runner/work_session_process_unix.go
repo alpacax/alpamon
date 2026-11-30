@@ -167,17 +167,31 @@ func pinSessionWithTable(session OwnedSession, table sessionProcessTable, readSt
 	go observeSessionWithTable(session, pin, table, readState)
 }
 
+// The observer follows a running leader closely, and what it left slowly.
+const (
+	observeRunningLeader = 50 * time.Millisecond
+	observeExitedLeader  = time.Second
+)
+
 func observeSessionWithTable(session OwnedSession, pin *sessionPin, table sessionProcessTable, readState func(int) (procState, error)) {
 	defer close(pin.done)
 	table.ignoreDepartures = true
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(observeRunningLeader)
+	defer timer.Stop()
 	for {
 		select {
 		case <-pin.stop:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			members, err := refreshSessionPinWithTable(session, pin, table)
+			// A missed descendant already leaves the lookup unverified, so
+			// members left by an exited leader need no fast observation. A
+			// failed read is retried soon.
+			if err == nil && members[session.SID] != session.StartedAt {
+				timer.Reset(observeExitedLeader)
+			} else {
+				timer.Reset(observeRunningLeader)
+			}
 			if err != nil {
 				if errors.Is(err, commandcancel.ErrSessionUnverified) {
 					return
@@ -330,7 +344,40 @@ func refreshSessionPin(session OwnedSession, expected *sessionPin) map[int]int64
 	return starts
 }
 
+// pinRefreshes serializes the refreshes of each session's pin, so an
+// observer and a process action do not keep invalidating each other's scan.
+var pinRefreshes = struct {
+	mu sync.Mutex
+	m  map[sessionKey]*pinRefresh
+}{m: map[sessionKey]*pinRefresh{}}
+
+type pinRefresh struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func lockPinRefresh(key sessionKey) func() {
+	pinRefreshes.mu.Lock()
+	refresh := pinRefreshes.m[key]
+	if refresh == nil {
+		refresh = &pinRefresh{}
+		pinRefreshes.m[key] = refresh
+	}
+	refresh.refs++
+	pinRefreshes.mu.Unlock()
+	refresh.mu.Lock()
+	return func() {
+		refresh.mu.Unlock()
+		pinRefreshes.mu.Lock()
+		defer pinRefreshes.mu.Unlock()
+		if refresh.refs--; refresh.refs == 0 {
+			delete(pinRefreshes.m, key)
+		}
+	}
+}
+
 func refreshSessionPinWithTable(session OwnedSession, expected *sessionPin, table sessionProcessTable) (map[int]int64, error) {
+	defer lockPinRefresh(keyOf(session))()
 	for range 3 {
 		starts, err := refreshSessionPinOnce(session, expected, table)
 		if !errors.Is(err, errSessionObservationChanged) {
