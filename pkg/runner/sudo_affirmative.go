@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ type sudoAffirmativeAttempt struct {
 	mu          sync.Mutex
 	conn        net.Conn
 	interrupted bool
+	wrote       bool
 	settled     chan struct{}
 }
 
@@ -38,11 +40,7 @@ func (a *sudoAffirmativeAttempt) interrupt() error {
 }
 
 func (a *sudoAffirmativeAttempt) write(data []byte, deadline time.Time) (int, error) {
-	defer func() {
-		a.mu.Lock()
-		close(a.settled)
-		a.mu.Unlock()
-	}()
+	defer a.settle()
 	a.mu.Lock()
 	if a.interrupted {
 		a.mu.Unlock()
@@ -53,11 +51,18 @@ func (a *sudoAffirmativeAttempt) write(data []byte, deadline time.Time) (int, er
 	if err != nil {
 		return 0, err
 	}
+	a.wrote = true
 	n, err := a.conn.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}
 	return n, err
+}
+
+func (a *sudoAffirmativeAttempt) settle() {
+	a.mu.Lock()
+	close(a.settled)
+	a.mu.Unlock()
 }
 
 // writeSudoDenial writes one JSON frame. A progressing short write advances
@@ -84,4 +89,57 @@ func writeSudoDenial(conn net.Conn, response SudoApprovalResponse) (int, error) 
 		}
 	}
 	return total, nil
+}
+
+// writeSudoInstanceVerdict caps only an affirmative. The fence callback
+// interrupts that attempt and cannot modify a later denial's deadline.
+func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) error {
+	now := time.Now()
+	takenAt := now
+	if req.writer != nil && !req.writer.takenAt.IsZero() {
+		takenAt = req.writer.takenAt
+	}
+	deadline := takenAt.Add(authSocketWriteTimeout)
+	attempt := newSudoAffirmativeAttempt(req.Connection)
+	valid := true
+	unregister := func() {}
+	if response.Approved && req.fence != nil {
+		var expiry time.Time
+		expiry, unregister, valid = req.workSession.registerSudoAttempt(req.fence, attempt)
+		if !expiry.IsZero() && expiry.Before(deadline) {
+			deadline = expiry
+		}
+	}
+	cutoff := deadline.Add(-sudoDenyWriteReserve)
+	if response.Approved && (!valid || !now.Before(cutoff)) {
+		response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
+	}
+	if response.Approved {
+		stop := func() bool { return true }
+		if req.fence != nil {
+			stop = context.AfterFunc(req.fence, func() { _ = attempt.interrupt() })
+			if req.fence.Err() != nil {
+				_ = attempt.interrupt()
+			}
+		}
+		data, err := json.Marshal(response)
+		if err != nil {
+			stop()
+			attempt.settle()
+			unregister()
+			return err
+		}
+		n, err := attempt.write(data, cutoff)
+		stop()
+		unregister()
+		if err == nil || n != 0 || attempt.wrote && sudoSocketClosed(err) {
+			return err
+		}
+		response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
+	} else {
+		attempt.settle()
+		unregister()
+	}
+	_, err := writeSudoDenial(req.Connection, response)
+	return err
 }

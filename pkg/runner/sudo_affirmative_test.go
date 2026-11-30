@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"io"
@@ -169,6 +170,128 @@ func TestStalledEarlyApprovalCannotDelayAnotherDenial(t *testing.T) {
 				require.NoError(t, aPeer.Close())
 				<-a.writer.finished
 				<-b.writer.finished
+			})
+		})
+	}
+}
+
+func TestControlDenialDoesNotWaitForWorkSessionEffects(t *testing.T) {
+	for _, kind := range []string{"end", "pause"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				registry, effect, server := newBlockingEndRegistry(t)
+				am := newHoldTestManager(t, &fakeAlpacon{})
+				previous := SwapAuthManager(am)
+				t.Cleanup(func() { SwapAuthManager(previous) })
+				owner := am.pidToSessionMap[holdTestPPID]
+				peer, conn := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				req := holdTestRequest("44", false)
+				req.SessionID = owner.SessionID
+				request := newSudoRequest(conn, req)
+				am.startSudoWriter(request)
+				owner.Requests["44"] = request
+
+				cc := &ControlClient{workSessions: registry}
+				registry.mu.Lock()
+				session := registry.session(attribution(0).ID)
+				oldVersion := session.controlVersion
+				registry.mu.Unlock()
+				if kind == "end" {
+					frame := controlFrame(t, "work_session_end", 1, workSessionEnded, "human_end")
+					cc.handleMessage(frame, false)
+					<-effect.started
+					cc.handleMessage(frame, false)
+				} else {
+					session.input.RLock()
+					cc.handleMessage(pauseFrame(t, 1), false)
+				}
+
+				payload, err := json.Marshal(serverVerdict(req, false, ""))
+				require.NoError(t, err)
+				frame, err := json.Marshal(ControlMessage{Query: "control", Data: payload})
+				require.NoError(t, err)
+				cc.handleMessage(frame, false)
+				peerBytes, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peerBytes, false, true))
+
+				registry.mu.Lock()
+				version := session.controlVersion
+				done := session.controlEffect
+				registry.mu.Unlock()
+				assert.Greater(t, version, oldVersion)
+				assert.Zero(t, server.resultCount())
+				if kind == "end" {
+					close(effect.release)
+				} else {
+					session.input.RUnlock()
+				}
+				<-done
+				registry.mu.Lock()
+				if session.stopInventory != nil {
+					close(session.stopInventory)
+					session.stopInventory = nil
+				}
+				registry.mu.Unlock()
+				if kind == "end" {
+					assert.Equal(t, 1, effect.endCount())
+					require.Equal(t, 2, server.resultCount())
+					server.mu.Lock()
+					assert.Equal(t, server.results[0], server.results[1])
+					server.mu.Unlock()
+				}
+			})
+		})
+	}
+}
+
+func TestSudoExpiryOnlyUpdateSettlesAffirmativeBeforeReceipt(t *testing.T) {
+	for _, source := range []string{"snapshot", "control"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				receipt := make(chan WorkSessionControlResult, 1)
+				r := newWorkSessionRegistry(nil, func(result WorkSessionControlResult) { receipt <- result })
+				const id = "22222222-2222-4222-8222-222222222222"
+				s := r.session(id)
+				s.known, s.state = true, workSessionActive
+				s.expiresAt = time.Now().Add(time.Hour)
+				binding := &workSessionBinding{registry: r, attribution: protocol.WorkSession{ID: id}}
+				peer, conn := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				req := newSudoRequest(conn, SudoApprovalRequest{RequestID: "44"})
+				req.workSession, req.fence = binding, binding.sudoFence()
+				done := make(chan error, 1)
+				am := newTestAuthManager()
+				go func() { done <- am.deliverVerdict(req, SudoApprovalResponse{Approved: true}) }()
+				synctest.Wait()
+
+				expires := time.Now().Add(time.Second)
+				if source == "snapshot" {
+					r.mu.Lock()
+					r.applySnapshot(id, s, WorkSessionSnapshot{State: workSessionActive, Revision: 1, ExpiresAt: expires})
+					r.mu.Unlock()
+				} else {
+					raw, err := json.Marshal(workSessionControl{
+						ProtocolVersion: 1, Type: "work_session_resume", WorkSessionID: id,
+						Revision: 1, State: workSessionActive, TransitionID: "shorten",
+						ExpiresAt: expires.Format(time.RFC3339Nano),
+					})
+					require.NoError(t, err)
+					r.dispatchControl(raw)
+					assert.Equal(t, controlResultConfirmed, (<-receipt).Result)
+				}
+				require.ErrorIs(t, req.fence.Err(), context.Canceled)
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("the denial should still be waiting for the client to read")
+				default:
+				}
+				data, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
+				require.NoError(t, <-done)
 			})
 		})
 	}

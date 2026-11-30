@@ -794,24 +794,6 @@ func (am *AuthManager) awaitTakenRequest(req *SudoRequest) {
 	}
 }
 
-// lockSudoDelivery orders socket acceptance with control transitions without
-// holding the registry's classification lock while PAM reads.
-func (b *workSessionBinding) lockSudoDelivery(fence context.Context) (time.Time, func(), bool) {
-	r := b.registry
-	r.sudoDeliveryMu.Lock()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !b.sudoFenceValidLocked(fence) {
-		r.sudoDeliveryMu.Unlock()
-		return time.Time{}, func() {}, false
-	}
-	deadline := r.now().Add(authSocketWriteTimeout)
-	if expiry := b.sudoSessionLocked().expiresAt; !expiry.IsZero() && expiry.Before(deadline) {
-		deadline = expiry
-	}
-	return deadline, r.sudoDeliveryMu.Unlock, true
-}
-
 func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *SessionInfo, unmatched bool) {
 	am.sendIsAlpconResponse(conn, req.Username, req.Groupname, req.PID, req.PPID, owner != nil, unmatched)
 }
@@ -1019,18 +1001,6 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	defer sudoRequest.writeMu.Unlock()
 	defer func() { _ = sudoRequest.Connection.Close() }()
 	sudoRequest.final = true
-	var deadline time.Time
-	if response.Approved && sudoRequest.fence != nil {
-		limit, release, valid := sudoRequest.workSession.lockSudoDelivery(sudoRequest.fence)
-		defer release()
-		if valid {
-			deadline = limit
-		} else {
-			response.Approved = false
-			response.Reason = "Work session fenced"
-			response.ErrorCode = ""
-		}
-	}
 	if response.Approved && sudoRequest.owner != nil {
 		am.mu.RLock()
 		installed := am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
@@ -1042,7 +1012,7 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 		}
 	}
 	response.ApprovalNonce = ""
-	err := writeSudoApprovalFrame(sudoRequest.Connection, response, deadline)
+	err := writeSudoInstanceVerdict(sudoRequest, response)
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err

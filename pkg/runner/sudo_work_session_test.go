@@ -211,7 +211,7 @@ func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
 					assert.False(t, reply.Approved)
 					if mode == "stalled past expiry" {
 						assert.True(t, time.Now().After(session.expiresAt))
-						assert.Equal(t, start.Add(authSocketWriteTimeout), conn.deadline)
+						assert.Equal(t, start.Add(time.Second-sudoDenyWriteReserve+authSocketWriteTimeout), conn.deadline)
 						for _, hold := range []bool{false, true} {
 							assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, hold, true))
 						}
@@ -390,6 +390,7 @@ func TestControlSudoVerdictsShareOneWriteBudget(t *testing.T) {
 		t.Cleanup(func() { SwapAuthManager(previous) })
 		owner := am.pidToSessionMap[holdTestPPID]
 		start := time.Now()
+		var firstDone <-chan struct{}
 		first := &sudoDeadlineConn{stallUntil: start.Add(2 * authSocketWriteTimeout)}
 		second := &sudoDeadlineConn{}
 		for _, client := range []struct {
@@ -398,7 +399,12 @@ func TestControlSudoVerdictsShareOneWriteBudget(t *testing.T) {
 		}{{"44", first}, {"45", second}} {
 			req := holdTestRequest(client.id, false)
 			req.SessionID = owner.SessionID
-			owner.Requests[client.id] = newSudoRequest(client.conn, req)
+			instance := newSudoRequest(client.conn, req)
+			am.startSudoWriter(instance)
+			owner.Requests[client.id] = instance
+			if client.id == "44" {
+				firstDone = instance.writer.finished
+			}
 		}
 		control := &ControlClient{}
 		dispatch := func(id string, approved bool) {
@@ -413,13 +419,13 @@ func TestControlSudoVerdictsShareOneWriteBudget(t *testing.T) {
 
 		dispatch("44", true)
 		assert.LessOrEqual(t, time.Since(start), authSocketWriteTimeout)
-		assert.Equal(t, 2, first.writes)
-		assert.True(t, first.closed)
 
 		clientDeadline := start.Add(authSocketWriteTimeout + 200*time.Millisecond)
 		dispatch("45", false)
+		synctest.Wait()
 		require.True(t, time.Now().Before(clientDeadline), "the queued client must still be reading")
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(second.data, false, true))
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(second.data, true, true))
+		<-firstDone
 	})
 }

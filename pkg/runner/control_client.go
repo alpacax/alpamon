@@ -106,7 +106,7 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 				continue
 			}
 
-			cc.HandleMessage(message)
+			cc.handleMessage(message, false)
 		}
 	}
 }
@@ -277,6 +277,10 @@ type ControlMessage struct {
 
 // HandleMessage processes incoming control messages
 func (cc *ControlClient) HandleMessage(message []byte) {
+	cc.handleMessage(message, true)
+}
+
+func (cc *ControlClient) handleMessage(message []byte, waitForEffects bool) {
 	if len(message) == 0 {
 		return
 	}
@@ -302,7 +306,11 @@ func (cc *ControlClient) HandleMessage(message []byte) {
 			log.Warn().Str("type", kind.Type).Msg("Work session control is not available")
 			return
 		}
-		cc.workSessions.handleControl(ctrlMsg.Data)
+		if waitForEffects {
+			cc.workSessions.handleControl(ctrlMsg.Data)
+		} else {
+			cc.workSessions.dispatchControl(ctrlMsg.Data)
+		}
 		return
 	}
 

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/rs/zerolog/log"
 )
@@ -316,8 +317,11 @@ type trackedWorkSession struct {
 	lastResult     *WorkSessionControlResult
 	stopResults    map[string]WorkSessionControlResult
 	controlVersion uint64
+	controlEffect  chan struct{}
+	controlEnd     *workSessionEndReceipt
 	sudoContext    context.Context
 	cancelSudo     context.CancelFunc
+	sudoAttempts   map[*sudoAffirmativeAttempt]context.Context
 	reading        *workSessionRead
 	stopPending    map[string]struct{}
 
@@ -370,9 +374,8 @@ func (s *trackedWorkSession) idle() bool {
 // the fence check share one lock, so a pause applied under it lets no new
 // work register afterwards.
 type WorkSessionRegistry struct {
-	sudoDeliveryMu sync.Mutex
-	mu             sync.Mutex
-	sessions       map[string]*trackedWorkSession
+	mu       sync.Mutex
+	sessions map[string]*trackedWorkSession
 	// ended lists the tracked ended sessions, oldest first.
 	ended []string
 
@@ -651,8 +654,6 @@ func (r *WorkSessionRegistry) reconcile(ctx context.Context, id string) error {
 	snapshot, err := r.readState(ctx, id)
 	r.actions.Lock()
 	defer r.actions.Unlock()
-	r.sudoDeliveryMu.Lock()
-	defer r.sudoDeliveryMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() {
@@ -720,10 +721,11 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 		resumed := s.state == workSessionPaused && snapshot.State == workSessionActive
 		s.resumeOnExpiry = snapshot.State == workSessionEnded && !snapshot.endsProcesses() &&
 			(s.state == workSessionActive || s.state == workSessionPaused && revision > s.revision)
+		expiryChanged := !s.expiresAt.Equal(snapshot.ExpiresAt)
 		s.state, s.revision, s.expiresAt, s.known = snapshot.State, revision, snapshot.ExpiresAt, true
 		s.hasState = true
 		s.conflicted = false
-		if s.state != workSessionActive {
+		if s.state != workSessionActive || expiryChanged {
 			s.fenceSudo()
 		}
 		s.keepProcesses = snapshot.State == workSessionEnded && !snapshot.endsProcesses()
@@ -850,8 +852,6 @@ func (r *WorkSessionRegistry) reconcileAll(ctx context.Context) {
 }
 
 func (r *WorkSessionRegistry) invalidateAll() []string {
-	r.sudoDeliveryMu.Lock()
-	defer r.sudoDeliveryMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ids := make([]string, 0, len(r.sessions))
@@ -932,6 +932,107 @@ func (r *WorkSessionRegistry) handleControl(raw json.RawMessage) {
 	}
 }
 
+type workSessionEndReceipt struct {
+	revision     uint64
+	transitionID string
+	result       WorkSessionControlResult
+	ready        bool
+}
+
+// dispatchControl publishes a wire frame before returning to the reader.
+// Effects for the same session follow the publication order.
+func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) {
+	var msg workSessionControl
+	if err := json.Unmarshal(raw, &msg); err != nil || protocol.ValidateWorkSessionID(msg.WorkSessionID) != nil {
+		log.Warn().Msg("Invalid work session control message")
+		return
+	}
+	if msg.Type == workSessionStopProcesses && r.queueUnknownStop(msg) {
+		return
+	}
+	r.actions.Lock()
+	defer r.actions.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if msg.Type == workSessionStopProcesses {
+		r.dispatchStopLocked(msg)
+		return
+	}
+	target := controlTargetState[msg.Type]
+	s := r.session(msg.WorkSessionID)
+	if receipt := s.controlEnd; target == workSessionEnded && receipt != nil &&
+		receipt.transitionID == msg.TransitionID && receipt.revision == uint64(msg.Revision) {
+		r.queueControlEffectLocked(s, func() {
+			if receipt.ready {
+				r.postResult(receipt.result)
+			}
+		})
+		return
+	}
+	decided, ok, done := r.decideTransition(msg, s, target)
+	fenced := !s.known || s.state != workSessionActive
+	var end chan struct{}
+	var receipt *workSessionEndReceipt
+	if !done && target == workSessionEnded {
+		end = s.endRunning
+		receipt = &workSessionEndReceipt{revision: uint64(msg.Revision), transitionID: msg.TransitionID}
+		s.controlEnd = receipt
+	}
+	attempts := s.invalidSudoAttempts()
+	r.queueControlEffectLocked(s, func() {
+		for _, attempt := range attempts {
+			<-attempt.settled
+		}
+		result, post := r.finishTransition(msg, s, target, decided, ok, done, fenced, end, func() {})
+		if receipt != nil {
+			receipt.result, receipt.ready = result, post
+		}
+		if !post {
+			return
+		}
+		r.postResult(result)
+		if result.TransitionID != "" && result.Error == "" && (result.State == workSessionPaused || result.State == workSessionActive) {
+			r.reportInventory(msg.WorkSessionID, false)
+		}
+	})
+}
+
+func (r *WorkSessionRegistry) queueControlEffectLocked(s *trackedWorkSession, effect func()) {
+	prior := s.controlEffect
+	done := make(chan struct{})
+	s.controlEffect = done
+	safego.Go("work session control effect", func() {
+		defer close(done)
+		if prior != nil {
+			<-prior
+		}
+		effect()
+	}, nil)
+}
+
+func (r *WorkSessionRegistry) dispatchStopLocked(msg workSessionControl) {
+	if msg.ActionID == "" {
+		return
+	}
+	msg.TransitionID = ""
+	s := r.session(msg.WorkSessionID)
+	result, done := r.decideStop(msg)
+	r.queueControlEffectLocked(s, func() {
+		if done {
+			r.postResult(result)
+			return
+		}
+		r.mu.Lock()
+		previous, seen := s.stopResults[msg.ActionID]
+		r.mu.Unlock()
+		if seen {
+			r.postResult(previous)
+			return
+		}
+		r.finishStop(msg, s, workSessionPaused)
+	})
+}
+
 func (r *WorkSessionRegistry) queueUnknownStop(msg workSessionControl) bool {
 	if msg.ProtocolVersion != 1 || msg.ActionID == "" {
 		return false
@@ -995,7 +1096,6 @@ func (r *WorkSessionRegistry) newResult(msg workSessionControl, state, result st
 func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release func()) (WorkSessionControlResult, bool) {
 	target := controlTargetState[msg.Type]
 
-	r.sudoDeliveryMu.Lock()
 	r.mu.Lock()
 	s := r.session(msg.WorkSessionID)
 	decided, ok, done := r.decideTransition(msg, s, target)
@@ -1005,7 +1105,10 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		running = s.endRunning
 	}
 	r.mu.Unlock()
-	r.sudoDeliveryMu.Unlock()
+	return r.finishTransition(msg, s, target, decided, ok, done, fenced, running, release)
+}
+
+func (r *WorkSessionRegistry) finishTransition(msg workSessionControl, s *trackedWorkSession, target string, decided WorkSessionControlResult, ok, done, fenced bool, running chan struct{}, release func()) (WorkSessionControlResult, bool) {
 	inputInFlight := false
 	if fenced {
 		// Wait, outside r.actions, for terminal input checked before the
@@ -1052,7 +1155,9 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		s.lastResult = &result
 	}
 	if running != nil {
-		s.endRunning = nil
+		if s.endRunning == running {
+			s.endRunning = nil
+		}
 		close(running)
 	}
 	if target == workSessionEnded {
@@ -1144,10 +1249,11 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 		return result, true, true
 	}
 	newlyEnded := end && s.state != workSessionEnded
+	expiryChanged := !s.expiresAt.Equal(expiresAt)
 	s.state, s.revision, s.expiresAt, s.known, s.transitionID = target, max(s.revision, revision), expiresAt, true, msg.TransitionID
 	s.hasState = true
 	s.conflicted = false
-	if target != workSessionActive {
+	if target != workSessionActive || expiryChanged {
 		s.fenceSudo()
 	}
 	if end {
@@ -1183,14 +1289,20 @@ func (r *WorkSessionRegistry) handleStop(msg workSessionControl) {
 		return
 	}
 
-	r.pruneProcesses(msg.WorkSessionID)
 	r.mu.Lock()
 	s := r.session(msg.WorkSessionID)
-	owned, state := s.owned(), s.state
+	state := s.state
 	r.mu.Unlock()
+	r.finishStop(msg, s, state)
+}
 
+func (r *WorkSessionRegistry) finishStop(msg workSessionControl, s *trackedWorkSession, state string) {
+	r.pruneProcesses(msg.WorkSessionID)
+	r.mu.Lock()
+	owned := s.owned()
+	r.mu.Unlock()
 	effect, err := r.processes.Stop(msg.WorkSessionID, owned)
-	result = r.processResult(msg, state, effect, err)
+	result := r.processResult(msg, state, effect, err)
 
 	r.mu.Lock()
 	s.stopResults[msg.ActionID] = result
@@ -1432,6 +1544,35 @@ func (s *trackedWorkSession) fenceSudo() {
 		s.cancelSudo()
 		s.sudoContext, s.cancelSudo = nil, nil
 	}
+}
+
+func (s *trackedWorkSession) invalidSudoAttempts() []*sudoAffirmativeAttempt {
+	var attempts []*sudoAffirmativeAttempt
+	for attempt, fence := range s.sudoAttempts {
+		if fence.Err() != nil {
+			attempts = append(attempts, attempt)
+		}
+	}
+	return attempts
+}
+
+func (b *workSessionBinding) registerSudoAttempt(fence context.Context, attempt *sudoAffirmativeAttempt) (time.Time, func(), bool) {
+	r := b.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !b.sudoFenceValidLocked(fence) {
+		return time.Time{}, func() {}, false
+	}
+	session := b.sudoSessionLocked()
+	if session.sudoAttempts == nil {
+		session.sudoAttempts = make(map[*sudoAffirmativeAttempt]context.Context)
+	}
+	session.sudoAttempts[attempt] = fence
+	return session.expiresAt, func() {
+		r.mu.Lock()
+		delete(session.sudoAttempts, attempt)
+		r.mu.Unlock()
+	}, true
 }
 
 func (b *workSessionBinding) sudoSessionLocked() *trackedWorkSession {
