@@ -17,8 +17,10 @@ const terminalInputTokenSize = 8
 // chunk. A Pause or End therefore waits at most that long for input it lets
 // through, even where the terminal has no write deadline (a Darwin PTY,
 // Windows ConPTY). A chunk still being written when the fence is given back
-// may reach the terminal later, so a Pause or End that finds such a write
-// reports failed with input_in_flight instead of confirmed.
+// may reach the terminal later, so a Pause that finds such a write reports
+// failed with input_in_flight instead of confirmed. An End checks again
+// after it tears down the session's processes, which can return the write,
+// and reports input_in_flight only if the write is still pending then.
 const (
 	terminalInputChunk        = 4 << 10
 	terminalInputWriteTimeout = time.Second
