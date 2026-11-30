@@ -67,3 +67,48 @@ func TestTerminationPollsEvery50Milliseconds(t *testing.T) {
 		assert.Equal(t, 50*time.Millisecond, scans[1].Sub(scans[0]))
 	})
 }
+
+func TestSignalSessionGroupsSignalsOnlyHeldIdentities(t *testing.T) {
+	for _, id := range []int{-1, 0, 1} {
+		groups, err := SignalSessionGroups(id, syscall.SIGCONT)
+		assert.Error(t, err)
+		assert.Empty(t, groups)
+	}
+
+	// A session leader with a child in a group of its own.
+	cmd := exec.Command("perl", "-e", `if (fork() == 0) { setpgrp(0, 0); sleep 10; exit } sleep 10`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	require.NoError(t, cmd.Start())
+	sid := cmd.Process.Pid
+	HoldLeader(sid)
+	var members []int
+	defer func() {
+		_, _, _ = TerminateSession(sid, 0)
+		for _, pid := range members {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		_ = ReapLeader(sid, cmd.Wait)
+	}()
+	require.Eventually(t, func() bool {
+		var err error
+		members, err = SessionMembers(sid)
+		if err != nil || len(members) != 2 {
+			return false
+		}
+		for _, pid := range members {
+			if pgid, err := syscall.Getpgid(pid); err != nil || pid != sid && pgid == sid {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "the child creates its own group")
+
+	groups, err := SignalSessionGroups(sid, syscall.SIGCONT)
+	require.NoError(t, err)
+	if !PinnedSignalsHeld() {
+		assert.Equal(t, []int{sid}, groups, "only the held leader pins its group")
+		return
+	}
+	require.Len(t, groups, 2, "each member is reached through its pidfd")
+	assert.Contains(t, groups, sid)
+}
