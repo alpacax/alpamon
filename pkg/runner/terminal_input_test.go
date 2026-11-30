@@ -181,7 +181,7 @@ func TestEndWithInputInFlightKeepsSurvivorsAndUnsupported(t *testing.T) {
 	})
 }
 
-// teardownControl runs during while End tears down the session's processes.
+// teardownControl runs while End tears down the session's processes.
 type teardownControl struct {
 	*recordingControl
 	during func()
