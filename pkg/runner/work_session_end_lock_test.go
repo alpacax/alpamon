@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 
 const otherWSID = "22222222-2222-4222-8222-222222222222"
 
-// blockingEndControl holds each End until release is closed.
+// blockingEndControl holds the first End until release is closed.
 type blockingEndControl struct {
 	recordingControl
 	started chan struct{}
@@ -22,8 +23,11 @@ type blockingEndControl struct {
 }
 
 func (c *blockingEndControl) End(id string, owned OwnedWork) (ProcessEffect, error) {
-	c.once.Do(func() { close(c.started) })
-	<-c.release
+	first := false
+	c.once.Do(func() { first = true; close(c.started) })
+	if first {
+		<-c.release
+	}
 	return c.recordingControl.End(id, owned)
 }
 
@@ -112,4 +116,56 @@ func TestDuplicateEndDuringAnEndReplaysItsReceipt(t *testing.T) {
 	defer server.mu.Unlock()
 	assert.Equal(t, server.results[0], server.results[1])
 	assert.Equal(t, uint32(1), server.results[1].AffectedTrees)
+}
+
+func TestEndReceiptSurvivesANewerSnapshot(t *testing.T) {
+	r, control, server := newBlockingEndRegistry(t)
+	cc := &ControlClient{workSessions: r}
+	frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+
+	ended := make(chan struct{})
+	go func() { cc.HandleMessage(frame); close(ended) }()
+	<-control.started
+	// The server moves on while the End is still ending processes.
+	server.set(workSessionEnded, 3)
+	require.NoError(t, r.reconcile(context.Background(), wsID))
+	close(control.release)
+	<-ended
+	original := server.lastResult(t)
+
+	cc.HandleMessage(frame)
+	assert.Equal(t, 1, control.endCount(), "the duplicate End does not act again")
+	assert.Equal(t, original, server.lastResult(t))
+	assert.Equal(t, uint32(1), server.lastResult(t).AffectedTrees)
+}
+
+func TestRetentionKeepsAnEndInFlight(t *testing.T) {
+	r, control, server := newBlockingEndRegistry(t)
+	cc := &ControlClient{workSessions: r}
+	frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+
+	ended := make(chan struct{})
+	go func() { cc.HandleMessage(frame); close(ended) }()
+	<-control.started
+	// The command releases while its End is still ending processes, and the
+	// in-flight End is the oldest ended session when others push past the
+	// retention limit.
+	r.releaseCommand(wsID, "cmd-1")
+	r.mu.Lock()
+	for i := range workSessionEndedLimit + 1 {
+		id := fmt.Sprintf("33333333-3333-4333-8333-%012d", i)
+		s := r.session(id)
+		s.state, s.known, s.hasState = workSessionEnded, true, true
+		r.markEnded(id)
+	}
+	_, retained := r.sessions[wsID]
+	r.mu.Unlock()
+	assert.True(t, retained, "an End still ending processes is not evicted")
+
+	close(control.release)
+	<-ended
+	original := server.lastResult(t)
+	cc.HandleMessage(frame)
+	assert.Equal(t, 1, control.endCount(), "the duplicate End replays the receipt")
+	assert.Equal(t, original, server.lastResult(t))
 }

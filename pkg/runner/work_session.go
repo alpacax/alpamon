@@ -496,7 +496,7 @@ func (r *WorkSessionRegistry) trimEnded() {
 		switch {
 		case !ok || s.state != workSessionEnded:
 			continue
-		case excess > 0 && s.idle() && !s.ending:
+		case excess > 0 && s.idle() && !s.ending && s.endRunning == nil:
 			delete(r.sessions, id)
 			excess--
 			continue
@@ -1061,6 +1061,11 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 		r.forget(msg.WorkSessionID, s)
 		return WorkSessionControlResult{}, false, true
 	case s.lastResult != nil && revision == uint64(s.lastResult.Revision) && s.transitionID == msg.TransitionID && s.state == target:
+		return *s.lastResult, true, true
+	case end && s.state == workSessionEnded && s.lastResult != nil && revision == uint64(s.lastResult.Revision) &&
+		s.lastResult.TransitionID == msg.TransitionID && s.lastResult.State == workSessionEnded:
+		// A newer ended snapshot may have replaced the applied transition
+		// while this End was ending processes; its receipt still answers it.
 		return *s.lastResult, true, true
 	case revision == s.revision && (s.conflicted || (s.known || s.hasState) && (s.state != target || s.transitionID != "" && s.transitionID != msg.TransitionID)):
 		// One revision with two payloads: apply neither, and read the server
