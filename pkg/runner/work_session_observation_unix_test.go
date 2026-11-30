@@ -231,3 +231,106 @@ func TestChildObservationChecksIdentityAcrossParentReads(t *testing.T) {
 	var partial *outsideChildScanError
 	assert.False(t, errors.As(err, &partial), "a different child identity is never retained")
 }
+
+func TestChildObservationRetainsIdentityOnIncompleteRead(t *testing.T) {
+	const parent, child = 42, 44
+	for _, field := range []string{"parent", "session", "state", "start"} {
+		for _, readErr := range []syscall.Errno{syscall.EACCES, syscall.EIO, syscall.ESRCH} {
+			t.Run(field+"/"+readErr.Error(), func(t *testing.T) {
+				parentReads, sessionReads, startReads := 0, 0, 0
+				table := outsideChildTable{
+					pids: func() ([]int32, error) { return []int32{child}, nil },
+					ppid: func(int) (int, error) {
+						parentReads++
+						if field == "parent" && parentReads == 2 {
+							return 0, readErr
+						}
+						return parent, nil
+					},
+					sid: func(pid int) (int, error) {
+						if pid == child {
+							sessionReads++
+							if field == "session" && sessionReads == 2 {
+								return 0, readErr
+							}
+						}
+						return pid, nil
+					},
+					started: func(pid int) (int64, error) {
+						if pid == child {
+							startReads++
+							if field == "start" && startReads == 2 {
+								return 0, readErr
+							}
+						}
+						return int64(pid), nil
+					},
+					state: func(int) (procState, error) {
+						if field == "state" {
+							return procRunning, readErr
+						}
+						return procRunning, nil
+					},
+				}
+				members, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent}, table)
+				assert.Empty(t, members)
+				require.ErrorIs(t, err, readErr)
+				var partial *outsideChildScanError
+				require.ErrorAs(t, err, &partial)
+				assert.Equal(t, map[int]int64{child: child}, partial.observed)
+			})
+		}
+	}
+}
+
+func TestPartialObservationRetiresConfirmedExitedMembers(t *testing.T) {
+	for _, mode := range []string{"with leader", "without leader", "retry fails", "ignore departures"} {
+		t.Run(mode, func(t *testing.T) {
+			session := OwnedSession{SID: 900035, StartedAt: 100}
+			exited, live := session.SID+1, session.SID+2
+			t.Cleanup(func() { unpinSession(session) })
+			sessionPins.mu.Lock()
+			sessionPins.m[keyOf(session)] = &sessionPin{
+				members:  map[int]int64{session.SID: 100, exited: 101},
+				departed: map[int]int64{exited: 101, live: 102},
+			}
+			sessionPins.mu.Unlock()
+			scans := 0
+			table := sessionProcessTable{
+				members: func(int) ([]int, error) {
+					scans++
+					if mode == "retry fails" && scans == 2 {
+						return nil, syscall.EACCES
+					}
+					if mode == "without leader" || mode == "retry fails" {
+						return nil, nil
+					}
+					return []int{session.SID}, nil
+				},
+				sid: func(pid int) (int, error) { return pid, nil },
+				started: func(pid int) (int64, error) {
+					switch pid {
+					case exited:
+						return 0, syscall.ESRCH
+					case live:
+						return 0, syscall.EACCES
+					default:
+						return session.StartedAt, nil
+					}
+				},
+				outsideChildren: func(int, map[int]int64) (map[int]int64, error) {
+					return nil, &outsideChildScanError{cause: syscall.EACCES, observed: map[int]int64{exited: 101}}
+				},
+				ignoreDepartures: mode == "ignore departures",
+			}
+			_, err := refreshSessionPinWithTable(session, nil, table)
+			require.ErrorIs(t, err, syscall.EACCES)
+			sessionPins.mu.Lock()
+			pin := sessionPins.m[keyOf(session)]
+			members, departed := pin.members, pin.departed
+			sessionPins.mu.Unlock()
+			assert.Equal(t, map[int]int64{session.SID: 100}, members)
+			assert.Equal(t, map[int]int64{live: 102}, departed)
+		})
+	}
+}
