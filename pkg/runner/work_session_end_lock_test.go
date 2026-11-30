@@ -169,3 +169,70 @@ func TestRetentionKeepsAnEndInFlight(t *testing.T) {
 	assert.Equal(t, 1, control.endCount(), "the duplicate End replays the receipt")
 	assert.Equal(t, original, server.lastResult(t))
 }
+
+func TestReconciledEndFollowsInFlightPause(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	control := &recordingControl{}
+	r.processes = control
+	release, err := r.admit(context.Background(), attribution(0), "cmd-1")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+	token, _ := binding.inputToken()
+	releaseInput, allowed := binding.beginInput(token)
+	require.True(t, allowed)
+
+	// The Pause waits at the input fence after releasing the action lock.
+	paused := make(chan struct{})
+	go func() { (&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1)); close(paused) }()
+	require.Eventually(t, func() bool {
+		if !r.actions.TryLock() {
+			return false
+		}
+		if r.inputAllowed(wsID) {
+			r.actions.Unlock()
+			return false
+		}
+		return true
+	}, time.Second, time.Millisecond)
+	// Reconciliation applies an ended snapshot, and its End waits for the
+	// action lock while the Pause stores its receipt.
+	r.mu.Lock()
+	s := r.sessions[wsID]
+	r.applySnapshot(wsID, s, WorkSessionSnapshot{State: workSessionEnded, Revision: 2, ExpiresAt: wsNow.Add(time.Hour)})
+	r.mu.Unlock()
+	releaseInput()
+	<-paused
+	r.actions.Unlock()
+
+	assert.Eventually(t, func() bool { return control.endCount() == 1 }, time.Second, time.Millisecond,
+		"a Pause receipt is not proof that End ran")
+}
+
+func TestRetentionKeepsAnEndAppliedAtTheLimit(t *testing.T) {
+	server := &fakeControlServer{}
+	r := newTestRegistry(server)
+	control := &recordingControl{endEffects: []ProcessEffect{{AffectedTrees: 1}}}
+	r.processes = control
+	cc := &ControlClient{workSessions: r}
+	// Every older ended session still owns work, so none can be evicted.
+	r.mu.Lock()
+	for i := range workSessionEndedLimit {
+		id := fmt.Sprintf("44444444-4444-4444-8444-%012d", i)
+		older := r.session(id)
+		older.state, older.known, older.hasState = workSessionEnded, true, true
+		older.commands["cmd"] = struct{}{}
+		r.markEnded(id)
+	}
+	r.mu.Unlock()
+
+	frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+	cc.HandleMessage(frame)
+	original := server.lastResult(t)
+	cc.HandleMessage(frame)
+	assert.Equal(t, 1, control.endCount(), "the resent End finds the receipt")
+	assert.Equal(t, original, server.lastResult(t))
+	assert.Equal(t, uint32(1), server.lastResult(t).AffectedTrees)
+}

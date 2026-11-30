@@ -484,19 +484,22 @@ func (r *WorkSessionRegistry) markEnded(id string) {
 }
 
 // trimEnded drops the oldest ended sessions whose processes are torn down
-// while more than workSessionEndedLimit are kept. Call it under r.mu.
+// while more than workSessionEndedLimit are kept. It keeps the newest one,
+// whose receipt a resent End may still ask for, even past the limit. Call
+// it under r.mu.
 func (r *WorkSessionRegistry) trimEnded() {
 	excess := len(r.ended) - workSessionEndedLimit
 	if excess <= 0 {
 		return
 	}
+	newest := r.ended[len(r.ended)-1]
 	kept := r.ended[:0]
 	for _, id := range r.ended {
 		s, ok := r.sessions[id]
 		switch {
 		case !ok || s.state != workSessionEnded:
 			continue
-		case excess > 0 && s.idle() && !s.ending && s.endRunning == nil:
+		case excess > 0 && id != newest && s.idle() && !s.ending && s.endRunning == nil:
 			delete(r.sessions, id)
 			excess--
 			continue
@@ -715,12 +718,16 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 			go r.continueReconciled(id, s, revision)
 		}
 		if s.state == workSessionEnded {
-			r.markEnded(id)
 			// The End may have been missed; end the processes now rather
 			// than when it is resent. A session the server ended without an
-			// End to this host keeps its processes behind the fence.
-			if snapshot.endsProcesses() {
+			// End to this host keeps its processes behind the fence. The
+			// pending End keeps the session from being trimmed.
+			ends := snapshot.endsProcesses()
+			if ends {
 				s.ending = true
+			}
+			r.markEnded(id)
+			if ends {
 				go r.endReconciled(id, s)
 			} else if s.resumeOnExpiry {
 				go r.continueReconciled(id, s, revision)
@@ -759,7 +766,8 @@ func (r *WorkSessionRegistry) continueReconciled(id string, s *trackedWorkSessio
 func (r *WorkSessionRegistry) endReconciled(id string, s *trackedWorkSession) {
 	r.lockActionsAfterEnd(id)
 	r.mu.Lock()
-	done := s.lastResult != nil
+	// Only an End's receipt proves the processes were ended.
+	done := s.lastResult != nil && s.lastResult.State == workSessionEnded
 	running := make(chan struct{})
 	if !done {
 		s.endRunning = running
@@ -973,8 +981,7 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 	fenced := !s.known || s.state != workSessionActive
 	var running chan struct{}
 	if !done && target == workSessionEnded {
-		running = make(chan struct{})
-		s.endRunning = running
+		running = s.endRunning
 	}
 	r.mu.Unlock()
 	if fenced {
@@ -1011,7 +1018,11 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		result.AffectedTrees += s.reconciledEnd.AffectedTrees
 		s.reconciledEnd = nil
 	}
-	s.lastResult = &result
+	// A transition a newer state replaced while it ran does not answer for
+	// the session; an End answers for any ended session.
+	if s.state == target && (target == workSessionEnded || s.transitionID == msg.TransitionID) {
+		s.lastResult = &result
+	}
 	if running != nil {
 		s.endRunning = nil
 		close(running)
@@ -1107,6 +1118,11 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 		s.resumeOnExpiry = false
 	}
 	s.controlVersion++
+	if end {
+		// Held before markEnded can trim, so retention keeps the session
+		// whose End is about to run.
+		s.endRunning = make(chan struct{})
+	}
 	if newlyEnded {
 		r.markEnded(msg.WorkSessionID)
 	}
