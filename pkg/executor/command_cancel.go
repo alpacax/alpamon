@@ -68,6 +68,7 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 	}
 	// Held until its reap, the leader pins its group for Work Session End.
 	commandcancel.HoldLeader(cmd.Process.Pid)
+	invokePIDHook(commandgroup.ReleasePublication(ctx), cmd.Process.Pid)
 	invokePIDHook(pidHook, cmd.Process.Pid)
 	release()
 	copied := make(chan error, 1)

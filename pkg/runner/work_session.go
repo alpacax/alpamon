@@ -852,6 +852,7 @@ func (r *WorkSessionRegistry) invalidateAll() []string {
 	ids := make([]string, 0, len(r.sessions))
 	for id, s := range r.sessions {
 		s.known = false
+		s.fenceSudo()
 		s.controlVersion++
 		ids = append(ids, id)
 	}
@@ -1111,6 +1112,7 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 		// One revision with two payloads: apply neither, and read the server
 		// before starting anything more.
 		s.known = false
+		s.fenceSudo()
 		s.conflicted = true
 		s.controlVersion++
 		result := r.newResult(msg, s.state, controlResultFailed)
@@ -1425,12 +1427,27 @@ func (s *trackedWorkSession) fenceSudo() {
 	}
 }
 
+func (b *workSessionBinding) sudoSessionLocked() *trackedWorkSession {
+	r := b.registry
+	s := r.sessions[b.attribution.ID]
+	if s == nil || !s.known || s.state != workSessionActive ||
+		!s.expiresAt.IsZero() && !r.now().Before(s.expiresAt) {
+		return nil
+	}
+	return s
+}
+
+func (b *workSessionBinding) sudoFenceValidLocked(fence context.Context) bool {
+	s := b.sudoSessionLocked()
+	return s != nil && s.sudoContext == fence && fence.Err() == nil
+}
+
 func (b *workSessionBinding) sudoFence() context.Context {
 	r := b.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := r.sessions[b.attribution.ID]
-	if s == nil || !s.known || s.state != workSessionActive {
+	s := b.sudoSessionLocked()
+	if s == nil {
 		return nil
 	}
 	if s.sudoContext == nil {

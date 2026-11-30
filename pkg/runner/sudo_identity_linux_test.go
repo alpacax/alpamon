@@ -162,6 +162,7 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 		name        string
 		peerState   sudoPeerState
 		noStart     bool
+		absentStart bool
 		group       string
 		useSID      bool
 		grouped     bool
@@ -173,10 +174,12 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 		{name: "peer handle unavailable with SID", peerState: sudoPeerUnknown, useSID: true},
 		{name: "peer handle unavailable with direct parent", peerState: sudoPeerUnknown},
 		{name: "process start unavailable in unrelated cgroup", peerState: sudoPeerLive, noStart: true, group: "/local"},
+		{name: "stat ENOENT with SID", peerState: sudoPeerLive, absentStart: true, useSID: true, grouped: true},
+		{name: "stat ENOENT with direct parent", peerState: sudoPeerLive, absentStart: true, grouped: true},
 		{name: "grouped owner without cgroup evidence with SID", peerState: sudoPeerLive, grouped: true, useSID: true},
 		{name: "grouped owner without cgroup evidence with direct parent", peerState: sudoPeerLive, grouped: true, group: "/local"},
-		{name: "positive record at owner limit", peerState: sudoPeerLive, fillCache: true},
-		{name: "positive record descriptor duplication failure", peerState: sudoPeerLive, failRetain: true},
+		{name: "positive record at owner limit", peerState: sudoPeerLive, fillCache: true, grouped: true},
+		{name: "positive record descriptor duplication failure", peerState: sudoPeerLive, failRetain: true, grouped: true},
 		{name: "uncached approval after session ends", peerState: sudoPeerLive, failRetain: true, removeOwner: true},
 		{name: "cgroup-only peer", peerState: sudoPeerLive, grouped: true, group: "/agent/command", newMatch: "group"},
 		{name: "distant Websh ancestor without placement", peerState: sudoPeerLive, newMatch: "distant"},
@@ -215,7 +218,7 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 						}
 					}
 
-					// main (7e1656d9) uses this unchanged lookup for both socket
+					// v2.9.3 uses this unchanged lookup for both socket
 					// requests. A match sets the positive flag and selects the
 					// approval endpoint before consulting the server.
 					releaseOwner, found := am.lookupSessionLocked(sid, true, parent)
@@ -313,6 +316,9 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 							unified: true,
 							start: func(candidate int) (uint64, bool) {
 								if candidate == pid {
+									if tc.absentStart {
+										return 0, true
+									}
 									if tc.noStart {
 										return 0, false
 									}

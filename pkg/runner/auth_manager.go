@@ -901,7 +901,7 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	if response.Approved && sudoRequest.fence != nil {
 		registry := sudoRequest.workSession.registry
 		registry.mu.Lock()
-		if sudoRequest.fence.Err() != nil {
+		if !sudoRequest.workSession.sudoFenceValidLocked(sudoRequest.fence) {
 			registry.mu.Unlock()
 			response.Approved = false
 			response.Reason = "Work session fenced"
@@ -991,14 +991,17 @@ func (am *AuthManager) applyCheckedOwnerLocked(pid int, identity sudoIdentity, r
 			fallback = true
 		}
 	}
-	if route == nil && !owned && !fallback && identity.validate != nil {
+	if route == nil && !fallback && identity.validate != nil {
 		current, absent := identity.process.start(identity.pid)
-		fallback = !absent && (identity.start == 0 || current == 0)
+		fallback = (identity.start == 0 || current == 0) &&
+			(!absent || identity.peerState != nil && identity.peerState() == sudoPeerLive)
 	}
-	if fallback && !owned && !identity.invalid {
-		route, owned = am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent)
+	if fallback && !identity.invalid {
+		if release, found := am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent); found {
+			route, owned = release, true
+		}
 	}
-	if record := am.checkedSudoRecordLocked(pid, identity.start); record.owner != nil && (record.owner != route || fallback) && (record.positive || am.sudoOwnerLiveLocked(record.owner)) {
+	if record := am.checkedSudoRecordLocked(pid, identity.start); record.owner != nil && record.owner != route && (record.positive || am.sudoOwnerLiveLocked(record.owner)) {
 		return nil, identity.processUID != "0"
 	}
 	return route, owned
@@ -1085,7 +1088,7 @@ func observeSudoIdentity(pid, parent int, binding sudoPeerBinding, process sudoP
 	}
 	start, absent := process.start(pid)
 	if absent {
-		return sudoIdentity{invalid: true, peerState: peerState}
+		return releaseSudoIdentity(pid, parent, peerState, process)
 	}
 	sid, ok := process.sid(pid)
 	group := process.group(pid)
@@ -1144,7 +1147,7 @@ func observeSudoIdentity(pid, parent int, binding sudoPeerBinding, process sudoP
 // is unavailable, leaving any previously recorded ownership in force.
 func releaseSudoIdentity(pid, parent int, peerState func() sudoPeerState, process sudoProcessView) sudoIdentity {
 	sid, ok := process.sid(pid)
-	return sudoIdentity{releaseFallback: true, sid: sid, sidOK: ok, parent: parent, peerState: peerState}
+	return sudoIdentity{releaseFallback: true, pid: pid, sid: sid, sidOK: ok, parent: parent, peerState: peerState}
 }
 
 type pendingCommandStart struct {
@@ -1184,10 +1187,16 @@ func (am *AuthManager) sudoRequestContext() context.Context {
 const commandRegistrationTimeout = 2 * time.Second
 
 // lockSudoSession returns with mu held so the caller can act on the same
-// registration. Only proven membership can wait for publication.
+// registration. An unavailable group read can overlap a placed start.
 func (am *AuthManager) lockSudoSession(ctx context.Context, id sudoIdentity) (*SessionInfo, bool) {
 	am.mu.Lock()
-	if !am.commandStartPendingLocked(id.group) {
+	pending := func() bool {
+		if id.group == "" && id.pid > 0 && !id.invalid {
+			return len(am.pendingStarts) != 0
+		}
+		return am.commandStartPendingLocked(id.group)
+	}
+	if _, released := am.lookupSessionLocked(id.sid, id.sidOK, id.parent); id.group == "" && released || !pending() {
 		return am.sudoSessionLocked(id)
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandRegistrationTimeout)
@@ -1203,7 +1212,10 @@ func (am *AuthManager) lockSudoSession(ctx context.Context, id sudoIdentity) (*S
 			}
 			return nil, id.processUID != "0"
 		}
-		if !am.commandStartPendingLocked(id.group) {
+		if _, released := am.lookupSessionLocked(id.sid, id.sidOK, id.parent); id.group == "" && (released || !pending()) {
+			return am.sudoSessionLocked(id)
+		}
+		if !pending() {
 			return nil, id.processUID != "0"
 		}
 		if am.startChanged == nil {
@@ -1374,7 +1386,8 @@ func PrepareCommandSession(ctx context.Context, commandID, username string) (con
 		ctx, register, finish = am.prepareAdmittedCommandSession(ctx, commandID, username)
 		return ctx
 	})
-	return ctx, func(pid int) { register(pid) }, func() { finish() }
+	ctx = commandgroup.WithReleasePublication(ctx, func(pid int) { register(pid) })
+	return ctx, func(int) {}, func() { finish() }
 }
 
 func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, commandID, username string) (context.Context, func(int), func()) {

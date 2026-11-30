@@ -156,6 +156,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		return err
 	}
 	group := ""
+	finishStart := func() {}
 	if pc.manager.auth != nil {
 		var closeGroup func()
 		ctx, group, closeGroup = commandgroup.Prepare(ctx)
@@ -166,7 +167,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 				pc.closeSudoGroup = nil
 			}
 		}()
-		finishStart := pc.manager.auth.beginCommandStart(group)
+		finishStart = sync.OnceFunc(pc.manager.auth.beginCommandStart(group))
 		defer finishStart()
 		ctx = commandgroup.WithGroupFallback(ctx, func() {
 			group = ""
@@ -202,8 +203,9 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 
 	// The shell leads its own session, so every job-control group it starts
 	// stays owned by the terminal's Work Session.
-	pc.workSession.trackTerminalProcess(pc.commandID, pid)
 	pc.manager.trackPID(pid, sessionInfo)
+	finishStart()
+	pc.workSession.trackTerminalProcess(pc.commandID, pid)
 
 	return nil
 }

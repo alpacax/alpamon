@@ -306,3 +306,35 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseSudoWaitsForPublicationWithUnavailableGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newTestAuthManager()
+		const leader = 70
+		finish := am.beginCommandStart("/agent/starting")
+		id := sudoIdentity{pid: 71, sid: leader, sidOK: true}
+		result := make(chan *SessionInfo, 1)
+		go func() {
+			candidate, owned := am.lockSudoSession(t.Context(), id)
+			route, _, _ := am.classifySudoRouteLocked(id.pid, id, candidate, owned)
+			am.mu.Unlock()
+			result <- route
+		}()
+		synctest.Wait()
+		require.Empty(t, result, "the release lookup must wait for PID publication")
+
+		owner := &SessionInfo{PID: leader, groupPath: "/agent/starting", Kind: TrackerKindCommand}
+		am.mu.Lock()
+		am.putSessionLocked(leader, owner)
+		am.mu.Unlock()
+		finish()
+		assert.Same(t, owner, <-result)
+
+		other := am.beginCommandStart("/agent/other")
+		defer other()
+		candidate, owned := am.lockSudoSession(t.Context(), id)
+		route, _, _ := am.classifySudoRouteLocked(id.pid, id, candidate, owned)
+		am.mu.Unlock()
+		assert.Same(t, owner, route, "an existing release match never waits for placement")
+	})
+}

@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/stretchr/testify/assert"
@@ -66,6 +68,53 @@ func TestPlacedSudoRouteAndVerdictAfterPause(t *testing.T) {
 				assert.Equal(t, "Work session fenced", response.Reason)
 				require.NoError(t, <-result)
 			})
+		})
+	}
+}
+
+func TestPlacedSudoFenceInvalidatedByControlState(t *testing.T) {
+	for _, scenario := range []string{"reconnect", "same revision conflict", "expiry"} {
+		t.Run(scenario, func(t *testing.T) {
+			registry := newWorkSessionRegistry(nil, nil)
+			now := time.Now()
+			registry.now = func() time.Time { return now }
+			s := registry.session("work")
+			s.known, s.state, s.revision = true, workSessionActive, 3
+			s.expiresAt = now.Add(time.Hour)
+			binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+			fence := binding.sudoFence()
+			require.NotNil(t, fence)
+
+			switch scenario {
+			case "reconnect":
+				registry.invalidateAll()
+			case "same revision conflict":
+				registry.mu.Lock()
+				result, _, _ := registry.decideTransition(workSessionControl{
+					ProtocolVersion: 1, Revision: 3, State: workSessionPaused,
+					TransitionID: "conflict",
+				}, s, workSessionPaused)
+				registry.mu.Unlock()
+				require.Equal(t, "conflict", result.Error)
+			case "expiry":
+				now = s.expiresAt
+			}
+			assert.Nil(t, binding.sudoFence())
+			if scenario != "expiry" {
+				assert.ErrorIs(t, fence.Err(), context.Canceled)
+			}
+
+			am := newTestAuthManager()
+			client, agent := net.Pipe()
+			t.Cleanup(func() { _ = client.Close() })
+			request := newSudoRequest(agent, SudoApprovalRequest{RequestID: "44"})
+			request.workSession, request.fence = binding, fence
+			done := make(chan error, 1)
+			go func() { done <- am.deliverVerdict(request, SudoApprovalResponse{Approved: true}) }()
+			var response SudoApprovalResponse
+			require.NoError(t, json.NewDecoder(client).Decode(&response))
+			require.NoError(t, <-done)
+			assert.False(t, response.Approved)
 		})
 	}
 }

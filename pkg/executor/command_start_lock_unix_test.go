@@ -67,3 +67,17 @@ func TestObserverFailureLeavesNoSudoRoute(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 }
+
+func TestReleasePIDIsPublishedBeforeWorkSessionObservation(t *testing.T) {
+	var published int
+	ctx := commandgroup.WithReleasePublication(t.Context(), func(pid int) {
+		published = pid
+	})
+	ctx = common.WithProcessObserver(ctx, func(_ string, pid int) {
+		require.Equal(t, pid, published, "release-recognized requests must see the PID during observation")
+	})
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0")
+	_, err := NewExecutor().runCommand(ctx, cmd, "guarded", nil, nil)
+	require.NoError(t, err)
+	require.Positive(t, published)
+}

@@ -19,6 +19,18 @@ func PrepareAdmitted(ctx context.Context) context.Context {
 	return ctx
 }
 
+type releasePublicationKey struct{}
+
+// WithReleasePublication installs the release's PID registration callback.
+func WithReleasePublication(ctx context.Context, publish func(int)) context.Context {
+	return context.WithValue(ctx, releasePublicationKey{}, publish)
+}
+
+func ReleasePublication(ctx context.Context) func(int) {
+	publish, _ := ctx.Value(releasePublicationKey{}).(func(int))
+	return publish
+}
+
 type startKey struct{}
 
 // WithStartHook installs a hook that opens the PID publication window and
