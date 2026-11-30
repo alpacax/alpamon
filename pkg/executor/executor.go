@@ -339,10 +339,10 @@ func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID stri
 		originalHook := pidHook
 		pidHook = func(pid int) {
 			defer releaseStart()
-			invokePIDHook(originalHook, pid)
 			if observer != nil {
 				observer(commandID, pid)
 			}
+			invokePIDHook(originalHook, pid)
 		}
 	}
 	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil)
@@ -353,6 +353,7 @@ func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID stri
 		}
 		return nil, err
 	}
+	ctx = commandgroup.PrepareAdmitted(ctx)
 	commandgroup.Configure(ctx, cmd)
 	return runTrackedCommand(ctx, cmd, cleanup, cw, pidHook, commandID)
 }

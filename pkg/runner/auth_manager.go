@@ -50,6 +50,7 @@ const (
 // as websh entries for backward compatibility (see effectiveKind).
 type SessionInfo struct {
 	groupPath    string
+	workSession  *workSessionBinding
 	processStart uint64
 	Kind         string
 	SessionID    string
@@ -71,7 +72,9 @@ func (s *SessionInfo) effectiveKind() string {
 }
 
 type SudoRequest struct {
-	Connection net.Conn
+	workSession *workSessionBinding
+	fence       context.Context
+	Connection  net.Conn
 	// Request is kept whole so whoever finalizes it can answer with the fields
 	// the PAM client sent.
 	Request SudoApprovalRequest
@@ -542,9 +545,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 		identity := resolve(isAlpconReq.PID, isAlpconReq.PPID, binding)
 		session, managed := am.lockSudoSession(requestCtx, identity)
-		session, managed = am.applyCheckedOwnerLocked(isAlpconReq.PID, identity, session, managed)
-		matched := session != nil && (identity.legacy || am.rememberSudoOwnerLocked(isAlpconReq.PID, identity.start, session, true, identity.retainPeer, sudoProcessStart))
-		if managed && !matched {
+		session, managed, _ = am.classifySudoRouteLocked(isAlpconReq.PID, identity, session, managed)
+		// PAM uses a positive check to request server approval even if the
+		// optional process record cannot be retained.
+		matched := session != nil
+		if matched && session.groupPath != "" && !identity.legacy && !identity.releaseFallback {
+			am.rememberSudoOwnerLocked(isAlpconReq.PID, identity.start, session, true, identity.retainPeer, sudoProcessStart)
+		} else if !matched && managed {
 			am.observeSudoOwnerLocked(isAlpconReq.PID, identity, session)
 		}
 		unmatched := session == nil && managed
@@ -599,8 +606,8 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 
 	identity := resolve(sudoApprovalReq.PID, sudoApprovalReq.PPID, binding)
 	session, managed := am.lockSudoSession(requestCtx, identity)
-	session, managed = am.applyCheckedOwnerLocked(sudoApprovalReq.PID, identity, session, managed)
-	if managed {
+	session, managed, fence := am.classifySudoRouteLocked(sudoApprovalReq.PID, identity, session, managed)
+	if managed && (session == nil || session.groupPath != "") {
 		am.observeSudoOwnerLocked(sudoApprovalReq.PID, identity, session)
 	}
 	blockLocalSudo := am.blockLocalSudo
@@ -662,6 +669,14 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
 	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
 	sudoRequest.posting = true
+	if fence != nil {
+		sudoRequest.workSession, sudoRequest.fence = session.workSession, fence
+		stop := context.AfterFunc(fence, func() {
+			defer safego.Recover("work session sudo denial", nil)
+			am.finalizeRequest(sudoRequest, "Work session fenced")
+		})
+		defer stop()
+	}
 	session.Requests[sudoApprovalReq.RequestID] = sudoRequest
 	am.mu.Unlock()
 	// Before this request's own post, so the old wait's end reaches the server
@@ -880,6 +895,21 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	// the waiter—including an early return added later between the take and the write.
 	defer am.signalCompletion(sudoRequest)
 
+	// Wait out an interim frame before ordering the final write with control.
+	sudoRequest.writeMu.Lock()
+	defer sudoRequest.writeMu.Unlock()
+	if response.Approved && sudoRequest.fence != nil {
+		registry := sudoRequest.workSession.registry
+		registry.mu.Lock()
+		if sudoRequest.fence.Err() != nil {
+			registry.mu.Unlock()
+			response.Approved = false
+			response.Reason = "Work session fenced"
+			response.ErrorCode = ""
+		} else {
+			defer registry.mu.Unlock()
+		}
+	}
 	response.ApprovalNonce = ""
 	responseJSON, err := json.Marshal(response)
 	if err != nil {
@@ -887,14 +917,10 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 		return err
 	}
 
-	// The request is already deregistered, so nobody else can reclaim this
-	// connection; writeMu only waits out an interim frame still going out.
-	sudoRequest.writeMu.Lock()
 	sudoRequest.final = true
 	_ = sudoRequest.Connection.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout))
 	_, err = sudoRequest.Connection.Write(responseJSON)
 	_ = sudoRequest.Connection.Close()
-	sudoRequest.writeMu.Unlock()
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err
@@ -925,19 +951,54 @@ func (am *AuthManager) sudoOwnerLiveLocked(owner *SessionInfo) bool {
 		owner.groupPath != "" && am.commandOwners[owner.groupPath] == owner
 }
 
+// classifySudoRouteLocked permits a server route only where the release would
+// have selected the same owner. Additional evidence can establish a denial.
+func (am *AuthManager) classifySudoRouteLocked(pid int, id sudoIdentity, route *SessionInfo, owned bool) (*SessionInfo, bool, context.Context) {
+	release, _ := am.lookupSessionLocked(id.sid, id.sidOK, id.parent)
+	if release != nil && release.groupPath == "" {
+		record := am.checkedSudoRecordLocked(pid, id.start)
+		if record.owner == nil || record.owner.groupPath == "" {
+			return release, true, nil
+		}
+	}
+	route, owned = am.applyCheckedOwnerLocked(pid, id, route, owned)
+	if route != release {
+		return nil, owned || release != nil, nil
+	}
+	if route == nil || route.workSession == nil {
+		return route, owned, nil
+	}
+	fence := route.workSession.sudoFence()
+	if fence == nil {
+		return nil, true, nil
+	}
+	return route, true, fence
+}
+
 func (am *AuthManager) applyCheckedOwnerLocked(pid int, identity sudoIdentity, route *SessionInfo, owned bool) (*SessionInfo, bool) {
 	if identity.legacy {
 		return route, owned
 	}
+	fallback := identity.releaseFallback
 	if identity.peerState != nil {
 		switch identity.peerState() {
 		case sudoPeerGone:
 			return nil, owned
 		case sudoPeerUnknown:
-			route = nil
+			if route != nil {
+				route, owned = nil, false
+			}
+			fallback = true
 		}
 	}
-	if record := am.checkedSudoRecordLocked(pid, identity.start); record.owner != nil && record.owner != route && (record.positive || am.sudoOwnerLiveLocked(record.owner)) {
+	if route == nil && !owned && !fallback && identity.validate != nil {
+		current, absent := identity.process.start(identity.pid)
+		fallback = !absent && (identity.start == 0 || current == 0)
+	}
+	if fallback && !owned && !identity.invalid {
+		route, owned = am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent)
+	}
+	if record := am.checkedSudoRecordLocked(pid, identity.start); record.owner != nil && (record.owner != route || fallback) && (record.positive || am.sudoOwnerLiveLocked(record.owner)) {
 		return nil, identity.processUID != "0"
 	}
 	return route, owned
@@ -962,22 +1023,23 @@ type sudoPeerBinding struct {
 }
 
 type sudoIdentity struct {
-	legacy        bool
-	process       sudoProcessView
-	pid           int
-	start         uint64
-	sid           int
-	sidOK         bool
-	parent        int
-	ancestors     []int
-	group         string
-	processUID    string
-	invalid       bool
-	peerState     func() sudoPeerState
-	retainPeer    func() (sudoPeerWitness, bool)
-	validate      func() bool
-	validateGroup func(string) bool
-	generations   map[int]uint64
+	legacy          bool
+	releaseFallback bool
+	process         sudoProcessView
+	pid             int
+	start           uint64
+	sid             int
+	sidOK           bool
+	parent          int
+	ancestors       []int
+	group           string
+	processUID      string
+	invalid         bool
+	peerState       func() sudoPeerState
+	retainPeer      func() (sudoPeerWitness, bool)
+	validate        func() bool
+	validateGroup   func(string) bool
+	generations     map[int]uint64
 }
 
 func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {
@@ -994,7 +1056,7 @@ func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {
 			sid:   sid, sidOK: ok, parent: parent, ancestors: ancestorPIDs(pid, parentPID),
 		}
 	}
-	return observeSudoIdentity(pid, binding, sudoProcessView{
+	return observeSudoIdentity(pid, parent, binding, sudoProcessView{
 		unified: sudoUnifiedHierarchy(),
 		start:   sudoProcessStart,
 		sid:     sessionID,
@@ -1013,18 +1075,25 @@ type sudoProcessView struct {
 	uid     func(int) string
 }
 
-func observeSudoIdentity(pid int, binding sudoPeerBinding, process sudoProcessView) sudoIdentity {
+func observeSudoIdentity(pid, parent int, binding sudoPeerBinding, process sudoProcessView) sudoIdentity {
 	peerState := binding.state
-	if peerState() != sudoPeerLive {
+	switch peerState() {
+	case sudoPeerGone:
+		return sudoIdentity{invalid: true, peerState: peerState}
+	case sudoPeerUnknown:
+		return releaseSudoIdentity(pid, parent, peerState, process)
+	}
+	start, absent := process.start(pid)
+	if absent {
 		return sudoIdentity{invalid: true, peerState: peerState}
 	}
-	start, _ := process.start(pid)
 	sid, ok := process.sid(pid)
 	group := process.group(pid)
 	id := sudoIdentity{
 		pid:     pid,
 		process: process,
 		start:   start,
+		parent:  parent,
 		sid:     sid, sidOK: ok,
 		group:       group,
 		processUID:  process.uid(pid),
@@ -1062,10 +1131,20 @@ func observeSudoIdentity(pid int, binding sudoPeerBinding, process sudoProcessVi
 	id.validateGroup = func(path string) bool {
 		return inSudoCommandGroup(process.group(pid), path) && id.validate()
 	}
-	if peerState() != sudoPeerLive {
+	switch peerState() {
+	case sudoPeerGone:
 		return sudoIdentity{invalid: true, peerState: peerState, start: start}
+	case sudoPeerUnknown:
+		id.releaseFallback = true
 	}
 	return id
+}
+
+// releaseSudoIdentity carries only the lookup inputs used when peer evidence
+// is unavailable, leaving any previously recorded ownership in force.
+func releaseSudoIdentity(pid, parent int, peerState func() sudoPeerState, process sudoProcessView) sudoIdentity {
+	sid, ok := process.sid(pid)
+	return sudoIdentity{releaseFallback: true, sid: sid, sidOK: ok, parent: parent, peerState: peerState}
 }
 
 type pendingCommandStart struct {
@@ -1198,6 +1277,10 @@ func (am *AuthManager) sudoSessionLocked(id sudoIdentity) (*SessionInfo, bool) {
 	if id.invalid {
 		return nil, false
 	}
+	if id.releaseFallback {
+		_, owned := am.groupRouteLocked(id.group)
+		return nil, owned && id.processUID != "0"
+	}
 	if id.validate != nil && !id.validate() {
 		_, owned := am.commandGroupRouteLocked(id.group)
 		return nil, owned && id.processUID != "0"
@@ -1208,21 +1291,20 @@ func (am *AuthManager) sudoSessionLocked(id sudoIdentity) (*SessionInfo, bool) {
 	}
 	if id.generations == nil {
 		if s, ok := am.lookupSessionLocked(id.sid, id.sidOK, id.parent); ok {
-			if s.groupPath != "" {
-				return nil, false
-			}
 			return s, true
 		}
 		s, _ := am.lookupSessionAncestorLocked(id.ancestors)
-		if s != nil && s.groupPath != "" {
+		if s != nil && s.groupPath == "" {
 			return nil, false
 		}
 		return s, s != nil
 	}
 	if id.sidOK {
 		sid, ok := id.process.sid(id.pid)
-		if s := am.validSudoCandidateLocked(id, id.sid); ok && sid == id.sid && s != nil {
-			return s, true
+		if !ok || sid == id.sid {
+			if s := am.validSudoCandidateLocked(id, id.sid, true); s != nil {
+				return s, true
+			}
 		}
 	}
 	child := id.pid
@@ -1233,24 +1315,47 @@ func (am *AuthManager) sudoSessionLocked(id sudoIdentity) (*SessionInfo, bool) {
 		if !ok || parent != pid || currentStart != childStart {
 			break
 		}
-		if s := am.validSudoCandidateLocked(id, pid); s != nil && (child == id.pid || id.process.unified && s.effectiveKind() == TrackerKindWebsh) {
-			return s, true
+		if child == id.pid && pid == id.parent {
+			if s := am.validSudoCandidateLocked(id, pid, true); s != nil {
+				return s, true
+			}
+		} else if id.process.unified {
+			s := am.pidToSessionMap[pid]
+			if s != nil && s.groupPath != "" && s.effectiveKind() == TrackerKindWebsh &&
+				inSudoCommandGroup(id.group, s.groupPath) && am.validSudoCandidateLocked(id, pid, true) != nil {
+				return nil, id.processUID != "0"
+			}
 		}
 		child, childStart = pid, id.generations[pid]
+	}
+	if len(id.ancestors) == 0 && id.parent > 1 && id.parent != id.pid {
+		parent, ok := id.process.parent(id.pid)
+		if !ok || parent == id.parent {
+			if s := am.validSudoCandidateLocked(id, id.parent, true); s != nil {
+				return s, true
+			}
+		}
 	}
 	return nil, false
 }
 
-func (am *AuthManager) validSudoCandidateLocked(id sudoIdentity, pid int) *SessionInfo {
+func (am *AuthManager) validSudoCandidateLocked(id sudoIdentity, pid int, allowMissingGeneration bool) *SessionInfo {
 	route := am.pidToSessionMap[pid]
-	if route == nil || route.groupPath != "" || route.processStart == 0 || id.generations[pid] != route.processStart {
+	if route == nil || route.groupPath != "" && !allowMissingGeneration {
 		return nil
 	}
-	current, _ := id.process.start(pid)
-	if current != route.processStart || !id.validate() {
+	observed := id.generations[pid]
+	current, absent := id.process.start(pid)
+	if absent || observed > id.start || current > id.start || observed != 0 && current != 0 && observed != current {
 		return nil
 	}
-	return route
+	if route.processStart != 0 && (observed != 0 && observed != route.processStart || current != 0 && current != route.processStart) {
+		return nil
+	}
+	if (allowMissingGeneration || route.processStart != 0 && current != 0 && observed != 0) && id.validate() {
+		return route
+	}
+	return nil
 }
 
 // PrepareCommandSession serializes PAM classification with command startup until
@@ -1263,6 +1368,16 @@ func PrepareCommandSession(ctx context.Context, commandID, username string) (con
 	if am == nil {
 		return ctx, func(int) {}, func() {}
 	}
+	register := func(int) {}
+	finish := func() {}
+	ctx = commandgroup.WithPreparation(ctx, func(ctx context.Context) context.Context {
+		ctx, register, finish = am.prepareAdmittedCommandSession(ctx, commandID, username)
+		return ctx
+	})
+	return ctx, func(pid int) { register(pid) }, func() { finish() }
+}
+
+func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, commandID, username string) (context.Context, func(int), func()) {
 	ctx, group, closeGroup := commandgroup.Prepare(ctx)
 	if group == "" {
 		var pid int
@@ -1276,12 +1391,13 @@ func PrepareCommandSession(ctx context.Context, commandID, username string) (con
 	}
 
 	owner := &SessionInfo{
-		groupPath: group,
-		Kind:      TrackerKindCommand,
-		CommandID: commandID,
-		Username:  username,
-		StartedAt: time.Now(),
-		Requests:  make(map[string]*SudoRequest),
+		groupPath:   group,
+		workSession: workSessionFromContext(ctx),
+		Kind:        TrackerKindCommand,
+		CommandID:   commandID,
+		Username:    username,
+		StartedAt:   time.Now(),
+		Requests:    make(map[string]*SudoRequest),
 	}
 	am.mu.Lock()
 	if am.commandOwners == nil {

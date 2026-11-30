@@ -242,7 +242,7 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 			defer finishOther()
 			resolve := func(int, int, sudoPeerBinding) sudoIdentity {
 				return sudoIdentity{start: 10, group: group + "/worker/child", processUID: "4300",
-					sid: holdTestPPID, sidOK: true}
+					sid: own.PID, sidOK: true}
 			}
 
 			start := func(kind string) net.Conn {

@@ -12,7 +12,7 @@ type checkedSudoRecord struct {
 	witness  sudoPeerWitness
 }
 
-// Never skip the password unless a later approval can recover the owner.
+// Record a positive check so a later approval can detect a lost or changed owner.
 func (am *AuthManager) rememberCheckedSudoLocked(pid int, start uint64, owner *SessionInfo, lookup func(int) (uint64, bool)) bool {
 	return am.rememberSudoOwnerLocked(pid, start, owner, true, nil, lookup)
 }

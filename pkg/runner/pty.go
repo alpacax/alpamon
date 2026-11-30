@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
@@ -65,6 +66,7 @@ type PtyClient struct {
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
 	releaseWorkSession func()
+	closeSudoGroup     func()
 	// input carries governed input to the terminal one bounded write at a
 	// time.
 	input terminalInput
@@ -153,7 +155,30 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pc.ptmx, err = pty.StartWithSize(pc.cmd, initialSize)
+	group := ""
+	if pc.manager.auth != nil {
+		var closeGroup func()
+		ctx, group, closeGroup = commandgroup.Prepare(ctx)
+		pc.closeSudoGroup = closeGroup
+		defer func() {
+			if pc.cmd == nil || pc.cmd.Process == nil {
+				closeGroup()
+				pc.closeSudoGroup = nil
+			}
+		}()
+		finishStart := pc.manager.auth.beginCommandStart(group)
+		defer finishStart()
+		ctx = commandgroup.WithGroupFallback(ctx, func() {
+			group = ""
+			finishStart()
+		})
+		commandgroup.Configure(ctx, pc.cmd)
+	}
+	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
+		var err error
+		pc.ptmx, err = pty.StartWithSize(cmd, initialSize)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to start pty: %w", err)
 	}
@@ -165,18 +190,20 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	// Held until its reap, the shell pins its group for Work Session End.
 	commandcancel.HoldLeader(pid)
 	sessionInfo := &SessionInfo{
-		Kind:      TrackerKindWebsh,
-		SessionID: pc.sessionID,
-		Username:  pc.username,
-		PID:       pid,
-		PtyClient: pc,
-		Requests:  make(map[string]*SudoRequest),
+		groupPath:   group,
+		workSession: pc.workSession,
+		Kind:        TrackerKindWebsh,
+		SessionID:   pc.sessionID,
+		Username:    pc.username,
+		PID:         pid,
+		PtyClient:   pc,
+		Requests:    make(map[string]*SudoRequest),
 	}
 
-	pc.manager.trackPID(pid, sessionInfo)
 	// The shell leads its own session, so every job-control group it starts
 	// stays owned by the terminal's Work Session.
 	pc.workSession.trackTerminalProcess(pc.commandID, pid)
+	pc.manager.trackPID(pid, sessionInfo)
 
 	return nil
 }
@@ -543,6 +570,9 @@ func (pc *PtyClient) close() {
 }
 
 func (pc *PtyClient) closeSession() {
+	if pc.closeSudoGroup != nil {
+		defer pc.closeSudoGroup()
+	}
 	remote := pc.cancelState != nil && pc.cancelState.StopRequests()
 	if pc.releaseWorkSession != nil {
 		defer pc.releaseWorkSession()

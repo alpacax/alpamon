@@ -380,9 +380,9 @@ func TestSudoSessionIdentity(t *testing.T) {
 		managed bool
 	}{
 		{"command subgroup", sudoIdentity{group: command.groupPath + "/worker"}, command, true},
-		{"different group with tracked parent", sudoIdentity{parent: 70, group: "/local"}, nil, false},
+		{"different group with tracked parent", sudoIdentity{parent: 70, group: "/local"}, command, true},
 		{"retired command group", sudoIdentity{group: "/agent/alpamon-command-ended"}, nil, false},
-		{"ancestor fallback", sudoIdentity{ancestors: []int{90, 80}}, websh, true},
+		{"unplaced ancestor falls through", sudoIdentity{ancestors: []int{90, 80}}, nil, false},
 		{"unmatched account alias", sudoIdentity{}, nil, false},
 		{"unmatched process uid", sudoIdentity{processUID: "4100"}, nil, false},
 		{"local account", sudoIdentity{}, nil, false},

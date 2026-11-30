@@ -34,10 +34,18 @@ func TestStartCommandWithoutCgroup(t *testing.T) {
 			am.registerStartedCommand(pid, "command-id", "alice", "/agent/alpamon-command-test")
 			sid, err := unix.Getsid(pid)
 			require.NoError(t, err)
-			session, _ := am.sudoSessionLocked(sudoIdentity{sid: sid, sidOK: true, group: "/local"})
-			require.NotNil(t, session)
-			assert.Equal(t, "command-id", session.CommandID)
-			assert.Empty(t, session.groupPath)
+			for _, identity := range []sudoIdentity{
+				{sid: sid, sidOK: true, group: "/local"},
+				{parent: pid, group: "/local"},
+				{group: "/local", ancestors: []int{pid}},
+			} {
+				release, found := am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent)
+				candidate, owned := am.sudoSessionLocked(identity)
+				session, managed, fence := am.classifySudoRouteLocked(pid, identity, candidate, owned)
+				assert.Equal(t, release, session)
+				assert.Equal(t, found, managed)
+				assert.Nil(t, fence)
+			}
 			assert.Equal(t, 2, calls)
 		})
 	}

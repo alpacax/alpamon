@@ -5,6 +5,20 @@ import (
 	"os/exec"
 )
 
+type prepareKey struct{}
+
+// WithPreparation registers cgroup preparation to run after process admission.
+func WithPreparation(ctx context.Context, prepare func(context.Context) context.Context) context.Context {
+	return context.WithValue(ctx, prepareKey{}, prepare)
+}
+
+func PrepareAdmitted(ctx context.Context) context.Context {
+	if prepare, ok := ctx.Value(prepareKey{}).(func(context.Context) context.Context); ok {
+		return prepare(ctx)
+	}
+	return ctx
+}
+
 type startKey struct{}
 
 // WithStartHook installs a hook that opens the PID publication window and

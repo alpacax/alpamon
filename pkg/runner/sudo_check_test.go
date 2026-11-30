@@ -32,6 +32,7 @@ func TestCheckedSudoApproval(t *testing.T) {
 				server := &fakeAlpacon{approvalBody: "{}"}
 				am := newHoldTestManager(t, server)
 				am.UpdateBlockLocalSudo(false)
+				am.pidToSessionMap[holdTestPPID].groupPath = "/agent/websh"
 				req := holdTestRequest(strconv.Itoa(os.Getpid()), false)
 				if tc.check {
 					req.Type = "check_user"

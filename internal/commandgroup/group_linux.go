@@ -124,6 +124,9 @@ func prepare(ctx context.Context, parent, root, attribute string, mkdir func(str
 
 func Configure(ctx context.Context, cmd *exec.Cmd) {
 	if file, ok := ctx.Value(groupKey{}).(*os.File); ok {
+		if cmd.SysProcAttr == nil {
+			cmd.SysProcAttr = &syscall.SysProcAttr{}
+		}
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = int(file.Fd())
 	}

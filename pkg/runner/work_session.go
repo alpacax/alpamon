@@ -316,6 +316,8 @@ type trackedWorkSession struct {
 	lastResult     *WorkSessionControlResult
 	stopResults    map[string]WorkSessionControlResult
 	controlVersion uint64
+	sudoContext    context.Context
+	cancelSudo     context.CancelFunc
 	reading        *workSessionRead
 	stopPending    map[string]struct{}
 
@@ -718,6 +720,9 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 		s.state, s.revision, s.expiresAt, s.known = snapshot.State, revision, snapshot.ExpiresAt, true
 		s.hasState = true
 		s.conflicted = false
+		if s.state != workSessionActive {
+			s.fenceSudo()
+		}
 		s.keepProcesses = snapshot.State == workSessionEnded && !snapshot.endsProcesses()
 		s.controlVersion++
 		r.syncInventoryLoop(id, s)
@@ -1133,6 +1138,9 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 	s.state, s.revision, s.expiresAt, s.known, s.transitionID = target, max(s.revision, revision), expiresAt, true, msg.TransitionID
 	s.hasState = true
 	s.conflicted = false
+	if target != workSessionActive {
+		s.fenceSudo()
+	}
 	if end {
 		s.keepProcesses = false
 		s.resumeOnExpiry = false
@@ -1407,6 +1415,28 @@ func (r *WorkSessionRegistry) reportInventory(id string, whilePaused bool) {
 type workSessionBinding struct {
 	registry    *WorkSessionRegistry
 	attribution protocol.WorkSession
+}
+
+// fenceSudo cancels approval requests from the previous active interval.
+func (s *trackedWorkSession) fenceSudo() {
+	if s.cancelSudo != nil {
+		s.cancelSudo()
+		s.sudoContext, s.cancelSudo = nil, nil
+	}
+}
+
+func (b *workSessionBinding) sudoFence() context.Context {
+	r := b.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[b.attribution.ID]
+	if s == nil || !s.known || s.state != workSessionActive {
+		return nil
+	}
+	if s.sudoContext == nil {
+		s.sudoContext, s.cancelSudo = context.WithCancel(context.Background())
+	}
+	return s.sudoContext
 }
 
 type workSessionKey struct{}

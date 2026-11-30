@@ -1,8 +1,12 @@
 package runner
 
 import (
+	"encoding/json"
+	"net"
 	"os"
+	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,7 +75,7 @@ func TestSudoRoutingSignalsAndReusedGenerations(t *testing.T) {
 		wantOwned bool
 	}{
 		{name: "Websh SID alone", sid: leader, parent: 1, kind: TrackerKindWebsh, wantMatch: true, wantOwned: true},
-		{name: "Websh ancestry alone", sid: peer, parent: parent, kind: TrackerKindWebsh, wantMatch: true, wantOwned: true},
+		{name: "unplaced Websh ancestry alone", sid: peer, parent: parent, kind: TrackerKindWebsh},
 		{name: "detached Websh", sid: peer, parent: 1, kind: TrackerKindWebsh},
 		{name: "reused SID", sid: leader, parent: 1, kind: TrackerKindWebsh, replace: leader},
 		{name: "reused ancestor", sid: peer, parent: parent, kind: TrackerKindWebsh, replace: parent},
@@ -93,7 +97,7 @@ func TestSudoRoutingSignalsAndReusedGenerations(t *testing.T) {
 			}
 			starts := map[int]uint64{leader: 10, parent: 20, peer: 30}
 			parents := map[int]int{leader: 1, parent: leader, peer: tc.parent}
-			id := observeSudoIdentity(peer, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+			id := observeSudoIdentity(peer, tc.parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
 				unified: !tc.legacy,
 				start:   func(pid int) (uint64, bool) { return starts[pid], false },
 				sid:     func(int) (int, bool) { return tc.sid, true },
@@ -123,7 +127,7 @@ func TestSudoFallbackRejectsReplacementDuringObservation(t *testing.T) {
 		return -1, unix.ENOPROTOOPT
 	}, lookup)
 	defer closeBinding()
-	id := observeSudoIdentity(pid, binding, sudoProcessView{
+	id := observeSudoIdentity(pid, 1, binding, sudoProcessView{
 		unified: true,
 		start:   lookup,
 		sid:     func(int) (int, bool) { return pid, true },
@@ -147,8 +151,191 @@ func TestSudoPIDFDAcquisitionFailureRetainsKnownOwner(t *testing.T) {
 	am := newTestAuthManager()
 	owner := &SessionInfo{}
 	require.True(t, am.rememberCheckedSudoLocked(42, 123, owner, nil))
-	id := observeSudoIdentity(42, binding, sudoProcessView{})
+	id := observeSudoIdentity(42, 1, binding, sudoProcessView{sid: func(int) (int, bool) { return 0, false }})
 	route, owned := am.applyCheckedOwnerLocked(42, id, nil, false)
 	assert.Nil(t, route)
 	assert.True(t, owned)
+}
+
+func TestSudoApprovalMatchesMain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		peerState   sudoPeerState
+		noStart     bool
+		group       string
+		useSID      bool
+		grouped     bool
+		fillCache   bool
+		failRetain  bool
+		removeOwner bool
+		newMatch    string
+	}{
+		{name: "peer handle unavailable with SID", peerState: sudoPeerUnknown, useSID: true},
+		{name: "peer handle unavailable with direct parent", peerState: sudoPeerUnknown},
+		{name: "process start unavailable in unrelated cgroup", peerState: sudoPeerLive, noStart: true, group: "/local"},
+		{name: "grouped owner without cgroup evidence with SID", peerState: sudoPeerLive, grouped: true, useSID: true},
+		{name: "grouped owner without cgroup evidence with direct parent", peerState: sudoPeerLive, grouped: true, group: "/local"},
+		{name: "positive record at owner limit", peerState: sudoPeerLive, fillCache: true},
+		{name: "positive record descriptor duplication failure", peerState: sudoPeerLive, failRetain: true},
+		{name: "uncached approval after session ends", peerState: sudoPeerLive, failRetain: true, removeOwner: true},
+		{name: "cgroup-only peer", peerState: sudoPeerLive, grouped: true, group: "/agent/command", newMatch: "group"},
+		{name: "distant Websh ancestor without placement", peerState: sudoPeerLive, newMatch: "distant"},
+		{name: "placed distant Websh ancestor", peerState: sudoPeerLive, grouped: true, group: "/agent/command", newMatch: "distant"},
+		{name: "unrecognized peer without placement", peerState: sudoPeerLive, newMatch: "unrecognized"},
+	} {
+		for _, blockLocal := range []bool{false, true} {
+			t.Run(tc.name+"/block_local_sudo="+strconv.FormatBool(blockLocal), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const pid = 2147483647
+					req := holdTestRequest(strconv.Itoa(pid), false)
+					sid, parent := pid, req.PPID
+					if tc.useSID {
+						sid, parent = req.PPID, 1
+					}
+					const intermediate = 42
+					if tc.newMatch != "" {
+						parent = intermediate
+					}
+					req.PPID = parent
+					type outcome struct {
+						check IsAlpconResponse
+						path  string
+						owner any
+						allow bool
+					}
+					server := &fakeAlpacon{approvalBody: `{"status":"mfa_required"}`}
+					am := newHoldTestManager(t, server)
+					am.UpdateBlockLocalSudo(blockLocal)
+					owner := am.pidToSessionMap[holdTestPPID]
+					owner.processStart = 10
+					if tc.grouped {
+						owner.groupPath = "/agent/command"
+						if tc.newMatch != "distant" {
+							owner.Kind, owner.CommandID, owner.SessionID = TrackerKindCommand, "command", ""
+						}
+					}
+
+					// main (7e1656d9) uses this unchanged lookup for both socket
+					// requests. A match sets the positive flag and selects the
+					// approval endpoint before consulting the server.
+					releaseOwner, found := am.lookupSessionLocked(sid, true, parent)
+					require.Equal(t, tc.newMatch == "", found)
+					release := outcome{check: IsAlpconResponse{
+						Type: "is_alpacon_response", Username: req.Username, Groupname: req.Groupname,
+						PID: req.PID, PPID: req.PPID, IsAlpconUser: found,
+					}}
+					if !found {
+						release.allow = !blockLocal
+					} else if releaseOwner.Kind == TrackerKindCommand {
+						release.path, release.owner = "/api/sudo/approval/", releaseOwner.CommandID
+					} else {
+						release.path, release.owner = "/api/websh/sessions/"+releaseOwner.SessionID+"/sudo-approval/", releaseOwner.SessionID
+					}
+
+					run := func(resolve sudoIdentityResolver) outcome {
+						if tc.fillCache {
+							am.checkedSudo = make(map[int]checkedSudoRecord)
+							for i := 1; i <= maxCheckedSudoPerOwner; i++ {
+								am.checkedSudo[i] = checkedSudoRecord{owner: owner, positive: true,
+									witness: sudoPeerWitness{state: func() sudoPeerState { return sudoPeerLive }}}
+							}
+						}
+						exchange := func(kind string, response any) {
+							client, agent := net.Pipe()
+							defer func() { _ = client.Close() }()
+							go am.handleSudoRequestWithIdentity(agent, resolve)
+							request := req
+							request.Type = kind
+							data, err := json.Marshal(request)
+							require.NoError(t, err)
+							_, err = client.Write(data)
+							require.NoError(t, err)
+							require.NoError(t, json.NewDecoder(client).Decode(response))
+						}
+						var result outcome
+						exchange("check_user", &result.check)
+						require.Equal(t, found, result.check.IsAlpconUser, "PAM must only request approval for a release match")
+						if tc.removeOwner {
+							synctest.Wait()
+							require.NotContains(t, am.checkedSudo, pid)
+							am.RemovePIDSessionMapping(holdTestPPID)
+
+							// Main re-runs the lookup on approval and allows a
+							// local request when block_local_sudo is false.
+							am.mu.RLock()
+							_, found := am.lookupSessionLocked(sid, true, parent)
+							am.mu.RUnlock()
+							require.False(t, found)
+							release.path, release.owner, release.allow = "", nil, !blockLocal
+						}
+						var approval SudoApprovalResponse
+						exchange("sudo_approval", &approval)
+						synctest.Wait()
+						posts := server.recorded()
+						result.allow = approval.Approved
+						if tc.newMatch != "" {
+							assert.Empty(t, posts)
+							if !result.check.UnmatchedSession {
+								assert.Equal(t, release.allow, result.allow)
+							} else {
+								assert.False(t, result.allow)
+								assert.True(t, tc.grouped)
+							}
+							return result
+						}
+						if tc.removeOwner {
+							assert.Empty(t, posts)
+							assert.False(t, approval.IsAlpconUser)
+							if blockLocal {
+								assert.Equal(t, "No Authority", approval.Reason)
+							} else {
+								assert.Equal(t, "Approved", approval.Reason)
+							}
+							return result
+						}
+						require.Len(t, posts, 1)
+						result.path = posts[0].path
+						if tc.grouped {
+							result.owner = posts[0].body["command_id"]
+						} else {
+							result.owner = posts[0].body["session_id"]
+						}
+						if tc.fillCache || tc.failRetain {
+							assert.NotContains(t, am.checkedSudo, pid)
+						}
+						return result
+					}
+					current := run(func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+						return observeSudoIdentity(pid, parent, sudoPeerBinding{
+							state:  func() sudoPeerState { return tc.peerState },
+							retain: func() (sudoPeerWitness, bool) { return sudoPeerWitness{}, !tc.failRetain },
+						}, sudoProcessView{
+							unified: true,
+							start: func(candidate int) (uint64, bool) {
+								if candidate == pid {
+									if tc.noStart {
+										return 0, false
+									}
+									return 20, false
+								}
+								return 10, false
+							},
+							sid: func(int) (int, bool) { return sid, true },
+							parent: func(candidate int) (int, bool) {
+								if tc.newMatch == "distant" && candidate == intermediate {
+									return holdTestPPID, true
+								}
+								return parent, candidate == pid
+							},
+							group: func(int) string { return tc.group },
+							uid:   func(int) string { return "4300" },
+						})
+					})
+					if tc.newMatch == "" || !tc.grouped {
+						assert.Equal(t, release, current)
+					}
+				})
+			})
+		}
+	}
 }
