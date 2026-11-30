@@ -70,3 +70,81 @@ func TestPartialObservationRetainsPriorMemberIdentities(t *testing.T) {
 	assert.Equal(t, map[int]int64{session.SID: 100}, members)
 	assert.Equal(t, []WorkSessionSurvivor{{PID: child}}, departedSurvivors([]OwnedSession{session}, table))
 }
+
+func TestObservationKeepsChildIdentityAfterReparenting(t *testing.T) {
+	session := OwnedSession{SID: 900029, StartedAt: 100}
+	parent, child := session.SID+1, session.SID+2
+	t.Cleanup(func() { unpinSession(session) })
+	parentPresent := true
+	started := func(pid int) (int64, error) {
+		switch pid {
+		case session.SID:
+			return session.StartedAt, nil
+		case parent:
+			if !parentPresent {
+				return 0, syscall.ESRCH
+			}
+			return 101, nil
+		default:
+			return 102, nil
+		}
+	}
+	table := sessionProcessTable{
+		members: func(int) ([]int, error) {
+			if parentPresent {
+				return []int{session.SID, parent}, nil
+			}
+			return []int{session.SID}, nil
+		},
+		sid: func(pid int) (int, error) {
+			if pid == child {
+				return child, nil
+			}
+			return session.SID, nil
+		},
+		started: started,
+		outsideChildren: func(sid int, parents map[int]int64) (map[int]int64, error) {
+			return scanOutsideSessionChildren(sid, parents, outsideChildTable{
+				pids: func() ([]int32, error) { return []int32{int32(child)}, nil },
+				ppid: func(int) (int, error) {
+					if parentPresent {
+						return parent, nil
+					}
+					return 1, nil
+				},
+				sid: func(pid int) (int, error) {
+					if pid == parent {
+						parentPresent = false
+						return 0, syscall.ESRCH
+					}
+					return child, nil
+				},
+				started: started,
+				state:   func(int) (procState, error) { return procRunning, nil },
+			})
+		},
+	}
+	_, err := refreshSessionPinWithTable(session, nil, table)
+	require.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+
+	_, err = refreshSessionPinWithTable(session, nil, table)
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	assert.Equal(t, []WorkSessionSurvivor{{PID: child}}, departedSurvivors([]OwnedSession{session}, table))
+}
+
+func TestObservationRetainsChildWhenParentChangesDuringScan(t *testing.T) {
+	const parent, child = 42, 44
+	table := outsideChildTable{
+		pids:    func() ([]int32, error) { return []int32{child}, nil },
+		ppid:    func(int) (int, error) { return parent, nil },
+		started: func(pid int) (int64, error) { return int64(pid), nil },
+		sid:     func(pid int) (int, error) { return pid, nil },
+		state:   func(int) (procState, error) { return procRunning, nil },
+	}
+	members, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent - 1}, table)
+	assert.Empty(t, members)
+	require.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	var partial *outsideChildScanError
+	require.ErrorAs(t, err, &partial)
+	assert.Equal(t, map[int]int64{child: child}, partial.observed)
+}
