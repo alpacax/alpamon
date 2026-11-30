@@ -64,6 +64,9 @@ type PtyClient struct {
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
 	releaseWorkSession func()
+	// input carries governed input to the terminal one bounded write at a
+	// time.
+	input terminalInput
 }
 
 const (
@@ -390,12 +393,9 @@ func (pc *PtyClient) writeInput(msg []byte) error {
 	return err
 }
 
-// writeTerminal writes msg to the terminal, giving up after timeout where
-// the terminal supports write deadlines.
-func (pc *PtyClient) writeTerminal(msg []byte, timeout time.Duration) (int, error) {
-	if err := pc.ptmx.SetWriteDeadline(time.Now().Add(timeout)); err == nil {
-		defer func() { _ = pc.ptmx.SetWriteDeadline(time.Time{}) }()
-	}
+// writeTerminal writes msg to the terminal. Not every terminal supports a
+// write deadline, so writeChunk bounds the wait instead.
+func (pc *PtyClient) writeTerminal(msg []byte) (int, error) {
 	return pc.ptmx.Write(msg)
 }
 

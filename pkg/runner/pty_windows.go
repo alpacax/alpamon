@@ -56,6 +56,9 @@ type PtyClient struct {
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
 	releaseWorkSession func()
+	// input carries governed input to the terminal one bounded write at a
+	// time.
+	input terminalInput
 }
 
 func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, manager *TerminalManager) *PtyClient {
@@ -246,8 +249,8 @@ func (pc *PtyClient) writeInput(msg []byte) error {
 }
 
 // writeTerminal writes msg to the pseudo console, which has no write
-// deadline.
-func (pc *PtyClient) writeTerminal(msg []byte, _ time.Duration) (int, error) {
+// deadline; writeChunk bounds the wait instead.
+func (pc *PtyClient) writeTerminal(msg []byte) (int, error) {
 	return pc.cpty.Write(msg)
 }
 

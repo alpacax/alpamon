@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,5 +78,28 @@ func TestPauseWaitsAtMostOneWriteTimeoutForABlockedTerminal(t *testing.T) {
 		assert.NoError(t, err, "the rest of the input is dropped once the session is paused")
 	case <-time.After(2 * terminalInputWriteTimeout):
 		assert.Fail(t, "the blocked write did not give up after the Pause")
+	}
+}
+
+func TestPauseIsBoundedByARealTerminal(t *testing.T) {
+	pc, r, server := fencedTerminal(t)
+	ptmx, tty, err := pty.Open()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tty.Close(); _ = ptmx.Close() })
+	// Nobody reads the terminal, so its input queue fills.
+	pc.ptmx = ptmx
+	written := make(chan error, 1)
+	go func() { written <- pc.writeQueuedInput(queuedInput(t, pc, make([]byte, 4<<20))) }()
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	(&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1))
+	assert.Less(t, time.Since(start), terminalInputWriteTimeout+500*time.Millisecond)
+	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+	select {
+	case err := <-written:
+		assert.NoError(t, err)
+	case <-time.After(3 * terminalInputWriteTimeout):
+		assert.Fail(t, "the input path kept waiting for the terminal after the Pause")
 	}
 }

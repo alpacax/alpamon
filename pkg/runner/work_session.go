@@ -961,8 +961,9 @@ func (r *WorkSessionRegistry) newResult(msg workSessionControl, state, result st
 
 // applyTransition applies a pause, resume or end and returns the result to
 // post, or false when the message is ignored. The state changes under r.mu;
-// the process action runs after r.mu is released. An End calls release to
-// let go of r.actions before it ends processes.
+// the process action runs after r.mu is released. A control that fences
+// the session calls release to let go of r.actions before it waits for
+// terminal input or ends processes.
 func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release func()) (WorkSessionControlResult, bool) {
 	target := controlTargetState[msg.Type]
 
@@ -970,9 +971,17 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 	s := r.session(msg.WorkSessionID)
 	decided, ok, done := r.decideTransition(msg, s, target)
 	fenced := !s.known || s.state != workSessionActive
+	var running chan struct{}
+	if !done && target == workSessionEnded {
+		running = make(chan struct{})
+		s.endRunning = running
+	}
 	r.mu.Unlock()
 	if fenced {
-		// Wait for terminal input checked before the fence to be written.
+		// Wait, outside r.actions, for terminal input checked before the
+		// fence: each holder gives the fence back within
+		// terminalInputWriteTimeout.
+		release()
 		s.input.Lock()
 		s.input.Unlock() //nolint:staticcheck // SA2001: a barrier, not a critical section
 	}
@@ -982,7 +991,6 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 
 	var effect ProcessEffect
 	var err error
-	var running chan struct{}
 	switch target {
 	case workSessionActive:
 		r.pruneProcesses(msg.WorkSessionID)
@@ -991,10 +999,6 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		r.mu.Unlock()
 		effect, err = r.processes.Continue(msg.WorkSessionID, owned)
 	case workSessionEnded:
-		r.mu.Lock()
-		running = make(chan struct{})
-		s.endRunning = running
-		r.mu.Unlock()
 		release()
 		effect, err = r.endProcesses(msg.WorkSessionID, s)
 	}
