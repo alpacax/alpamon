@@ -808,9 +808,14 @@ const sudoDenyWriteReserve = 100 * time.Millisecond
 
 func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadline time.Time) error {
 	now := time.Now()
-	firstDeadline := now.Add(authSocketWriteTimeout)
-	if response.Approved && !deadline.IsZero() {
-		cutoff := deadline.Add(-sudoDenyWriteReserve)
+	writeDeadline := now.Add(authSocketWriteTimeout)
+	firstDeadline := writeDeadline
+	if response.Approved {
+		approvalDeadline := writeDeadline
+		if !deadline.IsZero() && deadline.Before(approvalDeadline) {
+			approvalDeadline = deadline
+		}
+		cutoff := approvalDeadline.Add(-sudoDenyWriteReserve)
 		if now.Before(cutoff) {
 			firstDeadline = cutoff
 		} else {
@@ -827,9 +832,8 @@ func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadli
 		return err
 	}
 	response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
-	// Expiry limits affirmative delivery only. Give a denial a fresh socket
-	// budget so a stalled client can resume reading after session expiry.
-	_, denyErr := writeSudoApprovalBytes(conn, response, time.Now().Add(authSocketWriteTimeout))
+	// A denial can outlive session expiry, within the original write budget.
+	_, denyErr := writeSudoApprovalBytes(conn, response, writeDeadline)
 	return denyErr
 }
 
