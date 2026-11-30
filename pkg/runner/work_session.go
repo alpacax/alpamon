@@ -1421,11 +1421,6 @@ func (b *workSessionBinding) beginInput(token uint64) (release func(), allowed b
 	return s.input.RUnlock, true
 }
 
-func (b *workSessionBinding) inputAllowedAt(token uint64) bool {
-	current, allowed := b.inputToken()
-	return allowed && token == current
-}
-
 func (b *workSessionBinding) beginProcessStart() (func(), error) {
 	if b == nil {
 		return func() {}, nil
