@@ -381,6 +381,24 @@ func (am *AuthManager) endDisplacedHold(sudoRequest *SudoRequest, hold *sudoHold
 // writeInterimFrame writes the interim frame unless the final answer already
 // went out. It reports whether it wrote.
 func writeInterimFrame(req *SudoRequest, hold *sudoHold) (bool, error) {
+	if writer := req.writer; writer != nil {
+		result := make(chan sudoInterimResult, 1)
+		select {
+		case writer.interim <- sudoInterimWrite{hold: hold, result: result}:
+		case <-writer.finished:
+			return false, nil
+		}
+		select {
+		case reply := <-result:
+			return reply.written, reply.err
+		case <-writer.finished:
+			return false, nil
+		}
+	}
+	return writeSudoInterim(req, hold)
+}
+
+func writeSudoInterim(req *SudoRequest, hold *sudoHold) (bool, error) {
 	req.writeMu.Lock()
 	defer req.writeMu.Unlock()
 	if req.final {
@@ -424,11 +442,13 @@ func (am *AuthManager) abandonHeldRequest(sudoRequest *SudoRequest, hold *sudoHo
 		return
 	}
 
-	sudoRequest.writeMu.Lock()
-	sudoRequest.final = true
-	_ = sudoRequest.Connection.Close()
-	sudoRequest.writeMu.Unlock()
-	am.signalCompletion(sudoRequest)
+	if !sudoRequest.queueFinalWrite(sudoFinalWrite{closeOnly: true}) {
+		sudoRequest.writeMu.Lock()
+		sudoRequest.final = true
+		_ = sudoRequest.Connection.Close()
+		sudoRequest.writeMu.Unlock()
+		am.signalCompletion(sudoRequest)
+	}
 
 	req := sudoRequest.Request
 	log.Info().Str("request_id", req.RequestID).Str("approval_request", hold.ref).Str("why", why).

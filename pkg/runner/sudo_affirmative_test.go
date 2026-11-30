@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"io"
 	"net"
 	"testing"
@@ -96,4 +97,79 @@ func TestSudoDenialCompletesProgressingShortWrites(t *testing.T) {
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, false, true))
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, true, true))
 	})
+}
+
+func TestStalledEarlyApprovalCannotDelayAnotherDenial(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		t.Run(map[bool]string{false: "separate sessions", true: "same session"}[same], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newHoldTestManager(t, &fakeAlpacon{})
+				previous := SwapAuthManager(am)
+				t.Cleanup(func() { SwapAuthManager(previous) })
+				owner := am.pidToSessionMap[holdTestPPID]
+				registry := newWorkSessionRegistry(nil, nil)
+				for _, id := range []string{"a", "b"} {
+					session := registry.session(id)
+					session.known, session.state = true, workSessionActive
+				}
+				binding := func(id string) *workSessionBinding {
+					return &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: id}}
+				}
+				aPeer, aConn := net.Pipe()
+				defer func() { _ = aPeer.Close() }()
+				cPeer, cConn := net.Pipe()
+				defer func() { _ = cPeer.Close() }()
+				register := func(id string, conn net.Conn, work *workSessionBinding) *SudoRequest {
+					req := holdTestRequest(id, false)
+					req.SessionID = owner.SessionID
+					result := newSudoRequest(conn, req)
+					if work != nil {
+						result.workSession, result.fence = work, work.sudoFence()
+					}
+					am.startSudoWriter(result)
+					owner.Requests[id] = result
+					return result
+				}
+				a := register("44", aConn, binding("a"))
+				bindingB := binding("b")
+				if same {
+					bindingB = a.workSession
+				}
+				b := register("45", &sudoDeadlineConn{}, bindingB)
+				c := register("46", cConn, nil)
+				control := &ControlClient{}
+				dispatch := func(id string, approved bool) {
+					response := serverVerdict(holdTestRequest(id, false), approved, "")
+					payload, err := json.Marshal(response)
+					require.NoError(t, err)
+					frame, err := json.Marshal(ControlMessage{Query: "control", Data: payload})
+					require.NoError(t, err)
+					control.HandleMessage(frame)
+				}
+
+				a.posting = true
+				dispatch("44", true) // Park the verdict while the POST is outstanding.
+				early, ok := am.settlePost(a, nil, nil)
+				require.True(t, ok)
+				require.True(t, a.queueFinalWrite(sudoFinalWrite{response: early}))
+				synctest.Wait() // A has entered its affirmative write.
+				dispatch("45", true)
+				dispatch("46", false)
+
+				peerBytes, err := io.ReadAll(cPeer)
+				require.NoError(t, err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peerBytes, false, true))
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peerBytes, true, true))
+				select {
+				case <-a.writer.finished:
+					t.Fatal("the first affirmative was no longer blocked")
+				default:
+				}
+				<-c.writer.finished
+				require.NoError(t, aPeer.Close())
+				<-a.writer.finished
+				<-b.writer.finished
+			})
+		})
+	}
 }

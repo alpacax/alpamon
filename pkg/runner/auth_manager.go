@@ -73,6 +73,7 @@ func (s *SessionInfo) effectiveKind() string {
 }
 
 type SudoRequest struct {
+	writer      *sudoInstanceWriter
 	owner       *SessionInfo
 	workSession *workSessionBinding
 	fence       context.Context
@@ -677,6 +678,13 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
 	sudoRequest.owner = session
 	sudoRequest.posting = true
+	am.startSudoWriter(sudoRequest)
+	defer func() {
+		if !sudoRequest.writer.selected.Load() {
+			am.finalizeRequest(sudoRequest, "Request ended")
+		}
+		<-sudoRequest.writer.finished
+	}()
 	if fence != nil {
 		sudoRequest.workSession, sudoRequest.fence = session.workSession, fence
 		stop := context.AfterFunc(fence, func() {
@@ -723,7 +731,8 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	if early, ok := am.settlePost(sudoRequest, pending, body); ok {
 		// A verdict arrived while the post was in flight and fits the request
 		// as now classified; it is the final answer.
-		_ = am.deliverVerdict(sudoRequest, early)
+		sudoRequest.queueFinalWrite(sudoFinalWrite{response: early})
+		am.awaitTakenRequest(sudoRequest)
 		return
 	}
 	if err != nil {
@@ -774,6 +783,10 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 // descriptor open. It parks on the instance's own channel, so a newer request that
 // reuses the id can neither release it nor be released in its place.
 func (am *AuthManager) awaitTakenRequest(req *SudoRequest) {
+	if req.writer != nil {
+		<-req.writer.finished
+		return
+	}
 	select {
 	case <-req.done:
 	case <-time.After(authSocketHandoverTimeout):
@@ -896,7 +909,14 @@ func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname s
 // errorCode is the machine-readable code the client shows; empty omits the key,
 // which is how every response alpamon decided on looked before codes existed.
 func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalRequest, approved bool, reason, errorCode string) {
-	response := SudoApprovalResponse{
+	response := sudoApprovalResponse(req, approved, reason, errorCode)
+	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
+		logSudoResponseWriteError(err, req.RequestID)
+	}
+}
+
+func sudoApprovalResponse(req SudoApprovalRequest, approved bool, reason, errorCode string) SudoApprovalResponse {
+	return SudoApprovalResponse{
 		Type:         "sudo_approval_response",
 		Username:     req.Username,
 		Groupname:    req.Groupname,
@@ -912,9 +932,6 @@ func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalR
 		ErrorCode:    errorCode,
 	}
 
-	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
-		logSudoResponseWriteError(err, req.RequestID)
-	}
 }
 
 // authSocketWriteLevel downgrades a client that is already gone to a warning:
@@ -980,6 +997,10 @@ func (am *AuthManager) HandleSudoApprovalResponse(response SudoApprovalResponse)
 	if sudoRequest != nil {
 		am.takeInstanceLocked(sudoRequest)
 		am.rememberEndedLocked(sudoRequest)
+	}
+	if sudoRequest.queueFinalWrite(sudoFinalWrite{response: response}) {
+		am.mu.Unlock()
+		return nil
 	}
 	am.mu.Unlock()
 
@@ -1835,6 +1856,7 @@ func (am *AuthManager) takeInstanceLocked(req *SudoRequest) bool {
 	for _, session := range am.pidToSessionMap {
 		if session.Requests[req.Request.RequestID] == req {
 			delete(session.Requests, req.Request.RequestID)
+			req.selectFinalWrite()
 			return true
 		}
 	}
@@ -1869,13 +1891,15 @@ func (am *AuthManager) releaseDisplaced(old *SudoRequest, newcomer SudoApprovalR
 	}
 	log.Warn().Str("request_id", old.Request.RequestID).
 		Msg("A new sudo request reuses the id of a pending one; dropping the old one")
-	old.writeMu.Lock()
-	old.final = true
-	if old.Connection != nil {
-		_ = old.Connection.Close()
+	if !old.queueFinalWrite(sudoFinalWrite{closeOnly: true}) {
+		old.writeMu.Lock()
+		old.final = true
+		if old.Connection != nil {
+			_ = old.Connection.Close()
+		}
+		old.writeMu.Unlock()
+		am.signalCompletion(old)
 	}
-	old.writeMu.Unlock()
-	am.signalCompletion(old)
 	if old.hold != nil && !sameWait(old.Request, newcomer) {
 		am.postWaitEndedOnce(am.ctx, old.Request, old.hold)
 	}
@@ -1896,6 +1920,7 @@ func (am *AuthManager) takePendingRequestsLocked(session *SessionInfo) []*SudoRe
 	pending := slices.Collect(maps.Values(session.Requests))
 	clear(session.Requests)
 	for _, req := range pending {
+		req.selectFinalWrite()
 		am.rememberEndedLocked(req)
 	}
 	return pending
@@ -1927,6 +1952,9 @@ func (am *AuthManager) denyPendingRequests(pending []*SudoRequest, reason string
 func (am *AuthManager) denyPendingRequestsWithCode(pending []*SudoRequest, reason, errorCode string) {
 	var wg sync.WaitGroup
 	for _, req := range pending {
+		if req.queueFinalWrite(sudoFinalWrite{response: sudoApprovalResponse(req.Request, false, reason, errorCode)}) {
+			continue
+		}
 		wg.Go(func() {
 			// handleSudoRequest's recover used to cover this work, back when
 			// finalizeRequest ran it on the waiter's own stack. Off that stack, an
