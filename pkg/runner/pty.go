@@ -67,6 +67,8 @@ type PtyClient struct {
 	workSession        *workSessionBinding
 	releaseWorkSession func()
 	closeSudoGroup     func()
+	sudoOwner          *SessionInfo
+	sudoRegistrationMu sync.Mutex
 	// input carries governed input to the terminal one bounded write at a
 	// time.
 	input terminalInput
@@ -184,12 +186,11 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		return fmt.Errorf("failed to start pty: %w", err)
 	}
 
-	pc.manager.Register(pc.sessionID, pc)
-
-	// Add PID-to-session mapping for auth manager
 	pid := pc.cmd.Process.Pid
-	// Held until its reap, the shell pins its group for Work Session End.
+	// Hold the leader before exposing the terminal to concurrent teardown.
 	commandcancel.HoldLeader(pid)
+
+	// Add PID-to-session mapping for auth manager.
 	sessionInfo := &SessionInfo{
 		groupPath:   group,
 		workSession: pc.workSession,
@@ -203,7 +204,11 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 
 	// The shell leads its own session, so every job-control group it starts
 	// stays owned by the terminal's Work Session.
+	pc.sudoRegistrationMu.Lock()
+	pc.sudoOwner = sessionInfo
+	pc.manager.Register(pc.sessionID, pc)
 	pc.manager.trackPID(pid, sessionInfo)
+	pc.sudoRegistrationMu.Unlock()
 	finishStart()
 	pc.workSession.trackTerminalProcess(pc.commandID, pid)
 
@@ -591,7 +596,9 @@ func (pc *PtyClient) closeSession() {
 
 	// Remove PID-to-session mapping before cleaning up
 	if pc.cmd != nil && pc.cmd.Process != nil {
-		pc.manager.untrackPID(pc.cmd.Process.Pid)
+		pc.sudoRegistrationMu.Lock()
+		pc.manager.untrackPID(pc.cmd.Process.Pid, pc.sudoOwner)
+		pc.sudoRegistrationMu.Unlock()
 	}
 
 	if pc.cmd != nil && pc.cmd.Process != nil {
@@ -759,9 +766,9 @@ func (m *TerminalManager) trackPID(pid int, session *SessionInfo) {
 }
 
 // untrackPID removes the mapping trackPID added. A no-op when auth is nil.
-func (m *TerminalManager) untrackPID(pid int) {
+func (m *TerminalManager) untrackPID(pid int, owner *SessionInfo) {
 	if m.auth == nil {
 		return
 	}
-	m.auth.RemovePIDSessionMapping(pid)
+	m.auth.removeSudoOwner(pid, owner)
 }

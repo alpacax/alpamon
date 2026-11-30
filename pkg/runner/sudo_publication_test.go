@@ -168,7 +168,7 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 			{name: "different UID times out", uid: "4300", unmatched: true},
 			{name: "different UID cancels", uid: "4300", cancel: true, unmatched: true},
 			{name: "unreadable UID cancels", cancel: true, unmatched: true},
-			{name: "verified root keeps local policy", uid: "0", cancel: true},
+			{name: "verified root keeps local policy", uid: "0"},
 		} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -179,6 +179,7 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 					am.ctx = ctx
 					am.UpdateBlockLocalSudo(false)
 					const group = "/agent/command-a"
+					am.commandOwners = map[string]*SessionInfo{group: {groupPath: group}}
 					finish := am.beginCommandStart(group)
 					defer finish()
 					other := am.beginCommandStart("/agent/command-b")
@@ -186,7 +187,7 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 					client, agent := net.Pipe()
 					defer func() { _ = client.Close() }()
 					go am.handleSudoRequestWithIdentity(agent, func(int, int, sudoPeerBinding) sudoIdentity {
-						return sudoIdentity{group: group + "/worker", processUID: tc.uid}
+						return sudoIdentity{group: group + "/worker", processUID: tc.uid, validate: func() bool { return true }}
 					})
 					req := SudoApprovalRequest{Type: kind, PID: 30, RequestID: "30", Username: "root"}
 					body, err := json.Marshal(req)
@@ -200,7 +201,7 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 					start := time.Now()
 					response, err := io.ReadAll(client)
 					require.NoError(t, err)
-					if tc.cancel {
+					if tc.cancel || tc.uid == "0" {
 						assert.Zero(t, time.Since(start))
 					} else {
 						assert.Equal(t, 2*time.Second, time.Since(start))
@@ -263,26 +264,28 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, json.Unmarshal(payload, response))
 			}
-			var approvalConn net.Conn
-			var checkConn net.Conn
+			kind := "sudo_approval"
 			if checkFirst {
-				checkConn = start("check_user")
-			} else {
-				approvalConn = start("sudo_approval")
+				kind = "check_user"
 			}
+			early := start(kind)
 			assert.Empty(t, server.recorded())
 			am.mu.Lock()
 			am.putSessionLocked(own.PID, own)
 			am.mu.Unlock()
 			publish()
-
 			if checkFirst {
 				var check IsAlpconResponse
-				read(checkConn, &check)
-				require.True(t, check.IsAlpconUser)
-				assert.False(t, check.UnmatchedSession)
-				approvalConn = start("sudo_approval")
+				read(early, &check)
+				assert.False(t, check.IsAlpconUser)
+				assert.True(t, check.UnmatchedSession)
+			} else {
+				var approval SudoApprovalResponse
+				read(early, &approval)
+				assert.False(t, approval.Approved)
 			}
+			assert.Empty(t, server.recorded())
+			approvalConn := start("sudo_approval")
 			synctest.Wait()
 			posts := server.recorded()
 			require.Len(t, posts, 1)
@@ -307,34 +310,180 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 	}
 }
 
-func TestReleaseSudoWaitsForPublicationWithUnavailableGroup(t *testing.T) {
+func TestSudoUnrelatedPendingStartMatchesRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		am := newTestAuthManager()
-		const leader = 70
 		finish := am.beginCommandStart("/agent/starting")
-		id := sudoIdentity{pid: 71, sid: leader, sidOK: true}
-		result := make(chan *SessionInfo, 1)
-		go func() {
-			candidate, owned := am.lockSudoSession(t.Context(), id)
-			route, _, _ := am.classifySudoRouteLocked(id.pid, id, candidate, owned)
-			am.mu.Unlock()
-			result <- route
-		}()
-		synctest.Wait()
-		require.Empty(t, result, "the release lookup must wait for PID publication")
-
-		owner := &SessionInfo{PID: leader, groupPath: "/agent/starting", Kind: TrackerKindCommand}
-		am.mu.Lock()
-		am.putSessionLocked(leader, owner)
-		am.mu.Unlock()
-		finish()
-		assert.Same(t, owner, <-result)
-
-		other := am.beginCommandStart("/agent/other")
-		defer other()
+		defer finish()
+		id := sudoIdentity{pid: 71, sid: 70, sidOK: true}
+		start := time.Now()
 		candidate, owned := am.lockSudoSession(t.Context(), id)
-		route, _, _ := am.classifySudoRouteLocked(id.pid, id, candidate, owned)
 		am.mu.Unlock()
-		assert.Same(t, owner, route, "an existing release match never waits for placement")
+		assert.Nil(t, candidate)
+		assert.False(t, owned)
+		assert.Equal(t, start, time.Now(), "an unavailable group must not wait on an unrelated start")
 	})
+}
+
+func TestSudoReleaseSnapshotSurvivesObservationAndWait(t *testing.T) {
+	for _, scenario := range []string{"miss then published", "owner removed", "owner replaced", "owner unchanged"} {
+		t.Run(scenario, func(t *testing.T) {
+			am := newTestAuthManager()
+			const leader = 70
+			owner := &SessionInfo{PID: leader, SessionID: "original"}
+			if scenario != "miss then published" {
+				am.AddPIDSessionMapping(leader, owner)
+			}
+			resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				switch scenario {
+				case "miss then published":
+					am.AddPIDSessionMapping(leader, owner)
+				case "owner removed":
+					am.RemovePIDSessionMapping(leader)
+				case "owner replaced":
+					am.AddPIDSessionMapping(leader, &SessionInfo{PID: leader, SessionID: "replacement"})
+				}
+				return sudoIdentity{pid: pid, sid: leader, sidOK: true, parent: parent}
+			}
+			_, route, managed, _, aborted := am.selectSudoRequest(
+				t.Context(), 71, 1, sudoPeerBinding{}, resolve, []func(int) (int, bool){func(int) (int, bool) { return leader, true }},
+			)
+			am.mu.Unlock()
+			assert.False(t, aborted)
+			switch scenario {
+			case "owner unchanged":
+				assert.Same(t, owner, route)
+				assert.True(t, managed)
+			case "miss then published":
+				assert.Nil(t, route)
+				assert.False(t, managed)
+			default:
+				assert.Nil(t, route)
+				assert.True(t, managed)
+			}
+		})
+	}
+}
+
+func TestSudoDelayedOwnerEnrichmentDoesNotChangeReplacement(t *testing.T) {
+	am := newTestAuthManager()
+	const leader = 70
+	owner := &SessionInfo{PID: leader, SessionID: "original", groupPath: "/placed"}
+	am.pidToSessionMap[leader] = owner
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		am.enrichSudoOwner(leader, owner, func(int) (uint64, bool) {
+			close(started)
+			<-release
+			return 99, false
+		})
+	}()
+	<-started
+	replacement := &SessionInfo{PID: leader, SessionID: "replacement"}
+	am.AddPIDSessionMapping(leader, replacement)
+	close(release)
+	<-finished
+	assert.Same(t, replacement, am.pidToSessionMap[leader])
+	assert.Zero(t, replacement.processStart)
+	assert.Zero(t, owner.processStart)
+}
+
+func TestSudoInvalidPeerNeverGetsLocalApproval(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		am := newTestAuthManager()
+		am.peerCreds = func(net.Conn) (peerCred, error) { return peerCred{skipPIDCheck: true}, nil }
+		am.UpdateBlockLocalSudo(block)
+		client, agent := net.Pipe()
+		go am.handleSudoRequestWithIdentity(agent, func(int, int, sudoPeerBinding) sudoIdentity {
+			return sudoIdentity{invalid: true}
+		})
+		require.NoError(t, json.NewEncoder(client).Encode(SudoApprovalRequest{
+			Type: "sudo_approval", PID: 30, RequestID: "30",
+		}))
+		data, err := io.ReadAll(client)
+		_ = client.Close()
+		require.NoError(t, err)
+		assert.Empty(t, data)
+	}
+}
+
+func TestSudoUnplacedPublicationMatchesRelease(t *testing.T) {
+	for _, launcher := range []string{"command", "placement fallback", "Websh"} {
+		t.Run(launcher, func(t *testing.T) {
+			am := newTestAuthManager()
+			const pid = 70
+			var owner *SessionInfo
+			switch launcher {
+			case "command":
+				owner = am.addPIDCommandMapping(pid, "command", "alice", "")
+			case "placement fallback":
+				am.registerStartedCommand(pid, "command", "alice", "/unavailable")
+				owner = am.pidToSessionMap[pid]
+			case "Websh":
+				owner = &SessionInfo{PID: pid, SessionID: "websh"}
+				am.AddPIDSessionMapping(pid, owner)
+			}
+			require.NotNil(t, owner)
+			assert.Empty(t, owner.groupPath)
+			assert.Zero(t, owner.processStart)
+
+			// The release PID entry must already be visible while optional
+			// observation is held, without gating an unrelated lookup.
+			observing, continueObservation := make(chan struct{}), make(chan struct{})
+			done := make(chan *SessionInfo, 1)
+			go func() {
+				_, route, _, _, _ := am.selectSudoRequest(t.Context(), 71, pid, sudoPeerBinding{},
+					func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+						close(observing)
+						<-continueObservation
+						return sudoIdentity{pid: pid, parent: parent}
+					}, []func(int) (int, bool){func(int) (int, bool) { return 0, false }})
+				am.mu.Unlock()
+				done <- route
+			}()
+			<-observing
+			_, unrelated, managed, _, _ := am.selectSudoRequest(t.Context(), 72, 1, sudoPeerBinding{},
+				func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{} }, nil)
+			am.mu.Unlock()
+			assert.Nil(t, unrelated)
+			assert.False(t, managed)
+			close(continueObservation)
+			assert.Same(t, owner, <-done)
+		})
+	}
+}
+
+func TestSudoUnavailableEvidenceAloneMatchesRelease(t *testing.T) {
+	for _, scenario := range []string{"stat missing", "SID changes", "parent changes", "generation uncertain", "owner start unfilled"} {
+		t.Run(scenario, func(t *testing.T) {
+			am := newTestAuthManager()
+			const pid, leader = 71, 70
+			owner := &SessionInfo{PID: leader, groupPath: "/placed"}
+			if scenario != "owner start unfilled" {
+				owner.processStart = 10
+			}
+			am.pidToSessionMap[leader] = owner
+			resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				id := sudoIdentity{pid: pid, parent: parent, group: "/placed", start: 20}
+				switch scenario {
+				case "SID changes":
+					id.sid, id.sidOK = 72, true
+				case "parent changes":
+					id.parent = 72
+				case "stat missing":
+					id.start = 0
+				case "generation uncertain":
+					id.validateGroup = func(string) bool { return false }
+				}
+				return id
+			}
+			_, route, managed, _, aborted := am.selectSudoRequest(t.Context(), pid, leader, sudoPeerBinding{},
+				resolve, []func(int) (int, bool){func(int) (int, bool) { return 0, false }})
+			am.mu.Unlock()
+			assert.False(t, aborted)
+			assert.True(t, managed)
+			assert.Same(t, owner, route)
+		})
+	}
 }

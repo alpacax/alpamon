@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
@@ -30,9 +31,9 @@ func bindSudoPeer(pid int, peerFD func() (int, error), processStart func(int) (u
 		// before reading the request and check it again after observing metadata.
 		start, _ := processStart(pid)
 		return sudoPeerBinding{state: func() sudoPeerState {
-			current, absent := processStart(pid)
+			current, _ := processStart(pid)
 			switch {
-			case absent || start != 0 && current != 0 && current != start:
+			case start != 0 && current != 0 && current != start:
 				return sudoPeerGone
 			case start == 0 || current == 0:
 				return sudoPeerUnknown
@@ -74,8 +75,10 @@ func pidfdWitness(pidfd int) sudoPeerWitness {
 					return sudoPeerUnknown
 				case n == 0:
 					return sudoPeerLive
-				default:
+				case fds[0].Revents&unix.POLLIN != 0:
 					return sudoPeerGone
+				default:
+					return sudoPeerUnknown
 				}
 			}
 		},
@@ -86,17 +89,23 @@ func pidfdWitness(pidfd int) sudoPeerWitness {
 // Linux exposes the boot user namespace at a reserved proc namespace inode.
 const initialUserNamespaceInode = 4026531837
 
-var sudoInInitialUserNamespace = sync.OnceValue(func() bool {
-	var stat unix.Stat_t
-	return unix.Stat("/proc/self/ns/user", &stat) == nil && stat.Ino == initialUserNamespaceInode
-})
-
-func sudoProcessUID(pid int) string {
-	uid := commandgroup.RealUID(pid)
-	if uid == "0" && !sudoInInitialUserNamespace() {
+func sudoUIDWithNamespace(uid string, namespace uint64) string {
+	if uid == "0" && namespace != initialUserNamespaceInode {
 		return ""
 	}
 	return uid
+}
+
+func sudoProcessUID(pid int) string {
+	uid := commandgroup.RealUID(pid)
+	if uid != "0" {
+		return uid
+	}
+	var stat unix.Stat_t
+	if unix.Stat("/proc/"+strconv.Itoa(pid)+"/ns/user", &stat) != nil {
+		return ""
+	}
+	return sudoUIDWithNamespace(uid, stat.Ino)
 }
 
 func sudoClientDisconnected(conn *net.UnixConn) bool {

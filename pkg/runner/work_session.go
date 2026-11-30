@@ -370,8 +370,9 @@ func (s *trackedWorkSession) idle() bool {
 // the fence check share one lock, so a pause applied under it lets no new
 // work register afterwards.
 type WorkSessionRegistry struct {
-	mu       sync.Mutex
-	sessions map[string]*trackedWorkSession
+	sudoDeliveryMu sync.Mutex
+	mu             sync.Mutex
+	sessions       map[string]*trackedWorkSession
 	// ended lists the tracked ended sessions, oldest first.
 	ended []string
 
@@ -650,6 +651,8 @@ func (r *WorkSessionRegistry) reconcile(ctx context.Context, id string) error {
 	snapshot, err := r.readState(ctx, id)
 	r.actions.Lock()
 	defer r.actions.Unlock()
+	r.sudoDeliveryMu.Lock()
+	defer r.sudoDeliveryMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() {
@@ -847,6 +850,8 @@ func (r *WorkSessionRegistry) reconcileAll(ctx context.Context) {
 }
 
 func (r *WorkSessionRegistry) invalidateAll() []string {
+	r.sudoDeliveryMu.Lock()
+	defer r.sudoDeliveryMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ids := make([]string, 0, len(r.sessions))
@@ -990,6 +995,7 @@ func (r *WorkSessionRegistry) newResult(msg workSessionControl, state, result st
 func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release func()) (WorkSessionControlResult, bool) {
 	target := controlTargetState[msg.Type]
 
+	r.sudoDeliveryMu.Lock()
 	r.mu.Lock()
 	s := r.session(msg.WorkSessionID)
 	decided, ok, done := r.decideTransition(msg, s, target)
@@ -999,6 +1005,7 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		running = s.endRunning
 	}
 	r.mu.Unlock()
+	r.sudoDeliveryMu.Unlock()
 	inputInFlight := false
 	if fenced {
 		// Wait, outside r.actions, for terminal input checked before the

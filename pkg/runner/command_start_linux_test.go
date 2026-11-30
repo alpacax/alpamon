@@ -40,8 +40,9 @@ func TestStartCommandWithoutCgroup(t *testing.T) {
 				{group: "/local", ancestors: []int{pid}},
 			} {
 				release, found := am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent)
-				candidate, owned := am.sudoSessionLocked(identity)
-				session, managed, fence := am.classifySudoRouteLocked(pid, identity, candidate, owned)
+				_, session, managed, fence, _ := am.selectSudoRequest(t.Context(), pid, identity.parent, sudoPeerBinding{},
+					func(int, int, sudoPeerBinding) sudoIdentity { return identity }, nil)
+				am.mu.Unlock()
 				assert.Equal(t, release, session)
 				assert.Equal(t, found, managed)
 				assert.Nil(t, fence)

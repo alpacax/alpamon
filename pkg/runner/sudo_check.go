@@ -105,7 +105,7 @@ func (am *AuthManager) checkedSudoRecordLocked(pid int, start uint64) checkedSud
 		am.forgetCheckedSudoLocked(pid)
 		return checkedSudoRecord{}
 	}
-	if start == 0 || start == record.start {
+	if start != 0 && start == record.start || start == 0 && record.witness.state != nil && record.witness.state() == sudoPeerLive {
 		return record
 	}
 	return checkedSudoRecord{}
@@ -115,8 +115,8 @@ func (record checkedSudoRecord) replaced(pid int, lookup func(int) (uint64, bool
 	if record.witness.state != nil {
 		return record.gone()
 	}
-	current, absent := lookup(pid)
-	return absent || current != 0 && current != record.start
+	current, _ := lookup(pid)
+	return current != 0 && current != record.start
 }
 
 func (record checkedSudoRecord) gone() bool {

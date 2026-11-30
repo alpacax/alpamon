@@ -99,10 +99,10 @@ func TestCheckedSudoProcessIdentityAndCapacity(t *testing.T) {
 		}
 		return am.checkedSudo[pid].start, false
 	}
-	assert.True(t, am.rememberCheckedSudoLocked(maxCheckedSudo+2, 20, owner, absent))
-	assert.NotContains(t, am.checkedSudo, 1)
+	assert.False(t, am.rememberCheckedSudoLocked(maxCheckedSudo+2, 20, owner, absent))
+	assert.Contains(t, am.checkedSudo, 1)
 	assert.Len(t, am.checkedSudo, maxCheckedSudo)
-	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 0))
+	assert.Nil(t, am.checkedSudoOwnerLocked(3, 0))
 	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 10))
 	assert.Nil(t, am.checkedSudoOwnerLocked(3, 20))
 	assert.Same(t, owner, am.checkedSudoOwnerLocked(3, 10))
@@ -117,12 +117,15 @@ func TestSudoRememberedOwnershipAfterReadFailure(t *testing.T) {
 		am.commandOwners = map[string]*SessionInfo{owner.groupPath: owner}
 		lookup := func(int) (uint64, bool) { return start, false }
 		require.True(t, am.rememberSudoOwnerLocked(pid, start, owner, positive, nil, lookup))
-		unreadable := sudoIdentity{invalid: true, peerState: func() sudoPeerState { return sudoPeerUnknown }}
-		route, owned := am.applyCheckedOwnerLocked(pid, unreadable, nil, false)
+		unreadable := sudoIdentity{start: start, peerState: func() sudoPeerState { return sudoPeerUnknown }}
+		resolve := func(int, int, sudoPeerBinding) sudoIdentity { return unreadable }
+		_, route, owned, _, _ := am.selectSudoRequest(t.Context(), pid, 1, sudoPeerBinding{}, resolve, nil)
+		am.mu.Unlock()
 		assert.Nil(t, route)
 		assert.True(t, owned)
 		delete(am.commandOwners, owner.groupPath)
-		route, owned = am.applyCheckedOwnerLocked(pid, unreadable, nil, false)
+		_, route, owned, _, _ = am.selectSudoRequest(t.Context(), pid, 1, sudoPeerBinding{}, resolve, nil)
+		am.mu.Unlock()
 		assert.Nil(t, route)
 		assert.Equal(t, positive, owned)
 	}

@@ -3,7 +3,10 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,7 +30,9 @@ func TestPlacedSudoRouteAndVerdictAfterPause(t *testing.T) {
 				owner := &SessionInfo{PID: leader, groupPath: "/agent/command", workSession: binding}
 				am.pidToSessionMap[leader] = owner
 				id := sudoIdentity{parent: leader}
-				route, managed, fence := am.classifySudoRouteLocked(44, id, owner, true)
+				resolve := func(int, int, sudoPeerBinding) sudoIdentity { return id }
+				_, route, managed, fence, _ := am.selectSudoRequest(t.Context(), 44, leader, sudoPeerBinding{}, resolve, nil)
+				am.mu.Unlock()
 				require.Same(t, owner, route)
 				require.True(t, managed)
 				require.NotNil(t, fence)
@@ -59,7 +64,8 @@ func TestPlacedSudoRouteAndVerdictAfterPause(t *testing.T) {
 					go deliver()
 				}
 
-				route, managed, _ = am.classifySudoRouteLocked(44, id, owner, true)
+				_, route, managed, _, _ = am.selectSudoRequest(t.Context(), 44, leader, sudoPeerBinding{}, resolve, nil)
+				am.mu.Unlock()
 				assert.Nil(t, route)
 				assert.True(t, managed)
 				var response SudoApprovalResponse
@@ -117,4 +123,186 @@ func TestPlacedSudoFenceInvalidatedByControlState(t *testing.T) {
 			assert.False(t, response.Approved)
 		})
 	}
+}
+
+type sudoDeadlineConn struct {
+	net.Conn
+	deadline time.Time
+	writes   int
+	data     []byte
+	closed   bool
+	failSet  bool
+	stall    bool
+	partial  bool
+}
+
+func (c *sudoDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	if c.failSet {
+		c.failSet = false
+		return errors.New("deadline unavailable")
+	}
+	c.deadline = deadline
+	return nil
+}
+
+func (c *sudoDeadlineConn) Write(data []byte) (int, error) {
+	c.writes++
+	if c.stall {
+		<-time.After(time.Until(c.deadline))
+		return 0, os.ErrDeadlineExceeded
+	}
+	if c.partial {
+		data = data[:len(data)-1]
+	}
+	c.data = append(c.data, data...)
+	return len(data), nil
+}
+
+func (c *sudoDeadlineConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
+	for _, mode := range []string{"active", "stalled", "partial", "expired", "deadline failure", "unplaced"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				registry := newWorkSessionRegistry(nil, nil)
+				session := registry.session("work")
+				session.known, session.state = true, workSessionActive
+				session.expiresAt = time.Now().Add(time.Second)
+				binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+				conn := &sudoDeadlineConn{stall: mode == "stalled", partial: mode == "partial", failSet: mode == "deadline failure"}
+				req := newSudoRequest(conn, SudoApprovalRequest{RequestID: "44"})
+				if mode != "unplaced" {
+					req.workSession, req.fence = binding, binding.sudoFence()
+				}
+				if mode == "expired" {
+					time.Sleep(time.Until(session.expiresAt))
+				}
+				start := time.Now()
+				err := newTestAuthManager().deliverVerdict(req, SudoApprovalResponse{Approved: true})
+				assert.True(t, conn.closed)
+				assert.Len(t, req.done, 1)
+				assert.Equal(t, 1, conn.writes)
+				switch mode {
+				case "stalled":
+					assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					assert.Equal(t, session.expiresAt, conn.deadline)
+					assert.Empty(t, conn.data)
+				case "partial":
+					assert.ErrorIs(t, err, io.ErrShortWrite)
+					assert.False(t, json.Valid(conn.data))
+				default:
+					require.NoError(t, err)
+					var reply SudoApprovalResponse
+					require.NoError(t, json.Unmarshal(conn.data, &reply))
+					assert.Equal(t, mode == "active" || mode == "unplaced", reply.Approved)
+					if mode == "unplaced" {
+						assert.Equal(t, start.Add(authSocketWriteTimeout), conn.deadline)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSudoPositiveCheckFencedAtWrite(t *testing.T) {
+	for _, mode := range []string{"active", "paused", "expired", "ended", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			registry := newWorkSessionRegistry(nil, nil)
+			session := registry.session("work")
+			session.known, session.state = true, workSessionActive
+			binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+			am := newTestAuthManager()
+			owner := &SessionInfo{PID: 70, groupPath: "/placed", workSession: binding}
+			am.pidToSessionMap[70] = owner
+			fence := binding.sudoFence()
+			require.NotNil(t, fence)
+			switch mode {
+			case "paused":
+				session.state = workSessionPaused
+			case "ended":
+				session.state = workSessionEnded
+			case "unknown":
+				registry.invalidateAll()
+			case "expired":
+				session.expiresAt = time.Now()
+			}
+			conn := &sudoDeadlineConn{}
+			am.sendSudoCheck(conn, IsAlpconRequest{PID: 71}, owner, false, fence)
+			var reply IsAlpconResponse
+			require.NoError(t, json.Unmarshal(conn.data, &reply))
+			assert.Equal(t, mode == "active", reply.IsAlpconUser)
+			assert.Equal(t, mode != "active", reply.UnmatchedSession)
+		})
+	}
+}
+
+func TestSudoPlacedRootUsesReleaseOwnershipAndLifecycleFence(t *testing.T) {
+	for _, mode := range []string{"active", "paused", "expired", "conflicting owner"} {
+		t.Run(mode, func(t *testing.T) {
+			registry := newWorkSessionRegistry(nil, nil)
+			session := registry.session("work")
+			session.known, session.state = true, workSessionActive
+			switch mode {
+			case "paused":
+				session.state = workSessionPaused
+			case "expired":
+				session.expiresAt = time.Now()
+			}
+			binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+			am := newTestAuthManager()
+			const leader = 70
+			owner := &SessionInfo{PID: leader, groupPath: "/placed", workSession: binding}
+			am.pidToSessionMap[leader] = owner
+			group := owner.groupPath
+			if mode == "conflicting owner" {
+				group = "/other"
+				am.pidToSessionMap[71] = &SessionInfo{PID: 71, groupPath: group}
+			}
+			resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{pid: pid, parent: parent, group: group, processUID: "0"}
+			}
+			_, route, managed, fence, aborted := am.selectSudoRequest(
+				t.Context(), 72, leader, sudoPeerBinding{}, resolve, []func(int) (int, bool){func(int) (int, bool) { return 0, false }},
+			)
+			am.mu.Unlock()
+			require.False(t, aborted)
+			assert.True(t, managed)
+			if mode == "active" {
+				assert.Same(t, owner, route)
+				assert.NotNil(t, fence)
+			} else {
+				assert.Nil(t, route)
+			}
+		})
+	}
+}
+
+func TestSudoClassificationDoesNotWaitForAnotherPAMWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		registry := newWorkSessionRegistry(nil, nil)
+		session := registry.session("work")
+		session.known, session.state = true, workSessionActive
+		binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+		am := newTestAuthManager()
+		owner := &SessionInfo{PID: 70, groupPath: "/placed", workSession: binding}
+		am.pidToSessionMap[70] = owner
+		conn := &sudoDeadlineConn{stall: true}
+		req := newSudoRequest(conn, SudoApprovalRequest{RequestID: "71"})
+		req.workSession, req.fence = binding, binding.sudoFence()
+		done := make(chan error, 1)
+		go func() { done <- am.deliverVerdict(req, SudoApprovalResponse{Approved: true}) }()
+		synctest.Wait()
+		start := time.Now()
+		_, route, _, _, _ := am.selectSudoRequest(t.Context(), 72, 70, sudoPeerBinding{},
+			func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{pid: pid, parent: parent, group: "/placed"}
+			}, nil)
+		am.mu.Unlock()
+		assert.Same(t, owner, route)
+		assert.Equal(t, start, time.Now())
+		require.ErrorIs(t, <-done, os.ErrDeadlineExceeded)
+	})
 }
