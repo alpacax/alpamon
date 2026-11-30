@@ -245,6 +245,12 @@ func (pc *PtyClient) writeInput(msg []byte) error {
 	return err
 }
 
+// writeTerminal writes msg to the pseudo console, which has no write
+// deadline.
+func (pc *PtyClient) writeTerminal(msg []byte, _ time.Duration) (int, error) {
+	return pc.cpty.Write(msg)
+}
+
 func (pc *PtyClient) readFromWebsocket(ctx context.Context, cancel context.CancelFunc) {
 	for {
 		select {

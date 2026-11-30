@@ -324,6 +324,10 @@ type trackedWorkSession struct {
 	ending bool
 	// reconciledEnd is what that End reached, until an End receipt counts it.
 	reconciledEnd *ProcessEffect
+	// input is held for reading across a terminal input check and its
+	// write, and taken once by a control that fences input, before it
+	// reports.
+	input sync.RWMutex
 	// endRunning is closed when the End whose processes are being ended,
 	// outside r.actions, has recorded its outcome.
 	endRunning chan struct{}
@@ -964,11 +968,17 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 
 	r.mu.Lock()
 	s := r.session(msg.WorkSessionID)
-	if result, ok, done := r.decideTransition(msg, s, target); done {
-		r.mu.Unlock()
-		return result, ok
-	}
+	decided, ok, done := r.decideTransition(msg, s, target)
+	fenced := !s.known || s.state != workSessionActive
 	r.mu.Unlock()
+	if fenced {
+		// Wait for terminal input checked before the fence to be written.
+		s.input.Lock()
+		s.input.Unlock() //nolint:staticcheck // SA2001: a barrier, not a critical section
+	}
+	if done {
+		return decided, ok
+	}
 
 	var effect ProcessEffect
 	var err error
@@ -1384,6 +1394,31 @@ func (b *workSessionBinding) inputToken() (uint64, bool) {
 		return 0, false
 	}
 	return s.controlVersion, s.known && s.state == workSessionActive && (s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
+}
+
+// beginInput holds the session's input fence and reports whether input
+// tagged with token may be written now. Call release once the write is done.
+func (b *workSessionBinding) beginInput(token uint64) (release func(), allowed bool) {
+	if b == nil {
+		return func() {}, true
+	}
+	r := b.registry
+	r.mu.Lock()
+	s := r.sessions[b.attribution.ID]
+	r.mu.Unlock()
+	if s == nil {
+		return func() {}, false
+	}
+	s.input.RLock()
+	r.mu.Lock()
+	allowed = r.sessions[b.attribution.ID] == s && s.controlVersion == token && s.known && s.state == workSessionActive &&
+		(s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
+	r.mu.Unlock()
+	if !allowed {
+		s.input.RUnlock()
+		return func() {}, false
+	}
+	return s.input.RUnlock, true
 }
 
 func (b *workSessionBinding) inputAllowedAt(token uint64) bool {

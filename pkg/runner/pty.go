@@ -390,6 +390,15 @@ func (pc *PtyClient) writeInput(msg []byte) error {
 	return err
 }
 
+// writeTerminal writes msg to the terminal, giving up after timeout where
+// the terminal supports write deadlines.
+func (pc *PtyClient) writeTerminal(msg []byte, timeout time.Duration) (int, error) {
+	if err := pc.ptmx.SetWriteDeadline(time.Now().Add(timeout)); err == nil {
+		defer func() { _ = pc.ptmx.SetWriteDeadline(time.Time{}) }()
+	}
+	return pc.ptmx.Write(msg)
+}
+
 func (pc *PtyClient) readFromPty(ctx context.Context, cancel context.CancelFunc) {
 	buf := make([]byte, bufferSize)
 	for {
