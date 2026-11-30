@@ -607,6 +607,10 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		if processGone(err) || err == nil && childSID == sid {
 			continue
 		}
+		childStart, startErr := table.started(pid)
+		if processGone(startErr) {
+			continue
+		}
 		ppid, err := table.ppid(pid)
 		if err != nil {
 			// The parent is unknown, so the child may be ours.
@@ -618,7 +622,13 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		if parents[ppid] == 0 {
 			continue
 		}
-		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
+		if startErr != nil {
+			if !outsideChildGone(pid, table) {
+				errs = append(errs, fmt.Errorf("read child process %d start: %w", pid, startErr))
+			}
+			continue
+		}
+		started, err := outsideChildStart(pid, sid, ppid, childStart, parents[ppid], table)
 		if err != nil {
 			if !outsideChildGone(pid, table) {
 				errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
@@ -648,23 +658,22 @@ func outsideChildGone(pid int, table outsideChildTable) bool {
 	return processGone(err)
 }
 
-func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (int64, error) {
-	started, err := table.started(pid)
-	if err != nil {
-		return 0, err
-	}
+func outsideChildStart(pid, sid, parent int, started, expectedParentStart int64, table outsideChildTable) (int64, error) {
 	if started == 0 {
 		return 0, commandcancel.ErrSessionUnverified
 	}
-	currentParent, err := table.ppid(pid)
-	if err != nil || currentParent != parent {
-		return 0, err
-	}
+	currentParent, parentErr := table.ppid(pid)
 	childSID, err := table.sid(pid)
 	if err != nil || childSID == sid {
 		return 0, err
 	}
-	parentErr := verifyOutsideChildParent(parent, sid, expectedParentStart, table)
+	if parentErr == nil {
+		if currentParent != parent {
+			parentErr = commandcancel.ErrSessionUnverified
+		} else {
+			parentErr = verifyOutsideChildParent(parent, sid, expectedParentStart, table)
+		}
+	}
 	if parentErr == nil {
 		state, err := table.state(pid)
 		if err != nil || state == procZombie {

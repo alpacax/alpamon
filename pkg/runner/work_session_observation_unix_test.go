@@ -3,8 +3,10 @@
 package runner
 
 import (
+	"errors"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/stretchr/testify/assert"
@@ -147,4 +149,85 @@ func TestObservationRetainsChildWhenParentChangesDuringScan(t *testing.T) {
 	var partial *outsideChildScanError
 	require.ErrorAs(t, err, &partial)
 	assert.Equal(t, map[int]int64{child: child}, partial.observed)
+}
+
+func TestEndReportsCoverageAfterChildParentChangesBetweenReads(t *testing.T) {
+	session := OwnedSession{SID: 900033, StartedAt: 100, CommandID: "finished"}
+	child := session.SID + 1
+	t.Cleanup(func() { unpinSession(session) })
+	parentReads := 0
+	control := newProcessControl(nil).(*groupProcessControl)
+	control.table = sessionProcessTable{
+		members: func(int) ([]int, error) { return []int{session.SID}, nil },
+		started: func(pid int) (int64, error) {
+			if pid == child {
+				return 101, nil
+			}
+			return session.StartedAt, nil
+		},
+		sid:  func(pid int) (int, error) { return pid, nil },
+		pgid: func(pid int) (int, error) { return pid, nil },
+	}
+	control.readState = func(int) (procState, error) { return procRunning, nil }
+	control.table.outsideChildren = func(sid int, parents map[int]int64) (map[int]int64, error) {
+		return scanOutsideSessionChildren(sid, parents, outsideChildTable{
+			pids: func() ([]int32, error) { return []int32{int32(child)}, nil },
+			ppid: func(int) (int, error) {
+				parentReads++
+				if parentReads == 1 {
+					return session.SID, nil
+				}
+				return 1, nil
+			},
+			sid:     control.table.sid,
+			started: control.table.started,
+			state:   control.readState,
+		})
+	}
+	control.signalGroups = func(_ int, members map[int]commandcancel.SessionMember, _ syscall.Signal) ([]int, error) {
+		assert.NotContains(t, members, child)
+		return []int{session.SID}, nil
+	}
+	control.terminate = func(_ int, _ time.Duration, verify func() (map[int]commandcancel.SessionMember, error)) ([]int, bool, error) {
+		members, err := verify()
+		assert.NoError(t, err)
+		assert.Contains(t, members, session.SID)
+		assert.NotContains(t, members, child)
+		return nil, true, nil
+	}
+
+	_, err := refreshSessionPinWithTable(session, nil, control.table)
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+
+	effect, err := control.End(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	assert.Equal(t, controlResultFailed, processResult(err))
+	assert.Equal(t, []WorkSessionSurvivor{{CommandID: session.CommandID, PID: child, PGID: child}}, effect.Survivors)
+}
+
+func TestChildObservationChecksIdentityAcrossParentReads(t *testing.T) {
+	const parent, child = 42, 44
+	parentRead := false
+	table := outsideChildTable{
+		pids: func() ([]int32, error) { return []int32{child}, nil },
+		ppid: func(int) (int, error) {
+			if !parentRead {
+				parentRead = true
+				return parent, nil
+			}
+			return 1, nil
+		},
+		started: func(pid int) (int64, error) {
+			if pid == child && parentRead {
+				return child + 1, nil
+			}
+			return int64(pid), nil
+		},
+		sid:   func(pid int) (int, error) { return pid, nil },
+		state: func(int) (procState, error) { return procRunning, nil },
+	}
+	members, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent}, table)
+	assert.Empty(t, members)
+	var partial *outsideChildScanError
+	assert.False(t, errors.As(err, &partial), "a different child identity is never retained")
 }
