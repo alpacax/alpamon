@@ -803,21 +803,19 @@ func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *
 	am.sendIsAlpconResponse(conn, req.Username, req.Groupname, req.PID, req.PPID, owner != nil, unmatched)
 }
 
-// Leave part of a placed approval's write budget available for a denial.
+// Stop a stalled affirmative write early enough to begin sending a denial.
 const sudoDenyWriteReserve = 100 * time.Millisecond
 
 func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadline time.Time) error {
-	boundedApproval := response.Approved && !deadline.IsZero()
-	if deadline.IsZero() {
-		deadline = time.Now().Add(authSocketWriteTimeout)
-	}
-	firstDeadline := deadline
-	if boundedApproval {
-		firstDeadline = deadline.Add(-sudoDenyWriteReserve)
-	}
-	if boundedApproval && !time.Now().Before(firstDeadline) {
-		response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
-		firstDeadline = deadline
+	now := time.Now()
+	firstDeadline := now.Add(authSocketWriteTimeout)
+	if response.Approved && !deadline.IsZero() {
+		cutoff := deadline.Add(-sudoDenyWriteReserve)
+		if now.Before(cutoff) {
+			firstDeadline = cutoff
+		} else {
+			response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
+		}
 	}
 	n, err := writeSudoApprovalBytes(conn, response, firstDeadline)
 	if err == nil || n != 0 {
@@ -825,16 +823,13 @@ func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadli
 		// second JSON document would corrupt the response.
 		return err
 	}
-	if sudoSocketClosed(err) {
+	if !response.Approved || sudoSocketClosed(err) {
 		return err
 	}
-	if response.Approved {
-		response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
-	}
-	if !time.Now().Before(deadline) {
-		deadline = time.Now().Add(sudoDenyWriteReserve)
-	}
-	_, denyErr := writeSudoApprovalBytes(conn, response, deadline)
+	response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
+	// Expiry limits affirmative delivery only. Give a denial a fresh socket
+	// budget so a stalled client can resume reading after session expiry.
+	_, denyErr := writeSudoApprovalBytes(conn, response, time.Now().Add(authSocketWriteTimeout))
 	return denyErr
 }
 

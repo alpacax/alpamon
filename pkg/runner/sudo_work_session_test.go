@@ -128,13 +128,14 @@ func TestPlacedSudoFenceInvalidatedByControlState(t *testing.T) {
 
 type sudoDeadlineConn struct {
 	net.Conn
-	deadline time.Time
-	writes   int
-	data     []byte
-	closed   bool
-	failSet  bool
-	stall    bool
-	partial  bool
+	deadline   time.Time
+	writes     int
+	data       []byte
+	closed     bool
+	failSet    bool
+	stall      bool
+	stallUntil time.Time
+	partial    bool
 }
 
 func (c *sudoDeadlineConn) SetWriteDeadline(deadline time.Time) error {
@@ -152,6 +153,16 @@ func (c *sudoDeadlineConn) Write(data []byte) (int, error) {
 		<-time.After(time.Until(c.deadline))
 		return 0, os.ErrDeadlineExceeded
 	}
+	if time.Now().Before(c.stallUntil) {
+		wake := c.stallUntil
+		if c.deadline.Before(wake) {
+			wake = c.deadline
+		}
+		time.Sleep(time.Until(wake))
+		if time.Now().Before(c.stallUntil) {
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
 	if c.partial {
 		data = data[:len(data)-1]
 	}
@@ -165,7 +176,7 @@ func (c *sudoDeadlineConn) Close() error {
 }
 
 func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
-	for _, mode := range []string{"active", "stalled", "partial", "expired", "deadline failure", "unplaced"} {
+	for _, mode := range []string{"active", "stalled", "stalled past expiry", "partial", "expired", "deadline failure", "unplaced"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				registry := newWorkSessionRegistry(nil, nil)
@@ -173,7 +184,10 @@ func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
 				session.known, session.state = true, workSessionActive
 				session.expiresAt = time.Now().Add(time.Second)
 				binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
-				conn := &sudoDeadlineConn{stall: mode == "stalled", partial: mode == "partial", failSet: mode == "deadline failure"}
+				conn := &sudoDeadlineConn{stall: mode == "stalled" || mode == "stalled past expiry", partial: mode == "partial", failSet: mode == "deadline failure"}
+				if mode == "stalled past expiry" {
+					conn.stallUntil = session.expiresAt.Add(time.Second)
+				}
 				req := newSudoRequest(conn, SudoApprovalRequest{RequestID: "44"})
 				if mode != "unplaced" {
 					req.workSession, req.fence = binding, binding.sudoFence()
@@ -185,17 +199,25 @@ func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
 				err := newTestAuthManager().deliverVerdict(req, SudoApprovalResponse{Approved: true})
 				assert.True(t, conn.closed)
 				assert.Len(t, req.done, 1)
-				if mode != "stalled" {
+				if !conn.stall {
 					assert.Equal(t, 1, conn.writes)
 				}
 				switch mode {
-				case "stalled":
+				case "stalled", "stalled past expiry":
 					require.NoError(t, err)
 					assert.Equal(t, 2, conn.writes)
 					var reply SudoApprovalResponse
 					require.NoError(t, json.Unmarshal(conn.data, &reply))
 					assert.False(t, reply.Approved)
-					assert.False(t, time.Now().After(session.expiresAt))
+					if mode == "stalled past expiry" {
+						assert.True(t, time.Now().After(session.expiresAt))
+						assert.Equal(t, start.Add(time.Second-sudoDenyWriteReserve+authSocketWriteTimeout), conn.deadline)
+						for _, hold := range []bool{false, true} {
+							assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, hold, true))
+						}
+					} else {
+						assert.False(t, time.Now().After(session.expiresAt))
+					}
 				case "partial":
 					assert.ErrorIs(t, err, io.ErrShortWrite)
 					assert.False(t, json.Valid(conn.data))
