@@ -1,0 +1,115 @@
+package runner
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const otherWSID = "22222222-2222-4222-8222-222222222222"
+
+// blockingEndControl holds each End until release is closed.
+type blockingEndControl struct {
+	recordingControl
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingEndControl) End(id string, owned OwnedWork) (ProcessEffect, error) {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return c.recordingControl.End(id, owned)
+}
+
+func newBlockingEndRegistry(t *testing.T) (*WorkSessionRegistry, *blockingEndControl, *fakeControlServer) {
+	t.Helper()
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	control := &blockingEndControl{
+		recordingControl: recordingControl{endEffects: []ProcessEffect{{AffectedTrees: 1}}},
+		started:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	r.processes = control
+	release, err := r.admit(context.Background(), attribution(0), "cmd-1")
+	require.NoError(t, err)
+	t.Cleanup(release)
+	return r, control, server
+}
+
+func TestEndDoesNotBlockAnotherSessionsStart(t *testing.T) {
+	r, control, server := newBlockingEndRegistry(t)
+	other := protocol.WorkSession{ID: otherWSID, ExpiresAt: wsNow.Add(time.Hour)}
+	releaseOther, err := r.admit(context.Background(), other, "cmd-other")
+	require.NoError(t, err)
+	defer releaseOther()
+
+	ended := make(chan struct{})
+	go func() {
+		(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+		close(ended)
+	}()
+	<-control.started
+
+	started := make(chan error, 1)
+	go func() {
+		release, err := (&workSessionBinding{registry: r, attribution: other}).beginProcessStart()
+		if err == nil {
+			release()
+		}
+		started <- err
+	}()
+	select {
+	case err := <-started:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		assert.Fail(t, "another session's start waited for End's process termination")
+	}
+	refused := make(chan error, 1)
+	go func() {
+		_, err := (&workSessionBinding{registry: r, attribution: attribution(1)}).beginProcessStart()
+		refused <- err
+	}()
+	select {
+	case err := <-refused:
+		assert.Error(t, err, "the ended session refuses a start while its End runs")
+	case <-time.After(time.Second):
+		assert.Fail(t, "the ended session's own start waited for End's process termination")
+	}
+
+	close(control.release)
+	<-ended
+	result := server.lastResult(t)
+	assert.Equal(t, workSessionEnded, result.State)
+	assert.Equal(t, controlResultConfirmed, result.Result)
+	assert.Equal(t, uint32(1), result.AffectedTrees)
+}
+
+func TestDuplicateEndDuringAnEndReplaysItsReceipt(t *testing.T) {
+	r, control, server := newBlockingEndRegistry(t)
+	cc := &ControlClient{workSessions: r}
+	frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+
+	var wg sync.WaitGroup
+	wg.Go(func() { cc.HandleMessage(frame) })
+	<-control.started
+	wg.Go(func() { cc.HandleMessage(frame) })
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, server.resultCount(), "the duplicate waits for the receipt instead of answering first")
+	close(control.release)
+	wg.Wait()
+
+	assert.Equal(t, 1, control.endCount(), "the duplicate End does not act again")
+	require.Equal(t, 2, server.resultCount())
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	assert.Equal(t, server.results[0], server.results[1])
+	assert.Equal(t, uint32(1), server.results[1].AffectedTrees)
+}

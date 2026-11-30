@@ -324,6 +324,9 @@ type trackedWorkSession struct {
 	ending bool
 	// reconciledEnd is what that End reached, until an End receipt counts it.
 	reconciledEnd *ProcessEffect
+	// endRunning is closed when the End whose processes are being ended,
+	// outside r.actions, has recorded its outcome.
+	endRunning chan struct{}
 }
 
 func (s *trackedWorkSession) owned() OwnedWork {
@@ -750,11 +753,15 @@ func (r *WorkSessionRegistry) continueReconciled(id string, s *trackedWorkSessio
 // endReconciled ends the processes of a session reconciliation found ended,
 // unless an End message ended them first.
 func (r *WorkSessionRegistry) endReconciled(id string, s *trackedWorkSession) {
-	r.actions.Lock()
-	defer r.actions.Unlock()
+	r.lockActionsAfterEnd(id)
 	r.mu.Lock()
 	done := s.lastResult != nil
+	running := make(chan struct{})
+	if !done {
+		s.endRunning = running
+	}
 	r.mu.Unlock()
+	r.actions.Unlock()
 	var effect ProcessEffect
 	var err error
 	if !done {
@@ -768,8 +775,29 @@ func (r *WorkSessionRegistry) endReconciled(id string, s *trackedWorkSession) {
 	s.ending = false
 	if !done {
 		s.reconciledEnd = &effect
+		s.endRunning = nil
+		close(running)
 	}
 	r.forget(id, s)
+}
+
+// lockActionsAfterEnd takes r.actions once no End of session id is ending
+// processes, so two Ends never run at once.
+func (r *WorkSessionRegistry) lockActionsAfterEnd(id string) {
+	for {
+		r.actions.Lock()
+		r.mu.Lock()
+		var running chan struct{}
+		if s := r.sessions[id]; s != nil {
+			running = s.endRunning
+		}
+		r.mu.Unlock()
+		if running == nil {
+			return
+		}
+		r.actions.Unlock()
+		<-running
+	}
 }
 
 // endProcesses runs End on every process the session owns. A process
@@ -833,8 +861,22 @@ func (r *WorkSessionRegistry) handleControl(raw json.RawMessage) {
 	if msg.Type == workSessionStopProcesses && r.queueUnknownStop(msg) {
 		return
 	}
-	r.actions.Lock()
-	defer r.actions.Unlock()
+	// An End ends processes, for up to the grace period, after it releases
+	// r.actions: the state change fences the session first, and other
+	// sessions keep starting work meanwhile.
+	if controlTargetState[msg.Type] == workSessionEnded {
+		r.lockActionsAfterEnd(msg.WorkSessionID)
+	} else {
+		r.actions.Lock()
+	}
+	held := true
+	release := func() {
+		if held {
+			held = false
+			r.actions.Unlock()
+		}
+	}
+	defer release()
 	if msg.Type == workSessionStopProcesses {
 		r.mu.Lock()
 		s := r.sessions[msg.WorkSessionID]
@@ -846,7 +888,7 @@ func (r *WorkSessionRegistry) handleControl(raw json.RawMessage) {
 		r.handleStop(msg)
 		return
 	}
-	result, ok := r.applyTransition(msg)
+	result, ok := r.applyTransition(msg, release)
 	if !ok {
 		return
 	}
@@ -915,8 +957,9 @@ func (r *WorkSessionRegistry) newResult(msg workSessionControl, state, result st
 
 // applyTransition applies a pause, resume or end and returns the result to
 // post, or false when the message is ignored. The state changes under r.mu;
-// the process action runs after r.mu is released.
-func (r *WorkSessionRegistry) applyTransition(msg workSessionControl) (WorkSessionControlResult, bool) {
+// the process action runs after r.mu is released. An End calls release to
+// let go of r.actions before it ends processes.
+func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release func()) (WorkSessionControlResult, bool) {
 	target := controlTargetState[msg.Type]
 
 	r.mu.Lock()
@@ -929,6 +972,7 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl) (WorkSessi
 
 	var effect ProcessEffect
 	var err error
+	var running chan struct{}
 	switch target {
 	case workSessionActive:
 		r.pruneProcesses(msg.WorkSessionID)
@@ -937,6 +981,11 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl) (WorkSessi
 		r.mu.Unlock()
 		effect, err = r.processes.Continue(msg.WorkSessionID, owned)
 	case workSessionEnded:
+		r.mu.Lock()
+		running = make(chan struct{})
+		s.endRunning = running
+		r.mu.Unlock()
+		release()
 		effect, err = r.endProcesses(msg.WorkSessionID, s)
 	}
 	result := r.processResult(msg, target, effect, err)
@@ -949,6 +998,10 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl) (WorkSessi
 		s.reconciledEnd = nil
 	}
 	s.lastResult = &result
+	if running != nil {
+		s.endRunning = nil
+		close(running)
+	}
 	if target == workSessionEnded {
 		r.forget(msg.WorkSessionID, s)
 	}
