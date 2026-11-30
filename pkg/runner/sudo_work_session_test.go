@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -147,7 +148,7 @@ func (c *sudoDeadlineConn) SetWriteDeadline(deadline time.Time) error {
 
 func (c *sudoDeadlineConn) Write(data []byte) (int, error) {
 	c.writes++
-	if c.stall {
+	if c.stall && c.writes == 1 {
 		<-time.After(time.Until(c.deadline))
 		return 0, os.ErrDeadlineExceeded
 	}
@@ -184,12 +185,17 @@ func TestSudoVerdictWriteCannotOutliveExpiry(t *testing.T) {
 				err := newTestAuthManager().deliverVerdict(req, SudoApprovalResponse{Approved: true})
 				assert.True(t, conn.closed)
 				assert.Len(t, req.done, 1)
-				assert.Equal(t, 1, conn.writes)
+				if mode != "stalled" {
+					assert.Equal(t, 1, conn.writes)
+				}
 				switch mode {
 				case "stalled":
-					assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
-					assert.Equal(t, session.expiresAt, conn.deadline)
-					assert.Empty(t, conn.data)
+					require.NoError(t, err)
+					assert.Equal(t, 2, conn.writes)
+					var reply SudoApprovalResponse
+					require.NoError(t, json.Unmarshal(conn.data, &reply))
+					assert.False(t, reply.Approved)
+					assert.False(t, time.Now().After(session.expiresAt))
 				case "partial":
 					assert.ErrorIs(t, err, io.ErrShortWrite)
 					assert.False(t, json.Valid(conn.data))
@@ -229,12 +235,23 @@ func TestSudoPositiveCheckFencedAtWrite(t *testing.T) {
 			case "expired":
 				session.expiresAt = time.Now()
 			}
+			resolve := func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{parent: 70} }
+			_, selected, managed, _, abandoned := am.selectSudoRequestFor(t.Context(), 71, 70, sudoPeerBinding{}, resolve, nil, true)
+			am.mu.Unlock()
+			require.False(t, abandoned)
 			conn := &sudoDeadlineConn{}
-			am.sendSudoCheck(conn, IsAlpconRequest{PID: 71}, owner, false, fence)
+			am.sendSudoCheck(conn, IsAlpconRequest{PID: 71}, selected, selected == nil && managed)
 			var reply IsAlpconResponse
 			require.NoError(t, json.Unmarshal(conn.data, &reply))
-			assert.Equal(t, mode == "active", reply.IsAlpconUser)
-			assert.Equal(t, mode != "active", reply.UnmatchedSession)
+			assert.True(t, reply.IsAlpconUser)
+			assert.False(t, reply.UnmatchedSession)
+			approval := &sudoDeadlineConn{}
+			request := newSudoRequest(approval, SudoApprovalRequest{RequestID: "71"})
+			request.workSession, request.fence, request.owner = binding, fence, owner
+			require.NoError(t, am.deliverVerdict(request, SudoApprovalResponse{Approved: true}))
+			var verdict SudoApprovalResponse
+			require.NoError(t, json.Unmarshal(approval.data, &verdict))
+			assert.Equal(t, mode == "active", verdict.Approved)
 		})
 	}
 }
@@ -303,6 +320,43 @@ func TestSudoClassificationDoesNotWaitForAnotherPAMWrite(t *testing.T) {
 		am.mu.Unlock()
 		assert.Same(t, owner, route)
 		assert.Equal(t, start, time.Now())
-		require.ErrorIs(t, <-done, os.ErrDeadlineExceeded)
+		require.NoError(t, <-done)
 	})
+}
+
+func TestSudoTimeoutDeliversDenialOnPlainAndHoldPaths(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "hold"}[held], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				registry := newWorkSessionRegistry(nil, nil)
+				session := registry.session("work")
+				session.known, session.state = true, workSessionActive
+				session.expiresAt = time.Now().Add(time.Second)
+				binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: "work"}}
+				conn := &sudoDeadlineConn{}
+				req := newSudoRequest(conn, SudoApprovalRequest{RequestID: "44", HoldCapable: held})
+				req.workSession, req.fence = binding, binding.sudoFence()
+				if held {
+					wrote, err := writeInterimFrame(req, &sudoHold{})
+					require.NoError(t, err)
+					require.True(t, wrote)
+				}
+				conn.writes = 0
+				conn.stall = true
+				require.NoError(t, newTestAuthManager().deliverVerdict(req, SudoApprovalResponse{Approved: true}))
+				frame := conn.data
+				if held {
+					var interim []byte
+					var found bool
+					interim, frame, found = bytes.Cut(frame, []byte("\n"))
+					require.True(t, found)
+					require.True(t, json.Valid(interim))
+				}
+				var verdict SudoApprovalResponse
+				require.NoError(t, json.Unmarshal(frame, &verdict))
+				assert.False(t, verdict.Approved)
+				assert.True(t, conn.closed)
+			})
+		})
+	}
 }

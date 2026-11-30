@@ -51,3 +51,23 @@ func TestStartCommandWithoutCgroup(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareCommandSessionPublishesOnReleaseHook(t *testing.T) {
+	am := newTestAuthManager()
+	previous := SwapAuthManager(am)
+	t.Cleanup(func() { SwapAuthManager(previous) })
+	ctx, observerHook, finish := PrepareCommandSession(t.Context(), "command", "alice")
+	t.Cleanup(finish)
+	ctx = commandgroup.PrepareAdmitted(ctx)
+	const pid = 70
+	publish := commandgroup.ReleasePublication(ctx)
+	require.NotNil(t, publish, "a late PID hook cannot serve the release lookup")
+	publish(pid)
+	before, ok := am.LookupPID(pid)
+	require.True(t, ok, "the PID must be visible before the observer")
+	assert.Equal(t, "command", before.CommandID)
+	observerHook(pid)
+	after, ok := am.LookupPID(pid)
+	require.True(t, ok)
+	assert.Equal(t, before, after)
+}

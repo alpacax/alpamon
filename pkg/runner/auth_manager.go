@@ -545,7 +545,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			return
 		}
 
-		identity, session, managed, fence, abandoned := am.selectSudoRequest(requestCtx, isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
+		identity, session, managed, _, abandoned := am.selectSudoRequestFor(requestCtx, isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID, true)
 		if abandoned {
 			am.mu.Unlock()
 			return
@@ -560,7 +560,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 		unmatched := session == nil && managed
 		am.mu.Unlock()
-		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched, fence)
+		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
 		am.handleBoundSudoApprovalRequest(requestCtx, buf[:n], unixConn, binding, resolve, releaseSID...)
@@ -611,6 +611,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	identity, session, managed, fence, abandoned := am.selectSudoRequest(requestCtx, sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
 	if abandoned {
 		am.mu.Unlock()
+		am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Request abandoned", "")
 		return
 	}
 	if managed && (session == nil || session.groupPath != "") {
@@ -798,48 +799,71 @@ func (b *workSessionBinding) lockSudoDelivery(fence context.Context) (time.Time,
 	return deadline, r.sudoDeliveryMu.Unlock, true
 }
 
-func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *SessionInfo, unmatched bool, fence context.Context) {
-	matched := owner != nil
-	if matched && fence != nil {
-		deadline, release, valid := owner.workSession.lockSudoDelivery(fence)
-		defer release()
-		if !valid || conn.SetWriteDeadline(deadline) != nil {
-			matched, unmatched = false, true
-		}
-	}
-	if matched {
-		am.mu.RLock()
-		matched = am.pidToSessionMap[owner.PID] == owner
-		am.mu.RUnlock()
-		unmatched = !matched
-	}
-	response := IsAlpconResponse{
-		Type: "is_alpacon_response", Username: req.Username, Groupname: req.Groupname,
-		PID: req.PID, PPID: req.PPID, IsAlpconUser: matched, UnmatchedSession: unmatched,
-	}
-	if err := writeSudoFrame(conn, response, matched && fence != nil); err != nil {
-		log.WithLevel(authSocketWriteLevel(err)).Err(err).Msg("Failed to send is_alpacon_response")
-	}
+func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *SessionInfo, unmatched bool) {
+	am.sendIsAlpconResponse(conn, req.Username, req.Groupname, req.PID, req.PPID, owner != nil, unmatched)
 }
 
-// writeSudoFrame makes one write. A truncated frame is a failed delivery,
-// even when the writer did not provide a separate error.
-func writeSudoFrame(conn net.Conn, response any, deadlineSet bool) error {
-	if !deadlineSet {
-		if err := conn.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout)); err != nil {
-			timer := time.AfterFunc(authSocketWriteTimeout, func() { _ = conn.Close() })
+// Leave part of a placed approval's write budget available for a denial.
+const sudoDenyWriteReserve = 100 * time.Millisecond
+
+func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadline time.Time) error {
+	boundedApproval := response.Approved && !deadline.IsZero()
+	if deadline.IsZero() {
+		deadline = time.Now().Add(authSocketWriteTimeout)
+	}
+	firstDeadline := deadline
+	if boundedApproval {
+		firstDeadline = deadline.Add(-sudoDenyWriteReserve)
+	}
+	if boundedApproval && !time.Now().Before(firstDeadline) {
+		response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
+		firstDeadline = deadline
+	}
+	n, err := writeSudoApprovalBytes(conn, response, firstDeadline)
+	if err == nil || n != 0 {
+		// The released clients reject an incomplete nonempty frame. Appending a
+		// second JSON document would corrupt the response.
+		return err
+	}
+	if sudoSocketClosed(err) {
+		return err
+	}
+	if response.Approved {
+		response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
+	}
+	if !time.Now().Before(deadline) {
+		deadline = time.Now().Add(sudoDenyWriteReserve)
+	}
+	_, denyErr := writeSudoApprovalBytes(conn, response, deadline)
+	return denyErr
+}
+
+func sudoSocketClosed(err error) bool {
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
+}
+
+func writeSudoApprovalBytes(conn net.Conn, response SudoApprovalResponse, deadline time.Time) (int, error) {
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		if sudoSocketClosed(err) {
+			response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
+		} else {
+			if response.Approved {
+				return 0, err
+			}
+			timer := time.AfterFunc(time.Until(deadline), func() { _ = conn.Close() })
 			defer timer.Stop()
 		}
 	}
 	data, err := json.Marshal(response)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	n, err := conn.Write(data)
 	if err == nil && n != len(data) {
-		return io.ErrShortWrite
+		err = io.ErrShortWrite
 	}
-	return err
+	return n, err
 }
 
 func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname string, pid, ppid int, isAlpconUser, unmatchedSession bool) {
@@ -889,15 +913,7 @@ func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalR
 		ErrorCode:    errorCode,
 	}
 
-	responseJSON, err := json.Marshal(response)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to marshal sudo_approval_response")
-		return
-	}
-
-	_ = conn.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout))
-	_, err = conn.Write(responseJSON)
-	if err != nil {
+	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
 		logSudoResponseWriteError(err, req.RequestID)
 	}
 }
@@ -983,12 +999,13 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	defer sudoRequest.writeMu.Unlock()
 	defer func() { _ = sudoRequest.Connection.Close() }()
 	sudoRequest.final = true
-	deadlineSet := false
+	var deadline time.Time
 	if response.Approved && sudoRequest.fence != nil {
-		deadline, release, valid := sudoRequest.workSession.lockSudoDelivery(sudoRequest.fence)
+		limit, release, valid := sudoRequest.workSession.lockSudoDelivery(sudoRequest.fence)
 		defer release()
-		deadlineSet = valid && sudoRequest.Connection.SetWriteDeadline(deadline) == nil
-		if !deadlineSet {
+		if valid {
+			deadline = limit
+		} else {
 			response.Approved = false
 			response.Reason = "Work session fenced"
 			response.ErrorCode = ""
@@ -1002,11 +1019,10 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 			response.Approved = false
 			response.Reason = "Session ended"
 			response.ErrorCode = ""
-			deadlineSet = false
 		}
 	}
 	response.ApprovalNonce = ""
-	err := writeSudoFrame(sudoRequest.Connection, response, deadlineSet)
+	err := writeSudoApprovalFrame(sudoRequest.Connection, response, deadline)
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err
@@ -1040,6 +1056,10 @@ func (am *AuthManager) sudoOwnerLiveLocked(owner *SessionInfo) bool {
 // selectSudoRequest freezes the release decision and returns with am.mu held
 // so an approval registers against the same mapping instance.
 func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool)) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
+	return am.selectSudoRequestFor(ctx, pid, parent, binding, resolve, releaseSID, false)
+}
+
+func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
 	var owner *SessionInfo
 	var identity sudoIdentity
 	if len(releaseSID) == 0 {
@@ -1064,6 +1084,11 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	if disconnected || identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone {
 		return identity, nil, false, nil, true
+	}
+	// Released PAM interprets a negative check as a local authentication
+	// fallback. Apply ownership and lifecycle vetoes on the approval request.
+	if checkOnly && owner != nil {
+		return identity, owner, true, nil, false
 	}
 	if owner != nil && (am.pidToSessionMap[owner.PID] != owner || ctx.Err() != nil) {
 		return identity, nil, true, nil, false

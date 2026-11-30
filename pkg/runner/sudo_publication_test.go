@@ -404,7 +404,9 @@ func TestSudoInvalidPeerNeverGetsLocalApproval(t *testing.T) {
 		data, err := io.ReadAll(client)
 		_ = client.Close()
 		require.NoError(t, err)
-		assert.Empty(t, data)
+		var verdict SudoApprovalResponse
+		require.NoError(t, json.Unmarshal(data, &verdict))
+		assert.False(t, verdict.Approved)
 	}
 }
 
