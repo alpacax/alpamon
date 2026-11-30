@@ -7,11 +7,134 @@ import (
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEndReportsIncompleteCoverageAfterTerminatingVerifiedMembers(t *testing.T) {
+	session := OwnedSession{SID: 900011, StartedAt: 100, CommandID: "finished"}
+	child := session.SID + 1
+	t.Cleanup(func() { unpinSession(session) })
+	live := true
+	control := newProcessControl(nil).(*groupProcessControl)
+	control.table = sessionProcessTable{
+		members: func(int) ([]int, error) {
+			if live {
+				return []int{session.SID}, nil
+			}
+			return nil, nil
+		},
+		started: func(pid int) (int64, error) {
+			if pid == child {
+				return 101, nil
+			}
+			if live {
+				return session.StartedAt, nil
+			}
+			return 0, os.ErrNotExist
+		},
+		sid:  func(pid int) (int, error) { return pid, nil },
+		pgid: func(pid int) (int, error) { return pid, nil },
+		outsideChildren: func(int, map[int]int64) (map[int]int64, error) {
+			return map[int]int64{child: 101}, nil
+		},
+	}
+	want := map[int]commandcancel.SessionMember{session.SID: {StartedAt: session.StartedAt, PGID: session.SID}}
+	control.readState = func(int) (procState, error) { return procRunning, nil }
+	control.signalGroups = func(_ int, members map[int]commandcancel.SessionMember, sig syscall.Signal) ([]int, error) {
+		assert.Equal(t, syscall.SIGCONT, sig)
+		assert.Equal(t, want, members)
+		return []int{session.SID}, nil
+	}
+	control.terminate = func(_ int, _ time.Duration, verify func() (map[int]commandcancel.SessionMember, error)) ([]int, bool, error) {
+		members, err := verify()
+		assert.NoError(t, err)
+		assert.Equal(t, want, members)
+		live = false
+		members, err = verify()
+		assert.NoError(t, err)
+		assert.Empty(t, members)
+		return nil, true, nil
+	}
+
+	effect, err := control.End(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	assert.Equal(t, controlResultFailed, processResult(err))
+	assert.Equal(t, uint32(1), effect.AffectedTrees)
+	assert.False(t, live)
+}
+
+func TestOutsideChildScanUsesParentage(t *testing.T) {
+	const parent, child = 42, 44
+	table := outsideChildTable{
+		pids: func() ([]int32, error) { return []int32{child}, nil },
+		sid: func(pid int) (int, error) {
+			if pid == parent {
+				return parent, nil
+			}
+			return child - 1, nil
+		},
+		ppid:    func(int) (int, error) { return parent, nil },
+		started: func(pid int) (int64, error) { return int64(pid), nil },
+		state:   func(int) (procState, error) { return procRunning, nil },
+	}
+	members, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent}, table)
+	require.NoError(t, err)
+	assert.Equal(t, map[int]int64{child: child}, members)
+}
+
+func TestOutsideChildScanRetainsReadErrors(t *testing.T) {
+	const parent, child = 42, 44
+	table := outsideChildTable{
+		pids:    func() ([]int32, error) { return []int32{child}, nil },
+		sid:     func(pid int) (int, error) { return pid, nil },
+		ppid:    func(int) (int, error) { return parent, nil },
+		started: func(pid int) (int64, error) { return int64(pid), nil },
+		state:   func(int) (procState, error) { return procRunning, syscall.EACCES },
+	}
+	_, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent}, table)
+	assert.ErrorIs(t, err, syscall.EACCES)
+}
+
+func TestProcessCoverageExcludesExitedMembers(t *testing.T) {
+	const sid, child = 42, 44
+	table := sessionProcessTable{
+		sid:     func(pid int) (int, error) { return pid, nil },
+		started: func(pid int) (int64, error) { return int64(pid), nil },
+		state:   func(int) (procState, error) { return procZombie, nil },
+	}
+	outside, err := departedMembers(OwnedSession{SID: sid, StartedAt: sid}, table, nil, nil, map[int]int64{child: child})
+	require.NoError(t, err)
+	assert.Empty(t, outside)
+}
+
+func TestProcessCoverageKeepsAChildObservedInAPartialScan(t *testing.T) {
+	session := OwnedSession{SID: 900013, StartedAt: 100}
+	child := session.SID + 1
+	t.Cleanup(func() { unpinSession(session) })
+	table := sessionProcessTable{
+		members: func(int) ([]int, error) { return []int{session.SID}, nil },
+		sid:     func(pid int) (int, error) { return pid, nil },
+		started: func(pid int) (int64, error) {
+			if pid == session.SID {
+				return session.StartedAt, nil
+			}
+			return 101, nil
+		},
+		outsideChildren: func(int, map[int]int64) (map[int]int64, error) {
+			return map[int]int64{child: 101}, syscall.EACCES
+		},
+	}
+	_, err := refreshSessionPinWithTable(session, nil, table)
+	require.ErrorIs(t, err, syscall.EACCES)
+
+	table.outsideChildren = nil
+	_, err = refreshSessionPinWithTable(session, nil, table)
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+}
 
 func TestProcessControlReportsIncompleteCoverage(t *testing.T) {
 	session := OwnedSession{SID: 900005, StartedAt: 100, CommandID: "command"}

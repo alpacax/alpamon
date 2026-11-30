@@ -48,6 +48,8 @@ type groupProcessControl struct {
 	readArgs      func(int) ([]string, error)
 	table         sessionProcessTable
 	signalMembers func(int, map[int]commandcancel.SessionMember, syscall.Signal) ([]int, error)
+	signalGroups  func(int, map[int]commandcancel.SessionMember, syscall.Signal) ([]int, error)
+	terminate     func(int, time.Duration, func() (map[int]commandcancel.SessionMember, error)) ([]int, bool, error)
 	// heldSignals says whether a signal can be delivered only to the
 	// process a check verified. Stop and Resume need it.
 	heldSignals bool
@@ -66,6 +68,8 @@ func newProcessControl(cancel func(commandID string)) WorkSessionProcessControll
 
 		heldSignals:   commandcancel.PinnedSignalsHeld(),
 		signalMembers: commandcancel.SignalPinnedSessionMembers,
+		signalGroups:  commandcancel.SignalPinnedSessionGroups,
+		terminate:     commandcancel.TerminatePinnedSession,
 	}
 }
 
@@ -82,12 +86,13 @@ type sessionProcessTable struct {
 	started          func(int) (int64, error)
 	sid              func(int) (int, error)
 	pgid             func(int) (int, error)
+	state            func(int) (procState, error)
 	outsideChildren  func(int, map[int]int64) (map[int]int64, error)
 	ignoreDepartures bool
 }
 
 func systemProcessTable() sessionProcessTable {
-	return sessionProcessTable{members: commandcancel.SessionMembers, started: processStartTime, sid: unix.Getsid, pgid: syscall.Getpgid}
+	return sessionProcessTable{members: commandcancel.SessionMembers, started: processStartTime, sid: unix.Getsid, pgid: syscall.Getpgid, state: processState}
 }
 
 func processGone(err error) bool {
@@ -389,9 +394,13 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		}
 		starts[pid] = started
 	}
-	outside, err := departedMembers(session, table, starts, known, departed)
-	if err != nil {
-		return nil, err
+	outside, outsideErr := departedMembers(session, table, starts, known, departed)
+	if outsideErr != nil {
+		for pid, started := range departed {
+			if _, observed := outside[pid]; !observed {
+				outside[pid] = started
+			}
+		}
 	}
 	unverified := false
 	if len(starts) == 0 {
@@ -419,6 +428,9 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 	if pin != nil && !maps.Equal(pin.departed, outside) {
 		pin.departed = outside
 		pin.generation++
+	}
+	if outsideErr != nil {
+		return nil, outsideErr
 	}
 	var coverageErr error
 	if len(outside) > 0 && !table.ignoreDepartures {
@@ -493,24 +505,33 @@ func departedMembers(session OwnedSession, table sessionProcessTable, starts, kn
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return outside, err
 			}
 			currentSID, err := table.sid(pid)
 			if processGone(err) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return outside, err
 			}
 			if currentSID == session.SID {
 				continue
+			}
+			if table.state != nil {
+				state, err := table.state(pid)
+				if processGone(err) || err == nil && state == procZombie {
+					continue
+				}
+				if err != nil {
+					return outside, err
+				}
 			}
 			current, err = table.started(pid)
 			if processGone(err) || err == nil && current != started {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return outside, err
 			}
 			outside[pid] = started
 		}
@@ -521,57 +542,94 @@ func departedMembers(session OwnedSession, table sessionProcessTable, starts, kn
 	for pid, started := range starts {
 		if known[pid] == started || pid == session.SID && started == session.StartedAt {
 			children, err := table.outsideChildren(session.SID, starts)
-			if err != nil {
-				return nil, err
-			}
 			maps.Copy(outside, children)
-			break
+			return outside, err
 		}
 	}
 	return outside, nil
 }
 
-// outsideSessionChildren observes children that still have a verifiable parent.
+type outsideChildTable struct {
+	pids    func() ([]int32, error)
+	sid     func(int) (int, error)
+	ppid    func(int) (int, error)
+	started func(int) (int64, error)
+	state   func(int) (procState, error)
+}
+
 func outsideSessionChildren(sid int, parents map[int]int64) (map[int]int64, error) {
-	pids, err := process.Pids()
+	return scanOutsideSessionChildren(sid, parents, outsideChildTable{
+		pids: process.Pids, sid: unix.Getsid, started: processStartTime, state: processState,
+		ppid: func(pid int) (int, error) {
+			child := &process.Process{Pid: int32(pid)}
+			ppid, err := child.Ppid()
+			return int(ppid), err
+		},
+	})
+}
+
+// scanOutsideSessionChildren observes children that still have a verifiable parent.
+func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChildTable) (map[int]int64, error) {
+	pids, err := table.pids()
 	if err != nil {
 		return nil, err
 	}
 	outside := make(map[int]int64)
-	for _, pid := range pids {
-		childSID, err := unix.Getsid(int(pid))
-		if err != nil || childSID == sid || childSID != int(pid) {
+	var errs []error
+	for _, rawPID := range pids {
+		pid := int(rawPID)
+		childSID, err := table.sid(pid)
+		if processGone(err) || err == nil && childSID == sid {
 			continue
 		}
-		started, err := processStartTime(int(pid))
-		if err != nil || started == 0 {
+		ppid, err := table.ppid(pid)
+		if err != nil || parents[ppid] == 0 {
 			continue
 		}
-		child := &process.Process{Pid: pid}
-		ppid, err := child.Ppid()
-		if err != nil || parents[int(ppid)] == 0 {
-			continue
+		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
+		if err != nil && !processGone(err) {
+			errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
 		}
-		parentStart, err := processStartTime(int(ppid))
-		if err != nil || parentStart != parents[int(ppid)] {
-			continue
-		}
-		parentSID, err := unix.Getsid(int(ppid))
-		if err != nil || parentSID != sid {
-			continue
-		}
-		currentSID, err := unix.Getsid(int(pid))
-		if err != nil || currentSID != childSID {
-			continue
-		}
-		if state, err := processState(int(pid)); processGone(err) || err == nil && state == procZombie {
-			continue
-		}
-		if current, err := processStartTime(int(pid)); err == nil && current == started {
-			outside[int(pid)] = started
+		if started != 0 {
+			outside[pid] = started
 		}
 	}
-	return outside, nil
+	return outside, errors.Join(errs...)
+}
+
+func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (int64, error) {
+	parentStart, err := table.started(parent)
+	if err != nil || parentStart != expectedParentStart {
+		return 0, err
+	}
+	parentSID, err := table.sid(parent)
+	if err != nil || parentSID != sid {
+		return 0, err
+	}
+	started, err := table.started(pid)
+	if err != nil {
+		return 0, err
+	}
+	if started == 0 {
+		return 0, commandcancel.ErrSessionUnverified
+	}
+	currentParent, err := table.ppid(pid)
+	if err != nil || currentParent != parent {
+		return 0, err
+	}
+	childSID, err := table.sid(pid)
+	if err != nil || childSID == sid {
+		return 0, err
+	}
+	state, err := table.state(pid)
+	if err != nil || state == procZombie {
+		return 0, err
+	}
+	current, err := table.started(pid)
+	if err != nil || current != started {
+		return 0, err
+	}
+	return started, nil
 }
 
 func ownedSessionAlive(session OwnedSession) bool {
@@ -641,7 +699,7 @@ func (c *groupProcessControl) Stop(id string, owned OwnedWork) (ProcessEffect, e
 	var effect ProcessEffect
 	var errs []error
 	incomplete := false
-	deadline := time.Now().Add(stopSettle)
+	var deadline time.Time
 	for {
 		alreadyIncomplete := incomplete
 		members, lookupErr := lookupOwnedMembersWithCoverage(owned.Sessions, c.readState, c.table, &incomplete)
@@ -678,7 +736,9 @@ func (c *groupProcessControl) Stop(id string, owned OwnedWork) (ProcessEffect, e
 		if len(running) == 0 {
 			return effect, errors.Join(errs...)
 		}
-		if !time.Now().Before(deadline) {
+		if deadline.IsZero() {
+			deadline = time.Now().Add(stopSettle)
+		} else if !time.Now().Before(deadline) {
 			effect.Survivors = []WorkSessionSurvivor{}
 			for _, member := range running {
 				effect.Survivors = append(effect.Survivors, survivorOf(member))
@@ -803,17 +863,20 @@ func (c *groupProcessControl) End(id string, owned OwnedWork) (ProcessEffect, er
 		}
 	}()
 
-	members, lookupErr := lookupOwnedMembers(owned.Sessions, c.readState, c.table)
+	incomplete := false
+	members, lookupErr := lookupOwnedMembersWithCoverage(owned.Sessions, c.readState, c.table, &incomplete)
 	sessions := sessionsOf(members)
 	var errs []error
 	if lookupErr != nil {
 		errs = append(errs, lookupErr)
+	}
+	if lookupErr != nil || incomplete {
 		for _, session := range owned.Sessions {
 			survived[keyOf(session)] = true
 		}
 	}
 	for _, session := range sessions {
-		if _, err := commandcancel.SignalPinnedSessionGroups(session.SID, memberPins(members, session, nil), syscall.SIGCONT); err != nil {
+		if _, err := c.signalGroups(session.SID, memberPins(members, session, nil), syscall.SIGCONT); err != nil {
 			errs = append(errs, err)
 			survived[keyOf(session)] = true
 		}
@@ -830,15 +893,17 @@ func (c *groupProcessControl) End(id string, owned OwnedWork) (ProcessEffect, er
 	for _, session := range sessions {
 		baseline := memberPins(members, session, nil)
 		wg.Go(func() {
-			survivors, _, err := commandcancel.TerminatePinnedSession(session.SID, c.grace, func() (map[int]commandcancel.SessionMember, error) {
-				return terminationSessionMembers(session, baseline, c.readState, c.table)
+			partial := false
+			survivors, _, err := c.terminate(session.SID, c.grace, func() (map[int]commandcancel.SessionMember, error) {
+				return terminationSessionMembersWithCoverage(session, baseline, c.readState, c.table, &partial)
 			})
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
 				errs = append(errs, err)
 			}
-			survived[keyOf(session)] = survived[keyOf(session)] || len(survivors) > 0 || err != nil
+			incomplete = incomplete || partial
+			survived[keyOf(session)] = survived[keyOf(session)] || len(survivors) > 0 || err != nil || partial
 			for _, pid := range survivors {
 				pgid, _ := syscall.Getpgid(pid)
 				effect.Survivors = append(effect.Survivors, WorkSessionSurvivor{CommandID: session.CommandID, PID: pid, PGID: pgid})
@@ -846,6 +911,9 @@ func (c *groupProcessControl) End(id string, owned OwnedWork) (ProcessEffect, er
 		})
 	}
 	wg.Wait()
+	if incomplete {
+		errs = append(errs, errIncompleteProcessCoverage)
+	}
 	if len(effect.Survivors) > 0 {
 		errs = append(errs, errProcessSurvivors)
 	}
@@ -853,7 +921,11 @@ func (c *groupProcessControl) End(id string, owned OwnedWork) (ProcessEffect, er
 }
 
 func terminationSessionMembers(session OwnedSession, baseline map[int]commandcancel.SessionMember, readState func(int) (procState, error), table sessionProcessTable) (map[int]commandcancel.SessionMember, error) {
-	members, err := observedSessionMembers(session, readState, table)
+	return terminationSessionMembersWithCoverage(session, baseline, readState, table, nil)
+}
+
+func terminationSessionMembersWithCoverage(session OwnedSession, baseline map[int]commandcancel.SessionMember, readState func(int) (procState, error), table sessionProcessTable, incomplete *bool) (map[int]commandcancel.SessionMember, error) {
+	members, err := observedSessionMembersWithCoverage(session, readState, table, incomplete)
 	if err != nil || len(members) == 0 {
 		return members, err
 	}
