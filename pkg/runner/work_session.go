@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -69,6 +70,7 @@ const (
 const (
 	errorCodeSurvivors      = "survivors"
 	errorCodeProcessControl = "process_control_failed"
+	errorCodeInputInFlight  = "input_in_flight"
 )
 
 var (
@@ -87,6 +89,10 @@ var (
 	// errProcessSurvivors is what a process action returns when an owned
 	// process did not reach the requested effect.
 	errProcessSurvivors = errors.New("survivors")
+	// errInputInFlight is what a fencing control returns when a terminal
+	// write that started before the fence has not returned, so its input may
+	// still reach the terminal.
+	errInputInFlight = errors.New("terminal input still in flight")
 )
 
 // WorkSessionSnapshot is the server's authoritative control state of one
@@ -328,6 +334,9 @@ type trackedWorkSession struct {
 	// write, and taken once by a control that fences input, before it
 	// reports.
 	input sync.RWMutex
+	// inputWrites counts the terminal writes started under input that have
+	// not returned.
+	inputWrites atomic.Int32
 	// endRunning is closed when the End whose processes are being ended,
 	// outside r.actions, has recorded its outcome.
 	endRunning chan struct{}
@@ -984,13 +993,16 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 		running = s.endRunning
 	}
 	r.mu.Unlock()
+	inputInFlight := false
 	if fenced {
 		// Wait, outside r.actions, for terminal input checked before the
 		// fence: each holder gives the fence back within
-		// terminalInputWriteTimeout.
+		// terminalInputWriteTimeout, but a write it started may still not
+		// have returned.
 		release()
 		s.input.Lock()
-		s.input.Unlock() //nolint:staticcheck // SA2001: a barrier, not a critical section
+		inputInFlight = s.inputWrites.Load() > 0
+		s.input.Unlock()
 	}
 	if done {
 		return decided, ok
@@ -1008,6 +1020,9 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 	case workSessionEnded:
 		release()
 		effect, err = r.endProcesses(msg.WorkSessionID, s)
+	}
+	if inputInFlight {
+		err = errors.Join(err, errInputInFlight)
 	}
 	result := r.processResult(msg, target, effect, err)
 
@@ -1041,8 +1056,13 @@ func processErrorCode(msg workSessionControl, err error) string {
 		return ""
 	}
 	log.Warn().Err(err).Str("work_session_id", msg.WorkSessionID).Str("type", msg.Type).Msg("A work session process action did not reach its full effect.")
+	// Processes left running outrank input left in flight: survivors are
+	// listed in the receipt only under their own code.
 	if errors.Is(err, errProcessSurvivors) {
 		return errorCodeSurvivors
+	}
+	if errors.Is(err, errInputInFlight) {
+		return errorCodeInputInFlight
 	}
 	return errorCodeProcessControl
 }
@@ -1419,6 +1439,23 @@ func (b *workSessionBinding) inputToken() (uint64, bool) {
 		return 0, false
 	}
 	return s.controlVersion, s.known && s.state == workSessionActive && (s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
+}
+
+// inputWriteStarted counts a terminal write the caller starts while holding
+// the input fence, until the returned function reports it returned.
+func (b *workSessionBinding) inputWriteStarted() func() {
+	if b == nil {
+		return func() {}
+	}
+	r := b.registry
+	r.mu.Lock()
+	s := r.sessions[b.attribution.ID]
+	r.mu.Unlock()
+	if s == nil {
+		return func() {}
+	}
+	s.inputWrites.Add(1)
+	return sync.OnceFunc(func() { s.inputWrites.Add(-1) })
 }
 
 // beginInput holds the session's input fence and reports whether input

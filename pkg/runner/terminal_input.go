@@ -17,7 +17,8 @@ const terminalInputTokenSize = 8
 // chunk. A Pause or End therefore waits at most that long for input it lets
 // through, even where the terminal has no write deadline (a Darwin PTY,
 // Windows ConPTY). A chunk still being written when the fence is given back
-// may reach the terminal after the Pause reports: at most one chunk.
+// may reach the terminal later, so a Pause or End that finds such a write
+// reports failed with input_in_flight instead of confirmed.
 const (
 	terminalInputChunk        = 4 << 10
 	terminalInputWriteTimeout = time.Second
@@ -85,7 +86,7 @@ func (pc *PtyClient) writeQueuedInput(msg []byte) error {
 			return nil
 		}
 		chunk := msg[:min(len(msg), terminalInputChunk)]
-		n, err, done := pc.writeChunk(chunk)
+		n, err, done := pc.writeChunk(chunk, pc.workSession.inputWriteStarted())
 		release()
 		if !done {
 			// The terminal is still taking the chunk.
@@ -101,8 +102,9 @@ func (pc *PtyClient) writeQueuedInput(msg []byte) error {
 }
 
 // writeChunk writes chunk off the caller's goroutine and waits for it at
-// most terminalInputWriteTimeout. A write not done by then stays in flight.
-func (pc *PtyClient) writeChunk(chunk []byte) (int, error, bool) {
+// most terminalInputWriteTimeout. A write not done by then stays in flight;
+// returned reports when it returns.
+func (pc *PtyClient) writeChunk(chunk []byte, returned func()) (int, error, bool) {
 	result := make(chan terminalWrite, 1)
 	go func() {
 		var n int
@@ -112,6 +114,7 @@ func (pc *PtyClient) writeChunk(chunk []byte) (int, error, bool) {
 		} else {
 			n, err = pc.writeTerminal(chunk)
 		}
+		returned()
 		result <- terminalWrite{n: n, err: err}
 	}()
 	timer := time.NewTimer(terminalInputWriteTimeout)

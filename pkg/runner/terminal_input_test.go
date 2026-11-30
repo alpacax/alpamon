@@ -94,7 +94,9 @@ func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {
 	case <-time.After(3 * terminalInputWriteTimeout):
 		assert.Fail(t, "Pause waited for a stalled terminal write")
 	}
-	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+	// The chunk the terminal has not taken may still reach it.
+	assert.Equal(t, controlResultFailed, server.lastResult(t).Result)
+	assert.Equal(t, "input_in_flight", server.lastResult(t).Error)
 
 	select {
 	case err := <-written:
@@ -106,4 +108,75 @@ func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {
 	assert.Eventually(t, func() bool { return terminal.written() == terminalInputChunk }, time.Second, 10*time.Millisecond)
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, terminalInputChunk, terminal.written(), "at most the chunk in flight at the Pause reaches the terminal")
+}
+
+// stalledSession is an active session with a terminal whose writes block
+// until released.
+func stalledSession(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *recordingControl, *PtyClient, *stalledTerminal) {
+	t.Helper()
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	control := &recordingControl{}
+	r.processes = control
+	release, err := r.admit(context.Background(), attribution(0), "cmd-open")
+	require.NoError(t, err)
+	t.Cleanup(release)
+	terminal := &stalledTerminal{started: make(chan struct{}), release: make(chan struct{})}
+	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+	pc := &PtyClient{sessionID: "websh-1", workSession: binding, input: terminalInput{writer: terminal}}
+	written := make(chan error, 1)
+	go func() { written <- pc.writeQueuedInput(governedInput(t, binding, []byte("ls\n"))) }()
+	<-terminal.started
+	t.Cleanup(func() {
+		select {
+		case <-terminal.release:
+		default:
+			close(terminal.release)
+		}
+		<-written
+	})
+	return r, server, control, pc, terminal
+}
+
+func TestPauseConfirmsAChunkWrittenWithinTheBound(t *testing.T) {
+	r, server, _, _, terminal := stalledSession(t)
+	paused := make(chan struct{})
+	go func() { (&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1)); close(paused) }()
+	require.Eventually(t, func() bool { return !r.inputAllowed(wsID) }, time.Second, time.Millisecond)
+	// The terminal takes the chunk while the Pause still waits for it.
+	close(terminal.release)
+	<-paused
+	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+	assert.Empty(t, server.lastResult(t).Error)
+}
+
+func TestEndReportsInputStillInFlight(t *testing.T) {
+	r, server, control, _, _ := stalledSession(t)
+	(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+	assert.Equal(t, 1, control.endCount(), "End still ends the processes")
+	result := server.lastResult(t)
+	assert.Equal(t, controlResultFailed, result.Result)
+	assert.Equal(t, "input_in_flight", result.Error)
+}
+
+func TestEndWithInputInFlightKeepsSurvivorsAndUnsupported(t *testing.T) {
+	t.Run("survivors", func(t *testing.T) {
+		r, server, control, _, _ := stalledSession(t)
+		control.endErr = errProcessSurvivors
+		(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+		result := server.lastResult(t)
+		assert.Equal(t, controlResultFailed, result.Result)
+		assert.Equal(t, errorCodeSurvivors, result.Error, "processes left running outrank input in flight")
+	})
+	t.Run("unsupported", func(t *testing.T) {
+		// A host that cannot observe its process trees end, as on Windows,
+		// keeps reporting End unsupported.
+		r, server, _, _, _ := stalledSession(t)
+		r.processes = cancelProcessControl{}
+		(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+		result := server.lastResult(t)
+		assert.Equal(t, controlResultUnsupported, result.Result)
+		assert.Empty(t, result.Error)
+	})
 }

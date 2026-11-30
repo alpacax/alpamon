@@ -72,7 +72,8 @@ func TestPauseWaitsAtMostOneWriteTimeoutForABlockedTerminal(t *testing.T) {
 	start := time.Now()
 	(&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1))
 	assert.Less(t, time.Since(start), terminalInputWriteTimeout+500*time.Millisecond)
-	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+	assert.Equal(t, controlResultFailed, server.lastResult(t).Result)
+	assert.Equal(t, "input_in_flight", server.lastResult(t).Error, "the stalled chunk may still reach the terminal")
 	select {
 	case err := <-written:
 		assert.NoError(t, err, "the rest of the input is dropped once the session is paused")
@@ -95,7 +96,11 @@ func TestPauseIsBoundedByARealTerminal(t *testing.T) {
 	start := time.Now()
 	(&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1))
 	assert.Less(t, time.Since(start), terminalInputWriteTimeout+500*time.Millisecond)
-	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+	// A Linux PTY nobody reads stalls the write; a Darwin PTY takes it.
+	if result := server.lastResult(t); result.Result != controlResultConfirmed {
+		assert.Equal(t, controlResultFailed, result.Result)
+		assert.Equal(t, "input_in_flight", result.Error)
+	}
 	select {
 	case err := <-written:
 		assert.NoError(t, err)
