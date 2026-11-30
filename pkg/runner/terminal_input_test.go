@@ -180,3 +180,54 @@ func TestEndWithInputInFlightKeepsSurvivorsAndUnsupported(t *testing.T) {
 		assert.Empty(t, result.Error)
 	})
 }
+
+// teardownControl runs during while End tears down the session's processes.
+type teardownControl struct {
+	*recordingControl
+	during func()
+}
+
+func (c teardownControl) End(id string, owned OwnedWork) (ProcessEffect, error) {
+	c.during()
+	return c.recordingControl.End(id, owned)
+}
+
+// returnDuringTeardown makes the stalled write return while End tears down
+// the session's processes, as it does once the terminal closes.
+func returnDuringTeardown(t *testing.T, r *WorkSessionRegistry, control *recordingControl, terminal *stalledTerminal) {
+	t.Helper()
+	r.mu.Lock()
+	s := r.sessions[wsID]
+	r.mu.Unlock()
+	r.processes = teardownControl{recordingControl: control, during: func() {
+		close(terminal.release)
+		require.Eventually(t, func() bool { return s.inputWrites.Load() == 0 }, time.Second, time.Millisecond)
+	}}
+}
+
+func TestEndConfirmsInputThatReturnsDuringTeardown(t *testing.T) {
+	r, server, control, _, terminal := stalledSession(t)
+	returnDuringTeardown(t, r, control, terminal)
+	cc := &ControlClient{workSessions: r}
+	frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+
+	cc.HandleMessage(frame)
+	original := server.lastResult(t)
+	assert.Equal(t, controlResultConfirmed, original.Result)
+	assert.Empty(t, original.Error)
+
+	cc.HandleMessage(frame)
+	assert.Equal(t, 1, control.endCount(), "the duplicate End does not act again")
+	assert.Equal(t, 2, server.resultCount())
+	assert.Equal(t, original, server.lastResult(t), "the duplicate End replays the confirmed receipt")
+}
+
+func TestEndReportsSurvivorsWhenInputReturnsDuringTeardown(t *testing.T) {
+	r, server, control, _, terminal := stalledSession(t)
+	control.endErr = errProcessSurvivors
+	returnDuringTeardown(t, r, control, terminal)
+	(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+	result := server.lastResult(t)
+	assert.Equal(t, controlResultFailed, result.Result)
+	assert.Equal(t, errorCodeSurvivors, result.Error)
+}
