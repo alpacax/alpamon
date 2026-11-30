@@ -490,8 +490,13 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		pin = &sessionPin{}
 		sessionPins.m[key] = pin
 	}
-	if !maps.Equal(pin.members, starts) {
-		pin.members = starts
+	pinMembers := starts
+	if outsideErr != nil && len(known) > 0 {
+		pinMembers = maps.Clone(known)
+		maps.Copy(pinMembers, starts)
+	}
+	if !maps.Equal(pin.members, pinMembers) {
+		pin.members = pinMembers
 		pin.generation++
 	}
 	return starts, coverageErr
@@ -592,7 +597,7 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		ppid, err := table.ppid(pid)
 		if err != nil {
 			// The parent is unknown, so the child may be ours.
-			if !outsideChildGone(pid, err, table) {
+			if !outsideChildGone(pid, table) {
 				errs = append(errs, fmt.Errorf("read process %d parent: %w", pid, err))
 			}
 			continue
@@ -601,7 +606,7 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 			continue
 		}
 		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
-		if err != nil && !outsideChildGone(pid, err, table) {
+		if err != nil && !outsideChildGone(pid, table) {
 			errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
 		}
 		if started != 0 {
@@ -611,13 +616,9 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 	return outside, errors.Join(errs...)
 }
 
-// outsideChildGone reports whether err came from pid exiting. Darwin reads of
-// an exited process fail with EIO, so the process is looked up once more.
-func outsideChildGone(pid int, err error, table outsideChildTable) bool {
-	if processGone(err) {
-		return true
-	}
-	_, err = table.sid(pid)
+// outsideChildGone confirms the child's own disappearance after a failed read.
+func outsideChildGone(pid int, table outsideChildTable) bool {
+	_, err := table.sid(pid)
 	return processGone(err)
 }
 
