@@ -444,21 +444,11 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		}
 		starts[pid] = started
 	}
-	outside, outsideErr := departedMembers(session, table, starts, known, departed)
-	if outsideErr != nil {
-		for pid, started := range departed {
-			if _, observed := outside[pid]; !observed {
-				outside[pid] = started
-			}
-		}
-	}
-	unverified := false
+	outside, retired, outsideErr := scanDepartedMembers(session, table, starts, known, departed)
+	var remaining []int
+	var remainingErr error
 	if len(starts) == 0 {
-		remaining, err := table.members(session.SID)
-		if err != nil {
-			return nil, err
-		}
-		unverified = len(remaining) > 0
+		remaining, remainingErr = table.members(session.SID)
 	}
 
 	sessionPins.mu.Lock()
@@ -479,6 +469,21 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		pin.departed = outside
 		pin.generation++
 	}
+	if pin != nil && len(retired) > 0 {
+		members := maps.Clone(pin.members)
+		for identity := range retired {
+			if members[identity.pid] == identity.started {
+				delete(members, identity.pid)
+			}
+		}
+		if !maps.Equal(pin.members, members) {
+			pin.members = members
+			pin.generation++
+		}
+	}
+	if remainingErr != nil {
+		return nil, remainingErr
+	}
 	var coverageErr error
 	switch {
 	case outsideErr != nil && table.ignoreDepartures:
@@ -490,7 +495,7 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 	case len(outside) > 0 && !table.ignoreDepartures:
 		coverageErr = errIncompleteProcessCoverage
 	}
-	if unverified {
+	if len(remaining) > 0 {
 		return nil, commandcancel.ErrSessionUnverified
 	}
 	if len(starts) == 0 {
@@ -538,8 +543,8 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		sessionPins.m[key] = pin
 	}
 	pinMembers := starts
-	if outsideErr != nil && len(known) > 0 {
-		pinMembers = maps.Clone(known)
+	if outsideErr != nil && len(pin.members) > 0 {
+		pinMembers = maps.Clone(pin.members)
 		maps.Copy(pinMembers, starts)
 	}
 	if !maps.Equal(pin.members, pinMembers) {
@@ -550,66 +555,103 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 }
 
 func departedMembers(session OwnedSession, table sessionProcessTable, starts, known, departed map[int]int64) (map[int]int64, error) {
+	outside, _, err := scanDepartedMembers(session, table, starts, known, departed)
+	return outside, err
+}
+
+type observedIdentity struct {
+	pid     int
+	started int64
+}
+
+func scanDepartedMembers(session OwnedSession, table sessionProcessTable, starts, known, departed map[int]int64) (map[int]int64, map[observedIdentity]struct{}, error) {
 	outside := make(map[int]int64)
 	if table.sid == nil {
-		return outside, nil
+		return outside, nil, nil
 	}
-	for _, members := range []map[int]int64{known, departed} {
+	maps.Copy(outside, departed)
+	retired := make(map[observedIdentity]struct{})
+	var errs []error
+	for index, members := range []map[int]int64{known, departed} {
 		for pid, started := range members {
+			if index == 1 && known[pid] == started {
+				continue
+			}
 			if starts[pid] == started {
-				continue
-			}
-			current, err := table.started(pid)
-			if processGone(err) || err == nil && current != started {
-				continue
-			}
-			if err != nil {
-				return outside, err
-			}
-			currentSID, err := table.sid(pid)
-			if processGone(err) {
-				continue
-			}
-			if err != nil {
-				return outside, err
-			}
-			if currentSID == session.SID {
-				continue
-			}
-			if table.state != nil {
-				state, err := table.state(pid)
-				if processGone(err) || err == nil && state == procZombie {
-					continue
+				if outside[pid] == started {
+					delete(outside, pid)
 				}
-				if err != nil {
-					return outside, err
-				}
-			}
-			current, err = table.started(pid)
-			if processGone(err) || err == nil && current != started {
 				continue
 			}
+			left, gone, err := checkRecordedDeparture(session.SID, pid, started, table)
 			if err != nil {
-				return outside, err
+				errs = append(errs, err)
+				continue
 			}
+			if gone {
+				retired[observedIdentity{pid: pid, started: started}] = struct{}{}
+			}
+			if left {
+				outside[pid] = started
+			} else if outside[pid] == started {
+				delete(outside, pid)
+			}
+		}
+	}
+	if table.outsideChildren != nil {
+		for pid, started := range starts {
+			if known[pid] == started || pid == session.SID && started == session.StartedAt {
+				children, err := table.outsideChildren(session.SID, starts)
+				mergeObservedChildren(outside, children, retired)
+				var partial *outsideChildScanError
+				if errors.As(err, &partial) {
+					mergeObservedChildren(outside, partial.observed, retired)
+				}
+				errs = append(errs, err)
+				break
+			}
+		}
+	}
+	return outside, retired, errors.Join(errs...)
+}
+
+func mergeObservedChildren(outside, children map[int]int64, retired map[observedIdentity]struct{}) {
+	for pid, started := range children {
+		if _, gone := retired[observedIdentity{pid: pid, started: started}]; !gone {
 			outside[pid] = started
 		}
 	}
-	if table.outsideChildren == nil {
-		return outside, nil
+}
+
+func checkRecordedDeparture(sid, pid int, started int64, table sessionProcessTable) (left, gone bool, err error) {
+	current, err := table.started(pid)
+	if processGone(err) || err == nil && current != started {
+		return false, true, nil
 	}
-	for pid, started := range starts {
-		if known[pid] == started || pid == session.SID && started == session.StartedAt {
-			children, err := table.outsideChildren(session.SID, starts)
-			maps.Copy(outside, children)
-			var partial *outsideChildScanError
-			if errors.As(err, &partial) {
-				maps.Copy(outside, partial.observed)
-			}
-			return outside, err
+	if err != nil {
+		return false, false, err
+	}
+	currentSID, err := table.sid(pid)
+	if processGone(err) {
+		return false, true, nil
+	}
+	if err != nil || currentSID == sid {
+		return false, false, err
+	}
+	if table.state != nil {
+		state, err := table.state(pid)
+		if processGone(err) || err == nil && state == procZombie {
+			return false, true, nil
+		}
+		if err != nil {
+			return false, false, err
 		}
 	}
-	return outside, nil
+	current, err = table.started(pid)
+	if processGone(err) || err == nil && current != started {
+		return false, true, nil
+	}
+	return err == nil, false, err
 }
 
 type outsideChildTable struct {
@@ -654,6 +696,10 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		if processGone(err) || err == nil && childSID == sid {
 			continue
 		}
+		childStart, startErr := table.started(pid)
+		if processGone(startErr) {
+			continue
+		}
 		ppid, err := table.ppid(pid)
 		if err != nil {
 			// The parent is unknown, so the child may be ours.
@@ -665,7 +711,13 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		if parents[ppid] == 0 {
 			continue
 		}
-		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
+		if startErr != nil {
+			if !outsideChildGone(pid, table) {
+				errs = append(errs, fmt.Errorf("read child process %d start: %w", pid, startErr))
+			}
+			continue
+		}
+		started, err := outsideChildStart(pid, sid, ppid, childStart, parents[ppid], table)
 		if err != nil {
 			if !outsideChildGone(pid, table) {
 				errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
@@ -695,34 +747,42 @@ func outsideChildGone(pid int, table outsideChildTable) bool {
 	return processGone(err)
 }
 
-func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (int64, error) {
-	started, err := table.started(pid)
-	if err != nil {
-		return 0, err
-	}
+func outsideChildStart(pid, sid, parent int, started, expectedParentStart int64, table outsideChildTable) (int64, error) {
 	if started == 0 {
 		return 0, commandcancel.ErrSessionUnverified
 	}
-	currentParent, err := table.ppid(pid)
-	if err != nil || currentParent != parent {
-		return 0, err
-	}
-	childSID, err := table.sid(pid)
-	if err != nil || childSID == sid {
-		return 0, err
-	}
-	parentErr := verifyOutsideChildParent(parent, sid, expectedParentStart, table)
-	if parentErr == nil {
-		state, err := table.state(pid)
-		if err != nil || state == procZombie {
-			return 0, err
-		}
+	observationErr, retain := outsideChildCoverage(pid, sid, parent, expectedParentStart, table)
+	if !retain {
+		return 0, observationErr
 	}
 	current, err := table.started(pid)
-	if err != nil || current != started {
-		return 0, errors.Join(parentErr, err)
+	if err != nil {
+		return started, errors.Join(observationErr, err)
 	}
-	return started, parentErr
+	if current != started {
+		return 0, observationErr
+	}
+	return started, observationErr
+}
+
+func outsideChildCoverage(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (error, bool) {
+	currentParent, parentErr := table.ppid(pid)
+	childSID, sidErr := table.sid(pid)
+	if sidErr == nil && childSID == sid {
+		return nil, false
+	}
+	if parentErr == nil {
+		if currentParent != parent {
+			parentErr = commandcancel.ErrSessionUnverified
+		} else {
+			parentErr = verifyOutsideChildParent(parent, sid, expectedParentStart, table)
+		}
+	}
+	if err := errors.Join(parentErr, sidErr); err != nil {
+		return err, true
+	}
+	state, err := table.state(pid)
+	return err, err != nil || state != procZombie
 }
 
 func verifyOutsideChildParent(parent, sid int, expectedStart int64, table outsideChildTable) error {
