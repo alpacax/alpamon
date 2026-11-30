@@ -269,7 +269,10 @@ func observedSessionMembers(session OwnedSession, readState func(int) (procState
 
 func observedSessionMembersWithCoverage(session OwnedSession, readState func(int) (procState, error), table sessionProcessTable, incomplete *bool) (map[int]commandcancel.SessionMember, error) {
 	starts, err := refreshSessionPinWithTable(session, nil, table)
-	if incomplete != nil && err == errIncompleteProcessCoverage {
+	if incomplete != nil && errors.Is(err, errIncompleteProcessCoverage) {
+		if err != errIncompleteProcessCoverage {
+			log.Warn().Err(err).Int("sid", session.SID).Msg("Could not verify every process a work session owns.")
+		}
 		*incomplete = true
 		err = nil
 	}
@@ -429,25 +432,29 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		pin.departed = outside
 		pin.generation++
 	}
-	if outsideErr != nil {
-		return nil, outsideErr
-	}
 	var coverageErr error
-	if len(outside) > 0 && !table.ignoreDepartures {
+	switch {
+	case outsideErr != nil && table.ignoreDepartures:
+		return nil, outsideErr
+	case outsideErr != nil:
+		// The verified members stay controllable; the scan's failure leaves
+		// coverage incomplete.
+		coverageErr = errors.Join(errIncompleteProcessCoverage, outsideErr)
+	case len(outside) > 0 && !table.ignoreDepartures:
 		coverageErr = errIncompleteProcessCoverage
 	}
 	if unverified {
 		return nil, commandcancel.ErrSessionUnverified
 	}
 	if len(starts) == 0 {
-		if len(outside) == 0 {
+		if len(outside) == 0 && outsideErr == nil {
 			removeSessionPin(key)
 		}
 		return starts, coverageErr
 	}
 	leaderStart := starts[session.SID]
 	if leaderStart != 0 && leaderStart != session.StartedAt {
-		if len(outside) == 0 {
+		if len(outside) == 0 && outsideErr == nil {
 			removeSessionPin(key)
 		}
 		return nil, coverageErr
@@ -583,11 +590,18 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 			continue
 		}
 		ppid, err := table.ppid(pid)
-		if err != nil || parents[ppid] == 0 {
+		if err != nil {
+			// The parent is unknown, so the child may be ours.
+			if !outsideChildGone(pid, err, table) {
+				errs = append(errs, fmt.Errorf("read process %d parent: %w", pid, err))
+			}
+			continue
+		}
+		if parents[ppid] == 0 {
 			continue
 		}
 		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
-		if err != nil && !processGone(err) {
+		if err != nil && !outsideChildGone(pid, err, table) {
 			errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
 		}
 		if started != 0 {
@@ -595,6 +609,16 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		}
 	}
 	return outside, errors.Join(errs...)
+}
+
+// outsideChildGone reports whether err came from pid exiting. Darwin reads of
+// an exited process fail with EIO, so the process is looked up once more.
+func outsideChildGone(pid int, err error, table outsideChildTable) bool {
+	if processGone(err) {
+		return true
+	}
+	_, err = table.sid(pid)
+	return processGone(err)
 }
 
 func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (int64, error) {
@@ -676,6 +700,36 @@ func sessionsOf(members []ownedMember) []OwnedSession {
 	return sessions
 }
 
+// departedSurvivors lists the live processes each session's pin last saw
+// outside its session: owned, but out of reach of Stop and End.
+func departedSurvivors(sessions []OwnedSession, table sessionProcessTable) []WorkSessionSurvivor {
+	var survivors []WorkSessionSurvivor
+	for _, session := range sessions {
+		var departed map[int]int64
+		sessionPins.mu.Lock()
+		if pin := sessionPins.m[keyOf(session)]; pin != nil {
+			departed = maps.Clone(pin.departed)
+		}
+		sessionPins.mu.Unlock()
+		for _, pid := range slices.Sorted(maps.Keys(departed)) {
+			if started, err := table.started(pid); err != nil || started != departed[pid] {
+				continue
+			}
+			if table.state != nil {
+				if state, err := table.state(pid); err == nil && state == procZombie || processGone(err) {
+					continue
+				}
+			}
+			survivor := WorkSessionSurvivor{CommandID: session.CommandID, PID: pid}
+			if table.pgid != nil {
+				survivor.PGID, _ = table.pgid(pid)
+			}
+			survivors = append(survivors, survivor)
+		}
+	}
+	return survivors
+}
+
 func survivorOf(member ownedMember) WorkSessionSurvivor {
 	return WorkSessionSurvivor{CommandID: member.session.CommandID, PID: member.pid, PGID: member.pgid}
 }
@@ -734,6 +788,9 @@ func (c *groupProcessControl) Stop(id string, owned OwnedWork) (ProcessEffect, e
 			return effect, errors.Join(append(slices.Concat(errs, stateErrs), errProcessSurvivors)...)
 		}
 		if len(running) == 0 {
+			if incomplete {
+				effect.Survivors = append(effect.Survivors, departedSurvivors(owned.Sessions, c.table)...)
+			}
 			return effect, errors.Join(errs...)
 		}
 		if deadline.IsZero() {
@@ -742,6 +799,9 @@ func (c *groupProcessControl) Stop(id string, owned OwnedWork) (ProcessEffect, e
 			effect.Survivors = []WorkSessionSurvivor{}
 			for _, member := range running {
 				effect.Survivors = append(effect.Survivors, survivorOf(member))
+			}
+			if incomplete {
+				effect.Survivors = append(effect.Survivors, departedSurvivors(owned.Sessions, c.table)...)
 			}
 			return effect, errors.Join(append(errs, errProcessSurvivors)...)
 		}
@@ -913,6 +973,7 @@ func (c *groupProcessControl) End(id string, owned OwnedWork) (ProcessEffect, er
 	wg.Wait()
 	if incomplete {
 		errs = append(errs, errIncompleteProcessCoverage)
+		effect.Survivors = append(effect.Survivors, departedSurvivors(owned.Sessions, c.table)...)
 	}
 	if len(effect.Survivors) > 0 {
 		errs = append(errs, errProcessSurvivors)

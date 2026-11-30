@@ -240,3 +240,131 @@ func TestProcessControlTracksChildrenOutsideTheSession(t *testing.T) {
 	require.Contains(t, members, session.SID)
 	assert.NotContains(t, members, child)
 }
+
+func TestOutsideChildScanRetainsParentLookupErrors(t *testing.T) {
+	const parent, child = 42, 44
+	for _, gone := range []bool{false, true} {
+		table := outsideChildTable{
+			pids: func() ([]int32, error) { return []int32{child}, nil },
+			sid: func(pid int) (int, error) {
+				if gone && pid == child {
+					return 0, syscall.ESRCH
+				}
+				return pid, nil
+			},
+			// Darwin reports EIO, not ESRCH, for a process that exited.
+			ppid:    func(int) (int, error) { return 0, syscall.EIO },
+			started: func(pid int) (int64, error) { return int64(pid), nil },
+			state:   func(int) (procState, error) { return procRunning, nil },
+		}
+		_, err := scanOutsideSessionChildren(parent, map[int]int64{parent: parent}, table)
+		if gone {
+			assert.NoError(t, err, "a child that exited during the scan is not unresolved")
+		} else {
+			assert.ErrorIs(t, err, syscall.EIO, "a live child whose parent cannot be read is unresolved")
+		}
+	}
+}
+
+// partialScanControl owns one verified leader whose outside-child scan fails
+// to read a process.
+func partialScanControl(t *testing.T, session OwnedSession) *groupProcessControl {
+	t.Helper()
+	t.Cleanup(func() { unpinSession(session) })
+	control := newProcessControl(nil).(*groupProcessControl)
+	control.heldSignals = true
+	control.table = sessionProcessTable{
+		members: func(int) ([]int, error) { return []int{session.SID}, nil },
+		started: func(int) (int64, error) { return session.StartedAt, nil },
+		sid:     func(pid int) (int, error) { return pid, nil },
+		pgid:    func(pid int) (int, error) { return pid, nil },
+		outsideChildren: func(int, map[int]int64) (map[int]int64, error) {
+			return map[int]int64{}, syscall.EACCES
+		},
+	}
+	return control
+}
+
+func TestEndTerminatesVerifiedMembersOfAPartialScan(t *testing.T) {
+	session := OwnedSession{SID: 900021, StartedAt: 100, CommandID: "finished"}
+	control := partialScanControl(t, session)
+	want := map[int]commandcancel.SessionMember{session.SID: {StartedAt: session.StartedAt, PGID: session.SID}}
+	states := map[int]procState{session.SID: procRunning}
+	control.readState = func(pid int) (procState, error) { return states[pid], nil }
+	control.signalGroups = func(int, map[int]commandcancel.SessionMember, syscall.Signal) ([]int, error) {
+		return []int{session.SID}, nil
+	}
+	terminated := false
+	control.terminate = func(_ int, _ time.Duration, verify func() (map[int]commandcancel.SessionMember, error)) ([]int, bool, error) {
+		members, err := verify()
+		assert.NoError(t, err)
+		assert.Equal(t, want, members)
+		terminated = true
+		return nil, true, nil
+	}
+
+	_, err := control.End(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+	assert.True(t, terminated, "End terminates the members it can still verify")
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	assert.Equal(t, controlResultFailed, processResult(err))
+}
+
+func TestStopSuspendsVerifiedMembersOfAPartialScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := OwnedSession{SID: 900023, StartedAt: 100, CommandID: "command"}
+		control := partialScanControl(t, session)
+		states := map[int]procState{session.SID: procRunning}
+		control.readState = func(pid int) (procState, error) { return states[pid], nil }
+		control.signalMembers = func(_ int, members map[int]commandcancel.SessionMember, _ syscall.Signal) ([]int, error) {
+			for pid := range members {
+				states[pid] = procStopped
+			}
+			return []int{session.SID}, nil
+		}
+
+		_, err := control.Stop(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+		assert.Equal(t, procStopped, states[session.SID], "Stop suspends the members it can still verify")
+		assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+		assert.Equal(t, controlResultFailed, processResult(err))
+	})
+}
+
+func TestEndAndStopReportDepartedChildrenAsSurvivors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := OwnedSession{SID: 900025, StartedAt: 100, CommandID: "command"}
+		child := session.SID + 1
+		control := partialScanControl(t, session)
+		control.table.started = func(pid int) (int64, error) {
+			if pid == child {
+				return 101, nil
+			}
+			return session.StartedAt, nil
+		}
+		control.table.outsideChildren = func(int, map[int]int64) (map[int]int64, error) {
+			return map[int]int64{child: 101}, nil
+		}
+		states := map[int]procState{session.SID: procRunning, child: procRunning}
+		control.readState = func(pid int) (procState, error) { return states[pid], nil }
+		control.signalMembers = func(_ int, members map[int]commandcancel.SessionMember, _ syscall.Signal) ([]int, error) {
+			for pid := range members {
+				states[pid] = procStopped
+			}
+			return []int{session.SID}, nil
+		}
+		control.signalGroups = func(int, map[int]commandcancel.SessionMember, syscall.Signal) ([]int, error) {
+			return []int{session.SID}, nil
+		}
+		control.terminate = func(int, time.Duration, func() (map[int]commandcancel.SessionMember, error)) ([]int, bool, error) {
+			return nil, true, nil
+		}
+		departed := []WorkSessionSurvivor{{CommandID: session.CommandID, PID: child, PGID: child}}
+		work := OwnedWork{Sessions: []OwnedSession{session}}
+
+		stopped, err := control.Stop(wsID, work)
+		assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+		assert.Equal(t, departed, stopped.Survivors)
+		ended, err := control.End(wsID, work)
+		assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+		assert.Equal(t, departed, ended.Survivors)
+	})
+}
