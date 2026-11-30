@@ -5,7 +5,6 @@ package commandcancel
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -69,43 +68,9 @@ func TestTerminationPollsEvery50Milliseconds(t *testing.T) {
 	})
 }
 
-func TestVerifiedSessionTerminationSkipsKillOnceThePinIsGone(t *testing.T) {
-	_, sent, err := TerminateVerifiedSession(1, 0, func() ([]int, bool) { return []int{1}, true })
-	assert.Error(t, err)
-	assert.False(t, sent)
-
-	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command("perl", "-e", `$SIG{TERM} = "IGNORE"; open(my $f, ">", $ARGV[0]); close($f); sleep 10`, ready)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	require.NoError(t, cmd.Start())
-	sid := cmd.Process.Pid
-	HoldLeader(sid)
-	defer func() { _, _, _ = TerminateSession(sid, 0); _ = ReapLeader(sid, cmd.Wait) }()
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(ready)
-		return err == nil
-	}, 5*time.Second, 20*time.Millisecond, "the session ignores TERM")
-
-	// The pin holds for the TERM and is gone by the KILL.
-	checks := 0
-	survivors, sent, err := TerminateVerifiedSession(sid, 100*time.Millisecond, func() ([]int, bool) {
-		checks++
-		if checks > 1 {
-			return nil, false
-		}
-		return []int{sid}, true
-	})
-	assert.ErrorIs(t, err, ErrSessionUnverified)
-	assert.True(t, sent, "the TERM was sent while the pin held")
-	assert.Equal(t, []int{sid}, survivors, "what the KILL could not prove is reported")
-	members, err := SessionMembers(sid)
-	require.NoError(t, err)
-	assert.Contains(t, members, sid, "no KILL reaches a session whose pin is gone")
-}
-
-func TestSignalSessionGroupsSignalsOnlyTheAdmittedGroups(t *testing.T) {
+func TestSignalSessionGroupsSignalsOnlyHeldIdentities(t *testing.T) {
 	for _, id := range []int{-1, 0, 1} {
-		groups, err := SignalSessionGroups(id, syscall.SIGCONT, nil)
+		groups, err := SignalSessionGroups(id, syscall.SIGCONT)
 		assert.Error(t, err)
 		assert.Empty(t, groups)
 	}
@@ -127,18 +92,23 @@ func TestSignalSessionGroupsSignalsOnlyTheAdmittedGroups(t *testing.T) {
 	require.Eventually(t, func() bool {
 		var err error
 		members, err = SessionMembers(sid)
-		return err == nil && len(members) == 2
-	}, 5*time.Second, 20*time.Millisecond)
+		if err != nil || len(members) != 2 {
+			return false
+		}
+		for _, pid := range members {
+			if pgid, err := syscall.Getpgid(pid); err != nil || pid != sid && pgid == sid {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "the child creates its own group")
 
-	groups, err := SignalSessionGroups(sid, syscall.SIGCONT, func(pgid int) bool { return pgid != sid })
+	groups, err := SignalSessionGroups(sid, syscall.SIGCONT)
 	require.NoError(t, err)
 	if !PinnedSignalsHeld() {
-		assert.Empty(t, groups, "no leader alpamon holds pins the child's group")
-		groups, err = SignalSessionGroups(sid, syscall.SIGCONT, nil)
-		require.NoError(t, err)
-		assert.Equal(t, []int{sid}, groups, "the held leader pins its own group")
+		assert.Equal(t, []int{sid}, groups, "only the held leader pins its group")
 		return
 	}
-	require.Len(t, groups, 1)
-	assert.NotEqual(t, sid, groups[0])
+	require.Len(t, groups, 2, "each member is reached through its pidfd")
+	assert.Contains(t, groups, sid)
 }

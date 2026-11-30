@@ -373,7 +373,7 @@ func TestSessionSignalsWithoutPidfdReachOnlyAHeldLeadersGroup(t *testing.T) {
 		kernel.held[42] = held
 		ops := kernel.ops()
 		ops.pidfd = nil
-		groups, err := signalSessionGroups(42, syscall.SIGTERM, nil, ops)
+		groups, err := signalSessionGroups(42, syscall.SIGTERM, ops)
 		require.NoError(t, err)
 		if held {
 			assert.Equal(t, []int{42}, groups)
@@ -394,7 +394,7 @@ func TestSessionSignalsWithPidfdReachEachMemberNotItsGroup(t *testing.T) {
 			kernel.exitAndReuse(43, 200)
 		}
 	}
-	groups, err := signalSessionGroups(42, syscall.SIGTERM, nil, kernel.ops())
+	groups, err := signalSessionGroups(42, syscall.SIGTERM, kernel.ops())
 	require.NoError(t, err)
 	assert.Equal(t, []int{42, 44}, groups)
 	assert.Equal(t, []int{42, 44}, kernel.delivered, "the reused PID 43 receives nothing")
