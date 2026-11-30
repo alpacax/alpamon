@@ -537,8 +537,13 @@ func refreshSessionPinOnce(session OwnedSession, expected *sessionPin, table ses
 		pin = &sessionPin{}
 		sessionPins.m[key] = pin
 	}
-	if !maps.Equal(pin.members, starts) {
-		pin.members = starts
+	pinMembers := starts
+	if outsideErr != nil && len(known) > 0 {
+		pinMembers = maps.Clone(known)
+		maps.Copy(pinMembers, starts)
+	}
+	if !maps.Equal(pin.members, pinMembers) {
+		pin.members = pinMembers
 		pin.generation++
 	}
 	return starts, coverageErr
@@ -597,6 +602,10 @@ func departedMembers(session OwnedSession, table sessionProcessTable, starts, kn
 		if known[pid] == started || pid == session.SID && started == session.StartedAt {
 			children, err := table.outsideChildren(session.SID, starts)
 			maps.Copy(outside, children)
+			var partial *outsideChildScanError
+			if errors.As(err, &partial) {
+				maps.Copy(outside, partial.observed)
+			}
 			return outside, err
 		}
 	}
@@ -622,6 +631,14 @@ func outsideSessionChildren(sid int, parents map[int]int64) (map[int]int64, erro
 	})
 }
 
+type outsideChildScanError struct {
+	cause    error
+	observed map[int]int64
+}
+
+func (e *outsideChildScanError) Error() string { return e.cause.Error() }
+func (e *outsideChildScanError) Unwrap() error { return e.cause }
+
 // scanOutsideSessionChildren observes children that still have a verifiable parent.
 func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChildTable) (map[int]int64, error) {
 	pids, err := table.pids()
@@ -629,6 +646,7 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		return nil, err
 	}
 	outside := make(map[int]int64)
+	var observed map[int]int64
 	var errs []error
 	for _, rawPID := range pids {
 		pid := int(rawPID)
@@ -639,7 +657,7 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 		ppid, err := table.ppid(pid)
 		if err != nil {
 			// The parent is unknown, so the child may be ours.
-			if !outsideChildGone(pid, err, table) {
+			if !outsideChildGone(pid, table) {
 				errs = append(errs, fmt.Errorf("read process %d parent: %w", pid, err))
 			}
 			continue
@@ -648,35 +666,36 @@ func scanOutsideSessionChildren(sid int, parents map[int]int64, table outsideChi
 			continue
 		}
 		started, err := outsideChildStart(pid, sid, ppid, parents[ppid], table)
-		if err != nil && !outsideChildGone(pid, err, table) {
-			errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
+		if err != nil {
+			if !outsideChildGone(pid, table) {
+				errs = append(errs, fmt.Errorf("read child process %d: %w", pid, err))
+				if started != 0 {
+					if observed == nil {
+						observed = make(map[int]int64)
+					}
+					observed[pid] = started
+				}
+			}
+			continue
 		}
 		if started != 0 {
 			outside[pid] = started
 		}
 	}
-	return outside, errors.Join(errs...)
+	err = errors.Join(errs...)
+	if len(observed) > 0 {
+		err = &outsideChildScanError{cause: err, observed: observed}
+	}
+	return outside, err
 }
 
-// outsideChildGone reports whether err came from pid exiting. Darwin reads of
-// an exited process fail with EIO, so the process is looked up once more.
-func outsideChildGone(pid int, err error, table outsideChildTable) bool {
-	if processGone(err) {
-		return true
-	}
-	_, err = table.sid(pid)
+// outsideChildGone confirms the child's own disappearance after a failed read.
+func outsideChildGone(pid int, table outsideChildTable) bool {
+	_, err := table.sid(pid)
 	return processGone(err)
 }
 
 func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table outsideChildTable) (int64, error) {
-	parentStart, err := table.started(parent)
-	if err != nil || parentStart != expectedParentStart {
-		return 0, err
-	}
-	parentSID, err := table.sid(parent)
-	if err != nil || parentSID != sid {
-		return 0, err
-	}
 	started, err := table.started(pid)
 	if err != nil {
 		return 0, err
@@ -692,15 +711,36 @@ func outsideChildStart(pid, sid, parent int, expectedParentStart int64, table ou
 	if err != nil || childSID == sid {
 		return 0, err
 	}
-	state, err := table.state(pid)
-	if err != nil || state == procZombie {
-		return 0, err
+	parentErr := verifyOutsideChildParent(parent, sid, expectedParentStart, table)
+	if parentErr == nil {
+		state, err := table.state(pid)
+		if err != nil || state == procZombie {
+			return 0, err
+		}
 	}
 	current, err := table.started(pid)
 	if err != nil || current != started {
-		return 0, err
+		return 0, errors.Join(parentErr, err)
 	}
-	return started, nil
+	return started, parentErr
+}
+
+func verifyOutsideChildParent(parent, sid int, expectedStart int64, table outsideChildTable) error {
+	started, err := table.started(parent)
+	if err != nil {
+		return err
+	}
+	if started != expectedStart {
+		return commandcancel.ErrSessionUnverified
+	}
+	currentSID, err := table.sid(parent)
+	if err != nil {
+		return err
+	}
+	if currentSID != sid {
+		return commandcancel.ErrSessionUnverified
+	}
+	return nil
 }
 
 func ownedSessionAlive(session OwnedSession) bool {
