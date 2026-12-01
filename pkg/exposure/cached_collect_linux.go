@@ -27,15 +27,14 @@ func readCachedSudo(sys systemFiles, host string) sudoPolicy {
 }
 
 type sshdDirectoryBudget struct {
-	ctx       context.Context
 	remaining int
 }
 
-func (b *sshdDirectoryBudget) take() bool {
+func (b *sshdDirectoryBudget) take(ctx context.Context) bool {
 	if b == nil {
 		return true
 	}
-	if b.ctx.Err() != nil || b.remaining == 0 {
+	if ctx.Err() != nil || b.remaining == 0 {
 		return false
 	}
 	b.remaining--
@@ -45,9 +44,9 @@ func (b *sshdDirectoryBudget) take() bool {
 func readCachedSSHDConfig(ctx context.Context, sys systemFiles) (sshdConfig, func() bool) {
 	// The category owns this budget, including cache validation enumerations.
 	f := sys.f
-	reader := &fsReader{rootFD: f.rootFD, root: f.root, mapOwner: f.mapOwner, cache: f.cache, epoch: f.epoch, collection: f.collection, now: f.now, cacheStat: f.cacheStat, scan: &sshdDirectoryBudget{ctx, maxIncludeFiles}}
+	reader := &fsReader{rootFD: f.rootFD, root: f.root, mapOwner: f.mapOwner, cache: f.cache, epoch: f.epoch, collection: f.collection, now: f.now, cacheStat: f.cacheStat, scan: &sshdDirectoryBudget{remaining: maxIncludeFiles}}
 	reader.noOpenat2.Store(f.noOpenat2.Load())
-	config, deps := cachedSourceValidated(reader, "sshd:"+sshdConfigPath, nil, func(f *fsReader) sshdConfig {
+	config, deps := cachedSourceValidated(ctx, reader, "sshd:"+sshdConfigPath, nil, func(f *fsReader) sshdConfig {
 		return parseSSHDConfigContext(ctx, systemFiles{f: f})
 	}, func(d sshdConfig) bool { return d.canDerive() && len(d.reasons) == 0 }, immutable[sshdConfig], func(d sshdConfig) sshdConfig {
 		d.derivationUnsupported = true
@@ -56,7 +55,7 @@ func readCachedSSHDConfig(ctx context.Context, sys systemFiles) (sshdConfig, fun
 	return config, func() bool {
 		// Recent files may be confirmed within this collection.
 		reader.trace = &sourceTrace{}
-		return reader.unchanged(deps)
+		return reader.unchanged(ctx, deps)
 	}
 }
 

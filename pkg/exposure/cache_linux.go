@@ -3,6 +3,7 @@
 package exposure
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -99,13 +100,13 @@ func (c *sourceCache) acceptsCollection(collection uint64) bool {
 // Each collection carries its own epoch so an abandoned worker cannot publish
 // an old read as the next day's full read. No lock is held during filesystem IO.
 func cachedSource[T any](f *fsReader, key string, input any, read func(*fsReader) T, complete func(T) bool, clone func(T) T) T {
-	value, _ := cachedSourceValidated(f, key, input, read, complete, clone, nil)
+	value, _ := cachedSourceValidated(context.Background(), f, key, input, read, complete, clone, nil)
 	return value
 }
 
 // invalidate prevents a caller from publishing a result whose dependencies
 // changed during its own read, even when it has no persistent cache.
-func cachedSourceValidated[T any](f *fsReader, key string, input any, read func(*fsReader) T, complete func(T) bool, clone func(T) T, invalidate func(T) T) (T, []sourceDependency) {
+func cachedSourceValidated[T any](ctx context.Context, f *fsReader, key string, input any, read func(*fsReader) T, complete func(T) bool, clone func(T) T, invalidate func(T) T) (T, []sourceDependency) {
 	if f.cache == nil && invalidate == nil {
 		return read(f), nil
 	}
@@ -120,7 +121,7 @@ func cachedSourceValidated[T any](f *fsReader, key string, input any, read func(
 			f.cache.entries[key] = entry
 		}
 		f.cache.mu.Unlock()
-		if found && entry.epoch == f.epoch && reflect.DeepEqual(entry.input, input) && f.unchanged(entry.dependencies) {
+		if found && entry.epoch == f.epoch && reflect.DeepEqual(entry.input, input) && f.unchanged(ctx, entry.dependencies) {
 			return clone(entry.value.(T)), entry.dependencies
 		}
 	}
@@ -129,7 +130,7 @@ func cachedSourceValidated[T any](f *fsReader, key string, input any, read func(
 	value := read(local)
 	stable := !local.trace.failed && local.trace.read && complete(value)
 	if stable && (invalidate != nil || !local.trace.recent) {
-		stable = local.unchanged(local.trace.dependencies)
+		stable = local.unchanged(ctx, local.trace.dependencies)
 	}
 	if invalidate != nil && !stable {
 		value = invalidate(value)
@@ -187,8 +188,8 @@ func (f *fsReader) rememberFile(p string, rule ownerRule, st unix.Stat_t, dirs [
 	f.trace.dependencies = append(f.trace.dependencies, dep)
 }
 
-func directoryNames(f *fsReader, fd int) ([]string, bool) {
-	if !f.scan.take() {
+func directoryNames(ctx context.Context, f *fsReader, fd int) ([]string, bool) {
+	if !f.scan.take(ctx) {
 		return nil, false
 	}
 	readable, err := f.openAt(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY)
@@ -221,7 +222,7 @@ func directoryDigest(names []string) [sha256.Size]byte {
 	return digest
 }
 
-func (f *fsReader) rememberDirectory(p string, fd int, rule ownerRule) {
+func (f *fsReader) rememberDirectory(ctx context.Context, p string, fd int, rule ownerRule) {
 	if f.trace == nil {
 		return
 	}
@@ -232,7 +233,7 @@ func (f *fsReader) rememberDirectory(p string, fd int, rule ownerRule) {
 		f.trace.failed = true
 		return
 	}
-	names, ok := directoryNames(f, fd)
+	names, ok := directoryNames(ctx, f, fd)
 	if !ok {
 		f.trace.failed = true
 		return
@@ -244,9 +245,14 @@ func (f *fsReader) rememberDirectory(p string, fd int, rule ownerRule) {
 	f.trace.dependencies = append(f.trace.dependencies, dep)
 }
 
-func (f *fsReader) unchanged(dependencies []sourceDependency) bool {
+func (f *fsReader) unchanged(ctx context.Context, dependencies []sourceDependency) bool {
+	type directorySnapshot struct {
+		path string
+		id   sourceIdentity
+	}
+	digests := map[directorySnapshot][sha256.Size]byte{}
 	for _, dep := range dependencies {
-		if f.scan != nil && f.scan.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return false
 		}
 		if !dep.absent && !f.validCacheTime(dep.id, dep.statTime) {
@@ -276,8 +282,19 @@ func (f *fsReader) unchanged(dependencies []sourceDependency) bool {
 				if id != dep.id || !f.validCacheTime(id, statTime) {
 					return false
 				}
-				names, ok := directoryNames(f, fd)
-				return ok && directoryDigest(names) == dep.nameHash
+				// Reuse the name scan within this pass, after checking the
+				// directory's identity again for each dependency.
+				snapshot := directorySnapshot{path: dep.path, id: id}
+				digest, found := digests[snapshot]
+				if !found {
+					names, ok := directoryNames(ctx, f, fd)
+					if !ok {
+						return false
+					}
+					digest = directoryDigest(names)
+					digests[snapshot] = digest
+				}
+				return digest == dep.nameHash
 			}
 			err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 			if dep.absent {

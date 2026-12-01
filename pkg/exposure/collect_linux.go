@@ -259,7 +259,7 @@ func withFS[T any](ctx context.Context, c *collector, fail T, fn func(*fsReader,
 
 func readAccountsUncached(sys systemFiles) accountsData {
 	d := accountsData{reasons: reasonSet{}}
-	pw := sys.load("/etc/passwd")
+	pw := sys.load(context.Background(), "/etc/passwd")
 	if !pw.usable() {
 		d.reasons.merge(pw.reasons)
 		if pw.status == statusAbsent {
@@ -281,7 +281,7 @@ func readAccountsUncached(sys systemFiles) accountsData {
 	for _, e := range res.entries {
 		d.pwInPassw = d.pwInPassw || e.passwordInPasswd
 	}
-	if gr := sys.load("/etc/group"); gr.usable() {
+	if gr := sys.load(context.Background(), "/etc/group"); gr.usable() {
 		g := parseGroup(gr.data)
 		d.groups = g.groups
 		if g.unparsed > 0 {
@@ -290,7 +290,7 @@ func readAccountsUncached(sys systemFiles) accountsData {
 	} else if gr.status != statusAbsent {
 		d.reasons.merge(gr.reasons)
 	}
-	if sh := sys.load("/etc/shells"); sh.usable() {
+	if sh := sys.load(context.Background(), "/etc/shells"); sh.usable() {
 		d.shells = parseShells(sh.data)
 	} else {
 		d.shells = map[string]bool{}
@@ -298,7 +298,7 @@ func readAccountsUncached(sys systemFiles) accountsData {
 			d.reasons.merge(sh.reasons)
 		}
 	}
-	if ns := sys.load("/etc/nsswitch.conf"); ns.usable() {
+	if ns := sys.load(context.Background(), "/etc/nsswitch.conf"); ns.usable() {
 		var unparsed int
 		d.nss, unparsed = parseNSSwitch(ns.data)
 		if unparsed > 0 {
@@ -336,7 +336,7 @@ func readAccountsUncached(sys systemFiles) accountsData {
 
 func readShadowUncached(sys systemFiles) shadowData {
 	d := shadowData{reasons: reasonSet{}}
-	l := sys.load("/etc/shadow")
+	l := sys.load(context.Background(), "/etc/shadow")
 	if !l.usable() {
 		d.reasons.merge(l.reasons)
 		if l.status == statusAbsent {

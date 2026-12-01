@@ -275,8 +275,8 @@ func parseSSHDConfig(src systemSource) sshdConfig {
 }
 
 func parseSSHDConfigContext(ctx context.Context, src systemSource) sshdConfig {
-	p := &sshdConfigParser{ctx: ctx, src: src, cfg: sshdConfig{providers: matchBlock{block: matchSettings{Sets: map[string]string{}}}, globals: map[string]string{}, reasons: reasonSet{}, readAll: true}, walker: includeWalker{src: src}}
-	p.file(sshdConfigPath, 0, true)
+	p := &sshdConfigParser{src: src, cfg: sshdConfig{providers: matchBlock{block: matchSettings{Sets: map[string]string{}}}, globals: map[string]string{}, reasons: reasonSet{}, readAll: true}, walker: includeWalker{src: src}}
+	p.file(ctx, sshdConfigPath, 0, true)
 	p.cfg.providers.finish()
 	for i := range p.cfg.blocks {
 		p.cfg.blocks[i].finish()
@@ -286,7 +286,6 @@ func parseSSHDConfigContext(ctx context.Context, src systemSource) sshdConfig {
 }
 
 type sshdConfigParser struct {
-	ctx       context.Context
 	exhausted bool
 	src       systemSource
 	cfg       sshdConfig
@@ -299,16 +298,16 @@ func (p *sshdConfigParser) fail(code string) {
 	p.cfg.readAll = false
 }
 
-func (p *sshdConfigParser) active() bool {
-	if p.ctx.Err() != nil {
+func (p *sshdConfigParser) active(ctx context.Context) bool {
+	if ctx.Err() != nil {
 		p.fail(reasonTimeout)
 		return false
 	}
 	return !p.exhausted
 }
 
-func (p *sshdConfigParser) file(name string, depth int, required bool) {
-	if !p.active() {
+func (p *sshdConfigParser) file(ctx context.Context, name string, depth int, required bool) {
+	if !p.active(ctx) {
 		return
 	}
 	if p.walker.files >= maxIncludeFiles {
@@ -316,7 +315,7 @@ func (p *sshdConfigParser) file(name string, depth int, required bool) {
 		p.exhausted = true
 		return
 	}
-	p.walker.file(name, depth, func(l loaded) {
+	p.walker.file(ctx, name, depth, func(l loaded) {
 		if l.status == statusAbsent && !required {
 			// sshd skips an Include that matches nothing.
 			return
@@ -336,7 +335,7 @@ func (p *sshdConfigParser) file(name string, depth int, required bool) {
 		}
 		p.cfg.files = append(p.cfg.files, inspectedFile{path: name, mtime: l.mtime})
 		forEachLine(l.data, func(line []byte, tooLong bool) bool {
-			if !p.active() {
+			if !p.active(ctx) {
 				return false
 			}
 			if tooLong {
@@ -403,10 +402,10 @@ func (p *sshdConfigParser) file(name string, depth int, required bool) {
 					p.fail(reasonParseError)
 				}
 				for _, a := range args {
-					if !p.active() {
+					if !p.active(ctx) {
 						return false
 					}
-					p.include(a, depth)
+					p.include(ctx, a, depth)
 				}
 			case "match":
 				if len(p.cfg.blocks) >= maxMatchBlocks {
@@ -431,7 +430,7 @@ func (p *sshdConfigParser) file(name string, depth int, required bool) {
 
 func hasGlob(s string) bool { return strings.ContainsAny(s, "*?[") }
 
-func (p *sshdConfigParser) include(arg string, depth int) {
+func (p *sshdConfigParser) include(ctx context.Context, arg string, depth int) {
 	if strings.HasPrefix(arg, "~") {
 		p.fail(reasonParseError)
 		return
@@ -446,7 +445,7 @@ func (p *sshdConfigParser) include(arg string, depth int) {
 		return
 	}
 	if !hasGlob(base) {
-		p.includedFile(arg, depth+1, false)
+		p.includedFile(ctx, arg, depth+1, false)
 		return
 	}
 	// POSIX character classes and collating elements have no path.Match equivalent.
@@ -465,7 +464,7 @@ func (p *sshdConfigParser) include(arg string, depth int) {
 		return
 	}
 	p.walker.files++ // A glob consumes a traversal slot even when it matches nothing.
-	names, l := p.src.list(dir)
+	names, l := p.src.list(ctx, dir)
 	p.cfg.reasons.merge(l.reasons)
 	if len(l.reasons) > 0 {
 		p.cfg.readAll = false
@@ -489,13 +488,13 @@ func (p *sshdConfigParser) include(arg string, depth int) {
 	}
 	slices.Sort(matched)
 	for _, n := range matched {
-		p.includedFile(dir+"/"+n, depth+1, true)
+		p.includedFile(ctx, dir+"/"+n, depth+1, true)
 	}
 }
 
 // includedFile restores the enclosing Match after each file, including each
 // match of a glob. Save an index because appending can move the block slice.
-func (p *sshdConfigParser) includedFile(name string, depth int, required bool) {
+func (p *sshdConfigParser) includedFile(ctx context.Context, name string, depth int, required bool) {
 	saved := -1
 	for i := range p.cfg.blocks {
 		if p.current == &p.cfg.blocks[i] {
@@ -503,7 +502,7 @@ func (p *sshdConfigParser) includedFile(name string, depth int, required bool) {
 			break
 		}
 	}
-	p.file(name, depth, required)
+	p.file(ctx, name, depth, required)
 	p.current = nil
 	if saved >= 0 {
 		p.current = &p.cfg.blocks[saved]

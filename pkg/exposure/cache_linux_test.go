@@ -4,6 +4,7 @@ package exposure
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -355,6 +356,33 @@ func TestCollectionCacheStartAndDailyFullRead(t *testing.T) {
 	// A fresh collector cannot inherit this process's earlier successful reads.
 	assert.Equal(t, first, newCollector(opts).collect(context.Background()))
 	assert.Equal(t, []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, opens.take(paths...))
+}
+
+func TestSSHDCacheWithManyIncludes(t *testing.T) {
+	dir := filepath.Join(fixturesDir, "hosts", "privsep-missing")
+	spec := loadCase(t, dir)
+	root, proc := buildHost(t, dir, spec)
+	const includeDir = "/etc/ssh/sshd_config.d"
+	const policy = includeDir + "/60-cloudimg-settings.conf"
+	for i := range 63 {
+		p := filepath.Join(root, includeDir, fmt.Sprintf("%02d-extra.conf", i))
+		require.NoError(t, os.WriteFile(p, []byte("# included\n"), 0o644))
+	}
+	opts := caseOptions(t, dir, spec, root, proc)
+	opts.now = func() time.Time { return time.Now().Add(time.Minute) }
+	c := newCollector(opts)
+	opens := countSourceOpens(t)
+
+	first := c.collect(t.Context())
+	require.Equal(t, ptr("no"), first.SSHD.Effective["passwordauthentication"])
+	assert.Equal(t, []int{1, 1}, opens.take(sshdConfigPath, policy))
+	assert.Equal(t, first.SSHD.Effective, c.collect(t.Context()).SSHD.Effective)
+	assert.Equal(t, []int{0, 0}, opens.take(sshdConfigPath, policy))
+
+	// Editing the file in place leaves the directory entry names unchanged.
+	require.NoError(t, os.WriteFile(filepath.Join(root, policy), []byte("PasswordAuthentication yes\n"), 0o644))
+	assert.Equal(t, ptr("yes"), c.collect(t.Context()).SSHD.Effective["passwordauthentication"])
+	assert.Equal(t, []int{1, 1}, opens.take(sshdConfigPath, policy))
 }
 
 func TestCategoryWithoutSuccessfulReadIsNotCovered(t *testing.T) {

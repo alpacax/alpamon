@@ -24,7 +24,7 @@ var opensshVersion = regexp.MustCompile(`^(?:[0-9]+:)?([0-9]+)\.([0-9]+)p[0-9]+(
 const maxPackageStatusBytes = 64 << 20
 
 func modernSSHD(ctx context.Context, sys systemFiles) bool {
-	file, before, _, _ := sys.f.openRegular("/var/lib/dpkg/status", ownerRule{system: true})
+	file, before, _, _ := sys.f.openRegular(ctx, "/var/lib/dpkg/status", ownerRule{system: true})
 	if file == nil {
 		return false
 	}
@@ -143,8 +143,8 @@ type sshUnitSource struct {
 	boot time.Time
 }
 
-func (s sshUnitSource) load(name string) loaded {
-	l := s.systemFiles.load(name)
+func (s sshUnitSource) load(ctx context.Context, name string) loaded {
+	l := s.systemFiles.load(ctx, name)
 	if l.usable() && (l.mtime.After(s.boot) || bytes.IndexByte(l.data, '\r') >= 0) {
 		clear(l.data)
 		return failed(statusRejected, reasonFileRejected)
@@ -389,7 +389,7 @@ func sshUnitNames(ctx context.Context, src sshUnitSource, canonical string) ([]s
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		entries, l := src.list(dir)
+		entries, l := src.list(ctx, dir)
 		if !l.complete() {
 			return nil, false
 		}
@@ -476,7 +476,7 @@ func readSSHUnit(ctx context.Context, src sshUnitSource, file, section string, s
 			return ok && active != "" && (active != section || set(strings.TrimSpace(key), strings.TrimSpace(value)))
 		})
 	}
-	if !read(src.load(file)) {
+	if !read(src.load(ctx, file)) {
 		return false
 	}
 	dropIns := map[string]string{}
@@ -485,7 +485,7 @@ func readSSHUnit(ctx context.Context, src sshUnitSource, file, section string, s
 			return false
 		}
 		d := path.Join(dir, group+".d")
-		files, l := src.f.listBefore(d, ownerRule{system: true}, false, src.boot)
+		files, l := src.f.listBefore(ctx, d, ownerRule{system: true}, false, src.boot)
 		if !l.complete() {
 			return false
 		}
@@ -520,7 +520,7 @@ func readSSHUnit(ctx context.Context, src sshUnitSource, file, section string, s
 			return false
 		}
 		entry, status := src.unitEntry(dropIns[file])
-		if status != statusRead || !entry.canRead(src.boot) || !read(src.load(entry.file)) {
+		if status != statusRead || !entry.canRead(src.boot) || !read(src.load(ctx, entry.file)) {
 			return false
 		}
 	}
@@ -603,11 +603,11 @@ func (s *sshService) safeStart(ctx context.Context, src systemSource) bool {
 	if s.unsafePre || s.starts != 1 || len(args) == 0 || s.binary == "" || strings.TrimPrefix(args[0], "-") != s.binary {
 		return false
 	}
-	expandsOpts, requiresEmpty := false, false
+	expandsOpts := false
 	for _, arg := range args[1:] {
-		if arg == "$SSHD_OPTS" || arg == "${SSHD_OPTS}" {
+		// Only the unbraced form can expand to zero arguments.
+		if arg == "$SSHD_OPTS" {
 			expandsOpts = true
-			requiresEmpty = requiresEmpty || arg == "${SSHD_OPTS}"
 		} else if !serviceFlags(arg) {
 			return false
 		}
@@ -618,11 +618,11 @@ func (s *sshService) safeStart(ctx context.Context, src systemSource) bool {
 			return false
 		}
 		name, optional := strings.CutPrefix(file, "-")
-		l := src.load(name)
+		l := src.load(ctx, name)
 		if optional && l.status == statusAbsent {
 			continue
 		}
-		set, ok := readSSHDEnvironment(l, requiresEmpty)
+		set, ok := readSSHDEnvironment(l)
 		if !ok {
 			return false
 		}
@@ -631,13 +631,13 @@ func (s *sshService) safeStart(ctx context.Context, src systemSource) bool {
 	return ctx.Err() == nil && (!expandsOpts || assigned)
 }
 
-func readSSHDEnvironment(l loaded, requiresEmpty bool) (assigned, ok bool) {
+func readSSHDEnvironment(l loaded) (assigned, ok bool) {
 	ok = serviceLines(l, func(line string) bool {
 		name, value, ok := strings.Cut(line, "=")
 		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
 			value = value[1 : len(value)-1]
 		}
-		if !ok || name != "SSHD_OPTS" || (requiresEmpty && value != "") || !serviceFlags(value) {
+		if !ok || name != "SSHD_OPTS" || !serviceFlags(value) {
 			return false
 		}
 		assigned = true

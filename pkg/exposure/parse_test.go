@@ -688,12 +688,12 @@ type countingSSHIncludes struct {
 	cancel context.CancelFunc
 }
 
-func (s *countingSSHIncludes) list(p string) ([]string, loaded) {
+func (s *countingSSHIncludes) list(ctx context.Context, p string) ([]string, loaded) {
 	s.lists++
 	if s.cancel != nil {
 		s.cancel()
 	}
-	return s.mapSource.list(p)
+	return s.mapSource.list(ctx, p)
 }
 
 func TestEmptySSHDGlobsConsumeIncludeBudget(t *testing.T) {
