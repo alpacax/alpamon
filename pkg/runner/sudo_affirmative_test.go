@@ -555,17 +555,58 @@ func TestSudoShutdownRepliesAfterRequest(t *testing.T) {
 	}
 }
 
-func TestSudoShutdownDoesNotEndIdleAcceptedRead(t *testing.T) {
+func TestSudoShutdownCapsWaitForSilentPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newHoldTestManager(t, &fakeAlpacon{})
+		var peers []net.Conn
+		for range 2 {
+			peer, agent := net.Pipe()
+			peers = append(peers, peer)
+			defer func() { _ = peer.Close() }()
+			am.trackAuthSocket(agent)
+			go am.handleSudoRequest(agent)
+		}
+		stopped := make(chan struct{})
+		go func() { am.Stop(); close(stopped) }()
+		synctest.Wait()
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		assert.False(t, isClosed(stopped))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.True(t, isClosed(stopped), "two silent clients share one 10-second cap")
+
+		for _, peer := range peers {
+			require.NoError(t, json.NewEncoder(peer).Encode(holdTestRequest("44", false)),
+				"the drain must leave accepted sockets open")
+			data, err := io.ReadAll(peer)
+			require.NoError(t, err)
+			frame, valid := pamReplayObject(data)
+			require.True(t, valid)
+			assert.Equal(t, false, frame["approved"])
+		}
+	})
+}
+
+func TestSudoShutdownWaitsForReplyAfterReadGrace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		am := newHoldTestManager(t, &fakeAlpacon{})
 		peer, agent := net.Pipe()
+		defer func() { _ = peer.Close() }()
 		am.trackAuthSocket(agent)
 		go am.handleSudoRequest(agent)
 		stopped := make(chan struct{})
 		go func() { am.Stop(); close(stopped) }()
-		time.Sleep(10 * time.Second)
-		assert.False(t, isClosed(stopped))
-		require.NoError(t, peer.Close())
+		synctest.Wait()
+		time.Sleep(9 * time.Second)
+		require.NoError(t, json.NewEncoder(peer).Encode(holdTestRequest("44", false)))
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		assert.False(t, isClosed(stopped), "a completed request keeps its write budget")
+		data, err := io.ReadAll(peer)
+		require.NoError(t, err)
+		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
 		<-stopped
 	})
 }

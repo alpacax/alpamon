@@ -2,19 +2,42 @@ package runner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"time"
 )
+
+// v2.9.3 did not join accepted reads at shutdown. Give them a shared
+// grace period without imposing a read deadline on the sockets.
+const authShutdownReadGrace = 10 * time.Second
 
 // acceptedAuthSocket tracks the request handler until it completes or hands
 // the exact connection to an instance writer. Shutdown never interrupts Read.
 type acceptedAuthSocket struct {
-	done, handed chan struct{}
-	writer       *sudoInstanceWriter // published by closing handed
+	done, read, handed chan struct{}
+	readAt             time.Time           // published by closing read
+	writer             *sudoInstanceWriter // published by closing handed
 }
 
-func (s *acceptedAuthSocket) awaitReply() {
+func (s *acceptedAuthSocket) awaitReply(readGrace context.Context) {
+	select {
+	case <-s.done:
+		return
+	case <-readGrace.Done():
+		// Prefer a completed read when it and the grace deadline race.
+		select {
+		case <-s.read:
+		default:
+			return
+		}
+	case <-s.read:
+	}
+	deadline, _ := readGrace.Deadline()
+	if s.readAt.After(deadline) {
+		return
+	}
 	select {
 	case <-s.done:
 	case <-s.handed:

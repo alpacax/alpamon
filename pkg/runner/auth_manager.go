@@ -410,7 +410,7 @@ func (am *AuthManager) trackAuthSocket(conn net.Conn) {
 	if am.sockets == nil {
 		am.sockets = make(map[net.Conn]*acceptedAuthSocket)
 	}
-	am.sockets[conn] = &acceptedAuthSocket{done: make(chan struct{}), handed: make(chan struct{})}
+	am.sockets[conn] = &acceptedAuthSocket{done: make(chan struct{}), read: make(chan struct{}), handed: make(chan struct{})}
 }
 
 func (am *AuthManager) untrackAuthSocket(conn net.Conn) {
@@ -542,6 +542,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	buf := make([]byte, authSocketReadBufferSize)
 	n, err := readAuthRequest(unixConn, buf)
+	if socket != nil {
+		socket.readAt = time.Now()
+		close(socket.read)
+	}
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to read sudo request")
 		am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
@@ -1947,6 +1951,8 @@ func (am *AuthManager) Stop() {
 	if listener != nil {
 		_ = listener.Close()
 	}
+	readGrace, stopReadGrace := context.WithTimeout(context.Background(), authShutdownReadGrace)
+	defer stopReadGrace()
 	am.mu.Lock()
 	am.sudoStopped = true
 	records := am.checkedSudo
@@ -2000,7 +2006,7 @@ func (am *AuthManager) Stop() {
 	accepted := slices.Collect(maps.Values(am.sockets))
 	am.socketMu.Unlock()
 	for _, socket := range accepted {
-		socket.awaitReply()
+		socket.awaitReply(readGrace)
 	}
 	shutdown.Wait()
 
