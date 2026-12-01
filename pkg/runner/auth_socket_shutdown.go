@@ -1,96 +1,58 @@
 package runner
 
 import (
-	"net"
-	"sync"
-	"time"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 )
 
-// acceptedAuthSocket owns local replies until an admitted request takes over.
+// acceptedAuthSocket tracks the request handler until it completes or hands
+// the exact connection to an instance writer. Shutdown never interrupts Read.
 type acceptedAuthSocket struct {
-	net.Conn
-	manager *AuthManager
-	writer  *sudoInstanceWriter // publication is protected by manager.socketMu
-	mu      sync.Mutex
-	written int
-	closed  bool
+	done, handed chan struct{}
+	writer       *sudoInstanceWriter // published by closing handed
 }
 
-func (s *acceptedAuthSocket) stopping() bool {
-	s.manager.socketMu.Lock()
-	defer s.manager.socketMu.Unlock()
-	return s.manager.socketsStopped
-}
-
-func (s *acceptedAuthSocket) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.stopping() {
-		return nil
-	}
-	s.closed = true
-	return s.Conn.Close()
-}
-
-func (s *acceptedAuthSocket) Write(data []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.stopping() {
-		return 0, net.ErrClosed
-	}
-	n, err := s.Conn.Write(data)
-	s.written += n
-	return n, err
-}
-
-func (s *acceptedAuthSocket) SetWriteDeadline(deadline time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.stopping() {
-		return net.ErrClosed
-	}
-	return s.Conn.SetWriteDeadline(deadline)
-}
-
-func (s *acceptedAuthSocket) shutdown() {
-	if s.writer != nil {
+func (s *acceptedAuthSocket) awaitReply() {
+	select {
+	case <-s.done:
+	case <-s.handed:
 		<-s.writer.finished
-		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
+}
+
+// readAuthRequest keeps a fragmented JSON request readable without imposing
+// a shutdown deadline. The existing buffer still caps the request size.
+func readAuthRequest(reader io.Reader, buf []byte) (int, error) {
+	var total int
+	for total < len(buf) {
+		n, err := reader.Read(buf[total:])
+		total += n
+		if total == 0 && err != nil {
+			return 0, err
+		}
+		var frame json.RawMessage
+		decodeErr := json.NewDecoder(bytes.NewReader(buf[:total])).Decode(&frame)
+		if !errors.Is(decodeErr, io.ErrUnexpectedEOF) && !errors.Is(decodeErr, io.EOF) || err != nil {
+			return total, nil
+		}
 	}
-	s.closed = true
-	if s.written == 0 {
-		s.manager.denyAcceptedAuthSocket(s.Conn)
+	return total, nil
+}
+
+// releaseAuthOwner uses the release's lookup for shutdown decisions.
+func (am *AuthManager) releaseAuthOwner(pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool)) (*SessionInfo, bool) {
+	var sid int
+	var sidOK bool
+	if len(releaseSID) == 0 {
+		id := resolve(pid, parent, binding)
+		sid, sidOK, parent = id.sid, id.sidOK, id.parent
 	} else {
-		_ = s.Conn.Close()
+		sid, sidOK = releaseSID[0](pid)
 	}
-}
-
-func (am *AuthManager) denyAcceptedAuthSocket(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	am.sendSudoApprovalResponse(conn, SudoApprovalRequest{}, false, "Service shutdown", "")
-}
-
-func (s *acceptedAuthSocket) writeReply(write func(net.Conn)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.stopping() {
-		return
-	}
-	write(authReplyCounter{s.Conn, &s.written})
-}
-
-type authReplyCounter struct {
-	net.Conn
-	written *int
-}
-
-func (c authReplyCounter) Write(data []byte) (int, error) {
-	n, err := c.Conn.Write(data)
-	*c.written += n
-	return n, err
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	owner, _ := am.lookupSessionLocked(sid, sidOK, parent)
+	return owner, am.blockLocalSudo
 }

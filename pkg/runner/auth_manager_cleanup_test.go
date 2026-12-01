@@ -406,7 +406,7 @@ func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 		payload      string
 		wantResponse bool
 	}{
-		{name: "malformed JSON", payload: "{"},
+		{name: "malformed JSON", payload: `{"type":]}`},
 		{name: "missing type", payload: `{"username":"alice"}`},
 		{name: "unknown type", payload: `{"type":"nope"}`},
 		{name: "check_user with a malformed body", payload: `{"type":"check_user","ppid":"not-an-int"}`, wantResponse: true},

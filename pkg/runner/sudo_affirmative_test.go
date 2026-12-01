@@ -445,7 +445,7 @@ func (c *pausedAuthRead) Read(buf []byte) (int, error) {
 }
 
 func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
-	for _, state := range []string{"mid-read", "read before publication", "awaiting verdict"} {
+	for _, state := range []string{"mid-read", "partial request after six seconds", "read before publication", "awaiting verdict"} {
 		t.Run(state, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				am := newHoldTestManager(t, &fakeAlpacon{approvalBody: "{}"})
@@ -457,15 +457,23 @@ func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
 					paused = &pausedAuthRead{Conn: agent, ready: make(chan struct{}), release: make(chan struct{})}
 					conn = paused
 				}
-				require.True(t, am.trackAuthSocket(conn))
+				am.trackAuthSocket(conn)
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
 					defer am.untrackAuthSocket(conn)
 					am.handleSudoRequest(conn)
 				}()
-				if state != "mid-read" {
-					require.NoError(t, json.NewEncoder(client).Encode(holdTestRequest("44", false)))
+				request, err := json.Marshal(holdTestRequest("44", false))
+				require.NoError(t, err)
+				switch state {
+				case "partial request after six seconds":
+					_, err = client.Write(request[:4])
+					require.NoError(t, err)
+				case "mid-read":
+				default:
+					_, err = client.Write(request)
+					require.NoError(t, err)
 				}
 				if paused != nil {
 					<-paused.ready
@@ -476,11 +484,21 @@ func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
 					defer close(stopped)
 					am.Stop()
 				}()
-				received, err := io.ReadAll(client)
-				require.NoError(t, err)
+				synctest.Wait()
+				if state == "mid-read" || state == "partial request after six seconds" {
+					time.Sleep(6 * time.Second)
+					assert.False(t, isClosed(stopped))
+					if state == "partial request after six seconds" {
+						request = request[4:]
+					}
+					_, err = client.Write(request)
+					require.NoError(t, err)
+				}
 				if paused != nil {
 					close(paused.release)
 				}
+				received, err := io.ReadAll(client)
+				require.NoError(t, err)
 				<-done
 				<-stopped
 				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(received, false, true))
@@ -488,6 +506,68 @@ func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSudoShutdownRepliesAfterRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		check, tracked, blockLocal bool
+		want                       pamReplayResult
+	}{
+		{name: "tracked check", check: true, tracked: true, want: pamReplayDeny},
+		{name: "untracked check", check: true, want: pamReplayContinue},
+		{name: "blocked local command", blockLocal: true, want: pamReplayDeny},
+		{name: "allowed local command", want: pamReplayAllow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newHoldTestManager(t, &fakeAlpacon{})
+				am.blockLocalSudo = tc.blockLocal
+				if !tc.tracked {
+					delete(am.pidToSessionMap, holdTestPPID)
+				}
+				peer, agent := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				am.trackAuthSocket(agent)
+				go am.handleSudoRequest(agent)
+				stopped := make(chan struct{})
+				go func() { am.Stop(); close(stopped) }()
+				synctest.Wait()
+				req := holdTestRequest("44", false)
+				if tc.check {
+					require.NoError(t, json.NewEncoder(peer).Encode(IsAlpconRequest{Type: "check_user", PID: req.PID, PPID: req.PPID}))
+				} else {
+					require.NoError(t, json.NewEncoder(peer).Encode(req))
+				}
+				data, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				frame, valid := pamReplayObject(data)
+				require.True(t, valid)
+				if tc.check {
+					assert.Equal(t, tc.tracked, frame["is_alpacon_user"])
+					assert.Equal(t, tc.want, replayPAMCheck(data, false, pamReplayTagged, []byte(`{"approved":false}`)))
+				} else {
+					assert.Equal(t, tc.want, replayApprovalPlugin(data, false, true))
+				}
+				<-stopped
+			})
+		})
+	}
+}
+
+func TestSudoShutdownDoesNotEndIdleAcceptedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newHoldTestManager(t, &fakeAlpacon{})
+		peer, agent := net.Pipe()
+		am.trackAuthSocket(agent)
+		go am.handleSudoRequest(agent)
+		stopped := make(chan struct{})
+		go func() { am.Stop(); close(stopped) }()
+		time.Sleep(10 * time.Second)
+		assert.False(t, isClosed(stopped))
+		require.NoError(t, peer.Close())
+		<-stopped
+	})
 }
 
 func TestSudoShutdownSettlesPendingFrameBeforeDenial(t *testing.T) {
@@ -502,7 +582,7 @@ func TestSudoShutdownSettlesPendingFrameBeforeDenial(t *testing.T) {
 				am := newHoldTestManager(t, server)
 				peer, socket := net.Pipe()
 				defer func() { _ = peer.Close() }()
-				require.True(t, am.trackAuthSocket(socket))
+				am.trackAuthSocket(socket)
 				go am.handleSudoRequest(socket)
 				req := holdTestRequest("44", true)
 				require.NoError(t, json.NewEncoder(peer).Encode(req))
@@ -545,7 +625,7 @@ func TestSudoShutdownAfterDeliveredFinalAppendsNothing(t *testing.T) {
 		am := newHoldTestManager(t, &fakeAlpacon{approvalBody: "{}"})
 		peer, socket := net.Pipe()
 		defer func() { _ = peer.Close() }()
-		require.True(t, am.trackAuthSocket(socket))
+		am.trackAuthSocket(socket)
 		go am.handleSudoRequest(socket)
 		req := holdTestRequest("44", false)
 		require.NoError(t, json.NewEncoder(peer).Encode(req))

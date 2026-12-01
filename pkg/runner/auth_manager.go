@@ -396,35 +396,30 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 				continue
 			}
 
-			if !am.trackAuthSocket(unixConn) {
-				am.denyAcceptedAuthSocket(unixConn)
-				continue
-			}
+			am.trackAuthSocket(unixConn)
 			safego.Go("auth socket", func() {
-				defer am.untrackAuthSocket(unixConn)
 				am.handleSudoRequest(unixConn)
 			}, nil)
 		}
 	}
 }
 
-func (am *AuthManager) trackAuthSocket(conn net.Conn) bool {
+func (am *AuthManager) trackAuthSocket(conn net.Conn) {
 	am.socketMu.Lock()
 	defer am.socketMu.Unlock()
-	if am.socketsStopped {
-		return false
-	}
 	if am.sockets == nil {
 		am.sockets = make(map[net.Conn]*acceptedAuthSocket)
 	}
-	am.sockets[conn] = &acceptedAuthSocket{Conn: conn, manager: am}
-	return true
+	am.sockets[conn] = &acceptedAuthSocket{done: make(chan struct{}), handed: make(chan struct{})}
 }
 
 func (am *AuthManager) untrackAuthSocket(conn net.Conn) {
 	am.socketMu.Lock()
-	delete(am.sockets, conn)
-	am.socketMu.Unlock()
+	defer am.socketMu.Unlock()
+	if socket := am.sockets[conn]; socket != nil {
+		delete(am.sockets, conn)
+		close(socket.done)
+	}
 }
 
 // sendSudoRequestWithRetry posts the request and returns the body of the
@@ -523,14 +518,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	am.socketMu.Lock()
 	socket := am.sockets[unixConn]
 	am.socketMu.Unlock()
-	replyConn := unixConn
 	if socket != nil {
-		replyConn = socket
+		defer am.untrackAuthSocket(unixConn)
 	}
 	writerOwnsClose := false
 	defer func() {
 		if !writerOwnsClose {
-			_ = replyConn.Close()
+			_ = unixConn.Close()
 		}
 	}()
 
@@ -547,10 +541,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	}
 
 	buf := make([]byte, authSocketReadBufferSize)
-	n, err := unixConn.Read(buf)
+	n, err := readAuthRequest(unixConn, buf)
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to read sudo request")
-		am.sendIsAlpconResponse(replyConn, "", "", 0, 0, false, false)
+		am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
 		return
 	}
 
@@ -594,11 +588,17 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		var isAlpconReq IsAlpconRequest
 		if err := json.Unmarshal(buf[:n], &isAlpconReq); err != nil {
 			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
-			am.sendIsAlpconResponse(replyConn, "", "", 0, 0, false, false)
+			am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
 			return
 		}
 
 		identity, session, managed, _, abandoned := am.selectSudoRequestFor(requestCtx, isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID, true)
+		if am.sudoStopped {
+			am.mu.Unlock()
+			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
+			am.sendSudoCheck(unixConn, isAlpconReq, owner, false)
+			return
+		}
 		if abandoned {
 			am.mu.Unlock()
 			return
@@ -618,20 +618,19 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		} else if observed != nil {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
 		}
-		am.sendSudoCheck(replyConn, isAlpconReq, session, unmatched)
+		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], replyConn, binding, resolve, func(req *SudoRequest) {
+		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], unixConn, binding, resolve, func(req *SudoRequest) {
 			writerOwnsClose = true
 			if socket != nil {
-				am.socketMu.Lock()
 				socket.writer = req.writer
-				am.socketMu.Unlock()
+				close(socket.handed)
 			}
 		}, releaseSID...)
 
 	case "session_event":
-		am.handleSessionEvent(buf[:n], replyConn)
+		am.handleSessionEvent(buf[:n], unixConn)
 
 	default:
 		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
@@ -680,7 +679,27 @@ func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx co
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	identity, session, managed, fence, abandoned := am.selectSudoRequest(requestCtx, sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
-	if abandoned || am.sudoStopped {
+	if am.sudoStopped {
+		am.mu.Unlock()
+		owner, blockLocal := am.releaseAuthOwner(sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
+		sudoApprovalReq.IsAlpconUser = owner != nil
+		switch {
+		case owner != nil:
+			switch owner.effectiveKind() {
+			case TrackerKindCommand:
+				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = "", owner.CommandID
+			case TrackerKindWebsh:
+				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
+			}
+			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
+		case blockLocal:
+			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
+		default:
+			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
+		}
+		return
+	}
+	if abandoned {
 		am.mu.Unlock()
 		am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Request abandoned", "")
 		return
@@ -745,11 +764,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx co
 	}
 
 	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
-	conn := unixConn
-	if socket, ok := conn.(*acceptedAuthSocket); ok {
-		conn = socket.Conn
-	}
-	sudoRequest := newSudoRequest(conn, sudoApprovalReq)
+	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
 	sudoRequest.owner = session
 	sudoRequest.posting = true
 	am.startSudoWriter(sudoRequest)
@@ -977,16 +992,9 @@ func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname s
 // which is how every response alpamon decided on looked before codes existed.
 func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalRequest, approved bool, reason, errorCode string) {
 	response := sudoApprovalResponse(req, approved, reason, errorCode)
-	if socket, ok := conn.(*acceptedAuthSocket); ok {
-		socket.writeReply(func(conn net.Conn) { sendLocalSudoResponse(conn, response) })
-		return
-	}
-	sendLocalSudoResponse(conn, response)
-}
 
-func sendLocalSudoResponse(conn net.Conn, response SudoApprovalResponse) {
 	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
-		logSudoResponseWriteError(err, response.RequestID)
+		logSudoResponseWriteError(err, req.RequestID)
 	}
 }
 
@@ -1935,7 +1943,6 @@ func (am *AuthManager) Stop() {
 	am.socketMu.Lock()
 	listener, acceptDone := am.listener, am.acceptDone
 	am.socketsStopped = true
-	accepted := slices.Collect(maps.Values(am.sockets))
 	am.socketMu.Unlock()
 	if listener != nil {
 		_ = listener.Close()
@@ -1944,30 +1951,43 @@ func (am *AuthManager) Stop() {
 	am.sudoStopped = true
 	records := am.checkedSudo
 	am.checkedSudo = nil
-	var pending []*SudoRequest
+	var pending, posting, held []*SudoRequest
 	for _, session := range am.pidToSessionMap {
-		pending = append(pending, am.takePendingRequestsLocked(session)...)
+		for _, req := range am.takePendingRequestsLocked(session) {
+			switch {
+			case req.hold != nil:
+				held = append(held, req)
+			case req.posting:
+				posting = append(posting, req)
+			default:
+				pending = append(pending, req)
+			}
+		}
 	}
 	am.mu.Unlock()
 	if am.cancel != nil {
 		am.cancel()
 	}
 	var shutdown sync.WaitGroup
-	shutdown.Go(func() {
-		defer safego.Recover("shutdown sudo requests", nil)
-		am.denyPendingRequests(pending, "Service shutdown")
-		for _, req := range pending {
-			if req.writer != nil {
-				<-req.writer.finished
-			}
-		}
-	})
-	for _, socket := range accepted {
+	for _, batch := range []struct {
+		requests     []*SudoRequest
+		reason, code string
+	}{
+		{pending, "Service shutdown", ""},
+		{posting, "Communication error", ""},
+		{held, "Service shutdown", sudoCodeApprovalPending},
+	} {
 		shutdown.Go(func() {
-			defer safego.Recover("shutdown auth socket", nil)
-			socket.shutdown()
+			defer safego.Recover("shutdown sudo requests", nil)
+			am.denyPendingRequestsWithCode(batch.requests, batch.reason, batch.code)
+			for _, req := range batch.requests {
+				if req.writer != nil {
+					<-req.writer.finished
+				}
+			}
 		})
 	}
+
 	for _, record := range records {
 		if record.witness.release != nil {
 			record.witness.release()
@@ -1975,6 +1995,12 @@ func (am *AuthManager) Stop() {
 	}
 	if acceptDone != nil {
 		<-acceptDone
+	}
+	am.socketMu.Lock()
+	accepted := slices.Collect(maps.Values(am.sockets))
+	am.socketMu.Unlock()
+	for _, socket := range accepted {
+		socket.awaitReply()
 	}
 	shutdown.Wait()
 
