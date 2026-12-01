@@ -60,8 +60,16 @@ func (am *AuthManager) startSudoWriter(req *SudoRequest) {
 			case final := <-writer.final:
 				if partialInterim != nil {
 					writer.err = partialInterim
-				} else if !final.closeOnly {
-					writer.err = am.deliverVerdict(req, final.response)
+				} else {
+					am.mu.RLock()
+					stopping := am.sudoStopped
+					am.mu.RUnlock()
+					if stopping && (final.closeOnly || final.response.Approved) {
+						final = sudoFinalWrite{response: sudoApprovalResponse(req.Request, false, "Service shutdown", "")}
+					}
+					if !final.closeOnly {
+						writer.err = am.deliverVerdict(req, final.response)
+					}
 				}
 				return
 			}

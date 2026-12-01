@@ -1009,8 +1009,11 @@ func (r *WorkSessionRegistry) dispatchStopLocked(msg workSessionControl) <-chan 
 		return nil
 	}
 	msg.TransitionID = ""
-	s := r.session(msg.WorkSessionID)
 	result, done := r.decideStop(msg)
+	s := r.sessions[msg.WorkSessionID]
+	if s == nil {
+		s = &trackedWorkSession{}
+	}
 	starts := s.startFence(!done)
 	return r.queueControlEffectLocked(s, func() {
 		if done {

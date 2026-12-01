@@ -622,6 +622,26 @@ func TestStaleStopOnAnUntrackedSessionReportsAValidState(t *testing.T) {
 	assert.Contains(t, []string{workSessionActive, workSessionPaused, workSessionEnded}, stale.State)
 }
 
+func TestRepeatedUntrackedStopDoesNotCreateRecord(t *testing.T) {
+	server := &fakeControlServer{}
+	r := newTestRegistry(server)
+	cc := &ControlClient{workSessions: r}
+	frame := stopProcessesFrame(t, 1)
+	for range 2 {
+		cc.HandleMessage(frame)
+		result := server.lastResult(t)
+		assert.Equal(t, "stale", result.Error)
+		r.mu.Lock()
+		_, tracked := r.sessions[wsID]
+		r.mu.Unlock()
+		assert.False(t, tracked)
+	}
+	assert.Equal(t, 2, server.resultCount())
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	assert.Zero(t, server.reads)
+}
+
 func TestProcessActionErrorIsAShortCode(t *testing.T) {
 	server := &fakeControlServer{}
 	r := newTestRegistry(server)

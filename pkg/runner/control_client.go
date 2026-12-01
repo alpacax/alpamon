@@ -76,7 +76,7 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			cc.Close()
+			cc.closeControlConnection(nil, false)
 			return
 		default:
 			conn, ka := cc.connState()
@@ -145,7 +145,7 @@ func (cc *ControlClient) reconnectAfterSilence(ctx context.Context, conn *websoc
 	}
 	log.Warn().Msgf("No response from Alpacon control websocket for %s; reconnecting.", keepaliveTimeout)
 
-	if detached, _ := cc.detachControlConnection(conn); detached == nil {
+	if detached, _ := cc.detachControlConnection(conn, true); detached == nil {
 		return nil
 	}
 
@@ -204,7 +204,7 @@ func (cc *ControlClient) reconnectAfterDrop(ctx context.Context, conn *websocket
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !cc.closeControlConnection(conn) {
+	if !cc.closeControlConnection(conn, true) {
 		return nil
 	}
 
@@ -225,7 +225,7 @@ func (cc *ControlClient) CloseAndReconnect(ctx context.Context) error {
 
 // detachControlConnection invalidates the exact installed generation and
 // releases the pointer lock before any socket operation.
-func (cc *ControlClient) detachControlConnection(expected *websocket.Conn) (*websocket.Conn, *connKeepalive) {
+func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence bool) (*websocket.Conn, *connKeepalive) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if expected != nil && cc.Conn != expected {
@@ -234,7 +234,7 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn) (*web
 	conn, keepalive := cc.Conn, cc.keepalive
 	cc.Conn, cc.keepalive, cc.writerConn, cc.dataWriter = nil, nil, nil, nil
 	cc.connected = false
-	if cc.workSessions != nil {
+	if fence && cc.workSessions != nil {
 		cc.workSessions.invalidateAll()
 	}
 	return conn, keepalive
@@ -242,11 +242,11 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn) (*web
 
 // Close cleanly closes the current WebSocket connection.
 func (cc *ControlClient) Close() {
-	cc.closeControlConnection(nil)
+	cc.closeControlConnection(nil, true)
 }
 
-func (cc *ControlClient) closeControlConnection(expected *websocket.Conn) bool {
-	conn, keepalive := cc.detachControlConnection(expected)
+func (cc *ControlClient) closeControlConnection(expected *websocket.Conn, fence bool) bool {
+	conn, keepalive := cc.detachControlConnection(expected, fence)
 	if conn == nil {
 		return false
 	}

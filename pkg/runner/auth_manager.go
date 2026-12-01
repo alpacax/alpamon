@@ -206,7 +206,7 @@ type IsAlpconResponse struct {
 
 type AuthManager struct {
 	socketMu       sync.Mutex
-	sockets        map[net.Conn]bool
+	sockets        map[net.Conn]*acceptedAuthSocket
 	socketsStopped bool
 	// checkedSudo holds positive checks and observed live ownership under mu.
 	checkedSudo     map[int]checkedSudoRecord
@@ -219,7 +219,8 @@ type AuthManager struct {
 	cancel          context.CancelFunc
 	pidToSessionMap map[int]*SessionInfo
 	controlClient   *ControlClient
-	listener        net.Listener
+	listener        net.Listener  // guarded by socketMu
+	acceptDone      chan struct{} // guarded by socketMu
 	// peerCreds reads the kernel's view of an auth.sock peer; nil drops every connection.
 	peerCreds         func(net.Conn) (peerCred, error)
 	session           *scheduler.Session
@@ -370,7 +371,15 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 
 	log.Info().Msgf("Auth socket created at %s", socketPath)
 
-	am.listener = listener
+	am.socketMu.Lock()
+	if am.socketsStopped {
+		am.socketMu.Unlock()
+		return listener.Close()
+	}
+	acceptDone := make(chan struct{})
+	am.listener, am.acceptDone = listener, acceptDone
+	am.socketMu.Unlock()
+	defer close(acceptDone)
 	log.Info().Msg("Auth socket listener started")
 
 	for {
@@ -378,9 +387,9 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		default:
-			unixConn, err := am.listener.Accept()
+			unixConn, err := listener.Accept()
 			if err != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return nil
 				}
 				log.Warn().Err(err).Msg("Socket accept error")
@@ -388,7 +397,7 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 			}
 
 			if !am.trackAuthSocket(unixConn) {
-				_ = unixConn.Close()
+				am.denyAcceptedAuthSocket(unixConn)
 				continue
 			}
 			safego.Go("auth socket", func() {
@@ -399,7 +408,6 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 	}
 }
 
-// The boolean identifies sockets still waiting for their initial request.
 func (am *AuthManager) trackAuthSocket(conn net.Conn) bool {
 	am.socketMu.Lock()
 	defer am.socketMu.Unlock()
@@ -407,39 +415,16 @@ func (am *AuthManager) trackAuthSocket(conn net.Conn) bool {
 		return false
 	}
 	if am.sockets == nil {
-		am.sockets = make(map[net.Conn]bool)
+		am.sockets = make(map[net.Conn]*acceptedAuthSocket)
 	}
-	am.sockets[conn] = true
+	am.sockets[conn] = &acceptedAuthSocket{Conn: conn, manager: am}
 	return true
-}
-
-func (am *AuthManager) authSocketRead(conn net.Conn) {
-	am.socketMu.Lock()
-	if _, tracked := am.sockets[conn]; tracked {
-		am.sockets[conn] = false
-	}
-	am.socketMu.Unlock()
 }
 
 func (am *AuthManager) untrackAuthSocket(conn net.Conn) {
 	am.socketMu.Lock()
 	delete(am.sockets, conn)
 	am.socketMu.Unlock()
-}
-
-func (am *AuthManager) stopInitialAuthReads() {
-	am.socketMu.Lock()
-	am.socketsStopped = true
-	var initial []net.Conn
-	for conn, reading := range am.sockets {
-		if reading {
-			initial = append(initial, conn)
-		}
-	}
-	am.socketMu.Unlock()
-	for _, conn := range initial {
-		_ = conn.Close()
-	}
 }
 
 // sendSudoRequestWithRetry posts the request and returns the body of the
@@ -535,10 +520,17 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	// This runs on every PAM session open, so an unrecovered panic here would
 	// take the whole agent down from the login path.
 	defer safego.Recover("auth socket request", nil)
+	am.socketMu.Lock()
+	socket := am.sockets[unixConn]
+	am.socketMu.Unlock()
+	replyConn := unixConn
+	if socket != nil {
+		replyConn = socket
+	}
 	writerOwnsClose := false
 	defer func() {
 		if !writerOwnsClose {
-			_ = unixConn.Close()
+			_ = replyConn.Close()
 		}
 	}()
 
@@ -556,10 +548,9 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	buf := make([]byte, authSocketReadBufferSize)
 	n, err := unixConn.Read(buf)
-	am.authSocketRead(unixConn)
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to read sudo request")
-		am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
+		am.sendIsAlpconResponse(replyConn, "", "", 0, 0, false, false)
 		return
 	}
 
@@ -603,7 +594,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		var isAlpconReq IsAlpconRequest
 		if err := json.Unmarshal(buf[:n], &isAlpconReq); err != nil {
 			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
-			am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
+			am.sendIsAlpconResponse(replyConn, "", "", 0, 0, false, false)
 			return
 		}
 
@@ -627,15 +618,20 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		} else if observed != nil {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
 		}
-		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
+		am.sendSudoCheck(replyConn, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], unixConn, binding, resolve, func() {
+		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], replyConn, binding, resolve, func(req *SudoRequest) {
 			writerOwnsClose = true
+			if socket != nil {
+				am.socketMu.Lock()
+				socket.writer = req.writer
+				am.socketMu.Unlock()
+			}
 		}, releaseSID...)
 
 	case "session_event":
-		am.handleSessionEvent(buf[:n], unixConn)
+		am.handleSessionEvent(buf[:n], replyConn)
 
 	default:
 		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
@@ -668,7 +664,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, data, unixConn, binding, resolve, nil, releaseSID...)
 }
 
-func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx context.Context, data []byte, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, handoff func(), releaseSID ...func(int) (int, bool)) {
+func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx context.Context, data []byte, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, handoff func(*SudoRequest), releaseSID ...func(int) (int, bool)) {
 	var sudoApprovalReq SudoApprovalRequest
 	if err := json.Unmarshal(data, &sudoApprovalReq); err != nil {
 		log.Warn().Err(err).Msg("Invalid sudo_approval_request")
@@ -749,12 +745,16 @@ func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx co
 	}
 
 	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
-	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
+	conn := unixConn
+	if socket, ok := conn.(*acceptedAuthSocket); ok {
+		conn = socket.Conn
+	}
+	sudoRequest := newSudoRequest(conn, sudoApprovalReq)
 	sudoRequest.owner = session
 	sudoRequest.posting = true
 	am.startSudoWriter(sudoRequest)
 	if handoff != nil {
-		handoff()
+		handoff(sudoRequest)
 	}
 	defer func() {
 		if !sudoRequest.writer.selected.Load() {
@@ -977,8 +977,16 @@ func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname s
 // which is how every response alpamon decided on looked before codes existed.
 func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalRequest, approved bool, reason, errorCode string) {
 	response := sudoApprovalResponse(req, approved, reason, errorCode)
+	if socket, ok := conn.(*acceptedAuthSocket); ok {
+		socket.writeReply(func(conn net.Conn) { sendLocalSudoResponse(conn, response) })
+		return
+	}
+	sendLocalSudoResponse(conn, response)
+}
+
+func sendLocalSudoResponse(conn net.Conn, response SudoApprovalResponse) {
 	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
-		logSudoResponseWriteError(err, req.RequestID)
+		logSudoResponseWriteError(err, response.RequestID)
 	}
 }
 
@@ -1924,11 +1932,13 @@ func (req *SudoRequest) closeConnection() {
 }
 
 func (am *AuthManager) Stop() {
-	if am.cancel != nil {
-		am.cancel()
-	}
-	if am.listener != nil {
-		_ = am.listener.Close()
+	am.socketMu.Lock()
+	listener, acceptDone := am.listener, am.acceptDone
+	am.socketsStopped = true
+	accepted := slices.Collect(maps.Values(am.sockets))
+	am.socketMu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
 	}
 	am.mu.Lock()
 	am.sudoStopped = true
@@ -1939,13 +1949,34 @@ func (am *AuthManager) Stop() {
 		pending = append(pending, am.takePendingRequestsLocked(session)...)
 	}
 	am.mu.Unlock()
-	am.stopInitialAuthReads()
+	if am.cancel != nil {
+		am.cancel()
+	}
+	var shutdown sync.WaitGroup
+	shutdown.Go(func() {
+		defer safego.Recover("shutdown sudo requests", nil)
+		am.denyPendingRequests(pending, "Service shutdown")
+		for _, req := range pending {
+			if req.writer != nil {
+				<-req.writer.finished
+			}
+		}
+	})
+	for _, socket := range accepted {
+		shutdown.Go(func() {
+			defer safego.Recover("shutdown auth socket", nil)
+			socket.shutdown()
+		})
+	}
 	for _, record := range records {
 		if record.witness.release != nil {
 			record.witness.release()
 		}
 	}
-	am.denyPendingRequests(pending, "Service shutdown")
+	if acceptDone != nil {
+		<-acceptDone
+	}
+	shutdown.Wait()
 
 	// Events already acked finish reaching the disk; held ones stay there for
 	// the next run. Only a manager that was started has a drain to join.
@@ -2017,6 +2048,7 @@ func (am *AuthManager) displaceRequestLocked(requestID string) *SudoRequest {
 	am.takeInstanceLocked(old)
 	old.displaced = true
 	am.rememberEndedLocked(old)
+	old.queueFinalWrite(sudoFinalWrite{closeOnly: true})
 	return old
 }
 
@@ -2032,7 +2064,7 @@ func (am *AuthManager) releaseDisplaced(old *SudoRequest, newcomer SudoApprovalR
 	}
 	log.Warn().Str("request_id", old.Request.RequestID).
 		Msg("A new sudo request reuses the id of a pending one; dropping the old one")
-	if !old.queueFinalWrite(sudoFinalWrite{closeOnly: true}) {
+	if old.writer == nil {
 		old.writeMu.Lock()
 		old.final = true
 		if old.Connection != nil {
