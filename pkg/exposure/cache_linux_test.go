@@ -385,6 +385,44 @@ func TestSSHDCacheWithManyIncludes(t *testing.T) {
 	assert.Equal(t, []int{1, 1}, opens.take(sshdConfigPath, policy))
 }
 
+func TestSSHDCacheRechecksIncludeDirectoryAfterSameTickRename(t *testing.T) {
+	dir := filepath.Join(fixturesDir, "hosts", "privsep-missing")
+	root, _ := buildHost(t, dir, loadCase(t, dir))
+	const includeDir = "/etc/ssh/sshd_config.d"
+	const policy = includeDir + "/60-cloudimg-settings.conf"
+	from := filepath.Join(root, includeDir, "00-options.skip")
+	to := filepath.Join(root, includeDir, "00-options.conf")
+	require.NoError(t, os.WriteFile(from, []byte("PasswordAuthentication yes\n"), 0o644))
+	fs := cacheReader(t, root, nil)
+	var dirStat unix.Stat_t
+	require.NoError(t, unix.Stat(filepath.Join(root, includeDir), &dirStat))
+	var validating, renamed bool
+	var renameErr error
+	fs.cacheStat = func(p string, st *unix.Stat_t) {
+		if p == includeDir {
+			// Model a filesystem that records both name sets in the same tick.
+			st.Mtim, st.Ctim = dirStat.Mtim, dirStat.Ctim
+		}
+		if validating && !renamed && p == policy {
+			// The directory has already been scanned when this file is checked.
+			renameErr = os.Rename(from, to)
+			renamed = true
+		}
+	}
+	config, unchanged := readCachedSSHDConfig(t.Context(), systemFiles{f: fs})
+	require.Equal(t, ptr("no"), config.effective()["passwordauthentication"])
+	validating = true
+	assert.False(t, unchanged(), "the added Include must invalidate the derived settings")
+	require.True(t, renamed)
+	require.NoError(t, renameErr)
+	var after unix.Stat_t
+	require.NoError(t, unix.Stat(filepath.Join(root, includeDir), &after))
+	assert.Equal(t, identityOf(dirStat, 0), fs.cacheIdentity(includeDir, after))
+	updated, unchanged := readCachedSSHDConfig(t.Context(), systemFiles{f: fs})
+	assert.True(t, unchanged())
+	assert.Equal(t, ptr("yes"), updated.effective()["passwordauthentication"])
+}
+
 func TestCategoryWithoutSuccessfulReadIsNotCovered(t *testing.T) {
 	root, owners := attackRoot(t)
 	require.NoError(t, os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("u:x:1001:1001::/home/u:/bin/sh\n"), 0o644))

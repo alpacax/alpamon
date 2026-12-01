@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path"
 	"reflect"
 	"slices"
 	"sync"
@@ -40,6 +39,7 @@ type sourceDependency struct {
 	id        sourceIdentity
 	absent    bool
 	directory bool
+	listed    bool
 	nameHash  [sha256.Size]byte
 	dirs      []pathStat
 	statTime  time.Time
@@ -222,11 +222,10 @@ func directoryDigest(names []string) [sha256.Size]byte {
 	return digest
 }
 
-func (f *fsReader) rememberDirectory(ctx context.Context, p string, fd int, rule ownerRule) {
+func (f *fsReader) rememberDirectory(ctx context.Context, p string, fd int, rule ownerRule, listed bool) {
 	if f.trace == nil {
 		return
 	}
-	p = path.Dir(p)
 	var st unix.Stat_t
 	statTime := f.now()
 	if unix.Fstat(fd, &st) != nil {
@@ -238,7 +237,7 @@ func (f *fsReader) rememberDirectory(ctx context.Context, p string, fd int, rule
 		f.trace.failed = true
 		return
 	}
-	dep := sourceDependency{path: p, rule: rule, id: f.cacheIdentity(p, st), directory: true, nameHash: directoryDigest(names), statTime: statTime}
+	dep := sourceDependency{path: p, rule: rule, id: f.cacheIdentity(p, st), directory: true, listed: listed, nameHash: directoryDigest(names), statTime: statTime}
 	if !timestampsOldEnough(dep.id, dep.statTime) {
 		f.trace.recent = true
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -310,7 +311,7 @@ func (f *fsReader) openRegular(ctx context.Context, p string, rule ownerRule) (*
 			_ = unix.Close(dirfd)
 		}
 	}()
-	f.rememberDirectory(ctx, p, dirfd, rule)
+	f.rememberDirectory(ctx, path.Dir(p), dirfd, rule, false)
 	if testHookOpen != nil {
 		if err := testHookOpen(p); err != nil {
 			return nil, st, dirs, failed(statusOf(err))
@@ -515,7 +516,7 @@ func (f *fsReader) listBefore(ctx context.Context, p string, rule ownerRule, rec
 			if !result.complete() {
 				f.trace.failed = true
 			} else if result.status == statusAbsent {
-				f.trace.dependencies = append(f.trace.dependencies, sourceDependency{path: p, rule: rule, directory: true, absent: true})
+				f.trace.dependencies = append(f.trace.dependencies, sourceDependency{path: p, rule: rule, directory: true, listed: true, absent: true})
 			}
 		}
 	}()
@@ -523,7 +524,7 @@ func (f *fsReader) listBefore(ctx context.Context, p string, rule ownerRule, rec
 	if !ok {
 		return nil, l
 	}
-	f.rememberDirectory(ctx, p+"/", fd, rule)
+	f.rememberDirectory(ctx, p, fd, rule, true)
 	readable, err := f.openAt(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY)
 	if fd != f.rootFD {
 		_ = unix.Close(fd)

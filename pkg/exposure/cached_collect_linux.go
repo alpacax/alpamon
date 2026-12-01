@@ -55,7 +55,18 @@ func readCachedSSHDConfig(ctx context.Context, sys systemFiles) (sshdConfig, fun
 	return config, func() bool {
 		// Recent files may be confirmed within this collection.
 		reader.trace = &sourceTrace{}
-		return reader.unchanged(ctx, deps)
+		if !reader.unchanged(ctx, deps) {
+			return false
+		}
+		// A glob can gain a match after its first scan without a timestamp
+		// change. Compare fresh listings after all file checks are complete.
+		var listings []sourceDependency
+		for _, dep := range deps {
+			if dep.listed {
+				listings = append(listings, dep)
+			}
+		}
+		return reader.unchanged(ctx, listings)
 	}
 }
 
