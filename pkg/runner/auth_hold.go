@@ -395,20 +395,28 @@ func writeInterimFrame(req *SudoRequest, hold *sudoHold) (bool, error) {
 			return false, nil
 		}
 	}
-	return writeSudoInterim(req, hold)
+	written, _, err := writeSudoInterim(req, hold)
+	return written, err
 }
 
-func writeSudoInterim(req *SudoRequest, hold *sudoHold) (bool, error) {
+func writeSudoInterim(req *SudoRequest, hold *sudoHold) (written, partial bool, err error) {
 	req.writeMu.Lock()
 	defer req.writeMu.Unlock()
 	if req.final {
-		return false, nil
+		return false, false, nil
 	}
-	_ = req.Connection.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout))
-	if _, err := req.Connection.Write(interimFrame(hold)); err != nil {
-		return false, err
+	if err := req.Connection.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout)); err != nil {
+		return false, false, err
 	}
-	return true, nil
+	frame := interimFrame(hold)
+	n, err := req.Connection.Write(frame)
+	if n == len(frame) {
+		return true, false, nil
+	}
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	return false, n > 0, err
 }
 
 // watchPeerClose reports the client closing its end. The client sends nothing

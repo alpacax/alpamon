@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/safego"
 )
 
 // sudoAffirmativeAttempt serializes deadline installation with interruption.
@@ -41,14 +44,7 @@ func (a *sudoAffirmativeAttempt) interrupt() error {
 
 func (a *sudoAffirmativeAttempt) write(data []byte, deadline time.Time) (int, error) {
 	defer a.settle()
-	a.mu.Lock()
-	if a.interrupted {
-		a.mu.Unlock()
-		return 0, errSudoAffirmativeInterrupted
-	}
-	err := a.conn.SetWriteDeadline(deadline)
-	a.mu.Unlock()
-	if err != nil {
+	if err := a.installDeadline(deadline); err != nil {
 		return 0, err
 	}
 	a.wrote = true
@@ -59,6 +55,15 @@ func (a *sudoAffirmativeAttempt) write(data []byte, deadline time.Time) (int, er
 	return n, err
 }
 
+func (a *sudoAffirmativeAttempt) installDeadline(deadline time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.interrupted {
+		return errSudoAffirmativeInterrupted
+	}
+	return a.conn.SetWriteDeadline(deadline)
+}
+
 func (a *sudoAffirmativeAttempt) settle() {
 	a.mu.Lock()
 	close(a.settled)
@@ -67,14 +72,17 @@ func (a *sudoAffirmativeAttempt) settle() {
 
 // writeSudoDenial writes one JSON frame. A progressing short write advances
 // the cursor; an unrecoverable write error reports how many bytes were sent.
-func writeSudoDenial(conn net.Conn, response SudoApprovalResponse) (int, error) {
+func writeSudoDenial(conn net.Conn, response SudoApprovalResponse, closeConnection func()) (int, error) {
 	data, err := json.Marshal(response)
 	if err != nil {
 		return 0, err
 	}
 	deadline := time.Now().Add(authSocketWriteTimeout)
 	if err := conn.SetWriteDeadline(deadline); err != nil {
-		timer := time.AfterFunc(time.Until(deadline), func() { _ = conn.Close() })
+		timer := time.AfterFunc(time.Until(deadline), func() {
+			defer safego.Recover("sudo denial write timeout", nil)
+			closeConnection()
+		})
 		defer timer.Stop()
 	}
 	var total int
@@ -110,6 +118,7 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 			deadline = expiry
 		}
 	}
+	defer unregister()
 	cutoff := deadline.Add(-sudoDenyWriteReserve)
 	if response.Approved && (!valid || !now.Before(cutoff)) {
 		response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
@@ -117,7 +126,10 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 	if response.Approved {
 		stop := func() bool { return true }
 		if req.fence != nil {
-			stop = context.AfterFunc(req.fence, func() { _ = attempt.interrupt() })
+			stop = context.AfterFunc(req.fence, func() {
+				defer safego.Recover("sudo affirmative interruption", nil)
+				_ = attempt.interrupt()
+			})
 			if req.fence.Err() != nil {
 				_ = attempt.interrupt()
 			}
@@ -126,20 +138,23 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 		if err != nil {
 			stop()
 			attempt.settle()
-			unregister()
 			return err
 		}
 		n, err := attempt.write(data, cutoff)
 		stop()
-		unregister()
-		if err == nil || n != 0 || attempt.wrote && sudoSocketClosed(err) {
+		if err != nil && n != 0 {
+			return fmt.Errorf("affirmative write stopped after %d bytes: %w", n, err)
+		}
+		if err == nil || attempt.wrote && sudoSocketClosed(err) {
 			return err
 		}
 		response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
 	} else {
 		attempt.settle()
-		unregister()
 	}
-	_, err := writeSudoDenial(req.Connection, response)
-	return err
+	n, err := writeSudoDenial(req.Connection, response, req.closeConnection)
+	if err != nil {
+		return fmt.Errorf("denial write stopped after %d bytes: %w", n, err)
+	}
+	return nil
 }

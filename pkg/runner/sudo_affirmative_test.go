@@ -3,13 +3,15 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +54,7 @@ func TestSudoAffirmativeInterruptSettlesBeforeDenial(t *testing.T) {
 
 				deny := make(chan error, 1)
 				go func() {
-					_, err := writeSudoDenial(writer, SudoApprovalResponse{Approved: false})
+					_, err := writeSudoDenial(writer, SudoApprovalResponse{Approved: false}, func() { _ = writer.Close() })
 					deny <- err
 				}()
 				synctest.Wait()
@@ -90,13 +92,84 @@ func TestSudoDenialCompletesProgressingShortWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := &progressingSudoConn{chunk: 3}
 		start := time.Now()
-		n, err := writeSudoDenial(conn, SudoApprovalResponse{Approved: false})
+		n, err := writeSudoDenial(conn, SudoApprovalResponse{Approved: false}, func() { _ = conn.Close() })
 		require.NoError(t, err)
 		assert.Equal(t, n, len(conn.data))
 		assert.Greater(t, conn.writes, 1)
 		assert.Equal(t, start.Add(authSocketWriteTimeout), conn.deadline)
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, false, true))
 		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(conn.data, true, true))
+	})
+}
+
+func TestSudoInterimLeavesDenialItsOwnWriteWindow(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		name := "original denial"
+		if approved {
+			name = "approval past its cutoff"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newHoldTestManager(t, &fakeAlpacon{})
+				peer, conn := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				req := newSudoRequest(conn, holdTestRequest("44", true))
+				am.startSudoWriter(req)
+				hold := &sudoHold{ref: "pending", waitSeconds: 300}
+				interimDone := make(chan error, 1)
+				go func() {
+					_, err := writeInterimFrame(req, hold)
+					interimDone <- err
+				}()
+				synctest.Wait()
+				req.selectFinalWrite()
+				req.queueFinalWrite(sudoFinalWrite{response: SudoApprovalResponse{Approved: approved}})
+				time.Sleep(authSocketWriteTimeout - sudoDenyWriteReserve/2)
+				pending := make([]byte, len(interimFrame(hold)))
+				_, err := io.ReadFull(peer, pending)
+				require.NoError(t, err)
+				assert.Equal(t, interimFrame(hold), pending)
+				require.NoError(t, <-interimDone)
+
+				time.Sleep(time.Second)
+				data, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, true, true))
+				<-req.writer.finished
+				require.NoError(t, req.writer.err)
+			})
+		})
+	}
+}
+
+func TestSudoPartialInterimDoesNotAppendFinal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newHoldTestManager(t, &fakeAlpacon{})
+		peer, conn := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		req := newSudoRequest(conn, holdTestRequest("44", true))
+		am.startSudoWriter(req)
+		hold := &sudoHold{ref: "pending", waitSeconds: 300}
+		interimDone := make(chan struct{})
+		go func() {
+			defer close(interimDone)
+			_, _ = writeInterimFrame(req, hold)
+		}()
+		prefix := make([]byte, 4)
+		_, err := io.ReadFull(peer, prefix)
+		require.NoError(t, err)
+		assert.Equal(t, interimFrame(hold)[:len(prefix)], prefix)
+
+		req.selectFinalWrite()
+		req.queueFinalWrite(sudoFinalWrite{response: SudoApprovalResponse{Approved: false}})
+		<-interimDone
+		data, err := io.ReadAll(peer)
+		require.NoError(t, err)
+		assert.Empty(t, data)
+		<-req.writer.finished
+		require.Error(t, req.writer.err)
+		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(prefix, false, true))
 	})
 }
 
@@ -128,7 +201,9 @@ func TestStalledEarlyApprovalCannotDelayAnotherDenial(t *testing.T) {
 						result.workSession, result.fence = work, work.sudoFence()
 					}
 					am.startSudoWriter(result)
+					am.mu.Lock()
 					owner.Requests[id] = result
+					am.mu.Unlock()
 					return result
 				}
 				a := register("44", aConn, binding("a"))
@@ -145,7 +220,7 @@ func TestStalledEarlyApprovalCannotDelayAnotherDenial(t *testing.T) {
 					require.NoError(t, err)
 					frame, err := json.Marshal(ControlMessage{Query: "control", Data: payload})
 					require.NoError(t, err)
-					control.HandleMessage(frame)
+					control.handleMessage(frame, false)
 				}
 
 				a.posting = true
@@ -155,18 +230,44 @@ func TestStalledEarlyApprovalCannotDelayAnotherDenial(t *testing.T) {
 				require.True(t, a.queueFinalWrite(sudoFinalWrite{response: early}))
 				synctest.Wait() // A has entered its affirmative write.
 				dispatch("45", true)
+				var stalled []*SudoRequest
+				var stalledPeers []net.Conn
+				for _, id := range []string{"47", "48", "49", "50", "51", "52", "53", "54"} {
+					peer, conn := net.Pipe()
+					t.Cleanup(func() { _ = peer.Close() })
+					stalled = append(stalled, register(id, conn, bindingB))
+					stalledPeers = append(stalledPeers, peer)
+					dispatch(id, true)
+					dispatch(id, false) // A duplicate cannot take a second final slot.
+				}
 				dispatch("46", false)
 
-				peerBytes, err := io.ReadAll(cPeer)
-				require.NoError(t, err)
-				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peerBytes, false, true))
-				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peerBytes, true, true))
+				type capture struct {
+					data []byte
+					err  error
+				}
+				captured := make(chan capture, 1)
+				go func() {
+					data, err := io.ReadAll(cPeer)
+					captured <- capture{data, err}
+				}()
+				synctest.Wait()
+				require.Len(t, captured, 1, "the healthy client must have captured a complete frame")
+				peer := <-captured
+				require.NoError(t, peer.err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peer.data, false, true))
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(peer.data, true, true))
 				select {
 				case <-a.writer.finished:
 					t.Fatal("the first affirmative was no longer blocked")
 				default:
 				}
 				<-c.writer.finished
+				for i, req := range stalled {
+					assert.False(t, isClosed(req.writer.finished))
+					require.NoError(t, stalledPeers[i].Close())
+					<-req.writer.finished
+				}
 				require.NoError(t, aPeer.Close())
 				<-a.writer.finished
 				<-b.writer.finished
@@ -292,6 +393,211 @@ func TestSudoExpiryOnlyUpdateSettlesAffirmativeBeforeReceipt(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
 				require.NoError(t, <-done)
+			})
+		})
+	}
+}
+
+func TestSudoSessionRemovalDeniesWhilePostIsBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posting, release := make(chan struct{}), make(chan struct{})
+		server := &fakeAlpacon{approvalBody: "{}", onApproval: func() {
+			close(posting)
+			<-release
+		}}
+		am := newHoldTestManager(t, server)
+		client, agent := net.Pipe()
+		defer func() { _ = client.Close() }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			am.handleSudoRequest(agent)
+		}()
+		require.NoError(t, json.NewEncoder(client).Encode(holdTestRequest("44", false)))
+		<-posting
+
+		am.RemovePIDSessionMapping(holdTestPPID)
+		data, err := io.ReadAll(client)
+		require.NoError(t, err)
+		assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
+		select {
+		case <-done:
+			t.Fatal("the POST must still be outstanding")
+		default:
+		}
+		close(release)
+		<-done
+		assert.Len(t, server.recorded(), 1)
+	})
+}
+
+func TestSudoShutdownUnblocksInitialRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newHoldTestManager(t, &fakeAlpacon{})
+		client, agent := net.Pipe()
+		defer func() { _ = client.Close() }()
+		require.True(t, am.trackAuthSocket(agent))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer am.untrackAuthSocket(agent)
+			am.handleSudoRequest(agent)
+		}()
+		synctest.Wait()
+		am.Stop()
+		<-done
+		assert.Empty(t, am.sockets)
+	})
+}
+
+type delayedSudoDeadlineConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *delayedSudoDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	c.once.Do(func() {
+		close(c.started)
+		<-c.release
+	})
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func TestSudoAffirmativeInterruptionDuringDeadlineSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer, raw := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		defer func() { _ = raw.Close() }()
+		conn := &delayedSudoDeadlineConn{Conn: raw, started: make(chan struct{}), release: make(chan struct{})}
+		attempt := newSudoAffirmativeAttempt(conn)
+		result := make(chan int, 1)
+		go func() {
+			n, _ := attempt.write([]byte(`{"approved":true}`), time.Now().Add(authSocketWriteTimeout))
+			result <- n
+		}()
+		<-conn.started
+		interrupted := make(chan error, 1)
+		go func() { interrupted <- attempt.interrupt() }()
+		close(conn.release)
+		require.NoError(t, <-interrupted)
+		assert.Zero(t, <-result)
+	})
+}
+
+func TestSudoStaleControlCloseLeavesReplacementInstalled(t *testing.T) {
+	registry := newWorkSessionRegistry(nil, nil)
+	id := attribution(0).ID
+	s := registry.session(id)
+	s.known, s.state = true, workSessionActive
+	binding := &workSessionBinding{registry: registry, attribution: protocol.WorkSession{ID: id}}
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	old, replacement := &websocket.Conn{}, &websocket.Conn{}
+	cc := &ControlClient{Conn: replacement, connected: true, workSessions: registry}
+	assert.False(t, cc.closeControlConnection(old))
+	require.NoError(t, cc.reconnectAfterDrop(t.Context(), old))
+	require.NoError(t, cc.reconnectAfterSilence(t.Context(), old, nil))
+	cc.dispatchConnectionMessage(old, pauseFrame(t, 1))
+	assert.Equal(t, workSessionActive, s.state)
+	current, _ := cc.connState()
+	assert.Same(t, replacement, current)
+	assert.NoError(t, fence.Err())
+}
+
+func TestControlDenialDoesNotWaitForGuardedStart(t *testing.T) {
+	for _, mode := range []string{"pause", "end", "aborted end"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, effect, server := newBlockingEndRegistry(t)
+				r.sessionAlive = func(OwnedSession) bool { return true }
+				am := newHoldTestManager(t, &fakeAlpacon{})
+				previous := SwapAuthManager(am)
+				t.Cleanup(func() { SwapAuthManager(previous) })
+				binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+				started, release, completed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				go func() {
+					defer close(completed)
+					finish, err := binding.beginProcessStart()
+					if err != nil {
+						return
+					}
+					defer finish()
+					close(started)
+					<-release // Hold the admitted starter before it publishes its process.
+					if mode != "aborted end" {
+						r.mu.Lock()
+						r.session(binding.attribution.ID).processes[84] = OwnedSession{SID: 84}
+						r.mu.Unlock()
+					}
+				}()
+				<-started
+				// The starter must hold only a reservation, not the reader's action lock.
+				if !r.actions.TryLock() {
+					close(release)
+					<-completed
+					t.Fatal("guarded startup holds the registry action lock")
+				}
+				r.actions.Unlock()
+
+				owner := am.pidToSessionMap[holdTestPPID]
+				peer, conn := net.Pipe()
+				defer func() { _ = peer.Close() }()
+				req := holdTestRequest("44", false)
+				req.SessionID = owner.SessionID
+				instance := newSudoRequest(conn, req)
+				am.startSudoWriter(instance)
+				owner.Requests["44"] = instance
+				cc := &ControlClient{workSessions: r}
+				if mode == "pause" {
+					cc.handleMessage(pauseFrame(t, 1), false)
+				} else {
+					cc.handleMessage(controlFrame(t, "work_session_end", 1, workSessionEnded, "human_end"), false)
+				}
+				finish, err := binding.beginProcessStart()
+				if finish != nil {
+					finish()
+				}
+				assert.Error(t, err, "the published fence must refuse a new start")
+				payload, err := json.Marshal(serverVerdict(req, false, ""))
+				require.NoError(t, err)
+				frame, err := json.Marshal(ControlMessage{Query: "control", Data: payload})
+				require.NoError(t, err)
+				cc.handleMessage(frame, false)
+				data, err := io.ReadAll(peer)
+				require.NoError(t, err)
+				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
+				assert.Zero(t, server.resultCount(), "the effect must wait for the admitted starter")
+
+				r.mu.Lock()
+				session := r.session(binding.attribution.ID)
+				done := session.controlEffect
+				r.mu.Unlock()
+				close(release)
+				<-completed
+				if mode != "pause" {
+					<-effect.started
+					close(effect.release)
+				}
+				<-done
+				assert.Equal(t, 1, server.resultCount())
+				if mode == "end" {
+					require.Len(t, effect.ends, 1)
+					require.Len(t, effect.ends[0].Sessions, 1)
+					assert.Equal(t, 84, effect.ends[0].Sessions[0].SID)
+				}
+				if mode == "aborted end" {
+					require.Len(t, effect.ends, 1)
+					assert.Empty(t, effect.ends[0].Sessions)
+				}
+				r.mu.Lock()
+				if session.stopInventory != nil {
+					close(session.stopInventory)
+					session.stopInventory = nil
+				}
+				r.mu.Unlock()
 			})
 		})
 	}

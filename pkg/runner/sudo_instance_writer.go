@@ -28,6 +28,7 @@ type sudoInstanceWriter struct {
 	final    chan sudoFinalWrite
 	interim  chan sudoInterimWrite
 	finished chan struct{}
+	err      error
 	selected atomic.Bool
 	takenAt  time.Time
 }
@@ -40,6 +41,9 @@ func (am *AuthManager) startSudoWriter(req *SudoRequest) {
 	req.writer = writer
 	safego.Go("sudo instance writer", func() {
 		defer close(writer.finished)
+		defer am.signalCompletion(req)
+		defer req.closeConnection()
+		var partialInterim error
 		for {
 			select {
 			case interim := <-writer.interim:
@@ -47,16 +51,17 @@ func (am *AuthManager) startSudoWriter(req *SudoRequest) {
 					interim.result <- sudoInterimResult{}
 					continue
 				}
-				written, err := writeSudoInterim(req, interim.hold)
+				written, partial, err := writeSudoInterim(req, interim.hold)
+				if partial {
+					partialInterim = err
+					req.closeConnection()
+				}
 				interim.result <- sudoInterimResult{written, err}
 			case final := <-writer.final:
-				if final.closeOnly {
-					if req.Connection != nil {
-						_ = req.Connection.Close()
-					}
-					am.signalCompletion(req)
-				} else {
-					_ = am.deliverVerdict(req, final.response)
+				if partialInterim != nil {
+					writer.err = partialInterim
+				} else if !final.closeOnly {
+					writer.err = am.deliverVerdict(req, final.response)
 				}
 				return
 			}
@@ -75,6 +80,7 @@ func (req *SudoRequest) queueFinalWrite(final sudoFinalWrite) bool {
 	if req.writer == nil {
 		return false
 	}
+	final.response.ApprovalNonce = ""
 	select {
 	case req.writer.final <- final:
 	default:

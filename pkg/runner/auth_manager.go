@@ -73,11 +73,13 @@ func (s *SessionInfo) effectiveKind() string {
 }
 
 type SudoRequest struct {
-	writer      *sudoInstanceWriter
-	owner       *SessionInfo
-	workSession *workSessionBinding
-	fence       context.Context
-	Connection  net.Conn
+	completionOnce sync.Once
+	closeOnce      sync.Once
+	writer         *sudoInstanceWriter
+	owner          *SessionInfo
+	workSession    *workSessionBinding
+	fence          context.Context
+	Connection     net.Conn
 	// Request is kept whole so whoever finalizes it can answer with the fields
 	// the PAM client sent.
 	Request SudoApprovalRequest
@@ -203,6 +205,9 @@ type IsAlpconResponse struct {
 }
 
 type AuthManager struct {
+	socketMu       sync.Mutex
+	sockets        map[net.Conn]bool
+	socketsStopped bool
 	// checkedSudo holds positive checks and observed live ownership under mu.
 	checkedSudo     map[int]checkedSudoRecord
 	sudoStopped     bool                              // guarded by mu
@@ -382,8 +387,58 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 				continue
 			}
 
-			go am.handleSudoRequest(unixConn)
+			if !am.trackAuthSocket(unixConn) {
+				_ = unixConn.Close()
+				continue
+			}
+			safego.Go("auth socket", func() {
+				defer am.untrackAuthSocket(unixConn)
+				am.handleSudoRequest(unixConn)
+			}, nil)
 		}
+	}
+}
+
+// The boolean identifies sockets still waiting for their initial request.
+func (am *AuthManager) trackAuthSocket(conn net.Conn) bool {
+	am.socketMu.Lock()
+	defer am.socketMu.Unlock()
+	if am.socketsStopped {
+		return false
+	}
+	if am.sockets == nil {
+		am.sockets = make(map[net.Conn]bool)
+	}
+	am.sockets[conn] = true
+	return true
+}
+
+func (am *AuthManager) authSocketRead(conn net.Conn) {
+	am.socketMu.Lock()
+	if _, tracked := am.sockets[conn]; tracked {
+		am.sockets[conn] = false
+	}
+	am.socketMu.Unlock()
+}
+
+func (am *AuthManager) untrackAuthSocket(conn net.Conn) {
+	am.socketMu.Lock()
+	delete(am.sockets, conn)
+	am.socketMu.Unlock()
+}
+
+func (am *AuthManager) stopInitialAuthReads() {
+	am.socketMu.Lock()
+	am.socketsStopped = true
+	var initial []net.Conn
+	for conn, reading := range am.sockets {
+		if reading {
+			initial = append(initial, conn)
+		}
+	}
+	am.socketMu.Unlock()
+	for _, conn := range initial {
+		_ = conn.Close()
 	}
 }
 
@@ -480,7 +535,12 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	// This runs on every PAM session open, so an unrecovered panic here would
 	// take the whole agent down from the login path.
 	defer safego.Recover("auth socket request", nil)
-	defer func() { _ = unixConn.Close() }() // Closing on every exit lets PAM read EOF and fail open at once.
+	writerOwnsClose := false
+	defer func() {
+		if !writerOwnsClose {
+			_ = unixConn.Close()
+		}
+	}()
 
 	peer, ok := am.verifyPeer(unixConn)
 	if !ok {
@@ -496,6 +556,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	buf := make([]byte, authSocketReadBufferSize)
 	n, err := unixConn.Read(buf)
+	am.authSocketRead(unixConn)
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to read sudo request")
 		am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
@@ -554,17 +615,24 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		// PAM uses a positive check to request server approval even if the
 		// optional process record cannot be retained.
 		matched := session != nil
-		if matched && session.groupPath != "" && !identity.legacy && !identity.releaseFallback {
-			am.rememberSudoOwnerLocked(isAlpconReq.PID, identity.start, session, true, identity.retainPeer, sudoProcessStart)
-		} else if !matched && managed {
-			am.observeSudoOwnerLocked(isAlpconReq.PID, identity, session)
+		positive := matched && session.groupPath != "" && !identity.legacy && !identity.releaseFallback
+		var observed *SessionInfo
+		if !matched && managed {
+			observed = am.sudoObservationOwnerLocked(identity, session)
 		}
 		unmatched := session == nil && managed
 		am.mu.Unlock()
+		if positive {
+			am.rememberSudoObservation(isAlpconReq.PID, identity, session, true)
+		} else if observed != nil {
+			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
+		}
 		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequest(requestCtx, buf[:n], unixConn, binding, resolve, releaseSID...)
+		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], unixConn, binding, resolve, func() {
+			writerOwnsClose = true
+		}, releaseSID...)
 
 	case "session_event":
 		am.handleSessionEvent(buf[:n], unixConn)
@@ -597,6 +665,10 @@ func (am *AuthManager) verifyPeer(conn net.Conn) (peerCred, bool) {
 // caller's goroutine until the server replies or the wait times out. Closing
 // unixConn is the caller's job.
 func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context, data []byte, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID ...func(int) (int, bool)) {
+	am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, data, unixConn, binding, resolve, nil, releaseSID...)
+}
+
+func (am *AuthManager) handleBoundSudoApprovalRequestWithOwnership(requestCtx context.Context, data []byte, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, handoff func(), releaseSID ...func(int) (int, bool)) {
 	var sudoApprovalReq SudoApprovalRequest
 	if err := json.Unmarshal(data, &sudoApprovalReq); err != nil {
 		log.Warn().Err(err).Msg("Invalid sudo_approval_request")
@@ -609,19 +681,23 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 		return
 	}
 
+	var nonce [16]byte
+	rand.Read(nonce[:])
 	identity, session, managed, fence, abandoned := am.selectSudoRequest(requestCtx, sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
-	if abandoned {
+	if abandoned || am.sudoStopped {
 		am.mu.Unlock()
 		am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Request abandoned", "")
 		return
 	}
+	var observed *SessionInfo
 	if managed && (session == nil || session.groupPath != "") {
-		am.observeSudoOwnerLocked(sudoApprovalReq.PID, identity, session)
+		observed = am.sudoObservationOwnerLocked(identity, session)
 	}
 	blockLocalSudo := am.blockLocalSudo
 	if session == nil {
 		// No tracked session owns this request.
 		am.mu.Unlock()
+		am.rememberSudoObservation(sudoApprovalReq.PID, identity, observed, false)
 		sudoApprovalReq.IsAlpconUser = managed
 
 		if managed || blockLocalSudo {
@@ -672,13 +748,14 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 		return
 	}
 
-	var nonce [16]byte
-	rand.Read(nonce[:])
 	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
 	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
 	sudoRequest.owner = session
 	sudoRequest.posting = true
 	am.startSudoWriter(sudoRequest)
+	if handoff != nil {
+		handoff()
+	}
 	defer func() {
 		if !sudoRequest.writer.selected.Load() {
 			am.finalizeRequest(sudoRequest, "Request ended")
@@ -695,6 +772,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	}
 	session.Requests[sudoApprovalReq.RequestID] = sudoRequest
 	am.mu.Unlock()
+	am.rememberSudoObservation(sudoApprovalReq.PID, identity, observed, false)
 	// Before this request's own post, so the old wait's end reaches the server
 	// first and cannot end the wait this request is about to start.
 	am.releaseDisplaced(displaced, sudoApprovalReq)
@@ -817,6 +895,10 @@ func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadli
 			response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
 		}
 	}
+	if !response.Approved {
+		_, err := writeSudoDenial(conn, response, func() { _ = conn.Close() })
+		return err
+	}
 	n, err := writeSudoApprovalBytes(conn, response, firstDeadline)
 	if err == nil || n != 0 {
 		// The released clients reject an incomplete nonempty frame. Appending a
@@ -827,8 +909,8 @@ func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadli
 		return err
 	}
 	response.Approved, response.Reason, response.ErrorCode = false, "Approval delivery failed", ""
-	// A denial can outlive session expiry, within the original write budget.
-	_, denyErr := writeSudoApprovalBytes(conn, response, writeDeadline)
+	// A denial can outlive session expiry and gets a separate write window.
+	_, denyErr := writeSudoDenial(conn, response, func() { _ = conn.Close() })
 	return denyErr
 }
 
@@ -877,7 +959,10 @@ func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname s
 		return
 	}
 
-	_ = conn.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout))
+	if err := conn.SetWriteDeadline(time.Now().Add(authSocketWriteTimeout)); err != nil {
+		log.WithLevel(authSocketWriteLevel(err)).Err(err).Msg("Failed to set check response deadline")
+		return
+	}
 	_, err = conn.Write(responseJSON)
 	if err != nil {
 		log.WithLevel(authSocketWriteLevel(err)).Err(err).Msg("Failed to send is_alpacon_response")
@@ -933,11 +1018,18 @@ func logSudoResponseWriteError(err error, requestID string) {
 	log.WithLevel(authSocketWriteLevel(err)).Err(err).Str("request_id", requestID).Msg("Failed to send sudo_approval_response")
 }
 
-// HandleSudoApprovalResponse answers and closes the request it takes, the way
-// finalizeRequest does for the paths alpamon answers itself; handleSudoRequest
-// closes again once the released waiter returns, which is harmless. Every exit
-// releases the waiter, because the take leaves nobody else able to.
+// HandleSudoApprovalResponse waits for delivery when the verdict takes a
+// request. The control reader uses dispatchSudoApprovalResponse directly.
 func (am *AuthManager) HandleSudoApprovalResponse(response SudoApprovalResponse) error {
+	writer, err := am.dispatchSudoApprovalResponse(response)
+	if writer == nil || err != nil {
+		return err
+	}
+	<-writer.finished
+	return writer.err
+}
+
+func (am *AuthManager) dispatchSudoApprovalResponse(response SudoApprovalResponse) (*sudoInstanceWriter, error) {
 	log.Info().Str("request_id", response.RequestID).Bool("approved", response.Approved).Msg("Processing sudo_approval response")
 
 	am.mu.Lock()
@@ -946,7 +1038,7 @@ func (am *AuthManager) HandleSudoApprovalResponse(response SudoApprovalResponse)
 		am.mu.Unlock()
 		// Routine after an ending: its waiter already deregistered.
 		log.Debug().Str("request_id", response.RequestID).Msg("No pending sudo_approval request for response")
-		return fmt.Errorf("no pending sudo_approval request found for request_id: %s", response.RequestID)
+		return nil, fmt.Errorf("no pending sudo_approval request found for request_id: %s", response.RequestID)
 	}
 	if reason := am.verdictMismatchLocked(response, sudoRequest); reason != "" {
 		am.mu.Unlock()
@@ -957,7 +1049,7 @@ func (am *AuthManager) HandleSudoApprovalResponse(response SudoApprovalResponse)
 			Str("session_id", response.SessionID).
 			Str("mismatch", reason).
 			Msg("Dropped a sudo_approval response that does not match the pending request")
-		return fmt.Errorf("sudo_approval response for request_id %s does not match the pending request: %s", response.RequestID, reason)
+		return nil, fmt.Errorf("sudo_approval response for request_id %s does not match the pending request: %s", response.RequestID, reason)
 	}
 	if sudoRequest != nil && sudoRequest.posting {
 		// Whether the server holds this request is not known yet, so the
@@ -969,24 +1061,21 @@ func (am *AuthManager) HandleSudoApprovalResponse(response SudoApprovalResponse)
 		am.mu.Unlock()
 		if !parked {
 			log.Warn().Str("request_id", response.RequestID).Msg("Dropped a sudo_approval response: too many arrived before the post was answered")
-			return fmt.Errorf("too many sudo_approval responses for request_id %s before its post was answered", response.RequestID)
+			return nil, fmt.Errorf("too many sudo_approval responses for request_id %s before its post was answered", response.RequestID)
 		}
 		log.Debug().Str("request_id", response.RequestID).Msg("sudo_approval response arrived before the post was answered; parked")
-		return nil
+		return nil, nil
 	}
 	// Found and taken in one critical section, so the instance the match was
 	// checked against is the one answered.
-	if sudoRequest != nil {
-		am.takeInstanceLocked(sudoRequest)
-		am.rememberEndedLocked(sudoRequest)
+	if sudoRequest.writer == nil {
+		am.startSudoWriter(sudoRequest)
 	}
-	if sudoRequest.queueFinalWrite(sudoFinalWrite{response: response}) {
-		am.mu.Unlock()
-		return nil
-	}
+	am.takeInstanceLocked(sudoRequest)
+	am.rememberEndedLocked(sudoRequest)
+	sudoRequest.queueFinalWrite(sudoFinalWrite{response: response})
 	am.mu.Unlock()
-
-	return am.deliverVerdict(sudoRequest, response)
+	return sudoRequest.writer, nil
 }
 
 // deliverVerdict writes the server's verdict to a request the caller took,
@@ -999,7 +1088,7 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	// Wait out an interim frame before ordering the final write with control.
 	sudoRequest.writeMu.Lock()
 	defer sudoRequest.writeMu.Unlock()
-	defer func() { _ = sudoRequest.Connection.Close() }()
+	defer sudoRequest.closeConnection()
 	sudoRequest.final = true
 	if response.Approved && sudoRequest.owner != nil {
 		am.mu.RLock()
@@ -1022,9 +1111,9 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	return nil
 }
 
-func (am *AuthManager) observeSudoOwnerLocked(pid int, id sudoIdentity, route *SessionInfo) {
-	if !id.process.unified || id.peerState == nil || id.invalid || id.peerState() != sudoPeerLive {
-		return
+func (am *AuthManager) sudoObservationOwnerLocked(id sudoIdentity, route *SessionInfo) *SessionInfo {
+	if !id.process.unified || id.peerState == nil || id.invalid {
+		return nil
 	}
 	owner := route
 	if owner == nil {
@@ -1035,7 +1124,7 @@ func (am *AuthManager) observeSudoOwnerLocked(pid int, id sudoIdentity, route *S
 			}
 		}
 	}
-	am.rememberSudoOwnerLocked(pid, id.start, owner, false, id.retainPeer, sudoProcessStart)
+	return owner
 }
 
 func (am *AuthManager) sudoOwnerLiveLocked(owner *SessionInfo) bool {
@@ -1067,12 +1156,12 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	}
 
 	if owner == nil && identity.processUID != "0" && !identity.invalid {
-		am.lockSudoSession(ctx, identity)
-	} else {
-		am.mu.Lock()
+		am.waitForSudoGroup(ctx, identity.group)
 	}
+	peerGone := identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
-	if disconnected || identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone {
+	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
+	if disconnected || peerGone {
 		return identity, nil, false, nil, true
 	}
 	// Released PAM interprets a negative check as a local authentication
@@ -1084,16 +1173,12 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		return identity, nil, true, nil, false
 	}
 
-	groupOwner, groupMatched := am.groupRouteLocked(identity.group)
-	provenOwner := validatedCommandGroupRoute(identity, groupOwner)
-	groupEvidence := provenOwner != nil || groupMatched && groupOwner == nil && identity.validate != nil && identity.validate()
-	record := am.checkedSudoRecordLocked(pid, identity.start)
 	recordConflict := record.owner != nil && record.owner != owner &&
 		(record.positive || am.sudoOwnerLiveLocked(record.owner))
 	if owner == nil {
 		return identity, nil, identity.processUID != "0" && (groupEvidence || recordConflict), nil, false
 	}
-	if provenOwner != nil && provenOwner != owner || recordConflict {
+	if groupOwner != nil && groupOwner != owner || recordConflict {
 		return identity, nil, true, nil, false
 	}
 	// An unplaced owner uses the ordinary release delivery path.
@@ -1111,6 +1196,71 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		return identity, nil, true, nil, false
 	}
 	return identity, owner, true, fence, false
+}
+
+// waitForSudoGroup observes only publication state under am.mu. Process
+// evidence is gathered after the wait and cannot promote a release miss.
+func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) {
+	if group == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, commandRegistrationTimeout)
+	defer cancel()
+	am.mu.Lock()
+	for ctx.Err() == nil && am.commandStartPendingLocked(group) {
+		if owner, _ := am.groupRouteLocked(group); owner != nil {
+			break
+		}
+		if am.startChanged == nil {
+			am.startChanged = make(chan struct{})
+		}
+		changed := am.startChanged
+		am.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		am.mu.Lock()
+	}
+	am.mu.Unlock()
+}
+
+// lockValidatedSudoEvidence drops am.mu around every observation and returns
+// only evidence from the same map entries. It returns with am.mu held.
+func (am *AuthManager) lockValidatedSudoEvidence(pid int, id sudoIdentity) (*SessionInfo, bool, checkedSudoRecord) {
+	am.mu.Lock()
+	for {
+		owner, matched := am.groupRouteLocked(id.group)
+		var ownerSnapshot SessionInfo
+		if owner != nil {
+			ownerSnapshot = *owner
+		}
+		record := am.checkedSudo[pid]
+		am.mu.Unlock()
+
+		proven := owner != nil && validatedCommandGroupRoute(id, &ownerSnapshot) != nil
+		pending := matched && owner == nil && id.validate != nil && id.validate()
+		recordState := sudoPeerUnknown
+		if record.witness.state != nil {
+			recordState = record.witness.state()
+		}
+		am.mu.Lock()
+		current, stillMatched := am.groupRouteLocked(id.group)
+		installed := am.checkedSudo[pid]
+		if current != owner || stillMatched != matched ||
+			owner != nil && (owner.PID != ownerSnapshot.PID || owner.processStart != ownerSnapshot.processStart || owner.groupPath != ownerSnapshot.groupPath) ||
+			!installed.sameGeneration(record) {
+			continue
+		}
+		samePeer := id.start != 0 && id.start == record.start || id.start == 0 && recordState == sudoPeerLive
+		if recordState == sudoPeerGone || !samePeer {
+			record = checkedSudoRecord{}
+		}
+		if !proven {
+			owner = nil
+		}
+		return owner, proven || pending, record
+	}
 }
 
 type sudoPeerState uint8
@@ -1757,10 +1907,20 @@ func (am *AuthManager) LookupPID(pid int) (TrackerEntry, bool) {
 // blocks: the buffer holds one signal, and the waiter only needs one. A request
 // built without a channel (tests) is a no-op.
 func (am *AuthManager) signalCompletion(req *SudoRequest) {
-	select {
-	case req.done <- struct{}{}:
-	default:
-	}
+	req.completionOnce.Do(func() {
+		select {
+		case req.done <- struct{}{}:
+		default:
+		}
+	})
+}
+
+func (req *SudoRequest) closeConnection() {
+	req.closeOnce.Do(func() {
+		if req.Connection != nil {
+			_ = req.Connection.Close()
+		}
+	})
 }
 
 func (am *AuthManager) Stop() {
@@ -1772,10 +1932,21 @@ func (am *AuthManager) Stop() {
 	}
 	am.mu.Lock()
 	am.sudoStopped = true
-	for pid := range am.checkedSudo {
-		am.forgetCheckedSudoLocked(pid)
+	records := am.checkedSudo
+	am.checkedSudo = nil
+	var pending []*SudoRequest
+	for _, session := range am.pidToSessionMap {
+		pending = append(pending, am.takePendingRequestsLocked(session)...)
 	}
 	am.mu.Unlock()
+	am.stopInitialAuthReads()
+	for _, record := range records {
+		if record.witness.release != nil {
+			record.witness.release()
+		}
+	}
+	am.denyPendingRequests(pending, "Service shutdown")
+
 	// Events already acked finish reaching the disk; held ones stay there for
 	// the next run. Only a manager that was started has a drain to join.
 	if am.outbox != nil && am.cancel != nil {
