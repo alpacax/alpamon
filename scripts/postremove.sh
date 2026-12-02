@@ -34,8 +34,17 @@ before-remove|remove|purge|0)
         systemctl daemon-reload || true
     fi
     if [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$socket" ] || [ -L "$socket" ]; then
-        # Only pgrep's no-match result confirms exit. A missing tool or
-        # inaccessible process table leaves the marker in place.
+        # Detached FTP and tunnel workers can outlive the main process.
+        if [ -d /run/systemd/system ]; then
+            if main_pid=$(systemctl show -p MainPID --value alpamon.service) && [ -n "$main_pid" ]; then
+                [ "$main_pid" = 0 ] || exit 1
+            else
+                # postrm may run after the unit has already been removed.
+                state=$(systemctl show -p LoadState --value alpamon.service) || exit 1
+                [ "$state" = not-found ] || exit 1
+            fi
+        fi
+        [ -r /proc/self/stat ] || exit 1
         if [ -e /run/alpamon.pid ]; then
             IFS= read -r agent_pid < /run/alpamon.pid || [ -n "$agent_pid" ] || exit 1
             case "$agent_pid" in *[!0-9]*|0|'') exit 1 ;; esac
@@ -44,28 +53,18 @@ before-remove|remove|purge|0)
                 exit 1
             fi
         fi
-        pgrep -x alpamon >/dev/null
-        if [ "$?" != 1 ]; then
-            echo "Stop Alpamon and its supervisor, then retry removal." >&2
-            exit 1
-        fi
         if [ -e "$socket" ] || [ -L "$socket" ]; then
-            # Final removal may run after the agent binary is gone. Probe the
-            # actual pathname and preserve it on every result except refusal.
-            python3 -I - "$socket" <<'PYTHON' || exit 1
-import errno, os, socket, stat, sys
-path = sys.argv[1]
-original = os.lstat(path)
-if not stat.S_ISSOCK(original.st_mode):
-    sys.exit("Unexpected object at " + path)
-with socket.socket(socket.AF_UNIX) as peer:
-    peer.settimeout(1)
-    if peer.connect_ex(path) != errno.ECONNREFUSED:
-        sys.exit("Cannot verify stale socket at " + path)
-if not os.path.samestat(original, os.lstat(path)):
-    sys.exit("Socket changed during removal")
-os.unlink(path)
-PYTHON
+            [ -S "$socket" ] && [ ! -L "$socket" ] || exit 1
+            # The agent binds an absolute pathname. Keep state if the kernel
+            # still lists it (including its /var/run spelling), or the socket
+            # table cannot be read. This also covers a missing PID file.
+            identity=$(stat -c '%d:%i' "$socket") || exit 1
+            awk -v path="$socket" -v alias="/var/run/alpamon/auth.sock" '
+                $8 == path || $8 == alias { live=1 }
+                END { if (live || !NR) exit 1 }
+            ' /proc/net/unix || exit 1
+            [ "$(stat -c '%d:%i' "$socket")" = "$identity" ] || exit 1
+            rm -f "$socket" || exit 1
         fi
         rm -f "$marker" || exit 1
     fi

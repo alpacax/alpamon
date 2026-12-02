@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,14 +17,17 @@ import (
 
 func TestPackageRemovalAuthState(t *testing.T) {
 	for _, tc := range []struct {
-		name, hook, arg           string
-		running, systemd, cleared bool
+		name, hook, arg                                              string
+		systemd, cleared, liveListener, livePID, liveMain, stopFails bool
 	}{
-		{"deb remove", "preremove.sh", "remove", false, true, true},
-		{"deb forced postrm", "postremove.sh", "remove", false, false, true},
-		{"rpm erase", "postremove.sh", "0", false, false, true},
-		{"detached agent alive", "preremove.sh", "0", true, false, false},
-		{"rpm upgrade", "postremove.sh", "1", false, true, false},
+		{name: "deb remove", hook: "preremove.sh", arg: "remove", systemd: true, cleared: true},
+		{name: "deb forced postrm", hook: "postremove.sh", arg: "remove", cleared: true},
+		{name: "rpm erase", hook: "postremove.sh", arg: "0", cleared: true},
+		{name: "live detached PID", hook: "preremove.sh", arg: "0", livePID: true},
+		{name: "live MainPID", hook: "postremove.sh", arg: "remove", systemd: true, liveMain: true},
+		{name: "live listener without PID file", hook: "postremove.sh", arg: "remove", liveListener: true},
+		{name: "failed service stop", hook: "preremove.sh", arg: "remove", systemd: true, stopFails: true},
+		{name: "rpm upgrade", hook: "postremove.sh", arg: "1", systemd: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Keep the socket name below sockaddr_un.sun_path and redirect every install path.
@@ -44,10 +48,17 @@ func TestPackageRemovalAuthState(t *testing.T) {
 				require.NoError(t, os.WriteFile(target, []byte(replace.Replace(string(script))), 0700))
 			}
 			require.NoError(t, os.Link(root+"/postremove.sh", root+"/usr/libexec/alpamon/remove-auth-state"))
-			for name, body := range map[string]string{"systemctl": "exit 0", "pgrep": "exit 1", "stat": `if [ "$2" = %u ]; then echo 0; else exec /usr/bin/stat "$@"; fi`} {
-				if tc.running && name == "pgrep" {
-					body = "exit 0"
-				}
+			systemctl := `if [ "$1" = show ]; then echo 0; fi`
+			if tc.liveMain {
+				systemctl = "echo 123"
+			}
+			if tc.stopFails {
+				systemctl = `if [ "$1" = stop ]; then exit 1; fi; echo loaded`
+			}
+			if tc.livePID {
+				require.NoError(t, os.WriteFile(root+"/run/alpamon.pid", []byte(strconv.Itoa(os.Getpid())), 0600))
+			}
+			for name, body := range map[string]string{"systemctl": systemctl, "pgrep": "exit 0", "stat": `if [ "$2" = %u ]; then echo 0; else exec /usr/bin/stat "$@"; fi`} {
 				require.NoError(t, os.WriteFile(root+"/bin/"+name, []byte("#!/bin/sh\n"+body+"\n"), 0700))
 			}
 			marker := root + "/var/lib/alpamon/auth-initialized"
@@ -58,11 +69,15 @@ func TestPackageRemovalAuthState(t *testing.T) {
 			ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: path})
 			require.NoError(t, err)
 			ln.SetUnlinkOnClose(false)
-			require.NoError(t, ln.Close())
+			if tc.liveListener {
+				t.Cleanup(func() { _ = ln.Close() })
+			} else {
+				require.NoError(t, ln.Close())
+			}
 			cmd := exec.Command("/bin/sh", root+"/"+tc.hook, tc.arg)
 			cmd.Env = []string{"PATH=" + root + "/bin:/usr/bin:/bin"}
 			output, err := cmd.CombinedOutput()
-			if tc.running {
+			if tc.liveListener || tc.livePID || tc.liveMain || tc.stopFails {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err, string(output))

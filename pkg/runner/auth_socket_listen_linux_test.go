@@ -4,12 +4,14 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,12 +126,11 @@ func TestListenUnixLabeledListenFails(t *testing.T) {
 		},
 	})
 	require.NoError(t, <-created)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "labeled listen failed")
+	assert.Nil(t, listener)
 	assert.Equal(t, []string{authSocketContext, ""}, writes)
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	assert.NotZero(t, info.Mode()&os.ModeSocket)
-	assertAuthListenerAccepts(t, listener, path)
+	_, err = net.Dial("unix", path)
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
 }
 
 // leaveSocketAt closes a listener on path without unlinking it, as a failed listen can.
@@ -248,15 +249,25 @@ func TestAuthReadyRequiresBoundListenerAndDurableMarker(t *testing.T) {
 		<-bound
 		conn, err := net.Dial("unix", path)
 		require.NoError(t, err)
-		require.NoError(t, conn.Close())
+		defer func() { _ = conn.Close() }()
 		select {
 		case <-am.AuthReady():
 			t.Fatal("published readiness before marker sync")
 		default:
 		}
 		close(persist)
+		require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+		sendCheckUser(t, conn, os.Getpid())
+		var reply IsAlpconResponse
+		require.NoError(t, json.NewDecoder(conn).Decode(&reply))
+		assert.Equal(t, "is_alpacon_response", reply.Type)
+		info, err := os.Lstat(path)
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSocket)
+		live, err := net.Dial("unix", path)
+		require.NoError(t, err)
+		require.NoError(t, live.Close())
 		if fail {
-			require.ErrorContains(t, <-done, "marker sync failed")
 			select {
 			case <-am.AuthReady():
 				t.Fatal("published readiness after sync failure")
@@ -264,8 +275,8 @@ func TestAuthReadyRequiresBoundListenerAndDurableMarker(t *testing.T) {
 			}
 		} else {
 			<-am.AuthReady()
-			am.Stop()
-			require.NoError(t, <-done)
 		}
+		am.Stop()
+		require.NoError(t, <-done)
 	}
 }

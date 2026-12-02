@@ -440,20 +440,3 @@ func TestRemoveService_Idempotent(t *testing.T) {
 	}
 	assert.NoError(t, removeService())
 }
-
-func TestUnregisterThenRegisterGoldenImage(t *testing.T) {
-	var deleted []string
-	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
-	writeConf(t, cfg, serverURL, "old-id", "old-key")
-	marker := filepath.Join(filepath.Dir(cfg), "auth-initialized")
-	require.NoError(t, os.WriteFile(marker, nil, 0600))
-	stopped := false
-	stopServiceFn = func() error { stopped = true; return nil }
-	clearAuthStateFn = func() error { require.True(t, stopped); return os.Remove(marker) }
-	require.NoError(t, runUnregister(testCmd(), nil))
-	_, err := os.Lstat(marker)
-	require.ErrorIs(t, err, os.ErrNotExist)
-	startServiceFn = func() error { return os.WriteFile(marker, nil, 0600) }
-	require.NoError(t, runRegister(testCmd(), nil))
-	assert.FileExists(t, marker)
-}

@@ -387,11 +387,8 @@ func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, a
 		return err
 	}
 	if err := arm(); err != nil {
-		_, _ = utils.CloseUnixListenerForDrain(listener)
-		am.socketMu.Unlock()
-		return fmt.Errorf("persist auth listener marker: %w", err)
-	}
-	if am.authReady != nil {
+		log.Error().Err(err).Msg("Failed to persist auth listener marker; serving requests with upgrade readiness withheld")
+	} else if am.authReady != nil {
 		close(am.authReady)
 	}
 	acceptDone := make(chan struct{})

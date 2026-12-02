@@ -81,7 +81,12 @@ func Present() (bool, error) {
 
 // Clear removes the marker last. An uncertain socket identity or connect result
 // leaves registration armed so an operator can stop the service and retry.
-func Clear() error { return clear(stateDir, "/run/alpamon/auth.sock") }
+func Clear() error { return ClearUnder("/") }
+
+// ClearUnder clears the installed auth state under the given filesystem root.
+func ClearUnder(root string) error {
+	return clear(filepath.Join(root, stateDir), filepath.Join(root, "run/alpamon/auth.sock"))
+}
 func clear(dir, path string) error {
 	info, err := os.Lstat(path)
 	if err == nil {

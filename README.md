@@ -183,11 +183,15 @@ replacements. Ordinary stops and upgrades retain the marker and the auth socket
 pathname. During a pinned upgrade, the new agent must initialize its auth
 listener and sync the marker before it can confirm the upgrade.
 
+On non-systemd hosts running Linux kernels older than 6.5, stop the agent
+before running `alpamon unregister` or `alpamon register --force`.
+
 For a manual uninstall or before capturing a reusable image, run
 `alpamon unregister` as root while the binary is still installed. Final DEB and
 RPM removal also clears this state when alpamon-pam stays installed. If cleanup
 cannot confirm the agent has exited, stop its supervisor from a root console
-and retry the removal. For an installation that should remain registered,
+and retry the removal. The package hooks check the main service PID or PID file
+and keep the marker if the kernel still lists the auth socket. For an installation that should remain registered,
 retain the marker and repair the service from that console.
 
 ### macOS (launchd)

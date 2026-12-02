@@ -86,6 +86,7 @@ func listenUnixLabeled(path string, l sockcreateLabeler) (net.Listener, error) {
 
 	type result struct {
 		listener net.Listener
+		labeled  bool
 		err      error
 	}
 	results := make(chan result, 1)
@@ -112,7 +113,7 @@ func listenUnixLabeled(path string, l sockcreateLabeler) (net.Listener, error) {
 		if clearErr == nil {
 			runtime.UnlockOSThread()
 		}
-		results <- result{listener: listener, err: errors.Join(listenErr, clearErr)}
+		results <- result{listener: listener, labeled: true, err: errors.Join(listenErr, clearErr)}
 	}, panicked)
 
 	res := <-results
@@ -121,6 +122,10 @@ func listenUnixLabeled(path string, l sockcreateLabeler) (net.Listener, error) {
 		return res.listener, nil
 	}
 
+	if res.labeled {
+		return nil, res.err
+	}
+
 	log.Debug().Err(res.err).Msg("Auth socket keeps the process's default label")
-	return utils.ListenUnixPrivate(path) // Also clears a socket the failed listen left at path.
+	return utils.ListenUnixPrivate(path)
 }
