@@ -537,11 +537,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	// Rejected requests receive a denial. A panic after the read can close
 	// the connection without a reply.
+	reader := &io.LimitedReader{R: unixConn, N: authRequestDrainLimit}
 	deny := func(reason string) {
-		response := authRequestDenial{Type: "sudo_approval_response", Reason: reason}
-		if _, err := writeSudoDenial(unixConn, response, func() { _ = unixConn.Close() }); err != nil {
-			logSudoResponseWriteError(err, "")
-		}
+		drainRejectedAuthRequest(unixConn, reader)
+		writeAuthRequestDenial(unixConn, reason)
 	}
 	peer, ok := am.verifyPeer(unixConn)
 	if !ok {
@@ -556,7 +555,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		binding = peerBinding
 	}
 
-	frame, err := readAuthRequest(unixConn)
+	frame, err := readAuthRequest(reader)
 	if socket != nil {
 		socket.readAt = time.Now()
 		close(socket.read)
@@ -627,7 +626,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 		if abandoned {
 			am.mu.Unlock()
-			deny("Request abandoned")
+			writeAuthRequestDenial(unixConn, "Request abandoned")
 			return
 		}
 		// PAM uses a positive check to request server approval even if the
@@ -662,6 +661,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	default:
 		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
 		deny("Invalid sudo_approval_request")
+	}
+}
+
+func writeAuthRequestDenial(conn net.Conn, reason string) {
+	response := authRequestDenial{Type: "sudo_approval_response", Reason: reason}
+	if _, err := writeSudoDenial(conn, response, func() { _ = conn.Close() }); err != nil {
+		logSudoResponseWriteError(err, "")
 	}
 }
 

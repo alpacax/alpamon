@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/safego"
@@ -48,6 +49,33 @@ func (s *acceptedAuthSocket) awaitReply(readGrace context.Context) {
 }
 
 var errAuthFrameTooLarge = errors.New("auth socket request too large")
+
+const authRequestDrainLimit = 1 << 20
+
+// Clients finish writing before they read a reply. Give an in-progress write
+// time to finish, even when the rejected request has no usable frame boundary.
+func drainRejectedAuthRequest(conn net.Conn, reader *io.LimitedReader) {
+	defer safego.Recover("auth socket drain", nil)
+	end := time.Now().Add(2 * time.Second)
+	var buf [8192]byte
+	for reader.N > 0 {
+		now := time.Now()
+		if !now.Before(end) {
+			return
+		}
+		deadline := now.Add(250 * time.Millisecond)
+		if end.Before(deadline) {
+			deadline = end
+		}
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return
+		}
+		n, err := reader.Read(buf[:])
+		if n == 0 || err != nil {
+			return
+		}
+	}
+}
 
 // PAM sends one JSON object and waits for a reply without a trailing newline.
 func readAuthRequest(reader io.Reader) (data []byte, err error) {
