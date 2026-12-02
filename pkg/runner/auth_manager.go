@@ -1948,8 +1948,9 @@ func (am *AuthManager) Stop() {
 	listener, acceptDone := am.listener, am.acceptDone
 	am.socketsStopped = true
 	am.socketMu.Unlock()
+	removeSocket := func() {}
 	if listener != nil {
-		_ = listener.Close()
+		removeSocket, _ = utils.CloseUnixListenerForDrain(listener)
 	}
 	readGrace, stopReadGrace := context.WithTimeout(context.Background(), authShutdownReadGrace)
 	defer stopReadGrace()
@@ -2009,6 +2010,7 @@ func (am *AuthManager) Stop() {
 		socket.awaitReply(readGrace)
 	}
 	shutdown.Wait()
+	removeSocket()
 
 	// Events already acked finish reaching the disk; held ones stay there for
 	// the next run. Only a manager that was started has a drain to join.

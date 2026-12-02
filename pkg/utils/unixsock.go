@@ -35,3 +35,26 @@ func RemoveSocket(path string) error {
 	}
 	return os.Remove(path)
 }
+
+// CloseUnixListenerForDrain stops new connections and returns the cleanup for
+// the original socket path. Call the cleanup after accepted clients drain.
+func CloseUnixListenerForDrain(listener net.Listener) (func(), error) {
+	if private, ok := listener.(interface{ closePreservingPath() (func(), error) }); ok {
+		return private.closePreservingPath()
+	}
+	if unix, ok := listener.(*net.UnixListener); ok {
+		path := unix.Addr().String()
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode()&os.ModeSocket != 0 {
+			unix.SetUnlinkOnClose(false)
+			return func() { removeIfSame(path, info) }, unix.Close()
+		}
+	}
+	return func() {}, listener.Close()
+}
+
+func removeIfSame(path string, fi os.FileInfo) {
+	if cur, err := os.Lstat(path); err == nil && os.SameFile(fi, cur) {
+		_ = os.Remove(path) // Only a writer of the directory can swap it in between, and it could unlink it anyway.
+	}
+}

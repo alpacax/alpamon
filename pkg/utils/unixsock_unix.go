@@ -23,8 +23,17 @@ type privateListener struct {
 
 func (l *privateListener) Close() error {
 	err := l.UnixListener.Close()
-	l.closeOnce.Do(func() { removeIfSame(l.path, l.info) })
+	l.removePath()
 	return err
+}
+
+func (l *privateListener) closePreservingPath() (func(), error) {
+	l.SetUnlinkOnClose(false)
+	return l.removePath, l.UnixListener.Close()
+}
+
+func (l *privateListener) removePath() {
+	l.closeOnce.Do(func() { removeIfSame(l.path, l.info) })
 }
 
 // listenPrivateAt binds at path itself, which fails instead of replacing whatever appeared
@@ -88,10 +97,4 @@ func restrictBoundSocket(path string, fi os.FileInfo) error {
 		return fmt.Errorf("failed to set ownership on socket %s: %w", path, err)
 	}
 	return nil
-}
-
-func removeIfSame(path string, fi os.FileInfo) {
-	if cur, err := os.Lstat(path); err == nil && os.SameFile(fi, cur) {
-		_ = os.Remove(path) // Only a writer of the directory can swap it in between, and it could unlink it anyway.
-	}
 }

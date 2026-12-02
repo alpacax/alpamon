@@ -179,3 +179,55 @@ func TestListenUnixLabeledClosesTheLabeledListenerWhenClearingPanics(t *testing.
 	assert.ErrorIs(t, acceptErr, net.ErrClosed, "the labeled listener must not leak")
 	assertAuthListenerAccepts(t, listener, path)
 }
+
+// PAM 1.3.3 alpacon_approval.c:349–364 distinguishes a missing socket from
+// every other connect error, including refusal.
+func replayPAM133ConnectError(err error, failOpen bool) pamReplayResult {
+	if errors.Is(err, syscall.ENOENT) || failOpen {
+		return pamReplayAllow
+	}
+	return pamReplayDeny
+}
+
+func TestAuthSocketPathRemainsThroughShutdownReadGrace(t *testing.T) {
+	path := shortAuthSocketPath(t)
+	listener, err := listenAuthSocket(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	am := newTestAuthManager()
+	am.listener = listener
+	peer, agent := net.Pipe()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = agent.Close()
+	})
+	am.trackAuthSocket(agent)
+	stopped := make(chan struct{})
+	listenerClosed := make(chan struct{})
+	am.cancel = func() { close(listenerClosed) }
+	go func() { am.Stop(); close(stopped) }()
+	// Stop invokes cancel after Close has returned, including its path cleanup.
+	<-listenerClosed
+	_, err = os.Lstat(path)
+	assert.NoError(t, err, "retain the socket path while an accepted request is incomplete")
+	refused, err := net.Dial("unix", path)
+	if refused != nil {
+		_ = refused.Close()
+	}
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	assert.Equal(t, pamReplayDeny, replayPAM133ConnectError(err, false))
+	assert.Equal(t, pamReplayAllow, replayPAM133ConnectError(err, true))
+
+	am.untrackAuthSocket(agent)
+	<-stopped
+	_, err = os.Lstat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	missing, err := net.Dial("unix", path)
+	if missing != nil {
+		_ = missing.Close()
+	}
+	assert.ErrorIs(t, err, syscall.ENOENT)
+	assert.Equal(t, pamReplayAllow, replayPAM133ConnectError(err, false))
+	assert.Equal(t, pamReplayAllow, replayPAM133ConnectError(err, true))
+}
