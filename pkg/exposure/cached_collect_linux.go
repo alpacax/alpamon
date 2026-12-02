@@ -2,7 +2,10 @@
 
 package exposure
 
-import "strconv"
+import (
+	"context"
+	"strconv"
+)
 
 // The read trace gates storage; account and sudo results depend only on tracked bytes and the host name.
 func readAccounts(sys systemFiles) accountsData {
@@ -23,10 +26,48 @@ func readCachedSudo(sys systemFiles, host string) sudoPolicy {
 	}, func(sudoPolicy) bool { return true }, immutable[sudoPolicy])
 }
 
-func readCachedSSHDConfig(sys systemFiles) sshdConfig {
-	return cachedSource(sys.f, "sshd:"+sshdConfigPath, nil, func(f *fsReader) sshdConfig {
-		return parseSSHDConfig(systemFiles{f: f})
-	}, func(d sshdConfig) bool { return d.readAll && !d.configIncomplete && len(d.reasons) == 0 }, immutable[sshdConfig])
+type sshdDirectoryBudget struct {
+	remaining int
+}
+
+func (b *sshdDirectoryBudget) take(ctx context.Context) bool {
+	if b == nil {
+		return true
+	}
+	if ctx.Err() != nil || b.remaining == 0 {
+		return false
+	}
+	b.remaining--
+	return true
+}
+
+func readCachedSSHDConfig(ctx context.Context, sys systemFiles) (sshdConfig, func() bool) {
+	// The category owns this budget, including cache validation enumerations.
+	f := sys.f
+	reader := &fsReader{rootFD: f.rootFD, root: f.root, mapOwner: f.mapOwner, cache: f.cache, epoch: f.epoch, collection: f.collection, now: f.now, cacheStat: f.cacheStat, scan: &sshdDirectoryBudget{remaining: maxIncludeFiles}}
+	reader.noOpenat2.Store(f.noOpenat2.Load())
+	config, deps := cachedSourceValidated(ctx, reader, "sshd:"+sshdConfigPath, nil, func(f *fsReader) sshdConfig {
+		return parseSSHDConfigContext(ctx, systemFiles{f: f})
+	}, func(d sshdConfig) bool { return d.canDerive() && len(d.reasons) == 0 }, immutable[sshdConfig], func(d sshdConfig) sshdConfig {
+		d.derivationUnsupported = true
+		return d
+	})
+	return config, func() bool {
+		// Recent files may be confirmed within this collection.
+		reader.trace = &sourceTrace{}
+		if !reader.unchanged(ctx, deps) {
+			return false
+		}
+		// A glob can gain a match after its first scan without a timestamp
+		// change. Compare fresh listings after all file checks are complete.
+		var listings []sourceDependency
+		for _, dep := range deps {
+			if dep.listed {
+				listings = append(listings, dep)
+			}
+		}
+		return reader.unchanged(ctx, listings)
+	}
 }
 
 type cachedKeyFile struct {

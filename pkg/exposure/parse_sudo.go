@@ -1,6 +1,7 @@
 package exposure
 
 import (
+	"context"
 	"path"
 	"slices"
 	"strings"
@@ -105,7 +106,7 @@ func readSudoPolicy(src systemSource, hostname string) sudoPolicy {
 		pol.unresolved = true
 		return pol
 	}
-	if rs := src.load(sudoersRSPath); rs.status != statusAbsent {
+	if rs := src.load(context.Background(), sudoersRSPath); rs.status != statusAbsent {
 		// sudo-rs prefers this file when it exists; which binary answers to
 		// "sudo" is not something a file read can settle.
 		pol.unresolved = true
@@ -122,7 +123,7 @@ func readSudoPolicy(src systemSource, hostname string) sudoPolicy {
 }
 
 func sudoersFileFromConf(src systemSource) (string, bool) {
-	l := src.load(sudoConfPath)
+	l := src.load(context.Background(), sudoConfPath)
 	if l.status == statusAbsent {
 		return sudoersPath, true
 	}
@@ -183,7 +184,7 @@ type sudoReader struct {
 }
 
 func (r *sudoReader) file(name string, depth int, top bool) {
-	r.walker.file(name, depth, func(l loaded) {
+	r.walker.file(context.Background(), name, depth, func(l loaded) {
 		if l.status == statusAbsent && top {
 			return // no sudoers file: sudo grants nothing
 		}
@@ -300,7 +301,7 @@ func (r *sudoReader) line(source, text string, depth int) {
 }
 
 func (r *sudoReader) includeDir(dir string, depth int) {
-	names, l := r.src.list(dir)
+	names, l := r.src.list(context.Background(), dir)
 	r.pol.global.merge(l.reasons)
 	if l.status == statusAbsent {
 		return
