@@ -507,6 +507,13 @@ func (am *AuthManager) lookupSessionLocked(sid int, sidOK bool, parentPID int) (
 
 type sudoIdentityResolver func(pid, parent int, binding sudoPeerBinding) sudoIdentity
 
+// authRequestDenial omits identity because the request could not be classified.
+type authRequestDenial struct {
+	Type     string `json:"type"`
+	Approved bool   `json:"approved"`
+	Reason   string `json:"reason"`
+}
+
 func (am *AuthManager) handleSudoRequest(unixConn net.Conn) {
 	am.handleSudoRequestWithIdentity(unixConn, sudoIdentityFor, sessionID)
 }
@@ -528,9 +535,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 	}()
 
-	// Every accepted connection gets a reply frame, including rejected requests.
+	// Rejected requests receive a denial. A panic after the read can close
+	// the connection without a reply.
 	deny := func(reason string) {
-		am.sendSudoApprovalResponse(unixConn, SudoApprovalRequest{}, false, reason, "")
+		response := authRequestDenial{Type: "sudo_approval_response", Reason: reason}
+		if _, err := writeSudoDenial(unixConn, response, func() { _ = unixConn.Close() }); err != nil {
+			logSudoResponseWriteError(err, "")
+		}
 	}
 	peer, ok := am.verifyPeer(unixConn)
 	if !ok {

@@ -72,7 +72,7 @@ func (a *sudoAffirmativeAttempt) settle() {
 
 // writeSudoDenial writes one JSON frame. A progressing short write advances
 // the cursor; an unrecoverable write error reports how many bytes were sent.
-func writeSudoDenial(conn net.Conn, response SudoApprovalResponse, closeConnection func()) (int, error) {
+func writeSudoDenial[T SudoApprovalResponse | authRequestDenial](conn net.Conn, response T, closeConnection func()) (int, error) {
 	data, err := json.Marshal(response)
 	if err != nil {
 		return 0, err

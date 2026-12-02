@@ -410,6 +410,10 @@ func TestReadAuthRequestAcrossReadsAtSizeLimit(t *testing.T) {
 
 func assertAuthDenial(t *testing.T, data []byte) {
 	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &fields))
+	assert.NotContains(t, fields, "is_alpacon_user")
+	assert.Len(t, fields, 3)
 	var response struct {
 		Type     string
 		Approved *bool
@@ -516,7 +520,7 @@ func TestHandleSudoRequest_AnswersBeforeClosingWhenReadFails(t *testing.T) {
 	_ = client.Close()
 }
 
-func TestHandleSudoRequest_ClosesConnectionOnPanic(t *testing.T) {
+func TestHandleSudoRequest_DeniesOnReadPanic(t *testing.T) {
 	am := newTestAuthManager()
 	client, server := net.Pipe()
 	conn := panicOnReadConn{&closeTrackingConn{Conn: server}}
@@ -529,6 +533,30 @@ func TestHandleSudoRequest_ClosesConnectionOnPanic(t *testing.T) {
 	<-done
 	assert.True(t, conn.isClosed(), "a panicking handler left the descriptor open")
 	_ = client.Close()
+}
+
+func TestHandleSudoRequest_ClosesConnectionOnHandlerPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newTestAuthManager()
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		called := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			am.handleSudoRequestWithIdentity(server, func(int, int, sudoPeerBinding) sudoIdentity {
+				close(called)
+				panic("identity lookup failed")
+			})
+		}()
+		_, err := io.WriteString(client, `{"type":"check_user","pid":42}`)
+		require.NoError(t, err)
+		data, err := io.ReadAll(client)
+		require.NoError(t, err)
+		assert.Empty(t, data)
+		<-done
+		<-called
+	})
 }
 
 // blockingWriteConn parks the first Write until release is closed, holding a
