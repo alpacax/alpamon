@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -114,6 +115,15 @@ func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {
 // until released.
 func stalledSession(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *recordingControl, *PtyClient, *stalledTerminal) {
 	t.Helper()
+	r, server, control, pc, terminal, _ := stalledInput(t)
+	return r, server, control, pc, terminal
+}
+
+// stalledInput is stalledSession that also returns a channel closed once
+// the input path has timed out on the stalled chunk and released the input
+// lock, leaving the chunk in flight.
+func stalledInput(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *recordingControl, *PtyClient, *stalledTerminal, <-chan struct{}) {
+	t.Helper()
 	server := &fakeControlServer{}
 	server.set(workSessionActive, 0)
 	r := newTestRegistry(server)
@@ -126,7 +136,11 @@ func stalledSession(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *re
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	pc := &PtyClient{sessionID: "websh-1", workSession: binding, input: terminalInput{writer: terminal}}
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(governedInput(t, binding, []byte("ls\n"))) }()
+	released := make(chan struct{})
+	go func() {
+		written <- pc.writeQueuedInput(governedInput(t, binding, []byte("ls\n")))
+		close(released)
+	}()
 	<-terminal.started
 	t.Cleanup(func() {
 		select {
@@ -136,7 +150,7 @@ func stalledSession(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *re
 		}
 		<-written
 	})
-	return r, server, control, pc, terminal
+	return r, server, control, pc, terminal, released
 }
 
 func TestPauseConfirmsAChunkWrittenWithinTheBound(t *testing.T) {
@@ -178,5 +192,76 @@ func TestEndWithInputInFlightKeepsSurvivorsAndUnsupported(t *testing.T) {
 		result := server.lastResult(t)
 		assert.Equal(t, controlResultUnsupported, result.Result)
 		assert.Empty(t, result.Error)
+	})
+}
+
+// teardownControl runs while End tears down the session's processes.
+type teardownControl struct {
+	*recordingControl
+	during func()
+}
+
+func (c teardownControl) End(id string, owned OwnedWork) (ProcessEffect, error) {
+	c.during()
+	return c.recordingControl.End(id, owned)
+}
+
+// returnDuringTeardown makes the stalled write return while End tears down
+// the session's processes, as it does once the terminal closes. Call it
+// inside a synctest bubble.
+func returnDuringTeardown(t *testing.T, r *WorkSessionRegistry, control *recordingControl, terminal *stalledTerminal) {
+	t.Helper()
+	r.mu.Lock()
+	s := r.sessions[wsID]
+	r.mu.Unlock()
+	r.processes = teardownControl{recordingControl: control, during: func() {
+		close(terminal.release)
+		synctest.Wait()
+		require.Zero(t, s.inputWrites.Load())
+	}}
+}
+
+// settleEndedSession lets the ended session's inventory loop see its
+// admission released and exit before the bubble closes. Register it before
+// the session is admitted, so that it runs after the admission's cleanup.
+func settleEndedSession(t *testing.T) {
+	t.Cleanup(func() {
+		time.Sleep(workSessionInventoryInterval)
+		synctest.Wait()
+	})
+}
+
+func TestEndConfirmsInputThatReturnsDuringTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		settleEndedSession(t)
+		r, server, control, _, terminal, released := stalledInput(t)
+		<-released
+		returnDuringTeardown(t, r, control, terminal)
+		cc := &ControlClient{workSessions: r}
+		frame := controlFrame(t, "work_session_end", 1, "ended", "human_end")
+
+		cc.HandleMessage(frame)
+		original := server.lastResult(t)
+		assert.Equal(t, controlResultConfirmed, original.Result)
+		assert.Empty(t, original.Error)
+
+		cc.HandleMessage(frame)
+		assert.Equal(t, 1, control.endCount(), "the duplicate End does not act again")
+		assert.Equal(t, 2, server.resultCount())
+		assert.Equal(t, original, server.lastResult(t), "the duplicate End replays the confirmed receipt")
+	})
+}
+
+func TestEndReportsSurvivorsWhenInputReturnsDuringTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		settleEndedSession(t)
+		r, server, control, _, terminal, released := stalledInput(t)
+		<-released
+		control.endErr = errProcessSurvivors
+		returnDuringTeardown(t, r, control, terminal)
+		(&ControlClient{workSessions: r}).HandleMessage(controlFrame(t, "work_session_end", 1, "ended", "human_end"))
+		result := server.lastResult(t)
+		assert.Equal(t, controlResultFailed, result.Result)
+		assert.Equal(t, errorCodeSurvivors, result.Error)
 	})
 }

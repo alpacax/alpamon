@@ -1020,6 +1020,11 @@ func (r *WorkSessionRegistry) applyTransition(msg workSessionControl, release fu
 	case workSessionEnded:
 		release()
 		effect, err = r.endProcesses(msg.WorkSessionID, s)
+		// A pending write can return while the processes end, as it does
+		// once the terminal closes. The ended state keeps new writes from
+		// starting after the input lock is released, so the count only
+		// falls and a second sample can clear input_in_flight.
+		inputInFlight = inputInFlight && s.inputWrites.Load() > 0
 	}
 	if inputInFlight {
 		err = errors.Join(err, errInputInFlight)
