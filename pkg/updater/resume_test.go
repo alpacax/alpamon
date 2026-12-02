@@ -75,7 +75,10 @@ func newResumeFixture(t *testing.T, grace time.Duration) *resumeFixture {
 	require.NoError(t, os.WriteFile(f.marker.RollbackPath, []byte("old"), 0755))
 	require.NoError(t, WritePending(f.marker))
 
+	ready := make(chan struct{})
+	close(ready)
 	f.deps = ResumeDeps{
+		AuthReady:     ready,
 		Running:       "2.5.0",
 		Authenticated: f.authed,
 		PostStatus: func() error {
@@ -563,5 +566,19 @@ func TestResumePending_FailedRollbackWithoutServiceManagerRestarts(t *testing.T)
 		_, done := ResumePending(t.Context(), f.deps)
 		<-done
 		assert.True(t, f.restarted.Load(), "with no guard, a restart retries the rollback")
+	})
+}
+
+func TestResumePending_ListenerUnavailableRollsBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newResumeFixture(t, time.Minute)
+		close(f.authed)
+		f.deps.AuthReady = make(chan struct{})
+		_, done := ResumePending(t.Context(), f.deps)
+		<-done
+		assert.Equal(t, "old", fileContent(t, f.marker.BinaryPath))
+		pending, err := LoadPending()
+		require.NoError(t, err)
+		assert.Contains(t, pending.RollbackDetail, "auth listener")
 	})
 }

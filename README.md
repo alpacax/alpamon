@@ -177,6 +177,19 @@ The unit sets `KillMode=process`, so restarting or stopping alpamon signals only
 
 The unit also sets `RestartPreventExitStatus=78`. Alpamon exits with 78 (`EX_CONFIG`) when startup hits a condition a restart cannot clear, such as a Linux distribution it cannot classify. systemd then leaves the service in `failed` instead of restarting it, so `systemctl status alpamon` still shows the reason. Fix the underlying condition and start the service again.
 
+On Linux, Alpamon records the first successful auth listener startup in
+`/var/lib/alpamon/auth-initialized`. Preserve this directory across container
+replacements. Ordinary stops and upgrades retain the marker and the auth socket
+pathname. During a pinned upgrade, the new agent must initialize its auth
+listener and sync the marker before it can confirm the upgrade.
+
+For a manual uninstall or before capturing a reusable image, run
+`alpamon unregister` as root while the binary is still installed. Final DEB and
+RPM removal also clears this state when alpamon-pam stays installed. If cleanup
+cannot confirm the agent has exited, stop its supervisor from a root console
+and retry the removal. For an installation that should remain registered,
+retain the marker and repair the service from that console.
+
 ### macOS (launchd)
 
 ```bash

@@ -56,6 +56,8 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 		oTags                                 = tags
 		oDetect                               = detectCloud
 		oDetectPlatform                       = detectPlatformFn
+		oPresent                              = authStatePresentFn
+		oClear                                = clearAuthStateFn
 		oEnsure                               = ensureInstalledFn
 		oWrite, oDirs, oStart, oStop, oRemove = writeConfigFileFn, ensureDirectoriesFn, startServiceFn, stopServiceFn, removeServiceFn
 		oUSSL, oUCA, oUYes, oUKeep            = unregisterSSLVerify, unregisterCaCert, unregisterYes, unregisterKeepConfig
@@ -66,6 +68,8 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 		tags = oTags
 		detectCloud = oDetect
 		detectPlatformFn = oDetectPlatform
+		authStatePresentFn = oPresent
+		clearAuthStateFn = oClear
 		ensureInstalledFn = oEnsure
 		writeConfigFileFn, ensureDirectoriesFn, startServiceFn, stopServiceFn, removeServiceFn = oWrite, oDirs, oStart, oStop, oRemove
 		unregisterSSLVerify, unregisterCaCert, unregisterYes, unregisterKeepConfig = oUSSL, oUCA, oUYes, oUKeep
@@ -96,6 +100,8 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	ensureDirectoriesFn = func() error { return nil }
 	startServiceFn = func() error { return nil }
 	stopServiceFn = func() error { return nil }
+	authStatePresentFn = func() (bool, error) { return false, nil }
+	clearAuthStateFn = func() error { return nil }
 	removeServiceFn = func() error { return nil }
 
 	unregisterSSLVerify = true
@@ -433,4 +439,21 @@ func TestRemoveService_Idempotent(t *testing.T) {
 		t.Skip("set ALPAMON_TEST_SERVICE=1 to run (touches the real OS service manager)")
 	}
 	assert.NoError(t, removeService())
+}
+
+func TestUnregisterThenRegisterGoldenImage(t *testing.T) {
+	var deleted []string
+	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
+	writeConf(t, cfg, serverURL, "old-id", "old-key")
+	marker := filepath.Join(filepath.Dir(cfg), "auth-initialized")
+	require.NoError(t, os.WriteFile(marker, nil, 0600))
+	stopped := false
+	stopServiceFn = func() error { stopped = true; return nil }
+	clearAuthStateFn = func() error { require.True(t, stopped); return os.Remove(marker) }
+	require.NoError(t, runUnregister(testCmd(), nil))
+	_, err := os.Lstat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	startServiceFn = func() error { return os.WriteFile(marker, nil, 0600) }
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.FileExists(t, marker)
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alpacax/alpamon/v2/pkg/authstate"
 	"io"
 	"maps"
 	"net"
@@ -219,6 +220,7 @@ type AuthManager struct {
 	cancel          context.CancelFunc
 	pidToSessionMap map[int]*SessionInfo
 	controlClient   *ControlClient
+	authReady       chan struct{}
 	listener        net.Listener  // guarded by socketMu
 	acceptDone      chan struct{} // guarded by socketMu
 	// peerCreds reads the kernel's view of an auth.sock peer; nil drops every connection.
@@ -278,6 +280,7 @@ var (
 func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *AuthManager {
 	authManagerOnce.Do(func() {
 		authManager = &AuthManager{
+			authReady:       make(chan struct{}),
 			pidToSessionMap: make(map[int]*SessionInfo),
 			session:         session,
 			peerCreds:       peerCredentials,
@@ -333,6 +336,9 @@ func (am *AuthManager) NotifyServerReachable() {
 	}
 }
 
+// AuthReady closes after the listener is serving and its marker is durable.
+func (am *AuthManager) AuthReady() <-chan struct{} { return am.authReady }
+
 func (am *AuthManager) Start(ctx context.Context) {
 	commandgroup.CleanupEmpty()
 	am.ctx, am.cancel = context.WithCancel(ctx)
@@ -355,7 +361,10 @@ func (am *AuthManager) Start(ctx context.Context) {
 }
 
 func (am *AuthManager) startSocketListener(ctx context.Context) error {
-	socketPath := filepath.Join(utils.RunDir(), "auth.sock")
+	return am.serveAuthSocket(ctx, filepath.Join(utils.RunDir(), "auth.sock"), authstate.Arm)
+}
+
+func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, arm func() error) error {
 	socketDir := filepath.Dir(socketPath)
 
 	// Ensure socket directory exists as a fallback when systemd-tmpfiles
@@ -372,9 +381,18 @@ func (am *AuthManager) startSocketListener(ctx context.Context) error {
 	log.Info().Msgf("Auth socket created at %s", socketPath)
 
 	am.socketMu.Lock()
-	if am.socketsStopped {
+	if am.socketsStopped || ctx.Err() != nil {
 		am.socketMu.Unlock()
-		return listener.Close()
+		_, err := utils.CloseUnixListenerForDrain(listener)
+		return err
+	}
+	if err := arm(); err != nil {
+		_, _ = utils.CloseUnixListenerForDrain(listener)
+		am.socketMu.Unlock()
+		return fmt.Errorf("persist auth listener marker: %w", err)
+	}
+	if am.authReady != nil {
+		close(am.authReady)
 	}
 	acceptDone := make(chan struct{})
 	am.listener, am.acceptDone = listener, acceptDone
@@ -1974,7 +1992,11 @@ func (am *AuthManager) Stop() {
 	am.socketMu.Unlock()
 	removeSocket := func() {}
 	if listener != nil {
-		removeSocket, _ = utils.CloseUnixListenerForDrain(listener)
+		cleanup, _ := utils.CloseUnixListenerForDrain(listener)
+		// Linux PAM clients use the retained socket while the service is stopped.
+		if runtime.GOOS != "linux" {
+			removeSocket = cleanup
+		}
 	}
 	readGrace, stopReadGrace := context.WithTimeout(context.Background(), authShutdownReadGrace)
 	defer stopReadGrace()

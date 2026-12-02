@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/alpacax/alpamon/v2/pkg/authstate"
 	"io"
 	"maps"
 	"net/http"
@@ -56,6 +57,8 @@ var (
 	writeConfigFileFn   = writeConfigFile
 	ensureDirectoriesFn = ensureDirectories
 	startServiceFn      = startService
+	authStatePresentFn  = authstate.Present
+	clearAuthStateFn    = authstate.Clear
 	stopServiceFn       = stopService
 	removeServiceFn     = removeService
 	detectPlatformFn    = utils.DetectRegistrationPlatform
@@ -257,6 +260,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
+	// Keep rollback armed while the previous service and auth state are retired.
+	if force {
+		if err := stopAndClearAuth(); err != nil {
+			return err
+		}
+	}
 	// Registration is durably usable from here (config + dirs written).
 	committed = true
 
@@ -346,22 +355,20 @@ func buildRegisterRequest(cmd *cobra.Command) (RegisterRequest, error) {
 	return RegisterRequest{Name: serverName, Platform: platform, Tags: finalTags}, nil
 }
 
-// retirePriorRegistration tears down the registration that --force is replacing,
-// AFTER the new one is committed. It stops (not deletes) the previously-running
-// service so the fresh start reloads the new config; this runs even when the
-// prior config was unreadable, because a leftover service from a failed install
-// may still be running with stale credentials (the stuck case --force exists
-// for). The remote unregister needs the old id/key, so it is gated on a readable
-// prior config, and it uses the OLD config's TLS settings (sslVerify/caCert) so
-// it works against a self-signed / private-CA prior workspace.
+// retirePriorRegistration deletes the previous remote record only after the
+// new configuration is committed and the old service has stopped.
 func retirePriorRegistration(priorReg *config.ServerConfig, newID string, sslVerify bool, caCert string) {
 	if priorReg != nil && priorReg.ID != newID {
 		fmt.Printf("--force: unregistering previous server record %s ...\n", priorReg.ID)
 		migrate.BestEffortUnregister(priorReg.URL, priorReg.ID, priorReg.Key, sslVerify, caCert)
 	}
+}
+
+func stopAndClearAuth() error {
 	if err := stopServiceFn(); err != nil {
-		fmt.Printf("Warning: failed to stop the previous service: %v\n", err)
+		return fmt.Errorf("stop previous agent: %w", err)
 	}
+	return clearAuthStateFn()
 }
 
 // printRegisterSuccess prints the post-registration summary banner.

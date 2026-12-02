@@ -25,6 +25,8 @@ type ResumeDeps struct {
 	// Authenticated is closed once the console connection has carried
 	// traffic, the "reconnected" health signal.
 	Authenticated <-chan struct{}
+	// AuthReady closes after the auth listener and its durable state are ready.
+	AuthReady <-chan struct{}
 	// PostStatus reports status to the console; nil error is success.
 	PostStatus func() error
 	// Poster sends the upgrade report.
@@ -97,6 +99,14 @@ func confirmHealth(ctx context.Context, p *PendingUpgrade, d ResumeDeps) {
 		rollback(ctx, p, d, "the upgraded agent did not reconnect to the console before the deadline")
 		return
 	case <-d.Authenticated:
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		rollback(ctx, p, d, "the auth listener did not become ready before the deadline")
+		return
+	case <-d.AuthReady:
 	}
 
 	for {

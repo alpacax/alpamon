@@ -195,7 +195,7 @@ func runAgent(ready chan<- struct{}) {
 
 	// Pinned upgrade: if the previous process left an intent marker, confirm
 	// this version's health or report the rollback that already happened.
-	if hook := wirePendingUpgrade(ctx, wsClient, session); hook != nil {
+	if hook := wirePendingUpgrade(ctx, wsClient, session, authManager.AuthReady()); hook != nil {
 		authHooks = append(authHooks, hook)
 	}
 	wsClient.SetOnAuthenticated(func() {
@@ -381,12 +381,13 @@ func wirePendingMigration(ctx context.Context, wsClient *runner.WebsocketClient,
 // wirePendingUpgrade resumes a pinned upgrade the previous process left in
 // flight and returns the hook that tells its health check the console
 // connection is up, or nil when no upgrade is in flight.
-func wirePendingUpgrade(ctx context.Context, wsClient *runner.WebsocketClient, session *scheduler.Session) func() {
+func wirePendingUpgrade(ctx context.Context, wsClient *runner.WebsocketClient, session *scheduler.Session, authReady <-chan struct{}) func() {
 	authenticated := make(chan struct{})
 	var once sync.Once
 	found, _ := updater.ResumePending(ctx, updater.ResumeDeps{
 		Running:        version.Version,
 		Authenticated:  authenticated,
+		AuthReady:      authReady,
 		PostStatus:     func() error { return runner.ReportUpgradeStatus(session) },
 		Poster:         session,
 		ServiceManager: updater.DefaultServiceManager(),

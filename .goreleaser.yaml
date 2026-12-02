@@ -108,6 +108,9 @@ nfpms:
     bindir: /usr/bin/
 
     contents:
+      - src: "scripts/postremove.sh"
+        dst: "/usr/libexec/alpamon/remove-auth-state"
+
       - src: "configs/tmpfile.conf"
         dst: "/usr/lib/tmpfiles.d/{{ .ProjectName }}.conf"
 
@@ -133,6 +136,9 @@ nfpms:
         dependencies:
           - zip
           - sqlite3
+          - python3
+          - procps
+          - util-linux
           - nftables | iptables
         file_name_template: '{{ .PackageName }}_{{ trimprefix .Version "v" }}_{{ .Os }}_{{ .Arch }}'
         recommends:
@@ -141,6 +147,9 @@ nfpms:
         dependencies:
           - zip
           - sqlite
+          - python3
+          - procps-ng
+          - util-linux
           - nftables | iptables
         file_name_template: '{{ .PackageName }}-{{ trimprefix .Version "v" }}-1.{{ .Os }}.{{ .Arch }}'
         recommends:

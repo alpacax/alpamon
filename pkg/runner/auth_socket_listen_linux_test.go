@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -221,13 +222,50 @@ func TestAuthSocketPathRemainsThroughShutdownReadGrace(t *testing.T) {
 
 	am.untrackAuthSocket(agent)
 	<-stopped
-	_, err = os.Lstat(path)
-	assert.ErrorIs(t, err, os.ErrNotExist)
-	missing, err := net.Dial("unix", path)
-	if missing != nil {
-		_ = missing.Close()
+	_, err = net.Dial("unix", path)
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	assert.Equal(t, pamReplayDeny, replayPAM133ConnectError(err, false))
+}
+
+func TestAuthReadyRequiresBoundListenerAndDurableMarker(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		path := shortAuthSocketPath(t)
+		am := newTestAuthManager()
+		am.authReady = make(chan struct{})
+		done := make(chan error, 1)
+		bound := make(chan struct{})
+		persist := make(chan struct{})
+		go func() {
+			done <- am.serveAuthSocket(context.Background(), path, func() error {
+				close(bound)
+				<-persist
+				if fail {
+					return errors.New("marker sync failed")
+				}
+				return nil
+			})
+		}()
+		<-bound
+		conn, err := net.Dial("unix", path)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+		select {
+		case <-am.AuthReady():
+			t.Fatal("published readiness before marker sync")
+		default:
+		}
+		close(persist)
+		if fail {
+			require.ErrorContains(t, <-done, "marker sync failed")
+			select {
+			case <-am.AuthReady():
+				t.Fatal("published readiness after sync failure")
+			default:
+			}
+		} else {
+			<-am.AuthReady()
+			am.Stop()
+			require.NoError(t, <-done)
+		}
 	}
-	assert.ErrorIs(t, err, syscall.ENOENT)
-	assert.Equal(t, pamReplayAllow, replayPAM133ConnectError(err, false))
-	assert.Equal(t, pamReplayAllow, replayPAM133ConnectError(err, true))
 }

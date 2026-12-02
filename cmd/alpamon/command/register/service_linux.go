@@ -3,11 +3,17 @@ package register
 import (
 	"errors"
 	"fmt"
+	"github.com/alpacax/alpamon/v2/pkg/pidfile"
+	"golang.org/x/sys/unix"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
@@ -98,13 +104,136 @@ func printManualStartHint() {
 
 // stopService stops the alpamon systemd unit without disabling it. Used by
 // register --force to bounce the unit so the fresh start reloads the new config.
-// Best-effort/idempotent: a `systemctl stop` of an already-stopped or
-// non-existent unit is ignored. No-op on hosts without systemd.
+// A detached process belongs to its supervisor. Preserve auth state when its
+// exit cannot be confirmed, including a stale PID now used by another process.
 func stopService() error {
+	if err := cancelDeferredRestart(); err != nil {
+		return err
+	}
 	if utils.HasSystemd() {
-		_, _ = exec.Command("systemctl", "stop", "alpamon.service").CombinedOutput()
+		for _, unit := range []string{"alpamon-restart.timer", "alpamon-restart.service", "alpamon.service"} {
+			if output, err := exec.Command("systemctl", "stop", unit).CombinedOutput(); err != nil {
+				state, check := exec.Command("systemctl", "show", "-p", "LoadState", "--value", unit).Output()
+				if check != nil || strings.TrimSpace(string(state)) != "not-found" {
+					return fmt.Errorf("stop %s: %w: %s", unit, err, output)
+				}
+			}
+		}
+	}
+	data, err := os.ReadFile(pidfile.FilePath("alpamon"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return errors.New("cannot verify agent PID file")
+	}
+	if err = syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	if err := stopDetachedAgent(pid); err != nil {
+		return fmt.Errorf("stop the agent with its supervisor and retry: %w", err)
 	}
 	return nil
+}
+
+// Use postinstall's lock so a worker that already checked its token finishes
+// before the service is stopped. A later worker will find its token missing.
+func cancelDeferredRestart() error {
+	dir, err := unix.Open("/run/alpamon", unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	var st unix.Stat_t
+	if err = unix.Fstat(dir, &st); err != nil {
+		return err
+	}
+	if st.Uid != 0 || st.Mode&0022 != 0 {
+		return errors.New("unsafe agent runtime directory")
+	}
+	fd, err := unix.Openat(dir, "restart.lock", unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err = unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 {
+		return errors.New("unsafe agent restart lock")
+	}
+	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("restart is in progress; retry when it finishes: %w", err)
+	}
+	if err = unix.Unlinkat(dir, "restart.token", 0); errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
+}
+
+// The peer handle pins the listener process before its identity is checked.
+func stopDetachedAgent(pid int) error {
+	peerConn, err := net.DialTimeout("unix", filepath.Join(utils.RunDir(), "auth.sock"), time.Second)
+	if err != nil {
+		return err
+	}
+	conn := peerConn.(*net.UnixConn)
+	file, err := conn.File()
+	_ = conn.Close()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	fd := int(file.Fd())
+	handle, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(handle) }()
+	peer, err := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil {
+		return err
+	}
+	if peer.Uid != 0 || int(peer.Pid) != pid {
+		return errors.New("agent listener identity changed")
+	}
+	self, err := os.Stat("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	target, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(self, target) {
+		return errors.New("agent executable differs")
+	}
+	if err = unix.PidfdSendSignal(handle, unix.SIGTERM, nil, 0); err != nil {
+		return err
+	}
+	_ = file.Close() // Let the agent drain this connection.
+	fds := []unix.PollFd{{Fd: int32(handle), Events: unix.POLLIN}}
+	deadline := time.Now().Add(time.Minute)
+	for remaining := time.Until(deadline); remaining > 0; remaining = time.Until(deadline) {
+		_, err = unix.Poll(fds, int(remaining.Milliseconds())+1)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fds[0].Revents&unix.POLLIN != 0 {
+			return nil
+		}
+	}
+	return errors.New("agent exit was not confirmed")
 }
 
 // removeService stops and disables the alpamon systemd unit (full teardown for

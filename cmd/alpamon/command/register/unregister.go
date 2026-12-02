@@ -57,22 +57,20 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	// Genuinely nothing to do only when there is no local config (or just an
-	// empty size-0 placeholder). A present-but-malformed config still needs
-	// local cleanup so the host can re-register. A non-not-exist stat error
-	// (e.g. permission) is surfaced rather than silently treated as "no config".
+	// Interrupted teardown can leave auth state after the config disappears.
 	info, statErr := os.Stat(configPath)
-	switch {
-	case os.IsNotExist(statErr):
-		fmt.Printf("No registration found at %s.\n", configPath)
-		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
-		return nil
-	case statErr != nil:
+	if statErr != nil && !os.IsNotExist(statErr) {
 		return fmt.Errorf("inspect config %s: %w", configPath, statErr)
-	case info.Size() == 0:
-		fmt.Printf("No registration found at %s (empty config).\n", configPath)
-		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
-		return nil
+	}
+	if os.IsNotExist(statErr) || info.Size() == 0 {
+		present, err := authStatePresentFn()
+		if err != nil {
+			return err
+		}
+		if !present {
+			fmt.Printf("No registration found at %s.\n", configPath)
+			return nil
+		}
 	}
 
 	// Read best-effort: srv is nil when the config is present but malformed
@@ -88,6 +86,9 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("aborted")
 	}
 
+	if err := stopAndClearAuth(); err != nil {
+		return err
+	}
 	if srv != nil {
 		// Talk to the server with its OWN recorded TLS settings by default, so
 		// the DELETE works on self-signed / private-CA workspaces. The flags
@@ -103,7 +104,7 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		fmt.Printf("Unregistering %s from %s ...\n", srv.ID, srv.URL)
 		migrate.BestEffortUnregister(srv.URL, srv.ID, srv.Key, sslVerify, caCert)
 	} else {
-		fmt.Printf("Config at %s is present but unreadable (%v); skipping the remote unregister.\n", configPath, readErr)
+		fmt.Printf("Cannot read registration from %s (%v); skipping the remote unregister.\n", configPath, readErr)
 		fmt.Println("Remove the server from the Alpacon console manually if it lingers.")
 	}
 
