@@ -272,6 +272,26 @@ func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, ex
 	return ctx.Err()
 }
 
+// CanAdmit reports whether the store's quarantine and clock allow admission.
+// Individual grants still go through Consume.
+func (s *Store) CanAdmit(ctx context.Context) bool {
+	var ready bool
+	err := s.transaction(ctx, func(conn *sql.Conn) error {
+		st, err := s.readState(ctx, conn)
+		if err != nil {
+			return err
+		}
+		quarantined, _, err := s.refreshEpoch(ctx, conn, st)
+		if err != nil {
+			return err
+		}
+		now := s.wall().Unix()
+		ready = !quarantined && !st.ClockViolation && now >= st.Floor && now >= st.Highest-skew
+		return nil
+	})
+	return err == nil && ready
+}
+
 // Prune removes rows whose retention period is over according to the durable
 // floor. This operation never advances the floor from wall-clock time alone.
 func (s *Store) Prune(ctx context.Context) error {
@@ -305,6 +325,8 @@ func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st state) (boo
 		return true, 0, err
 	}
 	if epoch != st.Epoch || elapsed < time.Duration(st.AdmitAfter)-quarantine {
+		// A changed boot epoch intentionally starts a fresh quarantine to defend
+		// against rollback. Elapsed time from the old epoch cannot prove readiness.
 		_, err := conn.ExecContext(ctx, "UPDATE state SET epoch = ?, admit_after = ? WHERE id = 1",
 			epoch, int64(elapsed+quarantine))
 		return true, elapsed, err

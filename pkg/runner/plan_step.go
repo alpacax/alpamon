@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/planstep"
@@ -53,6 +54,7 @@ func (wc *WebsocketClient) prunePlanStepNonces(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	ready := store.CanAdmit(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -60,6 +62,10 @@ func (wc *WebsocketClient) prunePlanStepNonces(ctx context.Context) {
 		case <-ticker.C:
 			if err := store.Prune(ctx); err != nil && ctx.Err() == nil {
 				log.Warn().Err(err).Msg("Plan-step nonce cleanup failed.")
+			}
+			current := store.CanAdmit(ctx)
+			if current != ready && ctx.Err() == nil && wc.apiSession != nil && scheduler.Rqueue != nil {
+				ready = syncServerData(wc.apiSession)
 			}
 		}
 	}
@@ -96,9 +102,13 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 		log.Warn().Err(err).Msg("Refused plan_step.")
 		return
 	}
-	if !planStepConfigured() {
-		wc.rejectCommand(grant.CommandID, "plan_step execution identity unavailable")
-		return
+	resolveIdentity := wc.planStepIdentity
+	if resolveIdentity == nil {
+		if !planStepConfigured() {
+			wc.rejectCommand(grant.CommandID, "plan_step execution identity unavailable")
+			return
+		}
+		resolveIdentity = resolvePlanStepIdentity
 	}
 	store := localPlanStepStore()
 	if store == nil {
@@ -124,15 +134,26 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 		WorkSessionExpiresAt: time.Unix(grant.WorkSessionExpiresAt, 0).UTC().Format(time.RFC3339),
 	}
 	wc.submitCommand(command, protocol.CommandData{}, &planStepAdmission{
-		store: store,
+		store: store, resolveIdentity: resolveIdentity,
 		claim: planstep.Claim{Enrollment: grant.EnrollmentID, Nonce: nonce,
 			IssuedAt: grant.IssuedAt, ExpiresAt: grant.ExpiresAt},
 	})
 }
 
+type planStepIdentityResolver func(username, group string) (*syscall.SysProcAttr, error)
+
+func resolvePlanStepIdentity(username, group string) (*syscall.SysProcAttr, error) {
+	identity, err := utils.Demote(username, group, utils.DemoteOptions{ValidateGroup: true})
+	if err != nil || identity == nil {
+		return nil, err
+	}
+	return identity.SysProcAttr, nil
+}
+
 type planStepAdmission struct {
-	store *planstep.Store
-	claim planstep.Claim
+	store           *planstep.Store
+	claim           planstep.Claim
+	resolveIdentity planStepIdentityResolver
 }
 
 func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Session, commandID string) (context.Context, error) {

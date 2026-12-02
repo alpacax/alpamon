@@ -40,6 +40,35 @@ func TestStoreQuarantineAndReplay(t *testing.T) {
 	assert.ErrorIs(t, err, ErrConsumed)
 }
 
+func TestStoreCanAdmitChecksQuarantineAndClock(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "nonces.sqlite3"), "s1", "prod")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	var epoch string
+	var admitAfter int64
+	require.NoError(t, store.db.QueryRowContext(ctx, "SELECT epoch, admit_after FROM state WHERE id = 1").Scan(&epoch, &admitAfter))
+	elapsed := time.Duration(admitAfter) - time.Nanosecond
+	store.clock = func() (string, time.Duration, error) { return epoch, elapsed, nil }
+	store.wall = func() time.Time { return time.Unix(1000, 0) }
+	assert.False(t, store.CanAdmit(ctx), "quarantine has not elapsed")
+	elapsed++
+	assert.True(t, store.CanAdmit(ctx), "readiness begins at admit_after")
+
+	_, err = store.db.ExecContext(ctx, "UPDATE state SET clock_violation = 1 WHERE id = 1")
+	require.NoError(t, err)
+	assert.False(t, store.CanAdmit(ctx), "a latched violation suppresses readiness after quarantine")
+	_, err = store.db.ExecContext(ctx, "UPDATE state SET clock_violation = 0 WHERE id = 1")
+	require.NoError(t, err)
+	assert.True(t, store.CanAdmit(ctx))
+
+	epoch = "changed-epoch"
+	elapsed = time.Second
+	assert.False(t, store.CanAdmit(ctx), "a new boot intentionally requires another quarantine")
+	elapsed += quarantine
+	assert.True(t, store.CanAdmit(ctx), "the new boot becomes ready after its own quarantine")
+}
+
 func TestStoreClockJumpCapsFloor(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open(ctx, filepath.Join(t.TempDir(), "nonces.sqlite3"), "s1", "prod")

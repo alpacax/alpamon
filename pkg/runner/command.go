@@ -11,7 +11,6 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
-	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -160,14 +159,14 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 	}
 
 	if cr.planStep != nil {
-		identity, err := utils.Demote(cr.command.User, cr.command.Group, utils.DemoteOptions{ValidateGroup: true})
-		if err != nil || identity == nil || identity.SysProcAttr == nil {
+		credentials, err := cr.planStep.resolveIdentity(cr.command.User, cr.command.Group)
+		if err != nil || credentials == nil {
 			log.Warn().Err(err).Msg("Unable to apply plan-step credentials.")
 			exitCode = 1
 			result = "plan_step execution identity unavailable"
 			return nil
 		}
-		ctx = common.WithCommandCredentials(ctx, identity.SysProcAttr)
+		ctx = common.WithCommandCredentials(ctx, credentials)
 	}
 
 	ctx, releaseWorkSession, refusal := cr.admitWorkSession(ctx)

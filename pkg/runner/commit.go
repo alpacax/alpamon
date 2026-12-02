@@ -18,6 +18,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/exposure"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/alpacax/alpamon/v2/pkg/signing"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/google/go-cmp/cmp"
@@ -322,13 +323,15 @@ func takeExposureKey(keys []string) (rest []string, exposureOnly bool) {
 	return rest, len(rest) == 0
 }
 
-func syncServerData(session *scheduler.Session) {
+func syncServerData(session *scheduler.Session) bool {
 	loadAvg, err := getLoadAverage()
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to retrieve load average.")
 	}
 	entry := commitDefs["server"]
-	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), newServerData(loadAvg), 80, time.Time{})
+	data := newServerData(loadAvg)
+	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), data, 80, time.Time{})
+	return slices.Contains(data.Capabilities, signing.PlanStepSignatureV1)
 }
 
 func newServerData(load float64) *ServerData {

@@ -31,7 +31,7 @@ func agentCapabilities() []string {
 		if store := localPlanStepStore(); store != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if store.Prune(ctx) == nil {
+			if store.CanAdmit(ctx) {
 				capabilities = append(capabilities, signing.PlanStepSignatureV1)
 			}
 		}

@@ -81,6 +81,9 @@ func (h *ShellHandler) handleShellCommand(ctx context.Context, args *common.Comm
 	groupname := args.Groupname
 
 	env := args.Env
+	if args.SingleStart {
+		ctx = common.WithLiteralArguments(ctx)
+	}
 
 	timeout := args.Timeout
 	if timeout == 0 {

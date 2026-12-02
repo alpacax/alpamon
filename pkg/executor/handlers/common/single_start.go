@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
@@ -19,4 +20,17 @@ func SingleStartDirectArgs(line string) ([]string, error) {
 		}
 	}
 	return args, nil
+}
+
+type literalArgumentsKey struct{}
+
+// WithLiteralArguments disables executor-side argument expansion.
+func WithLiteralArguments(ctx context.Context) context.Context {
+	return context.WithValue(ctx, literalArgumentsKey{}, true)
+}
+
+// LiteralArguments reports whether argument expansion is disabled.
+func LiteralArguments(ctx context.Context) bool {
+	literal, _ := ctx.Value(literalArgumentsKey{}).(bool)
+	return literal
 }

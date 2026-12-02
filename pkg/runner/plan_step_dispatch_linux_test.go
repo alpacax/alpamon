@@ -1,0 +1,211 @@
+package runner
+
+import (
+	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/planstep"
+	"github.com/alpacax/alpamon/v2/internal/pool"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/alpacax/alpamon/v2/pkg/signing"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+)
+
+type planStepDispatchTestExecutor struct {
+	t           *testing.T
+	credentials *syscall.SysProcAttr
+	starts      atomic.Int32
+}
+
+func (*planStepDispatchTestExecutor) HasHandler(string) bool { return true }
+
+func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command string, args *common.CommandArgs) (int, string, error) {
+	assert.Equal(d.t, common.ShellCmd.String(), command)
+	assert.True(d.t, args.SingleStart)
+	assert.Equal(d.t, "/bin/true ignored", args.Command)
+	assert.Same(d.t, d.credentials, common.CommandCredentialsFromContext(ctx))
+	guard := common.ProcessStartGuardFromContext(ctx)
+	if !assert.NotNil(d.t, guard) {
+		return 1, "missing process-start guard", nil
+	}
+	release, err := guard()
+	if err != nil {
+		return 1, err.Error(), err
+	}
+	argv := strings.Fields(args.Command)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	err = cmd.Start()
+	release()
+	if err != nil {
+		return 1, err.Error(), err
+	}
+	d.starts.Add(1)
+	if err := cmd.Wait(); err != nil {
+		return 1, err.Error(), err
+	}
+	return 0, "started", nil
+}
+
+func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
+	var uptime unix.Timespec
+	require.NoError(t, unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime))
+	if uptime.Sec < 360 {
+		t.Skip("the test fixture requires at least six minutes of boot time")
+	}
+	for _, tc := range []struct {
+		name    string
+		state   string
+		file    bool
+		refusal string
+	}{
+		{name: "dispatched", state: workSessionActive},
+		{name: "paused Work Session", state: workSessionPaused, refusal: errWorkSessionPaused.Error()},
+		{name: "missing verified file", state: workSessionActive, file: true, refusal: FileOpenFailedCode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
+			store, err := planstep.Open(ctx, path, "s1", "prod")
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			db, err := sql.Open("sqlite", path)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, db.Close()) })
+			_, err = db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(360*time.Second))
+			require.NoError(t, err)
+
+			previousStore := localPlanStepStore
+			localPlanStepStore = func() *planstep.Store { return store }
+			t.Cleanup(func() { localPlanStepStore = previousStore })
+			previousSettings := config.GlobalSettings
+			config.GlobalSettings = config.Settings{HTTPThreads: 1}
+			t.Cleanup(func() { config.GlobalSettings = previousSettings })
+
+			var acks atomic.Int32
+			results := make(chan protocol.CommandResponse, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/events/commands/c1/ack/":
+					acks.Add(1)
+					var consumed int
+					assert.NoError(t, db.QueryRowContext(r.Context(), "SELECT count(*) FROM consumed").Scan(&consumed))
+					assert.Equal(t, 1, consumed)
+				case "/api/events/commands/c1/fin/":
+					var result protocol.CommandResponse
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
+					results <- result
+				case "/api/events/events/":
+					// The reporter also announces its startup.
+				default:
+					t.Errorf("unexpected request path %s", r.URL.Path)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			public, private, err := ed25519.GenerateKey(nil)
+			require.NoError(t, err)
+			keyServer := newTestKeyServer(t, public, "k1")
+			t.Cleanup(keyServer.Close)
+
+			session := &scheduler.Session{BaseURL: server.URL, Client: server.Client()}
+			cm := agent.NewContextManager()
+			previousQueue := scheduler.Rqueue
+			t.Cleanup(func() { scheduler.Rqueue = previousQueue })
+			reporters := scheduler.StartReporters(session, cm)
+			workers := pool.NewPool(1, 1)
+			t.Cleanup(func() {
+				cm.Shutdown()
+				assert.NoError(t, workers.Shutdown(5*time.Second))
+				assert.NoError(t, reporters.Shutdown(5*time.Second))
+			})
+
+			credentials := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 12345, Gid: 12346}}
+			dispatcher := &planStepDispatchTestExecutor{t: t, credentials: credentials}
+			registry := newWorkSessionRegistry(nil, nil)
+			const sessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+			tracked := registry.session(sessionID)
+			tracked.known, tracked.state, tracked.revision = true, tc.state, 7
+			wc := &WebsocketClient{
+				serverID: "s1", apiSession: session, ctxManager: cm, pool: workers,
+				workSessions: registry, dispatcher: dispatcher,
+				keyManager: signing.NewKeyManager(keyServer.URL, 3600, "", keyServer.Client()),
+				planStepIdentity: func(username, group string) (*syscall.SysProcAttr, error) {
+					assert.Equal(t, "operator", username)
+					assert.Equal(t, "ops", group)
+					return credentials, nil
+				},
+			}
+
+			now := time.Now().Unix()
+			grant := signing.PlanStepGrant{
+				Format: signing.PlanStepSignatureV1, CommandID: "c1", EnrollmentID: "e1",
+				Env: map[string]string{}, IssuedAt: now, ExpiresAt: now + 120,
+				KeyID: "k1", GroupName: "ops", Username: "operator",
+				Line: "/bin/true ignored", Shell: "system", ServerID: "s1", SignerEnvironment: "prod",
+				Nonce:      base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
+				PlanDigest: strings.Repeat("a", 64), WorkSessionID: sessionID,
+				WorkSessionRevision: "7", WorkSessionExpiresAt: now + 300,
+			}
+			if tc.file {
+				grant.Shell = "file"
+				data, err := json.Marshal(struct {
+					Args        []string `json:"args"`
+					Interpreter string   `json:"interpreter"`
+					Path        string   `json:"path"`
+					SHA256      string   `json:"sha256"`
+				}{Args: []string{}, Interpreter: "/bin/sh", Path: filepath.Join(t.TempDir(), "missing"), SHA256: "sha256:" + strings.Repeat("a", 64)})
+				require.NoError(t, err)
+				grant.Data = string(data)
+			}
+			raw, err := json.Marshal(grant)
+			require.NoError(t, err)
+			payload, err := json.Marshal(map[string]string{
+				"query": "plan_step", "key_id": grant.KeyID,
+				"grant":     base64.StdEncoding.EncodeToString(raw),
+				"signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, raw)),
+			})
+			require.NoError(t, err)
+
+			wc.handlePlanStep(payload)
+			var result protocol.CommandResponse
+			select {
+			case result = <-results:
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing command finish report")
+			}
+			var consumed int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&consumed))
+			if tc.refusal != "" {
+				assert.False(t, result.Success)
+				assert.Contains(t, result.Result, tc.refusal)
+				assert.Zero(t, consumed)
+				assert.Zero(t, acks.Load())
+				assert.Zero(t, dispatcher.starts.Load())
+				return
+			}
+			assert.True(t, result.Success)
+			assert.Equal(t, "started", result.Result)
+			assert.Equal(t, 1, consumed)
+			assert.EqualValues(t, 1, acks.Load())
+			assert.EqualValues(t, 1, dispatcher.starts.Load())
+		})
+	}
+}

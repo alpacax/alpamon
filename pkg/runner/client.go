@@ -74,7 +74,8 @@ type WebsocketClient struct {
 	connectBackoff *authBackoff
 
 	// workSessions admits governed commands and fences paused sessions.
-	workSessions *WorkSessionRegistry
+	workSessions     *WorkSessionRegistry
+	planStepIdentity planStepIdentityResolver
 
 	// onAuthenticated holds a callback invoked from Serve after the
 	// first successful ReadMessage on each new connection. Used by the
@@ -356,7 +357,7 @@ func (wc *WebsocketClient) Serve(
 					(*cb)()
 				}
 				if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
-					syncServerData(wc.apiSession)
+					safego.Go("refresh server capabilities", func() { syncServerData(wc.apiSession) }, nil)
 				}
 			}
 			if handle(message) {
