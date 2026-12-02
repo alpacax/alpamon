@@ -686,16 +686,16 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 // verifyPeer reports the peer process when it may use auth.sock.
 func (am *AuthManager) verifyPeer(conn net.Conn) (peerCred, bool) {
 	if am.peerCreds == nil {
-		log.Error().Msg("Auth socket peer check is not configured; dropping connection")
+		log.Error().Msg("Auth socket peer check is not configured; denying request")
 		return peerCred{}, false
 	}
 	peer, err := am.peerCreds(conn)
 	if err != nil {
-		log.Warn().Err(err).Msg("Failed to read auth socket peer credentials; dropping connection")
+		log.Warn().Err(err).Msg("Failed to read auth socket peer credentials; denying request")
 		return peerCred{}, false
 	}
 	if !peerUIDAllowed(peer.uid, os.Geteuid()) {
-		log.Warn().Int("peer_uid", peer.uid).Msg("Auth socket peer is neither root nor the agent user; dropping connection")
+		log.Warn().Int("peer_uid", peer.uid).Msg("Auth socket peer is neither root nor the agent user; denying request")
 		return peerCred{}, false
 	}
 	return peer, true
