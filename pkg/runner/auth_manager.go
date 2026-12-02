@@ -911,7 +911,11 @@ func writeSudoApprovalFrame(conn net.Conn, response SudoApprovalResponse, deadli
 		if now.Before(cutoff) {
 			firstDeadline = cutoff
 		} else {
-			response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
+			reason := "Work session fenced"
+			if deadline.IsZero() {
+				reason = context.DeadlineExceeded.Error()
+			}
+			response.Approved, response.Reason, response.ErrorCode = false, reason, ""
 		}
 	}
 	if !response.Approved {
@@ -1161,28 +1165,33 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
 	var owner *SessionInfo
 	var identity sudoIdentity
+	var sid int
+	var sidOK bool
 	if len(releaseSID) == 0 {
 		// Injected identity providers can supply their own release lookup keys.
 		identity = resolve(pid, parent, binding)
 		am.mu.RLock()
-		owner, _ = am.lookupSessionLocked(identity.sid, identity.sidOK, identity.parent)
+		sid, sidOK, parent = identity.sid, identity.sidOK, identity.parent
+		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 		am.mu.RUnlock()
 	} else {
-		sid, ok := releaseSID[0](pid)
+		sid, sidOK = releaseSID[0](pid)
 		am.mu.RLock()
-		owner, _ = am.lookupSessionLocked(sid, ok, parent)
+		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 		am.mu.RUnlock()
 		identity = resolve(pid, parent, binding)
 	}
 
-	if owner == nil && identity.processUID != "0" && !identity.invalid {
-		am.waitForSudoGroup(ctx, identity.group)
-	}
+	waited := owner == nil && identity.processUID != "0" && !identity.invalid && am.waitForSudoGroup(ctx, identity.group)
 	peerGone := identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
 	if disconnected || peerGone {
 		return identity, nil, false, nil, true
+	}
+	if waited {
+		// Only the release SID or direct parent may establish a route.
+		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
 	// Released PAM interprets a negative check as a local authentication
 	// fallback. Apply ownership and lifecycle vetoes on the approval request.
@@ -1220,12 +1229,13 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 
 // waitForSudoGroup observes only publication state under am.mu. Process
 // evidence is gathered after the wait and cannot promote a release miss.
-func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) {
+func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) bool {
 	if group == "" {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandRegistrationTimeout)
 	defer cancel()
+	waited := false
 	am.mu.Lock()
 	for ctx.Err() == nil && am.commandStartPendingLocked(group) {
 		if owner, _ := am.groupRouteLocked(group); owner != nil {
@@ -1235,6 +1245,7 @@ func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) {
 			am.startChanged = make(chan struct{})
 		}
 		changed := am.startChanged
+		waited = true
 		am.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -1243,6 +1254,7 @@ func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) {
 		am.mu.Lock()
 	}
 	am.mu.Unlock()
+	return waited
 }
 
 // lockValidatedSudoEvidence drops am.mu around every observation and returns
@@ -1992,6 +2004,13 @@ func (am *AuthManager) Stop() {
 					<-req.writer.finished
 				}
 			}
+		})
+	}
+
+	for _, req := range held {
+		shutdown.Go(func() {
+			defer safego.Recover("sudo wait-ended report on shutdown", nil)
+			am.postWaitEndedOnce(context.Background(), req.Request, req.hold)
 		})
 	}
 

@@ -688,13 +688,15 @@ func TestHold_ShutdownDuringHold(t *testing.T) {
 		pc, _ := startPAMClient(t, am, req)
 		pc.interim(t)
 
-		am.cancel()
+		stopped := make(chan struct{})
+		go func() { am.Stop(); close(stopped) }()
 		out := pc.output(t)
 		var final SudoApprovalResponse
 		require.NoError(t, json.Unmarshal([]byte(out[strings.IndexByte(out, '\n')+1:]), &final))
 		assert.False(t, final.Approved)
 		assert.Equal(t, "SUDO_APPROVAL_PENDING", final.ErrorCode)
 
+		<-stopped
 		synctest.Wait()
 		assert.Len(t, server.postsTo("/wait-ended/"), 1)
 	})

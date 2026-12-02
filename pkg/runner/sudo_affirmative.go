@@ -121,7 +121,11 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 	defer unregister()
 	cutoff := deadline.Add(-sudoDenyWriteReserve)
 	if response.Approved && (!valid || !now.Before(cutoff)) {
-		response.Approved, response.Reason, response.ErrorCode = false, "Work session fenced", ""
+		reason := "Work session fenced"
+		if req.fence == nil {
+			reason = context.DeadlineExceeded.Error()
+		}
+		response.Approved, response.Reason, response.ErrorCode = false, reason, ""
 	}
 	if response.Approved {
 		stop := func() bool { return true }

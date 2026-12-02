@@ -137,6 +137,11 @@ func TestSudoInterimLeavesDenialItsOwnWriteWindow(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, false, true))
 				assert.Equal(t, pamReplayDeny, replayApprovalPlugin(data, true, true))
+				if approved {
+					var final SudoApprovalResponse
+					require.NoError(t, json.Unmarshal(data, &final))
+					assert.Equal(t, context.DeadlineExceeded.Error(), final.Reason)
+				}
 				<-req.writer.finished
 				require.NoError(t, req.writer.err)
 			})

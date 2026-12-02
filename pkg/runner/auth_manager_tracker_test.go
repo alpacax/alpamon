@@ -573,3 +573,25 @@ func TestStalledCommandStartLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestSudoFindsReleaseOwnerPublishedDuringGroupWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newTestAuthManager()
+		const pid, parent = 44, 123
+		const group = "/agent/cmd"
+		finish := am.beginCommandStart(group)
+		result := make(chan *SessionInfo, 1)
+		go func() {
+			_, owner, _, _, _ := am.selectSudoRequest(t.Context(), pid, parent, sudoPeerBinding{}, func(int, int, sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{parent: parent, processUID: "1000", group: group}
+			}, nil)
+			am.mu.Unlock()
+			result <- owner
+		}()
+		synctest.Wait()
+		require.Empty(t, result, "the request should be waiting for publication")
+		owner := am.addPIDCommandMapping(parent, "command", "alice", group)
+		finish()
+		assert.Same(t, owner, <-result)
+	})
+}

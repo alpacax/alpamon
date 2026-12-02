@@ -274,18 +274,15 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 			am.putSessionLocked(own.PID, own)
 			am.mu.Unlock()
 			publish()
+			approvalConn := early
 			if checkFirst {
 				var check IsAlpconResponse
 				read(early, &check)
-				assert.False(t, check.IsAlpconUser)
-				assert.True(t, check.UnmatchedSession)
-			} else {
-				var approval SudoApprovalResponse
-				read(early, &approval)
-				assert.False(t, approval.Approved)
+				assert.True(t, check.IsAlpconUser)
+				assert.False(t, check.UnmatchedSession)
+				assert.Empty(t, server.recorded())
+				approvalConn = start("sudo_approval")
 			}
-			assert.Empty(t, server.recorded())
-			approvalConn := start("sudo_approval")
 			synctest.Wait()
 			posts := server.recorded()
 			require.Len(t, posts, 1)
