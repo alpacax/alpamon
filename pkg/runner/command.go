@@ -11,6 +11,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -47,6 +48,7 @@ type CommandRunner struct {
 	// workSessions admits commands attributed to a Work Session; with none,
 	// governed commands are refused.
 	workSessions *WorkSessionRegistry
+	planStep     *planStepAdmission
 }
 
 func NewCommandRunner(wsClient *WebsocketClient, apiSession *scheduler.Session, command protocol.Command, data protocol.CommandData, dispatcher CommandDispatcher) *CommandRunner {
@@ -157,6 +159,17 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		return nil
 	}
 
+	if cr.planStep != nil {
+		identity, err := utils.Demote(cr.command.User, cr.command.Group, utils.DemoteOptions{ValidateGroup: true})
+		if err != nil || identity == nil || identity.SysProcAttr == nil {
+			log.Warn().Err(err).Msg("Unable to apply plan-step credentials.")
+			exitCode = 1
+			result = "plan_step execution identity unavailable"
+			return nil
+		}
+		ctx = common.WithCommandCredentials(ctx, identity.SysProcAttr)
+	}
+
 	ctx, releaseWorkSession, refusal := cr.admitWorkSession(ctx)
 	if refusal != nil {
 		exitCode = 1
@@ -190,6 +203,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			Groupname:     cr.command.Group,
 			Env:           cr.command.Env,
 			AllowSh:       cr.command.AllowSh,
+			SingleStart:   cr.planStep != nil,
 			ChunkCallback: cr.newChunkCallback(),
 		}
 	case "file":
@@ -226,6 +240,16 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		exitCode = 1
 		result = fmt.Sprintf("Unknown command: %s", command)
 		return nil
+	}
+
+	if cr.planStep != nil {
+		startCtx, err := cr.planStep.admit(ctx, cr.apiSession, cr.command.ID)
+		if err != nil {
+			exitCode = 1
+			result = err.Error()
+			return nil
+		}
+		ctx = startCtx
 	}
 
 	log.Debug().Msgf("Executing %s command: %s", cr.command.Shell, command)

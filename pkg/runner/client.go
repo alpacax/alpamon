@@ -299,6 +299,7 @@ func (wc *WebsocketClient) SetReadDeadline(t time.Time) error {
 
 // RunForever serves the command channel; see Serve.
 func (wc *WebsocketClient) RunForever(ctx context.Context) {
+	safego.Go("plan-step nonce cleanup", func() { wc.prunePlanStepNonces(ctx) }, nil)
 	wc.Serve(ctx, func(message []byte) bool {
 		return wc.commandRequestHandler(message) == outcomeReconnect
 	})
@@ -353,6 +354,9 @@ func (wc *WebsocketClient) Serve(
 				authenticatedThisConn = true
 				if cb := wc.onAuthenticated.Load(); cb != nil {
 					(*cb)()
+				}
+				if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
+					syncServerData(wc.apiSession)
 				}
 			}
 			if handle(message) {
@@ -632,7 +636,12 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		if msg.Command != nil {
 			wc.cancellations.cancel(msg.Command.ID)
 		}
+	case protocol.MessageTypePlanStep:
+		wc.handlePlanStep(message)
 	case protocol.MessageTypeCommand:
+		if hasPlanStepFields(message) {
+			return outcomeContinue
+		}
 		if msg.Command == nil {
 			log.Warn().Msg("Command message without command data")
 			return outcomeContinue
@@ -745,9 +754,14 @@ func (wc *WebsocketClient) WorkSessions() *WorkSessionRegistry {
 }
 
 func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol.CommandData) {
+	wc.submitCommand(command, data, nil)
+}
+
+func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol.CommandData, plan *planStepAdmission) {
 	// Create CommandRunner with dispatcher for direct execution
 	commandRunner := NewCommandRunner(wc, wc.apiSession, command, data, wc.dispatcher)
 	commandRunner.workSessions = wc.workSessions
+	commandRunner.planStep = plan
 
 	// Each handler manages its own timeout; safety net prevents leaked goroutines.
 	// When PoolDefaultTimeout > 0, ensure it always exceeds the longest handler

@@ -98,7 +98,7 @@ func (h *ShellHandler) handleShellCommand(ctx context.Context, args *common.Comm
 	if args.AllowSh {
 		var cmdArgs []string
 		if runtime.GOOS == "windows" {
-			if unwrapped, ok := unwrapNestedPowerShell(command); ok {
+			if unwrapped, ok := unwrapNestedPowerShell(command); ok && !args.SingleStart {
 				cmdArgs = unwrapped
 			} else {
 				shell := utils.DefaultShell()
@@ -107,6 +107,15 @@ func (h *ShellHandler) handleShellCommand(ctx context.Context, args *common.Comm
 			}
 		} else {
 			cmdArgs = []string{"/bin/sh", "-c", command}
+		}
+		exitCode, result := h.executeCommand(ctx, cmdArgs, username, groupname, env, timeout, args.CommandID, args.ChunkCallback)
+		return exitCode, result, nil
+	}
+
+	if args.SingleStart {
+		cmdArgs, err := common.SingleStartDirectArgs(command)
+		if err != nil {
+			return 1, "", err
 		}
 		exitCode, result := h.executeCommand(ctx, cmdArgs, username, groupname, env, timeout, args.CommandID, args.ChunkCallback)
 		return exitCode, result, nil

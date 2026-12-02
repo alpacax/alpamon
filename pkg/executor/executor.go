@@ -243,7 +243,9 @@ func (e *Executor) Execute(ctx context.Context, opts CommandOptions) (int, strin
 	}
 
 	// Set up privilege demotion if username specified
-	if opts.Username != "" && opts.Username != "root" {
+	if credentials := common.CommandCredentialsFromContext(ctx); credentials != nil {
+		cmd.SysProcAttr = credentials
+	} else if opts.Username != "" && opts.Username != "root" {
 		sysProcAttr, err := e.demotePrivileges(opts.Username, opts.Groupname)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to demote privileges")
@@ -321,30 +323,8 @@ func (e *Executor) Execute(ctx context.Context, opts CommandOptions) (int, strin
 // runCommand uses Start/Wait so platform cleanup can attach process groups or jobs. ctx is the one
 // cmd was built with; its error names why the Cancel hook fired.
 func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID string, pidHook func(pid int), cw *chunkWriter) ([]byte, error) {
-	releaseStart := func() {}
-	guard := common.ProcessStartGuardFromContext(ctx)
-	if guard != nil {
-		release, err := guard()
-		if err != nil {
-			return nil, err
-		}
-		if release != nil {
-			releaseStart = sync.OnceFunc(release)
-		}
-		defer releaseStart()
-	}
-	observer := common.ProcessObserverFromContext(ctx)
-	if observer != nil || guard != nil {
-		originalHook := pidHook
-		pidHook = func(pid int) {
-			defer releaseStart()
-			invokePIDHook(originalHook, pid)
-			if observer != nil {
-				observer(commandID, pid)
-			}
-		}
-	}
-	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil)
+	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil ||
+		common.ProcessObserverFromContext(ctx) != nil || common.ProcessStartGuardFromContext(ctx) != nil)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to configure process tree cleanup")
 		if cw != nil {

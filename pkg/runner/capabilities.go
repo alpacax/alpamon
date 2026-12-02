@@ -1,7 +1,21 @@
 package runner
 
+import (
+	"context"
+	"os"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/signing"
+)
+
 // capabilityFileExec names the verified file lane: commands with shell "file".
 const capabilityFileExec = "file_exec"
+
+func planStepConfigured() bool {
+	return os.Getuid() == 0 && os.Geteuid() == 0 &&
+		config.GlobalSettings.ID != "" && config.GlobalSettings.AIServerURL != ""
+}
 
 // agentCapabilities lists the execution lanes compiled into this build, then
 // the control protocols every build speaks. Build constraints decide it,
@@ -12,5 +26,15 @@ func agentCapabilities() []string {
 	if fileExecCompiled {
 		capabilities = append(capabilities, capabilityFileExec)
 	}
-	return append(capabilities, capabilityWorkSessionControl)
+	capabilities = append(capabilities, capabilityWorkSessionControl)
+	if planStepConfigured() {
+		if store := localPlanStepStore(); store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if store.Prune(ctx) == nil {
+				capabilities = append(capabilities, signing.PlanStepSignatureV1)
+			}
+		}
+	}
+	return capabilities
 }

@@ -319,7 +319,7 @@ type trackedWorkSession struct {
 	reading        *workSessionRead
 	stopPending    map[string]struct{}
 
-	commands  map[string]struct{}
+	commands  map[string]int
 	terminals map[string]string // terminal session ID -> opening command ID
 	processes map[int]OwnedSession
 
@@ -466,7 +466,7 @@ func (r *WorkSessionRegistry) session(id string) *trackedWorkSession {
 		s = &trackedWorkSession{
 			state:       workSessionActive,
 			stopResults: map[string]WorkSessionControlResult{},
-			commands:    map[string]struct{}{},
+			commands:    map[string]int{},
 			terminals:   map[string]string{},
 			processes:   map[int]OwnedSession{},
 		}
@@ -530,7 +530,7 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 		s := r.session(ws.ID)
 		err := r.admissible(s, ws)
 		if err == nil {
-			s.commands[commandID] = struct{}{}
+			s.commands[commandID]++
 			r.mu.Unlock()
 			return func() { r.releaseCommand(ws.ID, commandID) }, nil
 		}
@@ -586,6 +586,11 @@ func (r *WorkSessionRegistry) releaseWork(id, kind, key string) {
 			commandID = s.terminals[key]
 			delete(s.terminals, key)
 		} else {
+			if s.commands[key] > 1 {
+				s.commands[key]--
+				r.mu.Unlock()
+				return
+			}
 			delete(s.commands, key)
 		}
 	}

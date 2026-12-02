@@ -223,7 +223,7 @@ func TestRetentionKeepsAnEndAppliedAtTheLimit(t *testing.T) {
 		id := fmt.Sprintf("44444444-4444-4444-8444-%012d", i)
 		older := r.session(id)
 		older.state, older.known, older.hasState = workSessionEnded, true, true
-		older.commands["cmd"] = struct{}{}
+		older.commands["cmd"] = 1
 		r.markEnded(id)
 	}
 	r.mu.Unlock()
