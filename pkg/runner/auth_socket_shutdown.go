@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/safego"
 )
 
 // v2.9.3 did not join accepted reads at shutdown. Give them a shared
@@ -45,23 +47,32 @@ func (s *acceptedAuthSocket) awaitReply(readGrace context.Context) {
 	}
 }
 
-// readAuthRequest keeps a fragmented JSON request readable without imposing
-// a shutdown deadline. The existing buffer still caps the request size.
-func readAuthRequest(reader io.Reader, buf []byte) (int, error) {
-	var total int
-	for total < len(buf) {
-		n, err := reader.Read(buf[total:])
+var errAuthFrameTooLarge = errors.New("auth socket request too large")
+
+// PAM sends one JSON object and waits for a reply without a trailing newline.
+func readAuthRequest(reader io.Reader) (data []byte, err error) {
+	defer safego.Recover("auth socket read", func() { err = errors.New("auth socket read failed") })
+	buf := make([]byte, authSocketReadBufferSize+1)
+	total := 0
+	for {
+		n, readErr := reader.Read(buf[total:])
 		total += n
-		if total == 0 && err != nil {
-			return 0, err
+		if total > authSocketReadBufferSize {
+			return nil, errAuthFrameTooLarge
 		}
-		var frame json.RawMessage
-		decodeErr := json.NewDecoder(bytes.NewReader(buf[:total])).Decode(&frame)
-		if !errors.Is(decodeErr, io.ErrUnexpectedEOF) && !errors.Is(decodeErr, io.EOF) || err != nil {
-			return total, nil
+		frame := buf[:total]
+		if json.Valid(frame) {
+			return frame, nil
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		var raw json.RawMessage
+		err := json.NewDecoder(bytes.NewReader(frame)).Decode(&raw)
+		if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			return nil, errors.New("invalid auth socket request")
 		}
 	}
-	return total, nil
 }
 
 // releaseAuthOwner uses the release's lookup for shutdown decisions.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -398,6 +399,29 @@ func TestHandleSudoRequest_ClosesConnectionWhenReadFails(t *testing.T) {
 	assert.True(t, conn.isClosed(), "connection was left open after the read failed")
 }
 
+func TestReadAuthRequestAcrossReadsAtSizeLimit(t *testing.T) {
+	prefix := `{"type":"check_user","username":"`
+	suffix := `"}`
+	username := strings.Repeat("a", authSocketReadBufferSize-len(prefix)-len(suffix))
+	frame, err := readAuthRequest(io.MultiReader(strings.NewReader(prefix), strings.NewReader(username), strings.NewReader(suffix)))
+	require.NoError(t, err)
+	assert.Equal(t, prefix+username+suffix, string(frame))
+}
+
+func assertAuthDenial(t *testing.T, data []byte) {
+	t.Helper()
+	var response struct {
+		Type     string
+		Approved *bool
+		Reason   string
+	}
+	require.NoError(t, json.Unmarshal(data, &response))
+	assert.Equal(t, "sudo_approval_response", response.Type)
+	require.NotNil(t, response.Approved)
+	assert.False(t, *response.Approved)
+	assert.NotEmpty(t, response.Reason)
+}
+
 func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 	// Every payload here leaves handleSudoRequest by a different return, and each
 	// of those returns gave up its own Close call to the deferred one.
@@ -408,6 +432,7 @@ func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 	}{
 		{name: "malformed JSON", payload: `{"type":]}`},
 		{name: "missing type", payload: `{"username":"alice"}`},
+		{name: "oversized", payload: strings.Repeat(" ", authSocketReadBufferSize) + "{"},
 		{name: "unknown type", payload: `{"type":"nope"}`},
 		{name: "check_user with a malformed body", payload: `{"type":"check_user","ppid":"not-an-int"}`, wantResponse: true},
 		{name: "check_user with no session", payload: `{"type":"check_user","username":"alice","pid":4242,"ppid":1}`, wantResponse: true},
@@ -437,7 +462,10 @@ func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 			if tt.wantResponse {
 				assert.NotEmpty(t, data, "the handler closed without answering, so PAM has to time out instead of failing open")
 			} else {
-				assert.Empty(t, data)
+				assertAuthDenial(t, data)
+				if tt.name == "oversized" {
+					assert.Contains(t, string(data), "too large")
+				}
 			}
 
 			select {
@@ -455,7 +483,7 @@ func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 // test can watch what the handler answers on the read-failure path.
 type readErrConn struct{ *closeTrackingConn }
 
-func (readErrConn) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+func (readErrConn) Read(p []byte) (int, error) { return copy(p, `{"type":`), errors.New("read failed") }
 
 type panicOnReadConn struct{ *closeTrackingConn }
 
@@ -477,9 +505,7 @@ func TestHandleSudoRequest_AnswersBeforeClosingWhenReadFails(t *testing.T) {
 	data, err := io.ReadAll(client)
 	require.NoError(t, err, "the PAM side never saw EOF, so the handler left the connection open")
 
-	var resp IsAlpconResponse
-	require.NoError(t, json.Unmarshal(data, &resp), "a request that cannot be read still has to be answered, or PAM waits out its own timeout")
-	assert.False(t, resp.IsAlpconUser, "an unreadable request must not be answered as an Alpacon session")
+	assertAuthDenial(t, data)
 
 	select {
 	case <-done:
@@ -495,11 +521,12 @@ func TestHandleSudoRequest_ClosesConnectionOnPanic(t *testing.T) {
 	client, server := net.Pipe()
 	conn := panicOnReadConn{&closeTrackingConn{Conn: server}}
 
-	am.handleSudoRequest(conn) // The handler's recover is what keeps the panic from failing this test.
-
-	// Nothing is asserted about what PAM reads, unlike the read-error twin above:
-	// recover runs wherever the panic landed, possibly after a response already went
-	// out, so answering from there risks a second one. The close is the answer here.
+	done := make(chan struct{})
+	go func() { defer close(done); am.handleSudoRequest(conn) }()
+	data, err := io.ReadAll(client)
+	require.NoError(t, err)
+	assertAuthDenial(t, data)
+	<-done
 	assert.True(t, conn.isClosed(), "a panicking handler left the descriptor open")
 	_ = client.Close()
 }

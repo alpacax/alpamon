@@ -59,33 +59,33 @@ func TestHandleSudoRequest_AnswersRequestFromTheConnectingProcess(t *testing.T) 
 	assert.Equal(t, "is_alpacon_response", resp.Type)
 }
 
-func TestHandleSudoRequest_DropsConnectionWhenPeerCheckIsNotConfigured(t *testing.T) {
+func TestHandleSudoRequest_DeniesConnectionWhenPeerCheckIsNotConfigured(t *testing.T) {
 	am := NewEmptyAuthManager()
 	client, server := dialAuthSocket(t)
 	sendCheckUser(t, client, os.Getpid())
 
 	am.handleSudoRequest(server)
 
-	assertDroppedBeforeReadingRequest(t, client)
+	assertDeniedBeforeReadingRequest(t, client)
 }
 
-func assertDroppedBeforeReadingRequest(t *testing.T, client net.Conn) {
+func assertDeniedBeforeReadingRequest(t *testing.T, client net.Conn) {
 	t.Helper()
 	body, err := io.ReadAll(client)
 	if err != nil {
 		require.ErrorIs(t, err, syscall.ECONNRESET) // Linux resets a socket closed with its request still unread.
 	}
-	assert.Empty(t, body, "a refused peer was answered")
+	assertAuthDenial(t, body)
 }
 
-func assertDroppedAfterReadingRequest(t *testing.T, client net.Conn) {
+func assertDeniedAfterReadingRequest(t *testing.T, client net.Conn) {
 	t.Helper()
 	body, err := io.ReadAll(client)
 	require.NoError(t, err) // Nothing was left unread, so the close cannot reset the socket.
-	assert.Empty(t, body, "a dropped request was answered")
+	assertAuthDenial(t, body)
 }
 
-func TestHandleSudoRequest_DropsConnectionFromPeerThatIsNeitherRootNorAgentUser(t *testing.T) {
+func TestHandleSudoRequest_DeniesConnectionFromPeerThatIsNeitherRootNorAgentUser(t *testing.T) {
 	am := newTestAuthManager()
 	am.peerCreds = func(net.Conn) (peerCred, error) {
 		return peerCred{uid: os.Geteuid() + 1}, nil
@@ -95,10 +95,10 @@ func TestHandleSudoRequest_DropsConnectionFromPeerThatIsNeitherRootNorAgentUser(
 
 	am.handleSudoRequest(server)
 
-	assertDroppedBeforeReadingRequest(t, client)
+	assertDeniedBeforeReadingRequest(t, client)
 }
 
-func TestHandleSudoRequest_DropsConnectionWhenPeerCredentialsCannotBeRead(t *testing.T) {
+func TestHandleSudoRequest_DeniesConnectionWhenPeerCredentialsCannotBeRead(t *testing.T) {
 	am := newTestAuthManager()
 	am.peerCreds = func(net.Conn) (peerCred, error) {
 		return peerCred{}, errors.New("no credentials")
@@ -108,10 +108,10 @@ func TestHandleSudoRequest_DropsConnectionWhenPeerCredentialsCannotBeRead(t *tes
 
 	am.handleSudoRequest(server)
 
-	assertDroppedBeforeReadingRequest(t, client)
+	assertDeniedBeforeReadingRequest(t, client)
 }
 
-func TestHandleSudoRequest_DropsRequestClaimingAnotherPID(t *testing.T) {
+func TestHandleSudoRequest_DeniesRequestClaimingAnotherPID(t *testing.T) {
 	am := newTestAuthManager()
 	am.peerCreds = peerCredentials
 	client, server := dialAuthSocket(t)
@@ -119,10 +119,10 @@ func TestHandleSudoRequest_DropsRequestClaimingAnotherPID(t *testing.T) {
 
 	am.handleSudoRequest(server)
 
-	assertDroppedAfterReadingRequest(t, client)
+	assertDeniedAfterReadingRequest(t, client)
 }
 
-func TestHandleSudoRequest_DropsRequestWithoutPID(t *testing.T) {
+func TestHandleSudoRequest_DeniesRequestWithoutPID(t *testing.T) {
 	am := newTestAuthManager()
 	am.peerCreds = peerCredentials
 	client, server := dialAuthSocket(t)
@@ -131,7 +131,7 @@ func TestHandleSudoRequest_DropsRequestWithoutPID(t *testing.T) {
 
 	am.handleSudoRequest(server)
 
-	assertDroppedAfterReadingRequest(t, client)
+	assertDeniedAfterReadingRequest(t, client)
 }
 
 func TestPeerCredentials_ReportsThisProcess(t *testing.T) {

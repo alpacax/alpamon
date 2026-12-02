@@ -528,8 +528,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 	}()
 
+	// Every accepted connection gets a reply frame, including rejected requests.
+	deny := func(reason string) {
+		am.sendSudoApprovalResponse(unixConn, SudoApprovalRequest{}, false, reason, "")
+	}
 	peer, ok := am.verifyPeer(unixConn)
 	if !ok {
+		deny("No Authority")
 		return
 	}
 
@@ -540,26 +545,31 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		binding = peerBinding
 	}
 
-	buf := make([]byte, authSocketReadBufferSize)
-	n, err := readAuthRequest(unixConn, buf)
+	frame, err := readAuthRequest(unixConn)
 	if socket != nil {
 		socket.readAt = time.Now()
 		close(socket.read)
 	}
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to read sudo request")
-		am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
+		if errors.Is(err, errAuthFrameTooLarge) {
+			deny(errAuthFrameTooLarge.Error())
+		} else {
+			deny("Invalid sudo_approval_request")
+		}
 		return
 	}
 
 	var baseReq BaseRequest
-	if err := json.Unmarshal(buf[:n], &baseReq); err != nil {
+	if err := json.Unmarshal(frame, &baseReq); err != nil {
 		log.Warn().Err(err).Msg("Invalid JSON request")
+		deny("Invalid sudo_approval_request")
 		return
 	}
 
 	if baseReq.Type == "" {
 		log.Warn().Msg("Missing or invalid type field")
+		deny("Invalid sudo_approval_request")
 		return
 	}
 
@@ -569,7 +579,8 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			Int("peer_uid", peer.uid).
 			Int("claimed_pid", baseReq.PID).
 			Str("type", baseReq.Type).
-			Msg("Auth socket request claims a pid other than the peer process; dropping it")
+			Msg("Auth socket request claims a pid other than the peer process; denying it")
+		deny("No Authority")
 		return
 	}
 
@@ -590,7 +601,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 	switch baseReq.Type {
 	case "check_user":
 		var isAlpconReq IsAlpconRequest
-		if err := json.Unmarshal(buf[:n], &isAlpconReq); err != nil {
+		if err := json.Unmarshal(frame, &isAlpconReq); err != nil {
 			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
 			am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
 			return
@@ -605,6 +616,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 		if abandoned {
 			am.mu.Unlock()
+			deny("Request abandoned")
 			return
 		}
 		// PAM uses a positive check to request server approval even if the
@@ -625,7 +637,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, buf[:n], unixConn, binding, resolve, func(req *SudoRequest) {
+		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, frame, unixConn, binding, resolve, func(req *SudoRequest) {
 			writerOwnsClose = true
 			if socket != nil {
 				socket.writer = req.writer
@@ -634,15 +646,15 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}, releaseSID...)
 
 	case "session_event":
-		am.handleSessionEvent(buf[:n], unixConn)
+		am.handleSessionEvent(frame, unixConn)
 
 	default:
 		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
+		deny("Invalid sudo_approval_request")
 	}
 }
 
-// verifyPeer reports the peer process when it may use auth.sock. A refused
-// peer gets no response, so nothing about the agent's state reaches it.
+// verifyPeer reports the peer process when it may use auth.sock.
 func (am *AuthManager) verifyPeer(conn net.Conn) (peerCred, bool) {
 	if am.peerCreds == nil {
 		log.Error().Msg("Auth socket peer check is not configured; dropping connection")
