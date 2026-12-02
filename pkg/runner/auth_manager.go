@@ -1211,14 +1211,16 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		identity = resolve(pid, parent, binding)
 	}
 
-	waited := owner == nil && identity.processUID != "0" && !identity.invalid && am.waitForSudoGroup(ctx, identity.group)
+	if owner == nil && identity.processUID != "0" && !identity.invalid {
+		am.waitForSudoGroup(ctx, identity.group)
+	}
 	peerGone := identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
 	if disconnected || peerGone {
 		return identity, nil, false, nil, true
 	}
-	if waited {
+	if owner == nil {
 		// Only the release SID or direct parent may establish a route.
 		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
@@ -1258,13 +1260,12 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 
 // waitForSudoGroup observes only publication state under am.mu. Process
 // evidence is gathered after the wait and cannot promote a release miss.
-func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) bool {
+func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) {
 	if group == "" {
-		return false
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandRegistrationTimeout)
 	defer cancel()
-	waited := false
 	am.mu.Lock()
 	for ctx.Err() == nil && am.commandStartPendingLocked(group) {
 		if owner, _ := am.groupRouteLocked(group); owner != nil {
@@ -1274,7 +1275,6 @@ func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) bool 
 			am.startChanged = make(chan struct{})
 		}
 		changed := am.startChanged
-		waited = true
 		am.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -1283,7 +1283,6 @@ func (am *AuthManager) waitForSudoGroup(ctx context.Context, group string) bool 
 		am.mu.Lock()
 	}
 	am.mu.Unlock()
-	return waited
 }
 
 // lockValidatedSudoEvidence drops am.mu around every observation and returns
