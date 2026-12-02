@@ -227,6 +227,15 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 }
 
 func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
+	testPublishedCommandRoutesSudo(t, false)
+}
+
+func TestCommandPublishedBeforeWaitRoutesSudoToOwningCommand(t *testing.T) {
+	testPublishedCommandRoutesSudo(t, true)
+}
+
+func testPublishedCommandRoutesSudo(t *testing.T, beforeWait bool) {
+	t.Helper()
 	for _, checkFirst := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			server := &fakeAlpacon{approvalBody: "{}"}
@@ -241,7 +250,18 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 			defer publish()
 			finishOther := am.beginCommandStart("/agent/other-command")
 			defer finishOther()
+			register := func() {
+				am.mu.Lock()
+				am.putSessionLocked(own.PID, own)
+				am.mu.Unlock()
+				publish()
+			}
+			published := false
 			resolve := func(int, int, sudoPeerBinding) sudoIdentity {
+				if beforeWait && !published {
+					published = true
+					register()
+				}
 				return sudoIdentity{start: 10, group: group + "/worker/child", processUID: "4300",
 					sid: own.PID, sidOK: true}
 			}
@@ -249,9 +269,10 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 			start := func(kind string) net.Conn {
 				client, agent := net.Pipe()
 				t.Cleanup(func() { _ = client.Close() })
-				go am.handleSudoRequestWithIdentity(agent, resolve)
+				go am.handleSudoRequestWithIdentity(agent, resolve, func(int) (int, bool) { return own.PID, true })
 				req := holdTestRequest("30", false)
 				req.Type = kind
+				req.PPID = 1
 				body, err := json.Marshal(req)
 				require.NoError(t, err)
 				_, err = client.Write(body)
@@ -269,11 +290,10 @@ func TestPublishedCommandRoutesSudoToOwningCommand(t *testing.T) {
 				kind = "check_user"
 			}
 			early := start(kind)
-			assert.Empty(t, server.recorded())
-			am.mu.Lock()
-			am.putSessionLocked(own.PID, own)
-			am.mu.Unlock()
-			publish()
+			if !beforeWait {
+				assert.Empty(t, server.recorded())
+				register()
+			}
 			approvalConn := early
 			if checkFirst {
 				var check IsAlpconResponse
@@ -348,12 +368,9 @@ func TestSudoReleaseSnapshotSurvivesObservationAndWait(t *testing.T) {
 			am.mu.Unlock()
 			assert.False(t, aborted)
 			switch scenario {
-			case "owner unchanged":
+			case "owner unchanged", "miss then published":
 				assert.Same(t, owner, route)
 				assert.True(t, managed)
-			case "miss then published":
-				assert.Nil(t, route)
-				assert.False(t, managed)
 			default:
 				assert.Nil(t, route)
 				assert.True(t, managed)
