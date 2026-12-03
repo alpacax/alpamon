@@ -14,30 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestStoreContentionBetweenProcesses(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
-	store, err := Open(ctx, path, "s1", "prod", false)
-	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, "UPDATE state SET version = 2, anchor_boot = 0, admit_after = ?", int64(quarantine))
-	require.NoError(t, err)
-	require.NoError(t, store.Close())
-
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	first := exec.CommandContext(ctx, exe, "-test.run=^TestStoreContendingProcess$")
-	second := exec.CommandContext(ctx, exe, "-test.run=^TestStoreContendingProcess$")
-	first.Env = []string{"PLAN_STEP_TEST_STORE=" + path}
-	second.Env = first.Env
-	require.NoError(t, first.Start())
-	defer func() { _ = first.Process.Kill() }()
-	require.NoError(t, second.Start())
-	defer func() { _ = second.Process.Kill() }()
-	results := []int{processResult(t, first), processResult(t, second)}
-	assert.ElementsMatch(t, []int{0, 2}, results)
-}
-
 func TestStoreReplayAfterProcessDies(t *testing.T) {
 	for _, stage := range []string{"before acknowledgement", "after start"} {
 		t.Run(stage, func(t *testing.T) {

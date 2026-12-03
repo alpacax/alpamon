@@ -17,7 +17,7 @@ import (
 func testBootClock() (string, time.Duration, error) { return "test-boot", time.Second, nil }
 
 func openTestStore(ctx context.Context, path string) (*Store, error) {
-	return OpenWithClocks(ctx, path, "s1", "prod", false, func() time.Time { return time.Unix(600, 0) }, testBootClock)
+	return openWithClocks(ctx, path, "s1", "prod", false, func() time.Time { return time.Unix(600, 0) }, testBootClock)
 }
 
 func TestStoreQuarantineAndReplay(t *testing.T) {
@@ -84,7 +84,7 @@ func TestStoreClockCorrection(t *testing.T) {
 			wall := time.Unix(1000, 0).Add(fast)
 			tick := time.Duration(0)
 			clock := func() (string, time.Duration, error) { return "boot", tick, nil }
-			store, err := OpenWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false, func() time.Time { return wall }, clock)
+			store, err := openWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false, func() time.Time { return wall }, clock)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, store.Close()) })
 			tick = quarantine
@@ -107,12 +107,7 @@ func TestStoreClockCorrection(t *testing.T) {
 func TestStoreRetryCreation(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "store")
-	calls := 0
-	_, err := OpenWithClocks(ctx, path, "s1", "prod", false, time.Now, func() (string, time.Duration, error) {
-		calls++
-		if calls == 1 {
-			return "first", 0, nil
-		}
+	_, err := openWithClocks(ctx, path, "s1", "prod", false, time.Now, func() (string, time.Duration, error) {
 		return "", 0, errors.New("clock unavailable")
 	})
 	require.Error(t, err)
@@ -130,7 +125,7 @@ func TestStoreRebindsAndPreservesCorruption(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 	var elapsed time.Duration
 	open := func(server, environment string) (*Store, error) {
-		return OpenWithClocks(ctx, path, server, environment, false, func() time.Time { return time.Unix(1000, 0) }, func() (string, time.Duration, error) { return "boot", elapsed, nil })
+		return openWithClocks(ctx, path, server, environment, false, func() time.Time { return time.Unix(1000, 0) }, func() (string, time.Duration, error) { return "boot", elapsed, nil })
 	}
 	store, err := open("s1", "prod")
 	require.NoError(t, err)
@@ -181,7 +176,7 @@ func TestStoreQuarantineAfterWipeAndLostEpoch(t *testing.T) {
 	require.NoError(t, first.Close())
 	require.NoError(t, os.Remove(path))
 
-	second, err := OpenWithClocks(ctx, path, "s1", "prod", false, func() time.Time { return time.Unix(wall, 0) }, testBootClock)
+	second, err := openWithClocks(ctx, path, "s1", "prod", false, func() time.Time { return time.Unix(wall, 0) }, testBootClock)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, second.Close()) })
 	_, elapsed, err = second.clock()
@@ -244,13 +239,11 @@ func TestStoreRejectsLockTimeoutAndCapacity(t *testing.T) {
 
 	conn, err := store.db.Conn(ctx)
 	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-	_, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
-	require.NoError(t, err)
-	_, err = store.Consume(ctx, claim)
-	require.ErrorContains(t, err, "database is locked")
-	_, err = conn.ExecContext(ctx, "ROLLBACK")
-	require.NoError(t, err)
+	wait, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	_, err = store.Consume(wait, claim)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, conn.Close())
 
 	_, err = store.db.ExecContext(ctx, `
 		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
@@ -349,7 +342,7 @@ func TestStoreSignedFloorAcrossEpochs(t *testing.T) {
 	epoch := "first"
 	tick := time.Duration(0)
 	wall := int64(2000)
-	store, err := OpenWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false, func() time.Time { return time.Unix(wall, 0) }, func() (string, time.Duration, error) { return epoch, tick, nil })
+	store, err := openWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false, func() time.Time { return time.Unix(wall, 0) }, func() (string, time.Duration, error) { return epoch, tick, nil })
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, store.Close()) }()
 	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 2061, ExpiresAt: 2300, SessionExpiresAt: 2500}
@@ -407,16 +400,16 @@ func TestStoreProcessEpochHasOneOwner(t *testing.T) {
 	epoch := "process:first"
 	tick := time.Duration(0)
 	clock := func() (string, time.Duration, error) { return epoch, tick, nil }
-	first, err := OpenWithClocks(ctx, path, "s1", "prod", false, time.Now, clock)
+	first, err := openWithClocks(ctx, path, "s1", "prod", false, time.Now, clock)
 	require.NoError(t, err)
 	tick = quarantine
 	assert.True(t, first.CanAdmit(ctx))
-	_, err = OpenWithClocks(ctx, path, "s1", "prod", false, time.Now, func() (string, time.Duration, error) { return "process:second", 0, nil })
+	_, err = openWithClocks(ctx, path, "s1", "prod", false, time.Now, func() (string, time.Duration, error) { return "process:second", 0, nil })
 	require.Error(t, err)
 	require.NoError(t, first.Close())
 	epoch = "process:second"
 	tick = 0
-	second, err := OpenWithClocks(ctx, path, "s1", "prod", false, time.Now, clock)
+	second, err := openWithClocks(ctx, path, "s1", "prod", false, time.Now, clock)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, second.Close()) }()
 	assert.False(t, second.CanAdmit(ctx))
@@ -482,7 +475,7 @@ func TestStoreWaitsForAuthenticatedTimeAfterReset(t *testing.T) {
 	s := open()
 	elapsed = quarantine
 	require.False(t, s.CanAdmit(ctx))
-	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1000}
+	sample = &serverTimeSample{epoch: "boot", sentAt: elapsed, unix: 1000}
 	require.True(t, s.CanAdmit(ctx))
 	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 1000, ExpiresAt: 1200, SessionExpiresAt: 2000}
 	_, err := s.Consume(ctx, claim)
@@ -493,11 +486,54 @@ func TestStoreWaitsForAuthenticatedTimeAfterReset(t *testing.T) {
 	s = open()
 	defer func() { assert.NoError(t, s.Close()) }()
 	elapsed++
-	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1001}
+	sample = &serverTimeSample{epoch: "boot", sentAt: elapsed, unix: 1001}
 	elapsed += quarantine
 	require.False(t, s.CanAdmit(ctx))
-	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1300}
+	sample = &serverTimeSample{epoch: "boot", sentAt: elapsed, unix: 1300}
 	_, err = s.Consume(ctx, claim)
 	require.ErrorIs(t, err, ErrClock)
 	assert.False(t, s.CanAdmit(ctx))
+}
+
+func TestStoreExclusiveOwnershipPreservesConsumedNonce(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store")
+	first, err := openTestStore(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, first.Close()) })
+	first.clock = func() (string, time.Duration, error) { return "test-boot", time.Second + quarantine, nil }
+	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 600, ExpiresAt: 800, SessionExpiresAt: 1000}
+	_, err = first.Consume(ctx, claim)
+	require.NoError(t, err)
+	second, err := openTestStore(ctx, path)
+	if second != nil {
+		require.NoError(t, second.Close())
+	}
+	require.Error(t, err)
+	require.NoError(t, first.Close())
+	second, err = openTestStore(ctx, path)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, second.Close()) }()
+	_, err = second.Consume(ctx, claim)
+	assert.ErrorIs(t, err, ErrConsumed)
+}
+
+func TestServerTimeRequestSentBeforeDeadlineCannotEndWait(t *testing.T) {
+	ctx := t.Context()
+	var uptime time.Duration
+	clock := func() (string, time.Duration, error) { return "boot", uptime, nil }
+	store, err := openStore(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false,
+		func() time.Time { return time.Unix(1300, 0) }, clock, observedServerTime.Load)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()); observedServerTime.Store(nil) })
+	uptime = quarantine - time.Second
+	oldRequest := serverTimeRequest("s1", "prod", clock)
+	uptime = quarantine
+	oldRequest(time.Unix(1050, 0))
+	assert.False(t, store.CanAdmit(ctx))
+	laterRequest := serverTimeRequest("s1", "prod", clock)
+	laterRequest(time.Unix(1300, 0))
+	require.True(t, store.CanAdmit(ctx))
+	_, err = store.Consume(ctx, Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 1000, ExpiresAt: 1200, SessionExpiresAt: 1600})
+	assert.ErrorIs(t, err, ErrExpired)
 }

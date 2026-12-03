@@ -109,10 +109,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
-			store := readyPlanStepStore(t, path, 90*24*time.Hour)
-			db, err := sql.Open("sqlite", path)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, db.Close()) })
+			store, db := readyPlanStepStore(t, path, 90*24*time.Hour)
 
 			previousStore := localPlanStepStore
 			localPlanStepStore = func() *planstep.Store { return store }
@@ -266,8 +263,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 					}
 					return store
 				}
+				var held *sql.Conn
 				if tc.outage == "lock" {
-					_, err := db.Exec("BEGIN IMMEDIATE")
+					var err error
+					held, err = db.Conn(ctx)
 					require.NoError(t, err)
 				}
 				handled := make(chan struct{})
@@ -312,8 +311,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				require.True(t, wc.cancellations.wasCancelled("c1"))
 				unavailable.Store(false)
 				if tc.outage == "lock" {
-					_, err := db.Exec("ROLLBACK")
-					require.NoError(t, err)
+					require.NoError(t, held.Close())
 				}
 				if releaseQueue != nil {
 					releaseQueue()

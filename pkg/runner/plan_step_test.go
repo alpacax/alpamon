@@ -5,7 +5,6 @@ package runner
 import (
 	"context"
 	"crypto/ed25519"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -48,10 +47,7 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "nonce.sqlite3")
-			store := readyPlanStepStore(t, path, 0)
-			db, err := sql.Open("sqlite", path)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, db.Close()) })
+			store, db := readyPlanStepStore(t, path, 0)
 
 			now := time.Now().Unix()
 			admission := planStepAdmission{

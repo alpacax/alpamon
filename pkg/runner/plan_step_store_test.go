@@ -59,9 +59,9 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	assert.Equal(t, 2, attempts)
 	assert.True(t, recovered.CanAdmit(ctx))
 
-	var recorded []byte
-	require.NoError(t, db.QueryRowContext(ctx, "SELECT nonce FROM consumed WHERE command_id = 'c1'").Scan(&recorded))
-	assert.Equal(t, nonce, recorded)
+	nowUnix := time.Now().Unix()
+	_, err = recovered.Consume(ctx, planstep.Claim{Enrollment: "e1", Nonce: nonce, CommandID: "c1", IssuedAt: nowUnix, ExpiresAt: nowUnix + 30, SessionExpiresAt: nowUnix + 60})
+	assert.ErrorIs(t, err, planstep.ErrConsumed)
 	require.NoError(t, os.Remove(path))
 	reopened := get()
 	require.NotNil(t, reopened)
@@ -127,21 +127,26 @@ func TestCapabilityPublisherConnectAndChanges(t *testing.T) {
 type planStepTestClock struct{ uptime time.Duration }
 
 func (clock *planStepTestClock) open(ctx context.Context, path string, replacement bool) (*planstep.Store, error) {
+	store, _, err := clock.openWithDB(ctx, path, replacement)
+	return store, err
+}
+
+func (clock *planStepTestClock) openWithDB(ctx context.Context, path string, replacement bool) (*planstep.Store, *sql.DB, error) {
 	return planstep.OpenWithClocks(ctx, path, "s1", "prod", replacement, time.Now, func() (string, time.Duration, error) {
 		return "fixture", clock.uptime, nil
 	})
 }
 
-func readyPlanStepStore(t *testing.T, path string, uptime time.Duration) *planstep.Store {
+func readyPlanStepStore(t *testing.T, path string, uptime time.Duration) (*planstep.Store, *sql.DB) {
 	t.Helper()
 	clock := planStepTestClock{uptime: uptime}
-	store, err := clock.open(t.Context(), path, false)
+	store, db, err := clock.openWithDB(t.Context(), path, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
 	require.False(t, store.CanAdmit(t.Context()))
 	clock.uptime += 360 * time.Second
 	require.True(t, store.CanAdmit(t.Context()))
-	return store
+	return store, db
 }
 
 func TestPlanStepRefusalBacklogIsBounded(t *testing.T) {

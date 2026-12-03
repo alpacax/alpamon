@@ -93,8 +93,16 @@ func Open(ctx context.Context, path, server, environment string, replacement boo
 	})
 }
 
-// OpenWithClocks opens a store using the supplied wall and boot clocks.
-func OpenWithClocks(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
+// OpenWithClocks opens a store with fixture clocks and returns its connection pool for test assertions.
+func OpenWithClocks(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, *sql.DB, error) {
+	store, err := openWithClocks(ctx, path, server, environment, replacement, wall, clock)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, store.db, nil
+}
+
+func openWithClocks(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
 	return openStore(ctx, path, server, environment, replacement, wall, clock, nil)
 }
 
@@ -102,20 +110,26 @@ type serverTimeSample struct {
 	server      string
 	environment string
 	epoch       string
-	elapsed     time.Duration
+	sentAt      time.Duration
 	unix        int64
 }
 
 var observedServerTime atomic.Pointer[serverTimeSample]
 
-// ObserveServerTime records a Date received over authenticated, verified HTTPS.
-func ObserveServerTime(server, environment string, date time.Time) {
-	epoch, elapsed, err := bootClock()
+// ServerTimeRequest captures the boot clock before a request is sent.
+func ServerTimeRequest(server, environment string) func(time.Time) {
+	return serverTimeRequest(server, environment, bootClock)
+}
+
+func serverTimeRequest(server, environment string, clock func() (string, time.Duration, error)) func(time.Time) {
+	epoch, elapsed, err := clock()
 	if err != nil || epoch == "" {
 		epoch, elapsed, err = processClock()
 	}
-	if err == nil && date.Unix() > 0 {
-		observedServerTime.Store(&serverTimeSample{server: server, environment: environment, epoch: epoch, elapsed: elapsed, unix: date.Unix()})
+	return func(date time.Time) {
+		if err == nil && date.Unix() > 0 {
+			observedServerTime.Store(&serverTimeSample{server: server, environment: environment, epoch: epoch, sentAt: elapsed, unix: date.Unix()})
+		}
 	}
 }
 
@@ -146,23 +160,12 @@ func openStore(ctx context.Context, path, server, environment string, replacemen
 		sqlitePath = "/" + sqlitePath
 	}
 	pathURL := url.URL{Scheme: "file", Path: sqlitePath}
-	epoch, _, err := clock()
-	if err != nil {
-		return nil, err
-	}
-	dsn := pathURL.String() + "?mode=rw&_pragma=busy_timeout(1500)&_pragma=synchronous(EXTRA)"
-	exclusive := strings.HasPrefix(epoch, "process:")
-	if exclusive {
-		dsn += "&_pragma=locking_mode(EXCLUSIVE)"
-	}
+	dsn := pathURL.String() + "?mode=rw&_pragma=busy_timeout(1500)&_pragma=synchronous(EXTRA)&_pragma=locking_mode(EXCLUSIVE)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	if exclusive {
-		// A process epoch is comparable only while this owner holds the database.
-		db.SetMaxOpenConns(1)
-	}
+	db.SetMaxOpenConns(1)
 	store := &Store{
 		path: abs, file: info, db: db, server: server, environment: environment,
 		wall: wall, clock: clock, serverTime: serverTime, commit: commitTransaction,
@@ -513,13 +516,13 @@ func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st *state) (bo
 	if s.serverTime != nil && st.Version == 1 {
 		s.awaitingTime.Store(true)
 		sample := s.serverTime()
-		if sample == nil || sample.epoch != epoch || sample.elapsed <= time.Duration(st.AnchorBoot) || sample.elapsed > elapsed {
+		if sample == nil || sample.epoch != epoch || sample.sentAt <= time.Duration(st.AnchorBoot) || sample.sentAt > elapsed {
 			return true, nil
 		}
 		st.Floor = max(st.Floor, sample.unix)
 		// A sample taken during quarantine raises the floor. Readiness also
 		// needs a sample at or after the deadline.
-		if sample.elapsed >= time.Duration(st.AdmitAfter) {
+		if sample.sentAt >= time.Duration(st.AdmitAfter) {
 			st.Version = 2
 		}
 		if _, err := conn.ExecContext(ctx, "UPDATE state SET version = ?, signed_floor = ? WHERE id = 1", st.Version, st.Floor); err != nil {
@@ -583,7 +586,7 @@ func (s *Store) transaction(ctx context.Context, operation func(context.Context,
 	if maxPages > maxFileBytes/pageSize {
 		return errStoreState
 	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if _, err := conn.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
 		return err
 	}
 	defer func() { _, _ = conn.ExecContext(ctx, "ROLLBACK") }()

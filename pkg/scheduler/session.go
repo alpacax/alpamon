@@ -130,8 +130,8 @@ func checkTimeout(timeout time.Duration) error {
 	return nil
 }
 
-func (session *Session) observeServerDate(resp *http.Response) {
-	if session.agentID == "" || resp.StatusCode < 200 || resp.StatusCode >= 300 ||
+func (session *Session) observeServerDate(resp *http.Response, observe func(time.Time)) {
+	if observe == nil || !serverTimeMethod(resp.Request) || resp.Header.Values("Age") != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 ||
 		resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || resp.Request == nil ||
 		session.Authorization == "" || resp.Request.Header.Get("Authorization") != session.Authorization {
 		return
@@ -142,11 +142,19 @@ func (session *Session) observeServerDate(resp *http.Response) {
 		return
 	}
 	if date, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
-		environment := signing.ResolveAuthEnv(session.BaseURL)
-		if environment == "" {
-			environment = "prod"
-		}
-		planstep.ObserveServerTime(session.agentID, environment, date)
+		observe(date)
+	}
+}
+
+func serverTimeMethod(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -177,13 +185,21 @@ func (session *Session) doWithHeader(req *http.Request, timeout time.Duration, p
 	if policy.rejectRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
+	var observe func(time.Time)
+	if session.agentID != "" && req.URL.Scheme == "https" && serverTimeMethod(req) {
+		environment := signing.ResolveAuthEnv(session.BaseURL)
+		if environment == "" {
+			environment = "prod"
+		}
+		observe = planstep.ServerTimeRequest(session.agentID, environment)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, nil, err
 	}
 
 	defer func() { _ = resp.Body.Close() }()
-	session.observeServerDate(resp)
+	session.observeServerDate(resp, observe)
 
 	if policy.rejectRedirects && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, resp.StatusCode, resp.Header, errors.New("exposure redirect rejected")
