@@ -1,7 +1,7 @@
 package runner
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,27 +80,21 @@ func drainRejectedAuthRequest(conn net.Conn, reader *io.LimitedReader) {
 // PAM sends one JSON object and waits for a reply without a trailing newline.
 func readAuthRequest(reader io.Reader) (data []byte, err error) {
 	defer safego.Recover("auth socket read", func() { err = errors.New("auth socket read failed") })
-	buf := make([]byte, authSocketReadBufferSize+1)
-	total := 0
-	for {
-		n, readErr := reader.Read(buf[total:])
-		total += n
-		if total > authSocketReadBufferSize {
+	limited := &io.LimitedReader{R: reader, N: authSocketReadBufferSize}
+	// Fill from the socket in request-sized reads while Decode finds the first
+	// object's end regardless of where the stream was split.
+	decoder := json.NewDecoder(bufio.NewReaderSize(limited, authSocketReadBufferSize))
+	var frame json.RawMessage
+	if err := decoder.Decode(&frame); err != nil {
+		if limited.N == 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 			return nil, errAuthFrameTooLarge
 		}
-		frame := buf[:total]
-		if json.Valid(frame) {
-			return frame, nil
-		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		var raw json.RawMessage
-		err := json.NewDecoder(bytes.NewReader(frame)).Decode(&raw)
-		if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-			return nil, errors.New("invalid auth socket request")
-		}
+		return nil, err
 	}
+	if len(frame) == 0 || frame[0] != '{' {
+		return nil, errors.New("expected auth request object")
+	}
+	return frame, nil
 }
 
 // releaseAuthOwner uses the release's lookup for shutdown decisions.

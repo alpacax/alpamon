@@ -438,7 +438,7 @@ func TestHandleSudoRequest_ClosesConnectionOnEveryPath(t *testing.T) {
 		{name: "missing type", payload: `{"username":"alice"}`},
 		{name: "oversized", payload: strings.Repeat(" ", authSocketReadBufferSize) + "{"},
 		{name: "unknown type", payload: `{"type":"nope"}`},
-		{name: "check_user with a malformed body", payload: `{"type":"check_user","ppid":"not-an-int"}`, wantResponse: true},
+		{name: "check_user with a malformed body", payload: `{"type":"check_user","ppid":"not-an-int"}`},
 		{name: "check_user with no session", payload: `{"type":"check_user","username":"alice","pid":4242,"ppid":1}`, wantResponse: true},
 		{name: "sudo_approval with a malformed body", payload: `{"type":"sudo_approval","ppid":"not-an-int"}`, wantResponse: true},
 		{name: "session_event with no username", payload: `{"type":"session_event","service":"sshd","pid":4242}`, wantResponse: true},
@@ -535,7 +535,7 @@ func TestHandleSudoRequest_DeniesOnReadPanic(t *testing.T) {
 	_ = client.Close()
 }
 
-func TestHandleSudoRequest_ClosesConnectionOnHandlerPanic(t *testing.T) {
+func TestHandleSudoRequest_DeniesBeforeFirstWriteOnHandlerPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		am := newTestAuthManager()
 		client, server := net.Pipe()
@@ -553,7 +553,7 @@ func TestHandleSudoRequest_ClosesConnectionOnHandlerPanic(t *testing.T) {
 		require.NoError(t, err)
 		data, err := io.ReadAll(client)
 		require.NoError(t, err)
-		assert.Empty(t, data)
+		assertAuthDenial(t, data)
 		<-done
 		<-called
 	})
@@ -851,4 +851,113 @@ func TestHandleSudoApprovalRequest_RetryFailureWaitsForTakenResponse(t *testing.
 	got := <-results
 	require.NoError(t, got.err, "the teardown's response never reached the PAM client")
 	assert.Equal(t, "Session ended", got.resp.Reason, "response: %+v", got.resp)
+}
+
+func TestIncompleteAuthRequestAtLimitReceivesDenial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		go newTestAuthManager().handleSudoRequest(server)
+		require.NoError(t, client.SetDeadline(time.Now().Add(3*time.Second)))
+		_, err := io.WriteString(client, "{"+strings.Repeat(" ", authSocketReadBufferSize-1))
+		require.NoError(t, err)
+		data, err := io.ReadAll(client)
+		require.NoError(t, err)
+		assertAuthDenial(t, data)
+	})
+}
+
+type authRequestReaderConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (c *authRequestReaderConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+
+func TestCheckUserEndsAtFirstObject(t *testing.T) {
+	const frame = `{"type":"check_user","pid":42,"username":"alice"}`
+	for _, r := range []io.Reader{strings.NewReader(frame + "}"), io.MultiReader(strings.NewReader(frame), strings.NewReader("}"))} {
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		processed := 0
+		go func() {
+			defer close(done)
+			newTestAuthManager().handleSudoRequestWithIdentity(&authRequestReaderConn{server, r}, func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				processed++
+				return sudoIdentity{parent: parent}
+			})
+		}()
+		data, err := io.ReadAll(client)
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
+		<-done
+		var reply IsAlpconResponse
+		require.NoError(t, json.Unmarshal(data, &reply))
+		assert.Equal(t, "is_alpacon_response", reply.Type)
+		assert.Equal(t, "alice", reply.Username)
+		assert.Equal(t, 1, processed)
+	}
+}
+
+type panicTestReplyConn struct {
+	net.Conn
+	panicAfterPrefix bool
+	writes           int
+}
+
+func (c *panicTestReplyConn) Write(b []byte) (int, error) {
+	c.writes++
+	if c.panicAfterPrefix && c.writes == 1 {
+		_, _ = c.Conn.Write(b[:1])
+		panic("partial reply")
+	}
+	return c.Conn.Write(b)
+}
+
+func TestHandlerPanicAfterWriteDoesNotAppendDenial(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	conn := &panicTestReplyConn{Conn: server, panicAfterPrefix: true}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		newTestAuthManager().handleSudoRequestWithIdentity(conn, func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{} })
+	}()
+	_, err := io.WriteString(client, `{"type":"check_user","pid":42}`)
+	require.NoError(t, err)
+	data, err := io.ReadAll(client)
+	require.NoError(t, err)
+	<-done
+	assert.Equal(t, "{", string(data))
+	assert.Equal(t, 1, conn.writes)
+}
+
+func TestHandlerPanicAfterHandoffLeavesCloseOnlyWriterAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := &fakeAlpacon{}
+		am := newHoldTestManager(t, api)
+		api.onApproval = func() {
+			am.mu.Lock()
+			am.displaceRequestLocked("44")
+			am.mu.Unlock()
+			panic("post interrupted")
+		}
+		client, server := net.Pipe()
+		defer func() { _ = client.Close() }()
+		conn := &panicTestReplyConn{Conn: server}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			am.handleSudoRequestWithIdentity(conn, func(pid, parent int, _ sudoPeerBinding) sudoIdentity { return sudoIdentity{parent: parent} })
+		}()
+		data, err := json.Marshal(holdTestRequest("44", false))
+		require.NoError(t, err)
+		_, err = client.Write(data)
+		require.NoError(t, err)
+		reply, err := io.ReadAll(client)
+		require.NoError(t, err)
+		<-done
+		assert.Empty(t, reply)
+		assert.Zero(t, conn.writes)
+	})
 }
