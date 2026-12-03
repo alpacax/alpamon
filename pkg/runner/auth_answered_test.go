@@ -95,6 +95,7 @@ func TestSudoRequestIDMustEqualDecimalPID(t *testing.T) {
 				req := holdTestRequest("203", false)
 				req.RequestID = id
 				pc, _ := startPAMClient(t, am, req)
+				<-pc.done // Allow the idle drain deadline to elapse in the bubble.
 				assert.Contains(t, pc.output(t), "Invalid sudo_approval_request")
 				assert.Empty(t, server.recorded())
 				am.mu.RLock()
