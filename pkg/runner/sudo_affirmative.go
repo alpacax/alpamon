@@ -101,7 +101,8 @@ func writeSudoDenial[T SudoApprovalResponse | authRequestDenial](conn net.Conn, 
 
 // writeSudoInstanceVerdict caps only an affirmative. The fence callback
 // interrupts that attempt and cannot modify a later denial's deadline.
-func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse, ownerInstalled func() bool) error {
+// response ends as the verdict that was sent.
+func writeSudoInstanceVerdict(req *SudoRequest, response *SudoApprovalResponse, ownerInstalled func() bool) error {
 	takenAt := time.Now()
 	if req.writer != nil && !req.writer.takenAt.IsZero() {
 		takenAt = req.writer.takenAt
@@ -159,7 +160,7 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse, o
 	} else {
 		attempt.settle()
 	}
-	n, err := writeSudoDenial(req.Connection, response, req.closeConnection)
+	n, err := writeSudoDenial(req.Connection, *response, req.closeConnection)
 	if err != nil {
 		return fmt.Errorf("denial write stopped after %d bytes: %w", n, err)
 	}

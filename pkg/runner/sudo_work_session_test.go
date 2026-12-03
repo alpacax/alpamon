@@ -163,6 +163,7 @@ func TestOwnerRemovedDuringDeadlineRefreshGetsNoApproval(t *testing.T) {
 }
 
 func testOwnerRemovedDuringRefresh(t *testing.T, lastRead int) {
+	logs := captureLogs(t)
 	synctest.Test(t, func(t *testing.T) {
 		server := &fakeControlServer{}
 		server.set(workSessionActive, 3)
@@ -212,6 +213,7 @@ func testOwnerRemovedDuringRefresh(t *testing.T, lastRead int) {
 		require.NoError(t, <-done)
 		assert.False(t, response.Approved)
 		assert.Equal(t, "Session ended", response.Reason)
+		assert.Contains(t, logs.String(), `"approved":false`)
 	})
 }
 

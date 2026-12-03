@@ -1172,7 +1172,7 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 		return sudoRequest.owner == nil || am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
 	}
 	response.ApprovalNonce = ""
-	err := writeSudoInstanceVerdict(sudoRequest, response, ownerInstalled)
+	err := writeSudoInstanceVerdict(sudoRequest, &response, ownerInstalled)
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err
