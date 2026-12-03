@@ -241,7 +241,6 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence
 	return conn, keepalive
 }
 
-// Close cleanly closes the current WebSocket connection.
 // StopWork refuses new terminal input and process starts during shutdown,
 // while sudo replies already being written can finish.
 func (cc *ControlClient) StopWork() {
@@ -250,6 +249,7 @@ func (cc *ControlClient) StopWork() {
 	}
 }
 
+// Close cleanly closes the current WebSocket connection.
 func (cc *ControlClient) Close() {
 	cc.closeControlConnection(nil, true)
 }

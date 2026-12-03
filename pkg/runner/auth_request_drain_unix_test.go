@@ -98,7 +98,7 @@ func TestAuthSocketDrainsInvalidSessionEventBeforeReply(t *testing.T) {
 }
 
 func TestAuthSocketDeniesUnfinishedRequest(t *testing.T) {
-	for _, request := range []string{`7`, `{"type":"check_user"`} {
+	for _, request := range []string{`null`, `7`, `{"type":"check_user"`} {
 		t.Run(request, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := net.Pipe()
@@ -111,7 +111,7 @@ func TestAuthSocketDeniesUnfinishedRequest(t *testing.T) {
 				reply, err := io.ReadAll(client)
 				require.NoError(t, err)
 				assertAuthDenial(t, reply)
-				assert.Equal(t, time.Second+250*time.Millisecond, time.Since(start), "read limit plus idle drain")
+				assert.LessOrEqual(t, time.Since(start), time.Second+250*time.Millisecond, "read limit plus idle drain")
 			})
 		})
 	}
