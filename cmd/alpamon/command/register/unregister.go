@@ -86,7 +86,7 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("aborted")
 	}
 
-	if err := stopAndClearAuth(); err != nil {
+	if _, err := stopAndClearAuth(); err != nil {
 		return err
 	}
 	if srv != nil {

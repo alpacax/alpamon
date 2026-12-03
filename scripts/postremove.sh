@@ -26,33 +26,37 @@ before-remove|remove|purge|0)
     if [ "$1" = before-remove ] && [ -d /run/systemd/system ]; then
         for unit in alpamon-restart.timer alpamon-restart.service alpamon.service; do
             if ! systemctl stop "$unit"; then
-                state=$(systemctl show -p LoadState --value "$unit") || exit 1
-                [ "$state" = not-found ] || exit 1
+                state=$(systemctl show -p LoadState "$unit") || exit 1
+                [ "$state" = LoadState=not-found ] || exit 1
             fi
             systemctl disable "$unit" || true
         done
         systemctl daemon-reload || true
     fi
+    if [ -d /run/alpamon ]; then
+        exec 7</run/alpamon || exit 1
+        flock -n 7 || exit 1
+    fi
+    # Detached FTP and tunnel workers can outlive the main process.
+    if [ -d /run/systemd/system ]; then
+        if main_pid=$(systemctl show -p MainPID alpamon.service) && [ -n "$main_pid" ]; then
+            [ "$main_pid" = MainPID=0 ] || exit 1
+        else
+            # postrm may run after the unit has already been removed.
+            state=$(systemctl show -p LoadState alpamon.service) || exit 1
+            [ "$state" = LoadState=not-found ] || exit 1
+        fi
+    fi
+    [ -r /proc/self/stat ] || exit 1
+    if [ -e /run/alpamon.pid ]; then
+        IFS= read -r agent_pid < /run/alpamon.pid || [ -n "$agent_pid" ] || exit 1
+        case "$agent_pid" in *[!0-9]*|0|'') exit 1 ;; esac
+        if [ -d "/proc/$agent_pid" ]; then
+            echo "Agent exit is unconfirmed; stop its supervisor and retry." >&2
+            exit 1
+        fi
+    fi
     if [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$socket" ] || [ -L "$socket" ]; then
-        # Detached FTP and tunnel workers can outlive the main process.
-        if [ -d /run/systemd/system ]; then
-            if main_pid=$(systemctl show -p MainPID --value alpamon.service) && [ -n "$main_pid" ]; then
-                [ "$main_pid" = 0 ] || exit 1
-            else
-                # postrm may run after the unit has already been removed.
-                state=$(systemctl show -p LoadState --value alpamon.service) || exit 1
-                [ "$state" = not-found ] || exit 1
-            fi
-        fi
-        [ -r /proc/self/stat ] || exit 1
-        if [ -e /run/alpamon.pid ]; then
-            IFS= read -r agent_pid < /run/alpamon.pid || [ -n "$agent_pid" ] || exit 1
-            case "$agent_pid" in *[!0-9]*|0|'') exit 1 ;; esac
-            if [ -d "/proc/$agent_pid" ]; then
-                echo "Agent exit is unconfirmed; stop its supervisor and retry." >&2
-                exit 1
-            fi
-        fi
         if [ -e "$socket" ] || [ -L "$socket" ]; then
             [ -S "$socket" ] && [ ! -L "$socket" ] || exit 1
             # The agent binds an absolute pathname. Keep state if the kernel

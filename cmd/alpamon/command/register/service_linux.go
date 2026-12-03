@@ -3,8 +3,6 @@ package register
 import (
 	"errors"
 	"fmt"
-	"github.com/alpacax/alpamon/v2/pkg/pidfile"
-	"golang.org/x/sys/unix"
 	"io/fs"
 	"net"
 	"os"
@@ -15,7 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/pkg/pidfile"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
+	"golang.org/x/sys/unix"
 )
 
 const alpamonBinPath = "/usr/bin/alpamon"
@@ -67,7 +67,10 @@ func startService() error {
 		return nil
 	}
 
-	// Start alpamon as a background process (containers without systemd)
+	return startDetachedService()
+}
+
+func startDetachedService() error {
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
 	if err != nil {
 		return fmt.Errorf("failed to open log file %s: %w", logPath, err)
@@ -106,36 +109,78 @@ func printManualStartHint() {
 // register --force to bounce the unit so the fresh start reloads the new config.
 // A detached process belongs to its supervisor. Preserve auth state when its
 // exit cannot be confirmed, including a stale PID now used by another process.
-func stopService() error {
+func stopService() (func() error, error) {
 	if err := cancelDeferredRestart(); err != nil {
-		return err
+		return nil, err
 	}
+	var restart func() error
 	if utils.HasSystemd() {
-		for _, unit := range []string{"alpamon-restart.timer", "alpamon-restart.service", "alpamon.service"} {
-			if output, err := exec.Command("systemctl", "stop", unit).CombinedOutput(); err != nil {
-				state, check := exec.Command("systemctl", "show", "-p", "LoadState", "--value", unit).Output()
-				if check != nil || strings.TrimSpace(string(state)) != "not-found" {
-					return fmt.Errorf("stop %s: %w: %s", unit, err, output)
-				}
+		for _, unit := range []string{"alpamon-restart.timer", "alpamon-restart.service"} {
+			if err := stopSystemdUnit(unit); err != nil {
+				return nil, err
 			}
+		}
+		running, err := systemdAgentRunning()
+		if err != nil {
+			return nil, err
+		}
+		if err := stopSystemdUnit("alpamon.service"); err != nil {
+			return nil, err
+		}
+		if running {
+			// Restore only the running state; registration must not enable a previously disabled unit on rollback.
+			restart = func() error { return exec.Command("systemctl", "start", "alpamon.service").Run() }
 		}
 	}
 	data, err := os.ReadFile(pidfile.FilePath("alpamon"))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return restart, nil
 	}
 	if err != nil {
-		return err
+		return restart, err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil || pid <= 0 {
-		return errors.New("cannot verify agent PID file")
+		return restart, errors.New("cannot verify agent PID file")
 	}
 	if err = syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-		return nil
+		return restart, nil
 	}
 	if err := stopDetachedAgent(pid); err != nil {
-		return fmt.Errorf("stop the agent with its supervisor and retry: %w", err)
+		return restart, fmt.Errorf("stop the agent with its supervisor and retry: %w", err)
+	}
+	if restart == nil {
+		restart = startDetachedService
+	}
+	return restart, nil
+}
+
+func systemdAgentRunning() (bool, error) {
+	const unit = "alpamon.service"
+	out, err := exec.Command("systemctl", "show", "-p", "MainPID", unit).Output()
+	value, ok := strings.CutPrefix(strings.TrimSpace(string(out)), "MainPID=")
+	if err == nil && ok {
+		pid, parseErr := strconv.ParseUint(value, 10, 32)
+		if parseErr == nil {
+			return pid != 0, nil
+		}
+	}
+	if systemdUnitMissing(unit) {
+		return false, nil
+	}
+	return false, errors.New("cannot verify alpamon.service MainPID")
+}
+
+func systemdUnitMissing(unit string) bool {
+	state, err := exec.Command("systemctl", "show", "-p", "LoadState", unit).Output()
+	return err == nil && strings.TrimSpace(string(state)) == "LoadState=not-found"
+}
+
+func stopSystemdUnit(unit string) error {
+	if output, err := exec.Command("systemctl", "stop", unit).CombinedOutput(); err != nil {
+		if !systemdUnitMissing(unit) {
+			return fmt.Errorf("stop %s: %w: %s", unit, err, output)
+		}
 	}
 	return nil
 }

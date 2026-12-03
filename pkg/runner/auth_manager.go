@@ -361,7 +361,12 @@ func (am *AuthManager) Start(ctx context.Context) {
 }
 
 func (am *AuthManager) startSocketListener(ctx context.Context) error {
-	return am.serveAuthSocket(ctx, filepath.Join(utils.RunDir(), "auth.sock"), authstate.Arm)
+	return am.StartAuthListener(ctx, filepath.Join(utils.RunDir(), "auth.sock"), utils.DataDir(), 0, 0)
+}
+
+// StartAuthListener serves the socket and records readiness in the state directory.
+func (am *AuthManager) StartAuthListener(ctx context.Context, socketPath, stateDir string, owner, group uint32) error {
+	return am.serveAuthSocket(ctx, socketPath, func() error { return authstate.ArmDirectory(stateDir, owner, group) })
 }
 
 func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, arm func() error) error {
@@ -373,6 +378,11 @@ func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, a
 		return fmt.Errorf("failed to create socket directory %q: %w", socketDir, err)
 	}
 
+	release, err := authstate.LockListenerDir(socketDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	listener, err := listenAuthSocket(socketPath)
 	if err != nil {
 		return fmt.Errorf("socket listen error: %w", err)
@@ -386,15 +396,21 @@ func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, a
 		_, err := utils.CloseUnixListenerForDrain(listener)
 		return err
 	}
-	if err := arm(); err != nil {
-		log.Error().Err(err).Msg("Failed to persist auth listener marker; serving requests with upgrade readiness withheld")
-	} else if am.authReady != nil {
-		close(am.authReady)
-	}
 	acceptDone := make(chan struct{})
 	am.listener, am.acceptDone = listener, acceptDone
 	am.socketMu.Unlock()
-	defer close(acceptDone)
+
+	markerCtx, cancelMarker := context.WithCancel(ctx)
+	markerDone := make(chan struct{})
+	safego.Go("auth listener marker", func() {
+		defer close(markerDone)
+		am.persistAuthMarker(markerCtx, arm)
+	}, nil)
+	defer func() {
+		cancelMarker()
+		close(acceptDone) // Stop only joins the accepts and their replies.
+		<-markerDone      // Cleanup cannot take the directory lock while a sync is in flight.
+	}()
 	log.Info().Msg("Auth socket listener started")
 
 	for {
@@ -416,6 +432,26 @@ func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, a
 				am.handleSudoRequest(unixConn)
 			}, nil)
 		}
+	}
+}
+
+func (am *AuthManager) persistAuthMarker(ctx context.Context, arm func() error) {
+	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, 30*time.Second) {
+		if err := arm(); err != nil {
+			log.Error().Err(err).Dur("retry_in", delay).Msg("Failed to persist auth listener marker")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			continue
+		}
+		am.socketMu.Lock()
+		if !am.socketsStopped && ctx.Err() == nil && am.authReady != nil {
+			close(am.authReady)
+		}
+		am.socketMu.Unlock()
+		return
 	}
 }
 

@@ -1,13 +1,19 @@
 package register
 
 import (
-	"github.com/alpacax/alpamon/v2/pkg/authstate"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/authstate"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUnregisterThenRegisterGoldenImage(t *testing.T) {
@@ -22,20 +28,34 @@ func TestUnregisterThenRegisterGoldenImage(t *testing.T) {
 	for _, p := range []string{marker, socket} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0750))
 	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socket})
-	require.NoError(t, err)
-	ln.SetUnlinkOnClose(false)
-	t.Cleanup(func() { _ = ln.Close() })
-	require.NoError(t, os.WriteFile(marker, nil, 0600))
-	stopped := false
-	stopServiceFn = func() error { stopped = true; return ln.Close() }
-	clearAuthStateFn = func() error { require.True(t, stopped); return authstate.ClearUnder(root) }
+	var stop func()
+	startServiceFn = func() error {
+		am := runner.NewEmptyAuthManager()
+		done := make(chan error, 1)
+		go func() {
+			done <- am.StartAuthListener(context.Background(), socket, filepath.Dir(marker), uint32(os.Geteuid()), uint32(os.Getegid()))
+		}()
+		stop = sync.OnceFunc(func() { am.Stop(); assert.NoError(t, <-done) })
+		t.Cleanup(stop)
+		select {
+		case <-am.AuthReady():
+			return nil
+		case <-time.After(3 * time.Second):
+			return fmt.Errorf("listener startup timed out")
+		}
+	}
+	require.NoError(t, startServiceFn())
+	require.FileExists(t, marker)
+	stopServiceFn = func() (func() error, error) { stop(); return nil, nil }
+	clearAuthStateFn = func() error { return authstate.ClearUnder(root) }
 	require.NoError(t, runUnregister(testCmd(), nil))
 	for _, p := range []string{marker, socket} {
 		_, err := os.Lstat(p)
 		require.ErrorIs(t, err, os.ErrNotExist, p)
 	}
-	startServiceFn = func() error { return os.WriteFile(marker, nil, 0600) }
 	require.NoError(t, runRegister(testCmd(), nil))
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 	assert.FileExists(t, marker)
 }

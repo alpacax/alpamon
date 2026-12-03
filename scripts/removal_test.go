@@ -17,13 +17,15 @@ import (
 
 func TestPackageRemovalAuthState(t *testing.T) {
 	for _, tc := range []struct {
-		name, hook, arg                                              string
-		systemd, cleared, liveListener, livePID, liveMain, stopFails bool
+		name, hook, arg                                                          string
+		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind bool
 	}{
 		{name: "deb remove", hook: "preremove.sh", arg: "remove", systemd: true, cleared: true},
 		{name: "deb forced postrm", hook: "postremove.sh", arg: "remove", cleared: true},
 		{name: "rpm erase", hook: "postremove.sh", arg: "0", cleared: true},
 		{name: "live detached PID", hook: "preremove.sh", arg: "0", livePID: true},
+		{name: "prerm before bind", hook: "preremove.sh", arg: "remove", livePID: true, beforeBind: true},
+		{name: "postrm before bind", hook: "postremove.sh", arg: "remove", livePID: true, beforeBind: true},
 		{name: "live MainPID", hook: "postremove.sh", arg: "remove", systemd: true, liveMain: true},
 		{name: "live listener without PID file", hook: "postremove.sh", arg: "remove", liveListener: true},
 		{name: "failed service stop", hook: "preremove.sh", arg: "remove", systemd: true, stopFails: true},
@@ -48,12 +50,12 @@ func TestPackageRemovalAuthState(t *testing.T) {
 				require.NoError(t, os.WriteFile(target, []byte(replace.Replace(string(script))), 0700))
 			}
 			require.NoError(t, os.Link(root+"/postremove.sh", root+"/usr/libexec/alpamon/remove-auth-state"))
-			systemctl := `if [ "$1" = show ]; then echo 0; fi`
+			systemctl := `if [ "$1" = show ]; then [ "$#" = 4 ] || exit 1; echo "MainPID=0"; fi`
 			if tc.liveMain {
-				systemctl = "echo 123"
+				systemctl = "echo MainPID=123"
 			}
 			if tc.stopFails {
-				systemctl = `if [ "$1" = stop ]; then exit 1; fi; echo loaded`
+				systemctl = `if [ "$1" = stop ]; then exit 1; fi; echo LoadState=loaded`
 			}
 			if tc.livePID {
 				require.NoError(t, os.WriteFile(root+"/run/alpamon.pid", []byte(strconv.Itoa(os.Getpid())), 0600))
@@ -74,6 +76,10 @@ func TestPackageRemovalAuthState(t *testing.T) {
 			} else {
 				require.NoError(t, ln.Close())
 			}
+			if tc.beforeBind {
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Remove(marker))
+			}
 			cmd := exec.Command("/bin/sh", root+"/"+tc.hook, tc.arg)
 			cmd.Env = []string{"PATH=" + root + "/bin:/usr/bin:/bin"}
 			output, err := cmd.CombinedOutput()
@@ -85,7 +91,7 @@ func TestPackageRemovalAuthState(t *testing.T) {
 			assert.FileExists(t, pam)
 			for _, p := range []string{marker, path} {
 				_, err = os.Lstat(p)
-				if tc.cleared {
+				if tc.cleared || tc.beforeBind {
 					assert.ErrorIs(t, err, os.ErrNotExist)
 				} else {
 					assert.NoError(t, err)

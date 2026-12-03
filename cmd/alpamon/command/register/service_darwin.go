@@ -90,10 +90,10 @@ func printManualStartHint() {
 // register --force to bounce the job so the subsequent load reloads the new
 // config (startService keeps the existing plist when present). Best-effort/
 // idempotent: `launchctl unload` of an already-unloaded job is ignored.
-func stopService() error {
+func stopService() (func() error, error) {
 	plistDst := filepath.Join(launchdDir, plistName)
 	_, _ = exec.Command("launchctl", "unload", plistDst).CombinedOutput()
-	return nil
+	return nil, nil
 }
 
 // removeService unloads the launchd job and removes its plist (full teardown for

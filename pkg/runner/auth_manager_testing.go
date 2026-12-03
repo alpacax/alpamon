@@ -8,6 +8,7 @@ package runner
 // Go compiler's internal rule and only imported from *_test.go files.
 func NewEmptyAuthManager() *AuthManager {
 	return &AuthManager{
+		authReady:       make(chan struct{}),
 		pidToSessionMap: make(map[int]*SessionInfo),
 	}
 }

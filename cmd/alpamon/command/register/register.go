@@ -213,6 +213,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// trigger a rollback (a registered server whose service merely failed to
 	// start is recoverable, and tearing it down would be hostile).
 	var rollbacks []func() error
+	var restartPrevious func() error
 	committed := false
 	defer func() {
 		if committed || noRollback {
@@ -249,7 +250,13 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 	if force && oldConf != nil {
 		rollbacks = append(rollbacks, func() error {
-			return migrate.WriteConfAtomic(configPath, oldConf, oldConfMode)
+			if err := migrate.WriteConfAtomic(configPath, oldConf, oldConfMode); err != nil {
+				return err
+			}
+			if restartPrevious != nil {
+				return restartPrevious()
+			}
+			return nil
 		})
 	} else {
 		rollbacks = append(rollbacks, func() error { return removeOnRollback(configPath) })
@@ -262,7 +269,8 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// Keep rollback armed while the previous service and auth state are retired.
 	if force {
-		if err := stopAndClearAuth(); err != nil {
+		restartPrevious, err = stopAndClearAuth()
+		if err != nil {
 			return err
 		}
 	}
@@ -364,11 +372,12 @@ func retirePriorRegistration(priorReg *config.ServerConfig, newID string, sslVer
 	}
 }
 
-func stopAndClearAuth() error {
-	if err := stopServiceFn(); err != nil {
-		return fmt.Errorf("stop previous agent: %w", err)
+func stopAndClearAuth() (func() error, error) {
+	restart, err := stopServiceFn()
+	if err != nil {
+		return restart, fmt.Errorf("stop previous agent: %w", err)
 	}
-	return clearAuthStateFn()
+	return restart, clearAuthStateFn()
 }
 
 // printRegisterSuccess prints the post-registration summary banner.

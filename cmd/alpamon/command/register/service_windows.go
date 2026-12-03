@@ -178,8 +178,8 @@ func withService(fn func(*mgr.Service) error) error {
 // register --force to bounce a running service so it reloads the freshly
 // written config (a delete+recreate would race the SCM with
 // ERROR_SERVICE_MARKED_FOR_DELETE). Best-effort/idempotent.
-func stopService() error {
-	return withService(func(s *mgr.Service) error {
+func stopService() (func() error, error) {
+	return nil, withService(func(s *mgr.Service) error {
 		stopRunningService(s)
 		return nil
 	})

@@ -99,7 +99,7 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	writeConfigFileFn = writeConfigFile
 	ensureDirectoriesFn = func() error { return nil }
 	startServiceFn = func() error { return nil }
-	stopServiceFn = func() error { return nil }
+	stopServiceFn = func() (func() error, error) { return nil, nil }
 	authStatePresentFn = func() (bool, error) { return false, nil }
 	clearAuthStateFn = func() error { return nil }
 	removeServiceFn = func() error { return nil }
@@ -181,7 +181,7 @@ func TestRunRegister_ForceRetiresOldRegistrationAfterNewSucceeds(t *testing.T) {
 	writeConf(t, cfg, serverURL, "old-id", "old-key")
 	force = true
 	var stopCalled bool
-	stopServiceFn = func() error { stopCalled = true; return nil }
+	stopServiceFn = func() (func() error, error) { stopCalled = true; return nil, nil }
 
 	err := runRegister(testCmd(), nil)
 	require.NoError(t, err)
@@ -202,7 +202,7 @@ func TestRunRegister_ForceStopsServiceEvenWhenPriorConfigUnreadable(t *testing.T
 	require.NoError(t, os.WriteFile(cfg, []byte("garbage, no [server] section\n"), 0o600))
 	force = true
 	var stopCalled bool
-	stopServiceFn = func() error { stopCalled = true; return nil }
+	stopServiceFn = func() (func() error, error) { stopCalled = true; return nil, nil }
 
 	err := runRegister(testCmd(), nil)
 	require.NoError(t, err)
@@ -439,4 +439,33 @@ func TestRemoveService_Idempotent(t *testing.T) {
 		t.Skip("set ALPAMON_TEST_SERVICE=1 to run (touches the real OS service manager)")
 	}
 	assert.NoError(t, removeService())
+}
+
+func TestForceRestoresPreviousServiceAfterAuthCleanupFails(t *testing.T) {
+	for _, state := range []string{"running", "stopped"} {
+		t.Run(state, func(t *testing.T) {
+			var deleted []string
+			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
+			force = true
+			writeConf(t, cfg, serverURL, "old-id", "old-key")
+			wasRunning := state == "running"
+			clearAuthStateFn = func() error { return errors.New("remove auth state failed") }
+			started := false
+			stopServiceFn = func() (func() error, error) {
+				if !wasRunning {
+					return nil, nil
+				}
+				return func() error {
+					data, err := os.ReadFile(cfg)
+					require.NoError(t, err)
+					assert.Contains(t, string(data), "id = old-id")
+					started = true
+					return nil
+				}, nil
+			}
+			require.ErrorContains(t, runRegister(testCmd(), nil), "remove auth state failed")
+			assert.Equal(t, wasRunning, started)
+			assert.Equal(t, []string{"new-id"}, deleted)
+		})
+	}
 }

@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/alpacax/alpamon/v2/pkg/authstate"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -235,10 +237,11 @@ func TestAuthReadyRequiresBoundListenerAndDurableMarker(t *testing.T) {
 		am.authReady = make(chan struct{})
 		done := make(chan error, 1)
 		bound := make(chan struct{})
+		boundListener := sync.OnceFunc(func() { close(bound) })
 		persist := make(chan struct{})
 		go func() {
 			done <- am.serveAuthSocket(context.Background(), path, func() error {
-				close(bound)
+				boundListener()
 				<-persist
 				if fail {
 					return errors.New("marker sync failed")
@@ -278,5 +281,87 @@ func TestAuthReadyRequiresBoundListenerAndDurableMarker(t *testing.T) {
 		}
 		am.Stop()
 		require.NoError(t, <-done)
+	}
+}
+
+func TestMarkerRetryServesDuringSync(t *testing.T) {
+	path := shortAuthSocketPath(t)
+	am := newTestAuthManager()
+	am.authReady = make(chan struct{})
+	done := make(chan error, 1)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	attempts := 0
+	go func() {
+		done <- am.serveAuthSocket(t.Context(), path, func() error {
+			attempts++
+			if attempts == 1 {
+				close(started)
+				<-resume
+				return errors.New("temporary marker sync failure")
+			}
+			return nil
+		})
+	}()
+	<-started
+	t.Cleanup(func() { release(); am.Stop(); require.NoError(t, <-done) })
+	conn, err := net.Dial("unix", path)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+	sendCheckUser(t, conn, os.Getpid())
+	var response IsAlpconResponse
+	require.NoError(t, json.NewDecoder(conn).Decode(&response))
+	assert.Equal(t, "is_alpacon_response", response.Type)
+	release()
+	select {
+	case <-am.AuthReady():
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never retried the marker")
+	}
+	assert.Equal(t, 2, attempts)
+}
+
+func TestStopDuringMarkerSync(t *testing.T) {
+	path := shortAuthSocketPath(t)
+	am := newTestAuthManager()
+	am.authReady = make(chan struct{})
+	done := make(chan error, 1)
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	go func() {
+		done <- am.serveAuthSocket(context.Background(), path, func() error {
+			close(started)
+			<-resume
+			return nil
+		})
+	}()
+	<-started
+	stopped := make(chan struct{})
+	go func() { am.Stop(); close(stopped) }()
+	finish := sync.OnceFunc(func() { release(); <-stopped; require.NoError(t, <-done) })
+	t.Cleanup(finish)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop waited for marker I/O")
+	}
+	_, err := net.Dial("unix", path)
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
+	unlock, lockErr := authstate.LockListenerDir(filepath.Dir(path))
+	if lockErr == nil {
+		unlock()
+		t.Fatal("cleanup acquired the directory during marker I/O")
+	}
+	finish()
+	unlock, lockErr = authstate.LockListenerDir(filepath.Dir(path))
+	require.NoError(t, lockErr)
+	defer unlock()
+	select {
+	case <-am.AuthReady():
+		t.Fatal("stopped listener reported readiness")
+	default:
 	}
 }
