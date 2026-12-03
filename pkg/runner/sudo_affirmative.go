@@ -101,7 +101,7 @@ func writeSudoDenial[T SudoApprovalResponse | authRequestDenial](conn net.Conn, 
 
 // writeSudoInstanceVerdict caps only an affirmative. The fence callback
 // interrupts that attempt and cannot modify a later denial's deadline.
-func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) error {
+func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse, ownerInstalled func() bool) error {
 	takenAt := time.Now()
 	if req.writer != nil && !req.writer.takenAt.IsZero() {
 		takenAt = req.writer.takenAt
@@ -118,6 +118,10 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 		}
 	}
 	defer unregister()
+	// Registration can wait for a deadline read, so ownership is checked after it.
+	if response.Approved && !ownerInstalled() {
+		response.Approved, response.Reason, response.ErrorCode = false, "Session ended", ""
+	}
 	cutoff := deadline.Add(-sudoDenyWriteReserve)
 	if response.Approved && (!valid || !time.Now().Before(cutoff)) {
 		reason := "Work session fenced"

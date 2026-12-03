@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -156,6 +157,12 @@ func TestNewActiveRevisionCancelsPendingSudo(t *testing.T) {
 }
 
 func TestOwnerRemovedDuringDeadlineRefreshGetsNoApproval(t *testing.T) {
+	for _, reads := range []int{1, 2} {
+		t.Run(fmt.Sprintf("read %d", reads), func(t *testing.T) { testOwnerRemovedDuringRefresh(t, reads) })
+	}
+}
+
+func testOwnerRemovedDuringRefresh(t *testing.T, lastRead int) {
 	synctest.Test(t, func(t *testing.T) {
 		server := &fakeControlServer{}
 		server.set(workSessionActive, 3)
@@ -163,11 +170,20 @@ func TestOwnerRemovedDuringDeadlineRefreshGetsNoApproval(t *testing.T) {
 		registry := newTestRegistry(server)
 		registry.now = time.Now
 		read := make(chan struct{})
+		s := registry.session(wsID)
+		reads := 0
 		registry.readState = func(ctx context.Context, id string) (WorkSessionSnapshot, error) {
+			reads++
+			if reads < lastRead {
+				// The session is extended while this read still returns the old deadline.
+				registry.mu.Lock()
+				defer registry.mu.Unlock()
+				s.deadlineHint = server.state.ExpiresAt
+				return WorkSessionSnapshot{State: workSessionActive, Revision: 3, ExpiresAt: s.expiresAt}, nil
+			}
 			<-read
 			return server.read(ctx, id)
 		}
-		s := registry.session(wsID)
 		s.known, s.hasState, s.state, s.revision = true, true, workSessionActive, 3
 		s.expiresAt = time.Now().Add(time.Minute)
 		defer registry.registerTerminal(wsID, "other", "command")()

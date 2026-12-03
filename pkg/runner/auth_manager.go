@@ -1163,21 +1163,16 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	defer sudoRequest.closeConnection()
 	sudoRequest.final = true
 	if response.Approved && sudoRequest.fence != nil {
-		// A deadline refresh can wait, so it runs before the ownership check.
+		// This read can predate an extension; registering the write reads again.
 		_ = sudoRequest.workSession.registry.refreshExpired(sudoRequest.fence, sudoRequest.workSession.attribution.ID)
 	}
-	if response.Approved && sudoRequest.owner != nil {
+	ownerInstalled := func() bool {
 		am.mu.RLock()
-		installed := am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
-		am.mu.RUnlock()
-		if !installed {
-			response.Approved = false
-			response.Reason = "Session ended"
-			response.ErrorCode = ""
-		}
+		defer am.mu.RUnlock()
+		return sudoRequest.owner == nil || am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
 	}
 	response.ApprovalNonce = ""
-	err := writeSudoInstanceVerdict(sudoRequest, response)
+	err := writeSudoInstanceVerdict(sudoRequest, response, ownerInstalled)
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err
