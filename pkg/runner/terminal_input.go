@@ -56,15 +56,6 @@ func (pc *PtyClient) enqueueInput(ctx context.Context, msg []byte) bool {
 		return true
 	}
 	frame := terminalFrame{token: token, data: msg}
-	if pc.workSession != nil {
-		select {
-		case pc.wsToPty <- frame:
-			return true
-		default:
-			log.Warn().Str("session_id", pc.sessionID).Msg("Closing Websh because the terminal input queue is full.")
-			return false
-		}
-	}
 	select {
 	case pc.wsToPty <- frame:
 		return true

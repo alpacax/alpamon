@@ -188,17 +188,29 @@ func TestFramesDuringExpiryRead(t *testing.T) {
 	}
 }
 
-func TestFullGovernedInputQueueStopsReader(t *testing.T) {
-	server := &fakeControlServer{}
-	server.set(workSessionActive, 1)
-	r, ws := newTestRegistry(server), attribution(1)
-	release, err := r.admit(t.Context(), ws, "original")
-	require.NoError(t, err)
-	defer release()
-	pc := &PtyClient{workSession: &workSessionBinding{r, ws}, wsToPty: make(chan terminalFrame, 1)}
-	require.True(t, pc.enqueueInput(t.Context(), []byte("first")))
-	require.False(t, pc.enqueueInput(t.Context(), []byte("second")))
-	assert.Equal(t, "first", string((<-pc.wsToPty).data))
+func TestFullGovernedInputQueueWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		r, ws := newTestRegistry(server), attribution(1)
+		release, err := r.admit(t.Context(), ws, "original")
+		require.NoError(t, err)
+		defer release()
+		pc := &PtyClient{workSession: &workSessionBinding{r, ws}, wsToPty: make(chan terminalFrame, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		require.True(t, pc.enqueueInput(ctx, []byte("first")))
+		queued := make(chan bool, 1)
+		go func() { queued <- pc.enqueueInput(ctx, []byte("second")) }()
+		synctest.Wait()
+		assert.Empty(t, queued, "a full queue must hold the reader, not close the terminal")
+		assert.Equal(t, "first", string((<-pc.wsToPty).data))
+		assert.True(t, <-queued)
+		go func() { queued <- pc.enqueueInput(ctx, []byte("third")) }()
+		synctest.Wait()
+		cancel()
+		assert.False(t, <-queued, "a closed terminal must release the reader")
+	})
 }
 
 func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {

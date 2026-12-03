@@ -421,7 +421,6 @@ func (pc *PtyClient) readFromWebsocket(ctx context.Context, cancel context.Cance
 				continue
 			}
 			if !pc.enqueueInput(ctx, msg) {
-				cancel()
 				return
 			}
 		}
