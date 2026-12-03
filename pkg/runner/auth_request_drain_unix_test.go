@@ -4,6 +4,7 @@ package runner
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net"
 	"testing"
@@ -41,6 +42,35 @@ func TestAuthSocketDeniesAfterSingleLargeWrite(t *testing.T) {
 			reply, err := io.ReadAll(client)
 			require.NoError(t, err)
 			assertAuthDenial(t, reply)
+		})
+	}
+}
+
+func TestAuthSocketDrainsInvalidApprovalBeforeReply(t *testing.T) {
+	for _, tc := range []struct{ name, object string }{
+		{"invalid field", `{"type":"sudo_approval","pid":42,"request_id":"42","ppid":"invalid"}`},
+		{"mismatched request ID", `{"type":"sudo_approval","pid":42,"request_id":"43"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := dialAuthSocket(t)
+			require.NoError(t, client.(*net.UnixConn).SetWriteBuffer(4096))
+			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+			go newTestAuthManager().handleSudoRequest(server)
+			frame := bytes.Repeat([]byte(" "), 64<<10)
+			copy(frame, tc.object)
+			n, err := client.Write(frame)
+			require.NoError(t, err)
+			require.Equal(t, len(frame), n)
+			reply, err := io.ReadAll(client)
+			require.NoError(t, err)
+			var result struct {
+				Type     string
+				Approved *bool
+			}
+			require.NoError(t, json.Unmarshal(reply, &result))
+			assert.Equal(t, "sudo_approval_response", result.Type)
+			require.NotNil(t, result.Approved)
+			assert.False(t, *result.Approved)
 		})
 	}
 }

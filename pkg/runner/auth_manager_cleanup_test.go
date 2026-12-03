@@ -292,18 +292,17 @@ func TestHandleSudoApprovalRequest_RetryFailureAnswersOnce(t *testing.T) {
 			PID:       4200,
 			Requests:  make(map[string]*SudoRequest),
 		}
-		data, err := json.Marshal(SudoApprovalRequest{
+		req := SudoApprovalRequest{
 			RequestID: "424242",
 			Type:      "sudo_approval",
 			Username:  "alice",
 			PID:       424242,
 			PPID:      4200,
 			Command:   "sudo reboot",
-		})
-		require.NoError(t, err)
+		}
 		client, server := net.Pipe()
 
-		go am.handleBoundSudoApprovalRequest(t.Context(), data, server, sudoPeerBinding{}, sudoIdentityFor)
+		go am.handleBoundSudoApprovalRequest(t.Context(), req, server, sudoPeerBinding{}, sudoIdentityFor, nil)
 
 		want := SudoApprovalResponse{
 			RequestID:    "424242",
