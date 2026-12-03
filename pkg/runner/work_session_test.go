@@ -222,6 +222,37 @@ func TestCommandAheadOfTheAppliedRevisionReconciles(t *testing.T) {
 	release()
 }
 
+func TestNewerCommandRefusalAfterLastRead(t *testing.T) {
+	for _, state := range []string{workSessionActive, workSessionPaused} {
+		for _, lastFailed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/lastFailed=%t", state, lastFailed), func(t *testing.T) {
+				server := &fakeControlServer{}
+				server.set(state, 1)
+				r := newTestRegistry(server)
+				require.NoError(t, r.reconcile(t.Context(), wsID))
+				reads := 0
+				r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+					reads++
+					if (reads == 2) == lastFailed {
+						return WorkSessionSnapshot{}, errors.New("unavailable")
+					}
+					return server.state, nil
+				}
+				release, err := r.admit(t.Context(), attribution(2), "pending")
+				want := errWorkSessionStale
+				if lastFailed {
+					want = errWorkSessionStateUnknown
+				} else if state == workSessionPaused {
+					want = errWorkSessionPaused
+				}
+				require.ErrorIs(t, err, want)
+				assert.Nil(t, release)
+				assert.Equal(t, 2, reads)
+			})
+		}
+	}
+}
+
 func TestCommandBehindTheAppliedRevisionIsRefused(t *testing.T) {
 	server := &fakeControlServer{}
 	server.set(workSessionActive, 4)
@@ -1073,7 +1104,7 @@ func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind b
 	case waitExpired && (state == "expired" || state == "read" && !behind):
 		want = errWorkSessionExpired
 	case waitExpired && state == "read":
-		want = errWorkSessionStale
+		want = errWorkSessionStateUnknown
 	case state == "ended" || state == "read" && outcome == "ended":
 		want = errWorkSessionEnded
 	case state == "paused" || state == "reconnect" && outcome == "paused" && !behind:
