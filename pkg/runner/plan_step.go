@@ -267,6 +267,10 @@ func committedRefusal(err error) bool {
 }
 
 func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {
+	if !p.store.Current() {
+		log.Warn().Str("command_id", p.claim.CommandID).Msg("Unable to record plan-step exit code.")
+		return
+	}
 	err := retryPlanStepExit(ctx, time.Unix(p.claim.SessionExpiresAt, 0), func(ctx context.Context) error {
 		return p.store.RecordExit(ctx, p.claim, exitCode)
 	})
@@ -276,8 +280,8 @@ func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {
 }
 
 func retryPlanStepExit(ctx context.Context, expiry time.Time, write func(context.Context) error) error {
-	expiry = time.Now().Add(time.Until(expiry))
-	var lastErr error
+	expiry = time.Now().Add(min(time.Until(expiry), 30*time.Second))
+	lastErr := context.DeadlineExceeded
 	for delay := time.Second; ctx.Err() == nil && time.Now().Before(expiry); delay = min(2*delay, 30*time.Second) {
 		attempt, cancel := context.WithTimeout(ctx, min(time.Until(expiry), 2*time.Second))
 		lastErr = write(attempt)
@@ -292,6 +296,9 @@ func retryPlanStepExit(ctx context.Context, expiry time.Time, write func(context
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return lastErr
 }

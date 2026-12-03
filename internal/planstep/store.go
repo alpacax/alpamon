@@ -128,7 +128,17 @@ func serverTimeRequest(server, environment string, clock func() (string, time.Du
 	}
 	return func(date time.Time) {
 		if err == nil && date.Unix() > 0 {
-			observedServerTime.Store(&serverTimeSample{server: server, environment: environment, epoch: epoch, sentAt: elapsed, unix: date.Unix()})
+			sample := &serverTimeSample{server: server, environment: environment, epoch: epoch, sentAt: elapsed, unix: date.Unix()}
+			for {
+				current := observedServerTime.Load()
+				if current != nil && current.server == server && current.environment == environment &&
+					current.epoch == epoch && current.sentAt >= elapsed {
+					return
+				}
+				if observedServerTime.CompareAndSwap(current, sample) {
+					return
+				}
+			}
 		}
 	}
 }
@@ -358,7 +368,7 @@ func (s *Store) checkReplay(ctx context.Context, q *sql.Conn, claim Claim) error
 
 // RecordExit records the finished command's exit code once.
 func (s *Store) RecordExit(ctx context.Context, claim Claim, exitCode int) error {
-	return s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
+	return s.transactionWithDeadline(ctx, true, func(ctx context.Context, conn *sql.Conn) error {
 		if _, err := s.readState(ctx, conn); err != nil {
 			return err
 		}
@@ -516,7 +526,7 @@ func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st *state) (bo
 	if s.serverTime != nil && st.Version == 1 {
 		s.awaitingTime.Store(true)
 		sample := s.serverTime()
-		if sample == nil || sample.epoch != epoch || sample.sentAt <= time.Duration(st.AnchorBoot) || sample.sentAt > elapsed {
+		if sample == nil || sample.epoch != epoch || sample.sentAt <= time.Duration(st.AnchorBoot) || sample.sentAt > elapsed || sample.unix > s.wall().Unix()+skew {
 			return true, nil
 		}
 		st.Floor = max(st.Floor, sample.unix)
@@ -555,6 +565,10 @@ func (s *Store) checkIdentity() error {
 }
 
 func (s *Store) transaction(ctx context.Context, operation func(context.Context, *sql.Conn) error) error {
+	return s.transactionWithDeadline(ctx, false, operation)
+}
+
+func (s *Store) transactionWithDeadline(ctx context.Context, keepDeadline bool, operation func(context.Context, *sql.Conn) error) error {
 	if err := s.checkIdentity(); err != nil {
 		return err
 	}
@@ -565,7 +579,9 @@ func (s *Store) transaction(ctx context.Context, operation func(context.Context,
 	defer func() { _ = conn.Close() }()
 	// The caller bounds connection acquisition. Once acquired, SQLite's busy
 	// timeout bounds lock waits and every statement runs to completion.
-	ctx = context.WithoutCancel(ctx)
+	if !keepDeadline {
+		ctx = context.WithoutCancel(ctx)
+	}
 	var journal string
 	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
 		return err
@@ -589,7 +605,7 @@ func (s *Store) transaction(ctx context.Context, operation func(context.Context,
 	if _, err := conn.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
 		return err
 	}
-	defer func() { _, _ = conn.ExecContext(ctx, "ROLLBACK") }()
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
 	if err := operation(ctx, conn); err != nil {
 		return err
 	}

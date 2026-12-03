@@ -121,14 +121,8 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 	defer func() {
 		var cancelled bool
 		var survivors []int
-		if reportFinish && cr.planStep != nil {
-			if cr.planStep.consumed {
-				if planStepFinished {
-					cr.planStep.recordExit(cr.wsClient.ctxManager.Root(), exitCode)
-				}
-			} else {
-				reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)
-			}
+		if reportFinish && cr.planStep != nil && !cr.planStep.consumed {
+			reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)
 		}
 		if cr.planStep != nil && !planStepFinished && ctx.Err() != nil {
 			commandcancel.FromContext(ctx).Observe()
@@ -143,6 +137,9 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			// Best-effort hint only (retries and concurrent reporters can
 			// still race); server must reassemble via seq.
 			scheduler.Rqueue.Post(finURL, payload, 11, time.Time{})
+			if cr.planStep != nil && planStepFinished {
+				cr.planStep.recordExit(cr.wsClient.ctxManager.Root(), exitCode)
+			}
 		}
 	}()
 

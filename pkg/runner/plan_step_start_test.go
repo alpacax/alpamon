@@ -113,3 +113,15 @@ func TestPlanStepExitWriteRetries(t *testing.T) {
 		assert.Equal(t, 2, attempts)
 	})
 }
+
+func TestPlanStepExitWriteStopsWithinBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := retryPlanStepExit(t.Context(), start.Add(time.Hour), func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 30*time.Second, time.Since(start))
+	})
+}

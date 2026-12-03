@@ -490,6 +490,9 @@ func TestStoreWaitsForAuthenticatedTimeAfterReset(t *testing.T) {
 	elapsed += quarantine
 	require.False(t, s.CanAdmit(ctx))
 	sample = &serverTimeSample{epoch: "boot", sentAt: elapsed, unix: 1300}
+	wall = time.Unix(1260, 0)
+	require.True(t, s.CanAdmit(ctx))
+	wall = time.Unix(1000, 0)
 	_, err = s.Consume(ctx, claim)
 	require.ErrorIs(t, err, ErrClock)
 	assert.False(t, s.CanAdmit(ctx))
@@ -536,4 +539,35 @@ func TestServerTimeRequestSentBeforeDeadlineCannotEndWait(t *testing.T) {
 	require.True(t, store.CanAdmit(ctx))
 	_, err = store.Consume(ctx, Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 1000, ExpiresAt: 1200, SessionExpiresAt: 1600})
 	assert.ErrorIs(t, err, ErrExpired)
+}
+
+func TestFutureServerTimeLeavesStoreQuarantined(t *testing.T) {
+	ctx := t.Context()
+	wall := time.Unix(1000, 0)
+	var tick time.Duration
+	var sample *serverTimeSample
+	store, err := openStore(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", false,
+		func() time.Time { return wall }, func() (string, time.Duration, error) { return "boot", tick, nil },
+		func() *serverTimeSample { return sample })
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	tick = quarantine
+	sample = &serverTimeSample{epoch: "boot", sentAt: tick, unix: wall.Add(24 * time.Hour).Unix()}
+	assert.False(t, store.CanAdmit(ctx))
+	assert.Zero(t, store.LatestFloor())
+	tick++
+	sample = &serverTimeSample{epoch: "boot", sentAt: tick, unix: wall.Unix()}
+	assert.True(t, store.CanAdmit(ctx))
+}
+
+func TestLateResponseKeepsNewerRequestSample(t *testing.T) {
+	t.Cleanup(func() { observedServerTime.Store(nil) })
+	var tick time.Duration
+	clock := func() (string, time.Duration, error) { return "boot", tick, nil }
+	early := serverTimeRequest("s1", "prod", clock)
+	tick++
+	late := serverTimeRequest("s1", "prod", clock)
+	late(time.Unix(1001, 0))
+	early(time.Unix(1000, 0))
+	assert.EqualValues(t, 1001, observedServerTime.Load().unix)
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		legacy          bool
 		cancelIdentity  bool
 		ackFailure      bool
+		exitStore       string
 		refusal         string
 	}{
 		{name: "cancelled during identity lookup", state: workSessionActive, cancelIdentity: true, refusal: "cancel"},
@@ -102,6 +104,8 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		{name: "file support", state: workSessionActive, file: true, fileUnavailable: true, reject: "file_exec unavailable"},
 		{name: "legacy command envelope", state: workSessionActive, legacy: true},
 		{name: "dispatched", state: workSessionActive},
+		{name: "store replaced during step", state: workSessionActive, exitStore: "replaced"},
+		{name: "exit write lock", state: workSessionActive, exitStore: "locked"},
 		{name: "paused Work Session", state: workSessionPaused, refusal: errWorkSessionPaused.Error()},
 		{name: "ACK rejected", state: workSessionActive, ackFailure: true, refusal: "acknowledgement failed"},
 		{name: "missing verified file", state: workSessionActive, file: true, refusal: FileOpenFailedCode},
@@ -346,6 +350,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				wc.cancellations.cancel(grant.CommandID)
 				close(identityReady)
 			}
+			var exitLock *sql.Conn
 			if tc.refusal == "" {
 				select {
 				case <-dispatcher.started:
@@ -365,13 +370,42 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("duplicate did not finish")
 				}
+				switch tc.exitStore {
+				case "replaced":
+					require.NoError(t, os.Rename(path, path+".previous"))
+					require.NoError(t, os.WriteFile(path, nil, 0600))
+					defer cm.Shutdown()
+				case "locked":
+					var err error
+					exitLock, err = db.Conn(ctx)
+					require.NoError(t, err)
+					defer func() { _ = exitLock.Close() }()
+				}
 				close(dispatcher.resume)
 			}
 			var result protocol.CommandResponse
 			select {
 			case result = <-results:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Second):
 				t.Fatal("missing command finish report")
+			}
+			if exitLock != nil {
+				time.Sleep(2100 * time.Millisecond)
+				require.NoError(t, exitLock.Close())
+			}
+			if tc.refusal == "" {
+				free := make(chan struct{})
+				require.NoError(t, workers.Submit(ctx, func() error { close(free); return nil }))
+				select {
+				case <-free:
+				case <-time.After(31 * time.Second):
+					t.Fatal("exit write held the command worker")
+				}
+				if tc.exitStore == "replaced" {
+					assert.True(t, result.Success)
+					assert.EqualValues(t, 1, dispatcher.starts.Load())
+					return
+				}
 			}
 			var consumed int
 			require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&consumed))
