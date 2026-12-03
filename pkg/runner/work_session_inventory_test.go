@@ -249,3 +249,30 @@ func TestQueuedStopExcludesLaunchAfterResume(t *testing.T) {
 	assert.Equal(t, "running", control.stopped.Sessions[0].CommandID)
 	assert.Equal(t, "reserved", control.stopped.Sessions[1].CommandID)
 }
+
+func TestResumeCompletionForgetsSessionReleasedDuringResult(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	releaseCommand, err := r.admit(t.Context(), attribution(0), "command")
+	require.NoError(t, err)
+	cc := &ControlClient{workSessions: r}
+	cc.HandleMessage(pauseFrame(t, 1))
+	posting, finish := make(chan struct{}), make(chan struct{})
+	r.postResult = func(WorkSessionControlResult) {
+		close(posting)
+		<-finish
+	}
+	cc.handleMessage(resumeFrame(t, 2), false)
+	<-posting
+	releaseCommand()
+	r.mu.Lock()
+	s := r.sessions[wsID]
+	r.mu.Unlock()
+	close(finish)
+	require.NotNil(t, s)
+	<-s.controlEffect
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	assert.NotContains(t, r.sessions, wsID)
+}
