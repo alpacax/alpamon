@@ -317,22 +317,23 @@ type trackedWorkSession struct {
 	expiresAt   time.Time
 	// known is true once the state is authoritative for this connection: read
 	// from the server or set by a control message. Unknown state starts nothing.
-	known          bool
-	hasState       bool
-	conflicted     bool
-	keepProcesses  bool
-	resumeOnExpiry bool
-	transitionID   string
-	lastResult     *WorkSessionControlResult
-	stopResults    map[string]WorkSessionControlResult
-	controlVersion uint64
-	controlEffect  chan struct{}
-	controlEnd     *workSessionEndReceipt
-	sudoContext    context.Context
-	cancelSudo     context.CancelFunc
-	sudoAttempts   map[*sudoAffirmativeAttempt]context.Context
-	reading        *workSessionRead
-	stopPending    map[string]struct{}
+	known            bool
+	hasState         bool
+	conflicted       bool
+	keepProcesses    bool
+	resumeOnExpiry   bool
+	transitionID     string
+	lastResult       *WorkSessionControlResult
+	stopResults      map[string]WorkSessionControlResult
+	controlVersion   uint64
+	controlEffect    chan struct{}
+	retryIdleCleanup bool
+	controlEnd       *workSessionEndReceipt
+	sudoContext      context.Context
+	cancelSudo       context.CancelFunc
+	sudoAttempts     map[*sudoAffirmativeAttempt]context.Context
+	reading          *workSessionRead
+	stopPending      map[string]struct{}
 
 	commands  map[string]uint64
 	terminals map[string]terminalOwner
@@ -666,6 +667,13 @@ func (r *WorkSessionRegistry) releaseIdle(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s, ok := r.sessions[id]; ok {
+		if s.state == workSessionActive && s.controlEffect != nil {
+			select {
+			case <-s.controlEffect:
+			default:
+				s.retryIdleCleanup = true
+			}
+		}
 		r.forget(id, s)
 	}
 }
@@ -820,7 +828,7 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 func (r *WorkSessionRegistry) queueReconciledContinueLocked(id string, s *trackedWorkSession, revision uint64) {
 	starts := s.startFence(false)
 	attempts := s.invalidSudoAttempts()
-	r.queueControlEffectLocked(s, func() {
+	r.queueControlEffectLocked(id, s, func() {
 		awaitProcessStarts(starts)
 		awaitSudoAttempts(attempts)
 		r.continueReconciled(id, s, revision)
@@ -833,7 +841,7 @@ func (r *WorkSessionRegistry) queueReconciledEndLocked(id string, s *trackedWork
 	s.endRunning = running
 	starts := s.startFence(true)
 	attempts := s.invalidSudoAttempts()
-	r.queueControlEffectLocked(s, func() {
+	r.queueControlEffectLocked(id, s, func() {
 		if prior != nil {
 			<-prior
 		}
@@ -977,7 +985,7 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 	if receipt := s.controlEnd; target == workSessionEnded && receipt != nil &&
 		msg.ProtocolVersion == 1 && msg.State == workSessionEnded &&
 		receipt.transitionID == msg.TransitionID && receipt.revision == uint64(msg.Revision) {
-		return r.queueControlEffectLocked(s, func() {
+		return r.queueControlEffectLocked(msg.WorkSessionID, s, func() {
 			if receipt.ready {
 				r.postResult(receipt.result)
 			}
@@ -994,7 +1002,7 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 	}
 	starts := s.startFence(fenced)
 	attempts := s.invalidSudoAttempts()
-	return r.queueControlEffectLocked(s, func() {
+	return r.queueControlEffectLocked(msg.WorkSessionID, s, func() {
 		awaitProcessStarts(starts)
 		awaitSudoAttempts(attempts)
 		result, post := r.finishTransition(msg, s, target, decided, ok, done, fenced, end)
@@ -1011,12 +1019,20 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 	})
 }
 
-func (r *WorkSessionRegistry) queueControlEffectLocked(s *trackedWorkSession, effect func()) <-chan struct{} {
+func (r *WorkSessionRegistry) queueControlEffectLocked(id string, s *trackedWorkSession, effect func()) <-chan struct{} {
 	prior := s.controlEffect
 	done := make(chan struct{})
 	s.controlEffect = done
 	safego.Go("work session control effect", func() {
-		defer close(done)
+		defer func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			close(done)
+			if r.sessions[id] == s && s.controlEffect == done && s.retryIdleCleanup {
+				s.retryIdleCleanup = false
+				r.forget(id, s)
+			}
+		}()
 		if prior != nil {
 			<-prior
 		}
@@ -1036,7 +1052,7 @@ func (r *WorkSessionRegistry) dispatchStopLocked(msg workSessionControl) <-chan 
 		s = &trackedWorkSession{}
 	}
 	starts := s.startFence(!done)
-	return r.queueControlEffectLocked(s, func() {
+	return r.queueControlEffectLocked(msg.WorkSessionID, s, func() {
 		if done {
 			r.postResult(result)
 			return
