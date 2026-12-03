@@ -65,9 +65,17 @@ func TestCheckedTerminalInputCannotCrossAPause(t *testing.T) {
 
 func TestPauseWaitsAtMostOneWriteTimeoutForABlockedTerminal(t *testing.T) {
 	pc, r, server := fencedTerminal(t)
+	// Fill the pipe before starting the governed write so the first chunk
+	// stays in flight regardless of the host's pipe capacity or scheduling.
+	require.NoError(t, pc.ptmx.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)))
+	_, err := pc.ptmx.Write(make([]byte, 4<<20))
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, pc.ptmx.SetWriteDeadline(time.Time{}))
+	session := r.sessions[wsID]
+	input := queuedInput(t, pc, make([]byte, 2*terminalInputChunk))
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(queuedInput(t, pc, make([]byte, 4<<20))) }()
-	time.Sleep(100 * time.Millisecond)
+	go func() { written <- pc.writeQueuedInput(input) }()
+	require.Eventually(t, func() bool { return session.inputWrites.Load() > 0 }, time.Second, time.Millisecond)
 
 	start := time.Now()
 	(&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1))
