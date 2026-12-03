@@ -123,6 +123,7 @@ func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agen
 			default:
 			}
 			log.Info().Msg("Committing essential system information (lightweight).")
+			syncAccessPolicy(session)
 			if essentialData := collectEssentialData(); essentialData != nil {
 				commitAndNotify(essentialData)
 				committed = true

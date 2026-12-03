@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,9 +41,15 @@ func TestLocalSudoPolicyRestart(t *testing.T) {
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
-	assert.True(t, start("one").blockLocalSudo)
+	am.UpdateBlockLocalSudo(true)
+	again, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(info, again), "unchanged policy must preserve the inode")
+	am = start("one")
+	assert.True(t, am.blockLocalSudo)
 	am.UpdateBlockLocalSudo(false)
-	assert.False(t, start("one").blockLocalSudo)
+	am = start("one")
+	assert.False(t, am.blockLocalSudo)
 	_, err = os.Stat(path)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 	am.UpdateBlockLocalSudo(true)
@@ -53,14 +60,22 @@ func TestLocalSudoPolicyRestart(t *testing.T) {
 
 func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "bad", "local-sudo-blocked")
+	path := filepath.Join(dir, "local-sudo-blocked")
 	am := newTestAuthManager()
+	am.policyUID = os.Geteuid()
 	am.loadLocalSudoPolicy(path, "one")
-	require.NoError(t, os.WriteFile(filepath.Dir(path), nil, 0600))
+	require.NoError(t, os.Mkdir(path, 0700))
+	child := filepath.Join(path, "child")
+	require.NoError(t, os.WriteFile(child, nil, 0600))
 	am.UpdateBlockLocalSudo(true)
 	assert.True(t, am.blockLocalSudo)
 	am.UpdateBlockLocalSudo(false)
-	assert.True(t, am.blockLocalSudo)
+	assert.False(t, am.blockLocalSudo)
+	require.NoError(t, os.Remove(child))
+	am.UpdateBlockLocalSudo(false)
+	_, err := os.Stat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
 }
 
 func TestRetiredCommandGroupSelection(t *testing.T) {
@@ -69,6 +84,7 @@ func TestRetiredCommandGroupSelection(t *testing.T) {
 	am.addPIDCommandMapping(42, "retired", "alice", group)
 	am.RemovePIDCommandMapping(42, "retired")
 	for _, manager := range []*AuthManager{am, newTestAuthManager()} {
+		manager.systemdService = true
 		for _, path := range []string{group, group + "/worker", "/user.slice"} {
 			resolve := func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{group: path, processUID: "1000"} }
 			client, agent := net.Pipe()
@@ -82,4 +98,57 @@ func TestRetiredCommandGroupSelection(t *testing.T) {
 			assert.Equal(t, path == "/user.slice", response.Approved)
 		}
 	}
+}
+
+func TestRetiredCommandGroupDuringShutdown(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		for _, kind := range []string{"check_user", "sudo_approval"} {
+			am := newTestAuthManager()
+			am.sudoStopped = true
+			am.systemdService = managed
+			client, agent := net.Pipe()
+			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+			resolve := func(int, int, sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{group: "/alpamon.service/alpamon-command-retired", processUID: "1000"}
+			}
+			go am.handleSudoRequestWithIdentity(agent, resolve)
+			req := SudoApprovalRequest{Type: kind, PID: 900, PPID: 901, RequestID: "900"}
+			require.NoError(t, json.NewEncoder(client).Encode(req))
+			if kind == "check_user" {
+				var check IsAlpconResponse
+				require.NoError(t, json.NewDecoder(client).Decode(&check))
+				assert.Equal(t, managed, check.UnmatchedSession)
+			} else {
+				var approval SudoApprovalResponse
+				require.NoError(t, json.NewDecoder(client).Decode(&approval))
+				assert.Equal(t, !managed, approval.Approved)
+			}
+			require.NoError(t, client.Close())
+		}
+	}
+}
+
+func TestRevokedDaemonCannotPublishPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local-sudo-blocked")
+	am := newTestAuthManager()
+	am.policyUID = os.Geteuid()
+	am.loadLocalSudoPolicy(path, "one")
+	require.NoError(t, sudopolicy.Revoke(path))
+	am.UpdateBlockLocalSudo(true)
+	_, err := os.Stat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestLocalSudoPersistenceOutsideAuthLock(t *testing.T) {
+	am := newTestAuthManager()
+	am.policyWrite = func(value bool, owner int) error {
+		if !am.mu.TryRLock() {
+			t.Fatal("auth lock held during persistence")
+		}
+		defer am.mu.RUnlock()
+		assert.Equal(t, value, am.blockLocalSudo)
+		return nil
+	}
+	am.UpdateBlockLocalSudo(true)
+	am.UpdateBlockLocalSudo(false)
 }

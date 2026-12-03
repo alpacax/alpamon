@@ -21,7 +21,7 @@ func clearLocalSudoPolicy() error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	return sudopolicy.Clear(localSudoPolicyPath)
+	return sudopolicy.Revoke(localSudoPolicyPath)
 }
 
 var (

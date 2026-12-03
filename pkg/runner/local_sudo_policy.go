@@ -6,32 +6,35 @@ import (
 )
 
 func (am *AuthManager) loadLocalSudoPolicy(path, workspace string) {
-	am.policyPath, am.policyWorkspace = path, workspace
-	blocked, err := sudopolicy.Load(path, workspace)
+	write, blocked, err := sudopolicy.OpenWriter(path, workspace)
+	am.policyWrite = write
 	am.blockLocalSudo = blocked
+	am.policyDirty = err != nil
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to load local sudo policy")
 	}
 }
 
 func (am *AuthManager) UpdateBlockLocalSudo(value bool) {
+	am.policyMu.Lock()
+	defer am.policyMu.Unlock()
 	am.mu.Lock()
-	defer am.mu.Unlock()
-	if am.policyPath != "" {
-		var err error
-		if value {
-			err = sudopolicy.Store(am.policyPath, am.policyWorkspace, am.policyUID)
-		} else {
-			err = sudopolicy.Clear(am.policyPath)
-		}
+	changed := am.blockLocalSudo != value
+	am.blockLocalSudo = value
+	am.mu.Unlock()
+	if !changed && !am.policyDirty {
+		return
+	}
+	if am.policyWrite != nil {
+		err := am.policyWrite(value, am.policyUID)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to persist local sudo policy")
-			am.blockLocalSudo = true
+			am.policyDirty = true
 			return
 		}
 	}
-	if am.blockLocalSudo != value {
-		am.blockLocalSudo = value
+	am.policyDirty = false
+	if changed {
 		log.Info().Bool("block_local_sudo", value).Msg("Updated block_local_sudo setting")
 	}
 }

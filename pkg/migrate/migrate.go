@@ -53,6 +53,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -356,6 +357,10 @@ func Rollback(state *PendingState, confPath string, sslVerify bool, caCertPath s
 			Msg("Rollback: backup file missing; assuming a previous attempt restored it.")
 	} else {
 		return fmt.Errorf("stat backup: %w", statErr)
+	}
+
+	if err := sudopolicy.Revoke(filepath.Join(dataDirFn(), sudopolicy.Filename)); err != nil {
+		return fmt.Errorf("clear previous workspace sudo policy: %w", err)
 	}
 
 	BestEffortUnregister(state.NewURL, state.NewServerID, state.NewServerKey, sslVerify, caCertPath)

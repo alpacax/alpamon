@@ -1,7 +1,11 @@
 #!/bin/sh
 
 case "$1" in
-    remove|purge|0) rm -f /var/lib/alpamon/local-sudo-blocked || exit 1 ;;
+    remove|purge|0)
+    if [ -d /var/lib/alpamon ]; then
+        flock -x /var/lib/alpamon rm -f /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
+    fi
+    ;;
 esac
 
 FILES_TO_REMOVE="
