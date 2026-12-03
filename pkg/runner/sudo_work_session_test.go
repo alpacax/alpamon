@@ -126,6 +126,79 @@ func TestPlacedSudoFenceInvalidatedByControlState(t *testing.T) {
 	}
 }
 
+func TestNewActiveRevisionCancelsPendingSudo(t *testing.T) {
+	for _, source := range []string{"state read", "Resume"} {
+		t.Run(source, func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 4)
+			registry := newTestRegistry(server)
+			s := registry.session(wsID)
+			s.known, s.state, s.revision = true, workSessionActive, 3
+			s.expiresAt = server.state.ExpiresAt
+			binding := &workSessionBinding{registry: registry, attribution: attribution(3)}
+			fence := binding.sudoFence()
+			require.NotNil(t, fence)
+			if source == "state read" {
+				require.NoError(t, registry.reconcile(t.Context(), wsID))
+			} else {
+				msg := workSessionControl{ProtocolVersion: 1, Revision: 4, State: workSessionActive, TransitionID: "resume"}
+				if !s.expiresAt.IsZero() {
+					msg.ExpiresAt = s.expiresAt.Format(time.RFC3339Nano)
+				}
+				registry.mu.Lock()
+				_, _, _ = registry.decideTransition(msg, s, workSessionActive)
+				registry.mu.Unlock()
+			}
+			require.EqualValues(t, 4, s.revision)
+			assert.ErrorIs(t, fence.Err(), context.Canceled)
+		})
+	}
+}
+
+func TestOwnerRemovedDuringDeadlineRefreshGetsNoApproval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 3)
+		server.state.ExpiresAt = time.Now().Add(2 * time.Hour)
+		registry := newTestRegistry(server)
+		registry.now = time.Now
+		read := make(chan struct{})
+		registry.readState = func(ctx context.Context, id string) (WorkSessionSnapshot, error) {
+			<-read
+			return server.read(ctx, id)
+		}
+		s := registry.session(wsID)
+		s.known, s.hasState, s.state, s.revision = true, true, workSessionActive, 3
+		s.expiresAt = time.Now().Add(time.Minute)
+		defer registry.registerTerminal(wsID, "other", "command")()
+		binding := &workSessionBinding{registry: registry, attribution: attribution(3)}
+		fence := binding.sudoFence()
+		require.NotNil(t, fence)
+		time.Sleep(time.Minute)
+
+		am := newTestAuthManager()
+		owner := &SessionInfo{PID: 42, SessionID: "websh"}
+		am.pidToSessionMap[owner.PID] = owner
+		client, agent := net.Pipe()
+		defer func() { _ = client.Close() }()
+		request := newSudoRequest(agent, SudoApprovalRequest{RequestID: "44"})
+		request.owner, request.workSession, request.fence = owner, binding, fence
+		done := make(chan error, 1)
+		go func() { done <- am.deliverVerdict(request, SudoApprovalResponse{Approved: true}) }()
+		synctest.Wait()
+		am.mu.Lock()
+		delete(am.pidToSessionMap, owner.PID)
+		am.mu.Unlock()
+		close(read)
+
+		var response SudoApprovalResponse
+		require.NoError(t, json.NewDecoder(client).Decode(&response))
+		require.NoError(t, <-done)
+		assert.False(t, response.Approved)
+		assert.Equal(t, "Session ended", response.Reason)
+	})
+}
+
 type sudoDeadlineConn struct {
 	net.Conn
 	deadline   time.Time

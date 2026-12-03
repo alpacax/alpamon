@@ -896,7 +896,7 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 		resumed := s.state == workSessionPaused && snapshot.State == workSessionActive
 		s.resumeOnExpiry = snapshot.State == workSessionEnded && !snapshot.endsProcesses() &&
 			(s.state == workSessionActive || s.state == workSessionPaused && revision > s.revision)
-		expiryChanged := !s.expiresAt.Equal(snapshot.ExpiresAt)
+		sudoChanged := revision != s.revision || !s.expiresAt.Equal(snapshot.ExpiresAt)
 		s.state, s.revision, s.expiresAt, s.known = snapshot.State, revision, snapshot.ExpiresAt, true
 		s.retryExpiryAt = time.Time{}
 		s.hasState = true
@@ -904,7 +904,7 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 		if s.state != workSessionActive {
 			s.startFence(true)
 		}
-		if s.state != workSessionActive || expiryChanged {
+		if s.state != workSessionActive || sudoChanged {
 			s.fenceSudo()
 		}
 		s.keepProcesses = snapshot.State == workSessionEnded && !snapshot.endsProcesses()
@@ -1076,7 +1076,7 @@ func (r *WorkSessionRegistry) retryCleanupLocked(id string, s *trackedWorkSessio
 	if !s.retryIdleCleanup && s.state != workSessionEnded {
 		return
 	}
-	s.retryIdleCleanup = s.retryIdleCleanup && s.controlBusy()
+	s.retryIdleCleanup = s.retryIdleCleanup && s.state == workSessionActive && s.controlBusy()
 	r.forget(id, s)
 }
 
@@ -1397,7 +1397,7 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 		return result, true, true
 	}
 	newlyEnded := end && s.state != workSessionEnded
-	expiryChanged := !s.expiresAt.Equal(expiresAt)
+	sudoChanged := revision > s.revision || !s.expiresAt.Equal(expiresAt)
 	if revision > s.revision {
 		s.deadlineHint = time.Time{}
 	}
@@ -1405,7 +1405,7 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 	s.retryExpiryAt = time.Time{}
 	s.hasState = true
 	s.conflicted = false
-	if target != workSessionActive || expiryChanged {
+	if target != workSessionActive || sudoChanged {
 		s.fenceSudo()
 	}
 	if end {

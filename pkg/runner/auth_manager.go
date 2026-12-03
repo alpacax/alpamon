@@ -656,7 +656,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, false)
+			am.sendSudoCheck(reply, isAlpconReq, owner, managed && owner == nil)
 			return
 		}
 		if abandoned {
@@ -734,7 +734,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	if am.sudoStopped {
 		am.mu.Unlock()
 		owner, blockLocal := am.releaseAuthOwner(sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
-		sudoApprovalReq.IsAlpconUser = owner != nil
+		sudoApprovalReq.IsAlpconUser = owner != nil || managed
 		switch {
 		case owner != nil:
 			switch owner.effectiveKind() {
@@ -744,7 +744,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case blockLocal:
+		case managed || blockLocal:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1162,6 +1162,10 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	defer sudoRequest.writeMu.Unlock()
 	defer sudoRequest.closeConnection()
 	sudoRequest.final = true
+	if response.Approved && sudoRequest.fence != nil {
+		// A deadline refresh can wait, so it runs before the ownership check.
+		_ = sudoRequest.workSession.registry.refreshExpired(sudoRequest.fence, sudoRequest.workSession.attribution.ID)
+	}
 	if response.Approved && sudoRequest.owner != nil {
 		am.mu.RLock()
 		installed := am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
