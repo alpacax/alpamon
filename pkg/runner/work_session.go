@@ -596,23 +596,20 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.session(ws.ID)
-	if s.revision == ws.Revision && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
-		if ws.ExpiresAt.After(s.deadlineHint) {
-			s.deadlineHint = ws.ExpiresAt
-			s.retryExpiryAt = time.Time{}
-		}
-		if s.known && s.state == workSessionActive && r.now().Before(s.expiresAt) {
-			s.expiresAt = ws.ExpiresAt
-		}
-	}
 	budget := sessionReadTimeout(r.expiredLocked(s) && ws.Revision == s.revision)
 	waitCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	deadline, _ := waitCtx.Deadline()
 	for reads := 0; ; reads++ {
 		s = r.session(ws.ID)
-		if reads > 0 && s.known && s.revision == ws.Revision && ws.ExpiresAt.After(s.deadlineHint) {
-			s.deadlineHint = ws.ExpiresAt
+		if s.revision == ws.Revision && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
+			if ws.ExpiresAt.After(s.deadlineHint) {
+				s.deadlineHint = ws.ExpiresAt
+				s.retryExpiryAt = time.Time{}
+			}
+			if reads == 0 && s.known && s.state == workSessionActive && r.now().Before(s.expiresAt) {
+				s.expiresAt = ws.ExpiresAt
+			}
 		}
 		err := r.admissible(s, ws)
 		if err == nil {

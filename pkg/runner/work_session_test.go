@@ -962,10 +962,12 @@ func TestDelayedDeadlineCannotReopenSession(t *testing.T) {
 }
 
 func TestAdmissionAfterRefresh(t *testing.T) {
-	for _, outcome := range []string{"paused", "unchanged"} {
-		t.Run("reconnect/"+outcome, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, "reconnect", true, outcome == "paused") })
-		})
+	for _, outcome := range []string{"active", "paused", "unknown"} {
+		for _, newer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reconnect/%s/newer=%t", outcome, newer), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, "reconnect", true, newer) })
+			})
+		}
 	}
 	for _, outcome := range []string{"unchanged", "extended", "ended", "error", "timeout"} {
 		for _, state := range []string{"read", "extended", "paused", "ended", "expired", "unknown"} {
@@ -1017,7 +1019,10 @@ func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind b
 		}
 		<-finish
 		switch outcome {
-		case "error":
+		case "active":
+			snapshot.Revision = protocol.Uint64String(ws.Revision)
+			snapshot.ExpiresAt = now.Add(-time.Second)
+		case "error", "unknown":
 			return WorkSessionSnapshot{}, errors.New("unavailable")
 		case "paused", "ended":
 			snapshot.State = outcome
@@ -1071,13 +1076,20 @@ func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind b
 		want = errWorkSessionStale
 	case state == "ended" || state == "read" && outcome == "ended":
 		want = errWorkSessionEnded
-	case state == "paused":
+	case state == "paused" || state == "reconnect" && outcome == "paused" && !behind:
 		want = errWorkSessionPaused
 	case state == "read" && !joined && !behind && outcome != "extended":
 		want = errWorkSessionExpired
 	}
 	for range 2 {
 		require.ErrorIs(t, <-results, want)
+	}
+	if state == "reconnect" {
+		release, err := r.admit(t.Context(), ws, "later")
+		require.ErrorIs(t, err, want)
+		if release != nil {
+			release()
+		}
 	}
 	synctest.Wait()
 	if want != nil || state == "extended" || state == "read" && outcome == "extended" && !behind {
@@ -1175,8 +1187,8 @@ func TestIdleExpiredCommandCooldown(t *testing.T) {
 		for range 3 {
 			_, err := r.admit(t.Context(), ws, "pending")
 			require.ErrorIs(t, err, errWorkSessionExpired)
+			require.Equal(t, 2, server.reads, "one initial read and one confirmation across all calls")
 		}
-		require.Equal(t, 1, server.reads)
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		require.Empty(t, r.sessions)
