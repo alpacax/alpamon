@@ -3,13 +3,17 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/alpacax/alpamon/v2/pkg/authstate"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -440,4 +444,27 @@ func TestAuthListenerDirectoryError(t *testing.T) {
 	defer cancel()
 	err := newTestAuthManager().serveAuthSocket(ctx, filepath.Join(link, "a.sock"), func() error { return nil })
 	require.ErrorIs(t, err, syscall.ENOTDIR)
+}
+
+func TestAuthListenerLogsFirstWait(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := authstate.LockListenerDir(dir)
+	require.NoError(t, err)
+	defer unlock()
+	var output bytes.Buffer
+	previous := log.Logger
+	log.Logger = zerolog.New(&output)
+	defer func() { log.Logger = previous }()
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waits := 0
+	ctx := listenerWaitContext{parent, func() {
+		waits++
+		if waits == 2 {
+			cancel()
+		}
+	}}
+	_, err = waitForAuthListenerDir(ctx, dir)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, strings.Count(output.String(), "Waiting for auth listener directory lock"))
 }

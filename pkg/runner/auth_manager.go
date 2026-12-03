@@ -373,10 +373,13 @@ func (am *AuthManager) StartAuthListener(ctx context.Context, socketPath, stateD
 }
 
 func waitForAuthListenerDir(ctx context.Context, dir string) (func(), error) {
-	for ctx.Err() == nil {
+	for firstWait := true; ctx.Err() == nil; firstWait = false {
 		release, err := authstate.LockListenerDir(dir)
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return release, err
+		}
+		if firstWait {
+			log.Info().Str("directory", dir).Msg("Waiting for auth listener directory lock")
 		}
 		select {
 		case <-ctx.Done():

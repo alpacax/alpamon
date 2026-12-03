@@ -46,7 +46,14 @@ before-remove|remove|purge|0)
             }
             case "$activity" in
                 ActiveState=active|ActiveState=activating|ActiveState=reloading)
-                    stopped_units="$unit $stopped_units" ;;
+                    if [ "$unit" = alpamon-restart.timer ]; then
+                        substate=$(systemctl show -p SubState "$unit") || exit 1
+                        if [ "$substate" = SubState=waiting ]; then
+                            stopped_units="$unit $stopped_units"
+                        fi
+                    else
+                        stopped_units="$unit $stopped_units"
+                    fi ;;
                 ActiveState=inactive|ActiveState=failed|ActiveState=deactivating) ;;
                 *) exit 1 ;;
             esac

@@ -21,8 +21,10 @@ func TestPackageRemovalAuthState(t *testing.T) {
 	for _, tc := range []struct {
 		name, hook, arg                                                                                    string
 		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind, noSocketTable, badSocket bool
-		initialActive, initialEnabled                                                                      string
+		initialActive, initialEnabled, timerState                                                          string
 	}{
+		{name: "elapsed timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "elapsed"},
+		{name: "waiting timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "waiting"},
 		{name: "deb remove", hook: "preremove.sh", arg: "remove", systemd: true, cleared: true},
 		{name: "remove without socket table", hook: "postremove.sh", arg: "remove", cleared: true, noSocketTable: true},
 		{name: "restore running enabled service", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "active", initialEnabled: "enabled"},
@@ -73,17 +75,21 @@ fi`
 				systemctl = `case "$1:$3" in stop:*) exit 1 ;; show:ActiveState) echo ActiveState=inactive ;; show:LoadState) echo LoadState=loaded ;; esac`
 			}
 			if tc.initialActive != "" {
-				for name, value := range map[string]string{"active": tc.initialActive, "enabled": tc.initialEnabled} {
+				for name, value := range map[string]string{"active": tc.initialActive, "enabled": tc.initialEnabled, "timer": tc.timerState} {
 					require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(value+"\n"), 0600))
 				}
 				systemctl = strings.ReplaceAll(`state_dir=ROOT
 case "$1:$2" in
+    stop:alpamon-restart.timer) echo stopped > "$state_dir/timer" ;;
+    start:alpamon-restart.timer) echo waiting > "$state_dir/timer" ;;
     stop:alpamon.service) echo inactive > "$state_dir/active" ;;
     start:alpamon.service) echo active > "$state_dir/active" ;;
     disable:alpamon.service) echo disabled > "$state_dir/enabled" ;;
     enable:alpamon.service) echo enabled > "$state_dir/enabled" ;;
     show:-p)
         case "$3:$4" in
+            ActiveState:alpamon-restart.timer) read -r timer < "$state_dir/timer"; if [ -n "$timer" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi ;;
+            SubState:alpamon-restart.timer) read -r timer < "$state_dir/timer"; echo "SubState=$timer" ;;
             ActiveState:alpamon.service) read -r active < "$state_dir/active"; echo "ActiveState=$active" ;;
             ActiveState:*) echo ActiveState=inactive ;;
             MainPID:*) echo MainPID=0 ;;
@@ -141,6 +147,15 @@ esac`, "ROOT", root)
 					require.NoError(t, err)
 					assert.Equal(t, want, strings.TrimSpace(string(data)), name)
 				}
+			}
+			if tc.timerState != "" {
+				timer, err := os.ReadFile(root + "/timer")
+				require.NoError(t, err)
+				want := "stopped"
+				if tc.timerState == "waiting" {
+					want = "waiting"
+				}
+				assert.Equal(t, want, strings.TrimSpace(string(timer)))
 			}
 			assert.FileExists(t, pam)
 			for _, p := range []string{marker, path} {
