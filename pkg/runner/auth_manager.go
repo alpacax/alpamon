@@ -571,7 +571,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		binding = peerBinding
 	}
 
-	frame, err := readAuthRequest(reader)
+	frame, err := readAuthRequest(reader, func() {
+		_ = unixConn.SetReadDeadline(time.Now().Add(authRequestReadTimeout))
+	})
+	_ = unixConn.SetReadDeadline(time.Time{})
 	if socket != nil {
 		socket.readAt = time.Now()
 		close(socket.read)
@@ -626,6 +629,11 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			drainRejectedAuthRequest(unixConn, reader)
 			am.sendSudoApprovalResponse(reply, approvalReq, false, "Invalid sudo_approval_request", "")
 			return
+		}
+	case "session_event":
+		var event SessionEventRequest
+		if err := json.Unmarshal(frame, &event); err != nil || !event.complete() {
+			drainRejectedAuthRequest(unixConn, reader)
 		}
 	}
 	requestCtx, cancel := context.WithCancel(am.sudoRequestContext())

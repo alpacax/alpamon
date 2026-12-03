@@ -50,7 +50,12 @@ func (s *acceptedAuthSocket) awaitReply(readGrace context.Context) {
 
 var errAuthFrameTooLarge = errors.New("auth socket request too large")
 
-const authRequestDrainLimit = 1 << 20
+const (
+	authRequestDrainLimit = 1 << 20
+	// Clients send a request in one write, so this covers the rest of one that
+	// has started. Before that, PAM may still be looking up the user.
+	authRequestReadTimeout = time.Second
+)
 
 // Clients finish writing before they read a reply. Give an in-progress write
 // time to finish, even when the rejected request has no usable frame boundary.
@@ -78,12 +83,17 @@ func drainRejectedAuthRequest(conn net.Conn, reader *io.LimitedReader) {
 }
 
 // PAM sends one JSON object and waits for a reply without a trailing newline.
-func readAuthRequest(reader io.Reader) (data []byte, err error) {
+// started runs once the first bytes have arrived.
+func readAuthRequest(reader io.Reader, started func()) (data []byte, err error) {
 	defer safego.Recover("auth socket read", func() { err = errors.New("auth socket read failed") })
 	limited := &io.LimitedReader{R: reader, N: authSocketReadBufferSize}
 	// Fill from the socket in request-sized reads while Decode finds the first
 	// object's end regardless of where the stream was split.
-	decoder := json.NewDecoder(bufio.NewReaderSize(limited, authSocketReadBufferSize))
+	buffered := bufio.NewReaderSize(limited, authSocketReadBufferSize)
+	if _, err := buffered.Peek(1); err == nil {
+		started()
+	}
+	decoder := json.NewDecoder(buffered)
 	var frame json.RawMessage
 	if err := decoder.Decode(&frame); err != nil {
 		if limited.N == 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {

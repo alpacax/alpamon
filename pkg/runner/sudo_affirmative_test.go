@@ -450,7 +450,7 @@ func (c *pausedAuthRead) Read(buf []byte) (int, error) {
 }
 
 func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
-	for _, state := range []string{"mid-read", "partial request after six seconds", "read before publication", "awaiting verdict"} {
+	for _, state := range []string{"mid-read", "partial request", "read before publication", "awaiting verdict"} {
 		t.Run(state, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				am := newHoldTestManager(t, &fakeAlpacon{approvalBody: "{}"})
@@ -472,7 +472,7 @@ func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
 				request, err := json.Marshal(holdTestRequest("44", false))
 				require.NoError(t, err)
 				switch state {
-				case "partial request after six seconds":
+				case "partial request":
 					_, err = client.Write(request[:4])
 					require.NoError(t, err)
 				case "mid-read":
@@ -490,12 +490,9 @@ func TestSudoShutdownReplaysPolicyDenial(t *testing.T) {
 					am.Stop()
 				}()
 				synctest.Wait()
-				if state == "mid-read" || state == "partial request after six seconds" {
+				if state == "mid-read" {
 					time.Sleep(6 * time.Second)
 					assert.False(t, isClosed(stopped))
-					if state == "partial request after six seconds" {
-						request = request[4:]
-					}
 					_, err = client.Write(request)
 					require.NoError(t, err)
 				}
