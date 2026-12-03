@@ -104,7 +104,7 @@ func TestClearHostDirectoriesThroughAbsoluteLinks(t *testing.T) {
 	state := filepath.Join(dir, "var/lib/alpamon")
 	runtime := filepath.Join(dir, "run/alpamon")
 	require.NoError(t, os.MkdirAll(state, 0750))
-	require.NoError(t, os.WriteFile(filepath.Join(state, marker), nil, 0600))
+	require.NoError(t, ArmDirectory(state, uint32(os.Geteuid()), uint32(os.Getegid())))
 	stateRel, err := filepath.Rel("/", state)
 	require.NoError(t, err)
 	runRel, err := filepath.Rel("/", runtime)
@@ -126,4 +126,34 @@ func TestClearHostDirectoriesThroughAbsoluteLinks(t *testing.T) {
 	_, err = os.Lstat(filepath.Join(state, marker))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 
+}
+
+func TestClearHostRejectsFinalDirectoryLink(t *testing.T) {
+	host, err := os.OpenRoot("/")
+	require.NoError(t, err)
+	defer func() { _ = host.Close() }()
+	for _, link := range []string{"state", "runtime"} {
+		t.Run(link, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target")
+			require.NoError(t, os.Mkdir(target, 0750))
+			for _, name := range []string{"state", "runtime"} {
+				path := filepath.Join(dir, name)
+				if name == link {
+					require.NoError(t, os.Symlink(target, path))
+				} else {
+					require.NoError(t, os.Mkdir(path, 0750))
+				}
+			}
+			state := filepath.Join(dir, "state")
+			runtime := filepath.Join(dir, "runtime")
+			require.NoError(t, os.WriteFile(filepath.Join(state, marker), nil, 0600))
+			stateRel, err := filepath.Rel("/", state)
+			require.NoError(t, err)
+			runRel, err := filepath.Rel("/", runtime)
+			require.NoError(t, err)
+			require.Error(t, clear(host, stateRel, runRel))
+			assert.FileExists(t, filepath.Join(state, marker))
+		})
+	}
 }

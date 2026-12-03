@@ -128,15 +128,16 @@ func hostDirectory(path string) (string, error) {
 
 func clear(tree *os.Root, state, runtime string) error {
 	if tree.Name() == "/" {
-		var err error
-		state, err = hostDirectory(filepath.Join("/", state))
+		stateParent, err := hostDirectory(filepath.Join("/", filepath.Dir(state)))
 		if err != nil {
 			return err
 		}
-		runtime, err = hostDirectory(filepath.Join("/", runtime))
+		state = filepath.Join(stateParent, filepath.Base(state))
+		runParent, err := hostDirectory(filepath.Join("/", filepath.Dir(runtime)))
 		if err != nil {
 			return err
 		}
+		runtime = filepath.Join(runParent, filepath.Base(runtime))
 	}
 	const dirFlags = unix.O_DIRECTORY | unix.O_RDONLY | unix.O_NOFOLLOW
 	runDir, err := tree.OpenFile(runtime, dirFlags, 0)

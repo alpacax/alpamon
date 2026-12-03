@@ -85,14 +85,38 @@ before-remove|remove|purge|0)
         IFS= read -r agent_pid < /run/alpamon.pid || [ -n "$agent_pid" ] || exit 1
         case "$agent_pid" in *[!0-9]*|0|'') exit 1 ;; esac
         if [ -d "/proc/$agent_pid" ]; then
-            echo "Agent exit is unconfirmed; stop its supervisor and retry." >&2
-            exit 1
+            exe=$(readlink "/proc/$agent_pid/exe") || exit 1
+            case "${exe% (deleted)}" in
+                */alpamon) echo "Agent exit is unconfirmed; stop its supervisor and retry." >&2; exit 1 ;;
+            esac
         fi
     fi
     if [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$socket" ] || [ -L "$socket" ]; then
         if [ -e "$socket" ] || [ -L "$socket" ]; then
             [ -S "$socket" ] && [ ! -L "$socket" ] || exit 1
-            rm -f "$socket" || exit 1
+            # A listener can hold the socket without holding the directory lock.
+            python3 -I -S - "$socket" <<'PYTHON' || exit 1
+import os
+import socket
+import stat
+import sys
+
+path = sys.argv[1]
+original = os.lstat(path)
+if not stat.S_ISSOCK(original.st_mode):
+    sys.exit("Unexpected object at auth socket path.")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(1)
+    try:
+        client.connect(path)
+    except ConnectionRefusedError:
+        pass
+    else:
+        sys.exit("Auth listener is active; stop its supervisor and retry.")
+if not os.path.samestat(original, os.lstat(path)):
+    sys.exit("Auth socket changed during cleanup.")
+os.unlink(path)
+PYTHON
         fi
         rm -f "$marker" || exit 1
     fi

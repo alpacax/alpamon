@@ -19,12 +19,14 @@ import (
 
 func TestPackageRemovalAuthState(t *testing.T) {
 	for _, tc := range []struct {
-		name, hook, arg                                                                                    string
-		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind, noSocketTable, badSocket bool
-		initialActive, initialEnabled, timerState                                                          string
+		name, hook, arg                                                                                                                 string
+		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind, noSocketTable, badSocket, reusedPID, unlockedListener bool
+		initialActive, initialEnabled, timerState                                                                                       string
 	}{
 		{name: "elapsed timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "elapsed"},
 		{name: "waiting timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "waiting"},
+		{name: "reused PID before bind", hook: "postremove.sh", arg: "remove", reusedPID: true, beforeBind: true, cleared: true},
+		{name: "active socket without lock", hook: "postremove.sh", arg: "remove", liveListener: true, unlockedListener: true},
 		{name: "deb remove", hook: "preremove.sh", arg: "remove", systemd: true, cleared: true},
 		{name: "remove without socket table", hook: "postremove.sh", arg: "remove", cleared: true, noSocketTable: true},
 		{name: "restore running enabled service", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "active", initialEnabled: "enabled"},
@@ -55,6 +57,16 @@ func TestPackageRemovalAuthState(t *testing.T) {
 			paths := []string{"/run/", root + "/run/", "/var/", root + "/var/", "/etc/", root + "/etc/", "/usr/lib", root + "/usr/lib", "/lib/systemd", root + "/lib/systemd"}
 			if tc.noSocketTable {
 				paths = append(paths, "/proc/net/unix", root+"/missing-kernel-file")
+			}
+			if tc.livePID || tc.reusedPID {
+				paths = append(paths, "/proc/$agent_pid", root+"/proc/$agent_pid")
+				proc := filepath.Join(root, "proc", strconv.Itoa(os.Getpid()))
+				require.NoError(t, os.MkdirAll(proc, 0750))
+				exe := "/usr/bin/alpamon (deleted)"
+				if tc.reusedPID {
+					exe = "/usr/bin/other"
+				}
+				require.NoError(t, os.Symlink(exe, filepath.Join(proc, "exe")))
 			}
 			replace := strings.NewReplacer(paths...)
 			for _, hook := range []string{"preremove.sh", "postremove.sh"} {
@@ -97,13 +109,13 @@ case "$1:$2" in
         esac ;;
 esac`, "ROOT", root)
 			}
-			if tc.liveListener || (tc.livePID && !tc.beforeBind) {
+			if (tc.liveListener && !tc.unlockedListener) || (tc.livePID && !tc.beforeBind) {
 				lock, err := os.Open(root + "/run/alpamon")
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = lock.Close() })
 				require.NoError(t, unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB))
 			}
-			if tc.livePID {
+			if tc.livePID || tc.reusedPID {
 				require.NoError(t, os.WriteFile(root+"/run/alpamon.pid", []byte(strconv.Itoa(os.Getpid())), 0600))
 			}
 			for name, body := range map[string]string{"systemctl": systemctl, "pgrep": "exit 0", "stat": `if [ "$2" = %u ]; then echo 0; else exec /usr/bin/stat "$@"; fi`} {
@@ -138,7 +150,7 @@ esac`, "ROOT", root)
 			} else {
 				require.NoError(t, err, string(output))
 			}
-			if tc.livePID && !tc.beforeBind || tc.liveListener {
+			if tc.livePID && !tc.beforeBind || (tc.liveListener && !tc.unlockedListener) {
 				assert.Contains(t, string(output), "stop its supervisor and retry")
 			}
 			if tc.initialActive != "" {
