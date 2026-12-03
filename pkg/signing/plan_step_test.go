@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const exactPlanFixture = `{"allow_sh":false,"command_id":"c1","data":"","enrollment_id":"e1","env":{},"expires_at":1800000300,"format":"plan_step_signature_v1","groupname":"ops","issued_at":1800000000,"key_id":"k1","line":"uptime","nonce":"AAECAwQFBgcICQoLDA0ODw","plan_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","requester_id":"r1","server_id":"s1","shell":"system","signer_environment":"prod","step_index":0,"username":"operator","work_session_expires_at":1800000600,"work_session_id":"ws1","work_session_revision":"7","workspace_id":"w1"}`
+const exactPlanFixture = `{"allow_sh":false,"command_id":"c1","data":"","enrollment_id":"e1","env":{},"expires_at":1800000300,"format":"plan_step_signature_v1","groupname":"ops","issued_at":1800000000,"key_id":"k1","line":"uptime","nonce":"AAECAwQFBgcICQoLDA0ODw","plan_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","previous_nonce":"","requester_id":"r1","server_id":"s1","shell":"system","signer_environment":"prod","step_index":0,"username":"operator","work_session_expires_at":1800000600,"work_session_id":"ws1","work_session_revision":"7","workspace_id":"w1"}`
 
 func verifyPlanFixture(t *testing.T, raw string) (*PlanStepGrant, error) {
 	t.Helper()
@@ -186,5 +186,22 @@ sys.stdout.buffer.write(canonical(grant).encode("utf-8"))
 			assert.Equal(t, shell, grant.Shell)
 			assert.Equal(t, "printf literal \\u2028 and raw \u2028\u2029", grant.Line)
 		})
+	}
+}
+
+func TestPreviousNonce(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"", true}, {"AAECAwQFBgcICQoLDA0ODw", true}, {"AAECAwQFBgcICQoLDA0ODx", false}, {"AA", false},
+	} {
+		raw := strings.Replace(exactPlanFixture, `"previous_nonce":""`, `"previous_nonce":"`+tc.value+`"`, 1)
+		_, err := verifyPlanFixture(t, raw)
+		if tc.valid {
+			assert.NoError(t, err)
+		} else {
+			assert.ErrorIs(t, err, errPlanGrant)
+		}
 	}
 }

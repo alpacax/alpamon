@@ -20,7 +20,7 @@ func TestStoreContentionBetweenProcesses(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 	store, err := Open(ctx, path, "s1", "prod")
 	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(quarantine))
+	_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(quarantine))
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
 
@@ -46,7 +46,7 @@ func TestStoreReplayAfterProcessDies(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 			store, err := Open(ctx, path, "s1", "prod")
 			require.NoError(t, err)
-			_, err = store.db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(quarantine))
+			_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(quarantine))
 			require.NoError(t, err)
 			require.NoError(t, store.Close())
 
@@ -94,7 +94,7 @@ func TestStoreRejectsJournalFaults(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 			store, err := Open(ctx, path, "s1", "prod")
 			require.NoError(t, err)
-			_, err = store.db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(quarantine))
+			_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(quarantine))
 			require.NoError(t, err)
 			require.NoError(t, store.Close())
 
@@ -136,9 +136,9 @@ func TestStoreContendingProcess(t *testing.T) {
 	require.NoError(t, err)
 	epoch, _, err := bootClock()
 	require.NoError(t, err)
-	store.clock = func() (string, time.Duration, error) { return epoch, time.Hour, nil }
+	store.clock = func() (string, time.Duration, error) { return epoch, quarantine, nil }
 	store.wall = func() time.Time { return time.Unix(1000, 0) }
-	_, err = store.Consume(ctx, Claim{Enrollment: "e1", Nonce: make([]byte, 16), IssuedAt: 1000, ExpiresAt: 1300})
+	_, err = store.Consume(ctx, Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: "c1", IssuedAt: 1000, ExpiresAt: 1300, SessionExpiresAt: 1600})
 	require.NoError(t, store.Close())
 	stage := os.Getenv("PLAN_STEP_TEST_STAGE")
 	if stage == "expect storage failure" {

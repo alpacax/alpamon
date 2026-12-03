@@ -111,7 +111,11 @@ func (cr *CommandRunner) newChunkCallback() func(ctx context.Context, content st
 func (cr *CommandRunner) Run(ctx context.Context) error {
 	var exitCode int
 	var result string
+	if cr.planStep != nil {
+		exitCode = 1
+	}
 	reportFinish := cr.command.ID != ""
+	planStepFinished := false
 	start := time.Now()
 
 	defer func() {
@@ -119,6 +123,15 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		var survivors []int
 		if cr.finishCancellation != nil {
 			cancelled, survivors = cr.finishCancellation()
+		}
+		if reportFinish && cr.planStep != nil {
+			if cr.planStep.consumed {
+				if planStepFinished {
+					cr.planStep.recordExit(ctx, exitCode)
+				}
+			} else {
+				reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)
+			}
 		}
 		if reportFinish {
 			finURL := fmt.Sprintf(eventCommandFinURL, cr.command.ID)
@@ -251,6 +264,11 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			log.Info().Str("command_id", cr.command.ID).Msg("Ignored consumed plan-step delivery.")
 			return nil
 		}
+		if errors.Is(err, planstep.ErrNonceConflict) {
+			reportFinish = false
+			cr.wsClient.rejectCommand(cr.command.ID, planstep.ErrNonceConflict.Error())
+			return nil
+		}
 		if err != nil {
 			exitCode = 1
 			result = err.Error()
@@ -261,8 +279,19 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 
 	log.Debug().Msgf("Executing %s command: %s", cr.command.Shell, command)
 
+	var planStepStarted bool
+	if cr.planStep != nil {
+		observe := common.ProcessObserverFromContext(ctx)
+		ctx = common.WithProcessObserver(ctx, func(commandID string, pid int) {
+			planStepStarted = true
+			if observe != nil {
+				observe(commandID, pid)
+			}
+		})
+	}
 	var err error
 	exitCode, result, err = cr.dispatcher.Execute(ctx, command, args)
+	planStepFinished = planStepStarted
 	if errors.Is(err, context.Canceled) || errors.Is(err, commandcancel.ErrCancelled) {
 		commandcancel.FromContext(ctx).Observe()
 	}

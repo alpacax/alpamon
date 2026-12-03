@@ -54,11 +54,14 @@ func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command stri
 	}
 	argv := strings.Fields(args.Command)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	err = cmd.Start()
-	release()
-	if err != nil {
+	if err := cmd.Start(); err != nil {
+		release()
 		return 1, err.Error(), err
 	}
+	if observe := common.ProcessObserverFromContext(ctx); observe != nil {
+		observe(args.CommandID, cmd.Process.Pid)
+	}
+	release()
 	d.starts.Add(1)
 	close(d.started)
 	select {
@@ -72,19 +75,24 @@ func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command stri
 }
 
 func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
+	oldPrivileges := planStepCanSetIdentity
+	t.Cleanup(func() { planStepCanSetIdentity = oldPrivileges })
+	planStepCanSetIdentity = func() bool { return true }
 	var uptime unix.Timespec
 	require.NoError(t, unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime))
 	if uptime.Sec < 360 {
 		t.Skip("the test fixture requires at least six minutes of boot time")
 	}
 	for _, tc := range []struct {
-		name    string
-		state   string
-		file    bool
-		refusal string
+		name       string
+		state      string
+		file       bool
+		ackFailure bool
+		refusal    string
 	}{
 		{name: "dispatched", state: workSessionActive},
 		{name: "paused Work Session", state: workSessionPaused, refusal: errWorkSessionPaused.Error()},
+		{name: "ACK rejected", state: workSessionActive, ackFailure: true, refusal: "acknowledgement failed"},
 		{name: "missing verified file", state: workSessionActive, file: true, refusal: FileOpenFailedCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,7 +104,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(360*time.Second))
+			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(360*time.Second))
 			require.NoError(t, err)
 
 			previousStore := localPlanStepStore
@@ -107,7 +115,9 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			t.Cleanup(func() { config.GlobalSettings = previousSettings })
 
 			var acks atomic.Int32
-			results := make(chan protocol.CommandResponse, 1)
+			results := make(chan protocol.CommandResponse, 4)
+			conflicts := make(chan string, 1)
+			reportsDrained := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/events/commands/c1/ack/":
@@ -115,10 +125,20 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 					var consumed int
 					assert.NoError(t, db.QueryRowContext(r.Context(), "SELECT count(*) FROM consumed").Scan(&consumed))
 					assert.Equal(t, 1, consumed)
+					if tc.ackFailure {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 				case "/api/events/commands/c1/fin/":
 					var result protocol.CommandResponse
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
 					results <- result
+				case "/api/events/commands/c2/reject/":
+					var result map[string]string
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
+					conflicts <- result["reason"]
+				case "/test/report-barrier/":
+					reportsDrained <- struct{}{}
 				case "/api/events/events/":
 					// The reporter also announces its startup.
 				default:
@@ -146,7 +166,9 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 
 			credentials := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 12345, Gid: 12346}}
 			dispatcher := &planStepDispatchTestExecutor{t: t, credentials: credentials, started: make(chan struct{}), resume: make(chan struct{})}
-			registry := newWorkSessionRegistry(nil, nil)
+			registry := newWorkSessionRegistry(func(context.Context, string) (WorkSessionSnapshot, error) {
+				return WorkSessionSnapshot{State: tc.state, Revision: 7, ExpiresAt: time.Now().Add(5 * time.Minute)}, nil
+			}, nil)
 			const sessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 			tracked := registry.session(sessionID)
 			tracked.known, tracked.state, tracked.revision = true, tc.state, 7
@@ -182,15 +204,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				require.NoError(t, err)
 				grant.Data = string(data)
 			}
-			raw, err := json.Marshal(grant)
-			require.NoError(t, err)
-			payload, err := json.Marshal(map[string]string{
-				"query": "plan_step", "key_id": grant.KeyID,
-				"grant":     base64.StdEncoding.EncodeToString(raw),
-				"signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, raw)),
-			})
-			require.NoError(t, err)
-
+			payload := signedPlanStepPayload(t, grant, private)
 			wc.handlePlanStep(payload)
 			if tc.refusal == "" {
 				select {
@@ -200,7 +214,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				}
 				// The original worker is occupied. A second worker handles the
 				// identical delivery, then signals when its Run has returned.
-				replays := pool.NewPool(1, 2)
+				replays := pool.NewPool(1, 3)
 				defer func() { assert.NoError(t, replays.Shutdown(5*time.Second)) }()
 				wc.pool = replays
 				wc.handlePlanStep(payload)
@@ -224,9 +238,17 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			if tc.refusal != "" {
 				assert.False(t, result.Success)
 				assert.Contains(t, result.Result, tc.refusal)
-				assert.Zero(t, consumed)
-				assert.Zero(t, acks.Load())
 				assert.Zero(t, dispatcher.starts.Load())
+				if tc.ackFailure {
+					assert.Equal(t, 1, consumed)
+					assert.EqualValues(t, 1, acks.Load())
+					var exitCode sql.NullInt64
+					require.NoError(t, db.QueryRowContext(ctx, "SELECT exit_code FROM consumed").Scan(&exitCode))
+					assert.False(t, exitCode.Valid)
+				} else {
+					assert.Zero(t, consumed)
+					assert.Zero(t, acks.Load())
+				}
 				return
 			}
 			assert.True(t, result.Success)
@@ -234,6 +256,58 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			assert.Equal(t, 1, consumed)
 			assert.EqualValues(t, 1, acks.Load())
 			assert.EqualValues(t, 1, dispatcher.starts.Load())
+
+			t.Run("records the exit code through session expiry", func(t *testing.T) {
+				var exitCode sql.NullInt64
+				var retainUntil int64
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT exit_code, session_expiry FROM consumed").
+					Scan(&exitCode, &retainUntil))
+				assert.True(t, exitCode.Valid)
+				assert.Zero(t, exitCode.Int64)
+				assert.Equal(t, grant.WorkSessionExpiresAt, retainUntil)
+			})
+			t.Run("redelivery results retain command attribution", func(t *testing.T) {
+				expired := grant
+				expired.IssuedAt = now - 121
+				expired.ExpiresAt = now - 1
+				wc.handlePlanStep(signedPlanStepPayload(t, expired, private))
+
+				conflict := grant
+				conflict.CommandID = "c2"
+				wc.handlePlanStep(signedPlanStepPayload(t, conflict, private))
+
+				require.NoError(t, wc.pool.Submit(ctx, func() error {
+					scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{})
+					return nil
+				}))
+				select {
+				case <-reportsDrained:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing report barrier")
+				}
+				assert.Empty(t, results)
+				select {
+				case rejection := <-conflicts:
+					assert.NotEmpty(t, rejection)
+				default:
+					t.Error("missing nonce conflict rejection")
+				}
+				assert.EqualValues(t, 1, acks.Load())
+				assert.EqualValues(t, 1, dispatcher.starts.Load())
+			})
 		})
 	}
+}
+
+func signedPlanStepPayload(t *testing.T, grant signing.PlanStepGrant, private ed25519.PrivateKey) []byte {
+	t.Helper()
+	raw, err := json.Marshal(grant)
+	require.NoError(t, err)
+	payload, err := json.Marshal(map[string]string{
+		"query": "plan_step", "key_id": grant.KeyID,
+		"grant":     base64.StdEncoding.EncodeToString(raw),
+		"signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, raw)),
+	})
+	require.NoError(t, err)
+	return payload
 }

@@ -42,6 +42,7 @@ type PlanStepGrant struct {
 	Line                 string            `json:"line"`
 	Nonce                string            `json:"nonce"`
 	PlanDigest           string            `json:"plan_digest"`
+	PreviousNonce        string            `json:"previous_nonce"`
 	RequesterID          string            `json:"requester_id"`
 	ServerID             string            `json:"server_id"`
 	Shell                string            `json:"shell"`
@@ -163,8 +164,7 @@ func (g *PlanStepGrant) validOperands() bool {
 		g.WorkSessionExpiresAt > maxPlanInteger || g.StepIndex < 0 || g.StepIndex > maxPlanInteger {
 		return false
 	}
-	nonce, ok := decodeCanonicalBase64(base64.RawURLEncoding, g.Nonce)
-	if !ok || len(nonce) != 16 {
+	if !validPlanNonce(g.Nonce) || (g.PreviousNonce != "" && !validPlanNonce(g.PreviousNonce)) {
 		return false
 	}
 
@@ -191,4 +191,9 @@ func (g *PlanStepGrant) validOperands() bool {
 	default:
 		return false
 	}
+}
+
+func validPlanNonce(encoded string) bool {
+	nonce, ok := decodeCanonicalBase64(base64.RawURLEncoding, encoded)
+	return ok && len(nonce) == 16
 }

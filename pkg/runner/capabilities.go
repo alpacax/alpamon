@@ -12,8 +12,10 @@ import (
 // capabilityFileExec names the verified file lane: commands with shell "file".
 const capabilityFileExec = "file_exec"
 
+var planStepCanSetIdentity = func() bool { return os.Getuid() == 0 && os.Geteuid() == 0 && platformPlanStepPrivileges() }
+
 func planStepConfigured() bool {
-	return os.Getuid() == 0 && os.Geteuid() == 0 &&
+	return planStepCanSetIdentity() &&
 		config.GlobalSettings.ID != "" && config.GlobalSettings.AIServerURL != ""
 }
 

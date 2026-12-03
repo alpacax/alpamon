@@ -27,6 +27,9 @@ import (
 )
 
 func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
+	old := planStepCanSetIdentity
+	t.Cleanup(func() { planStepCanSetIdentity = old })
+	planStepCanSetIdentity = func() bool { return true }
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -51,13 +54,13 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET admit_after = ?", int64(360*time.Second))
+			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(360*time.Second))
 			require.NoError(t, err)
 
 			now := time.Now().Unix()
 			admission := planStepAdmission{
 				store: store,
-				claim: planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), IssuedAt: now, ExpiresAt: now + 300},
+				claim: planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: "c1", IssuedAt: now, ExpiresAt: now + 300, SessionExpiresAt: now + 600},
 			}
 			var acks atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +86,14 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 			defer cancel()
 			startCtx = common.WithProcessStartGuard(startCtx, binding.beginProcessStart)
 			ctx = common.WithProcessStartGuard(ctx, binding.beginProcessStart)
+			planStepCanSetIdentity = func() bool { return false }
+			_, refused := admission.admit(startCtx, session, "c1")
+			require.ErrorContains(t, refused, "identity unavailable")
+			require.Zero(t, acks.Load())
+			var consumed int
+			require.NoError(t, db.QueryRow("SELECT count(*) FROM consumed").Scan(&consumed))
+			require.Zero(t, consumed)
+			planStepCanSetIdentity = func() bool { return true }
 			admitted, err := admission.admit(startCtx, session, "c1")
 			if tc.status != http.StatusNoContent {
 				assert.ErrorContains(t, err, "acknowledgement failed")
@@ -107,15 +118,16 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 				assert.ErrorIs(t, startErr, planstep.ErrConsumed)
 			}
 			retry := admission
+			retry.claim.CommandID = "c2"
 			if tc.change == nil && tc.status == http.StatusNoContent {
 				grant := verifyRotatedPlanGrant(t, now)
 				nonce, err := base64.RawURLEncoding.DecodeString(grant.Nonce)
 				require.NoError(t, err)
-				retry.claim = planstep.Claim{Enrollment: grant.EnrollmentID, Nonce: nonce,
-					IssuedAt: grant.IssuedAt, ExpiresAt: grant.ExpiresAt}
+				retry.claim = planstep.Claim{Enrollment: grant.EnrollmentID, Nonce: nonce, CommandID: grant.CommandID,
+					IssuedAt: grant.IssuedAt, ExpiresAt: grant.ExpiresAt, SessionExpiresAt: grant.WorkSessionExpiresAt}
 			}
 			_, err = retry.admit(ctx, session, "c2")
-			assert.ErrorIs(t, err, planstep.ErrConsumed)
+			assert.ErrorIs(t, err, planstep.ErrNonceConflict)
 			assert.EqualValues(t, 1, acks.Load())
 		})
 	}
