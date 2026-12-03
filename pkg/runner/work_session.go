@@ -300,9 +300,8 @@ func (c cancelProcessControl) End(_ string, owned OwnedWork) (ProcessEffect, err
 }
 
 type workSessionRead struct {
-	done    chan struct{}
-	err     error
-	waiters int
+	done chan struct{}
+	err  error
 }
 
 type processStartBatch struct {
@@ -311,14 +310,14 @@ type processStartBatch struct {
 }
 
 type trackedWorkSession struct {
-	starts         *processStartBatch
-	startFences    []<-chan struct{}
-	state          string
-	revision       uint64
-	expiresAt      time.Time
-	retryExpiryAt  time.Time
-	retryExpiryErr error
-	deadlineHint   time.Time
+	readWaiters   int
+	starts        *processStartBatch
+	startFences   []<-chan struct{}
+	state         string
+	revision      uint64
+	expiresAt     time.Time
+	retryExpiryAt time.Time
+	deadlineHint  time.Time
 	// known is true once the state is authoritative for this connection: read
 	// from the server or set by a control message. Unknown state starts nothing.
 	known            bool
@@ -430,7 +429,7 @@ func (s *trackedWorkSession) idle() bool {
 			return false
 		}
 	}
-	return s.starts == nil && len(s.startFence(false)) == 0 && len(s.commands) == 0 && len(s.terminals) == 0 && len(s.processes) == 0 && s.reading == nil && len(s.stopPending) == 0
+	return s.starts == nil && len(s.startFence(false)) == 0 && len(s.commands) == 0 && len(s.terminals) == 0 && len(s.processes) == 0 && s.reading == nil && s.readWaiters == 0 && len(s.stopPending) == 0
 }
 
 // WorkSessionRegistry indexes commands and terminals by Work Session and
@@ -594,47 +593,41 @@ func (r *WorkSessionRegistry) trimEnded() {
 // first when the local state is unknown or behind the command's revision.
 // The returned release unregisters the command.
 func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession, commandID string) (func(), error) {
-	reconciled := false
-	for {
-		r.mu.Lock()
-		s := r.session(ws.ID)
-		if s.known && s.state == workSessionActive && s.revision == ws.Revision &&
-			!s.expiresAt.IsZero() && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
-			if ws.ExpiresAt.After(s.deadlineHint) {
-				s.deadlineHint = ws.ExpiresAt
-				if !reconciled {
-					s.retryExpiryAt = time.Time{}
-				}
-			}
-			if !reconciled && r.now().Before(s.expiresAt) {
-				s.expiresAt = ws.ExpiresAt
-			}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.session(ws.ID)
+	if s.known && s.state == workSessionActive && s.revision == ws.Revision &&
+		!s.expiresAt.IsZero() && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
+		if ws.ExpiresAt.After(s.deadlineHint) {
+			s.deadlineHint = ws.ExpiresAt
+			s.retryExpiryAt = time.Time{}
+		}
+		if r.now().Before(s.expiresAt) {
+			s.expiresAt = ws.ExpiresAt
+		}
+	}
+	budget := sessionReadTimeout(r.expiredLocked(s) && ws.Revision == s.revision)
+	waitCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	deadline, _ := waitCtx.Deadline()
+	for reads := 0; ; reads++ {
+		s = r.session(ws.ID)
+		if reads > 0 && s.known && s.revision == ws.Revision && ws.ExpiresAt.After(s.deadlineHint) {
+			s.deadlineHint = ws.ExpiresAt
 		}
 		err := r.admissible(s, ws)
 		if err == nil {
 			s.commands[commandID] = ws.Revision
-			r.mu.Unlock()
 			return func() { r.releaseCommand(ws.ID, commandID) }, nil
 		}
-		needsRead := errors.Is(err, errWorkSessionStateUnknown)
-		expired := errors.Is(err, errWorkSessionExpired) && r.expiredLocked(s)
-		if (!needsRead && !expired) || reconciled {
+		behind := ws.Revision > s.revision
+		expired := err == errWorkSessionExpired && r.expiredLocked(s)
+		retry := !s.known || behind || (expired && !r.now().Before(s.retryExpiryAt))
+		if reads == 2 || (reads > 0 && err == errWorkSessionPaused) || !retry || s.state == workSessionEnded || r.readState == nil || waitCtx.Err() != nil || !time.Now().Before(deadline) {
 			r.forget(ws.ID, s)
-			r.mu.Unlock()
 			return nil, err
 		}
-		r.mu.Unlock()
-
-		reconciled = true
-		if readErr := r.readControlState(ctx, ws.ID, expired, &ws); readErr != nil {
-			log.Warn().Err(readErr).Str("work_session_id", ws.ID).Msg("Could not read work session control state; starting nothing for it.")
-			r.mu.Lock()
-			if s, ok := r.sessions[ws.ID]; ok {
-				r.forget(ws.ID, s)
-			}
-			r.mu.Unlock()
-			return nil, errWorkSessionStateUnknown
-		}
+		_ = r.readLocked(waitCtx, ws.ID, s, expired)
 	}
 }
 
@@ -643,12 +636,12 @@ func (r *WorkSessionRegistry) admissible(s *trackedWorkSession, ws protocol.Work
 	switch {
 	case s.state == workSessionEnded:
 		return errWorkSessionEnded
-	case !s.known || ws.Revision > s.revision:
+	case !s.known:
 		return errWorkSessionStateUnknown
-	case ws.Revision < s.revision:
-		return errWorkSessionStale
 	case s.state != workSessionActive:
 		return errWorkSessionPaused
+	case ws.Revision != s.revision:
+		return errWorkSessionStale
 	case r.expiredLocked(s), s.expiresAt.IsZero() && !ws.ExpiresAt.IsZero() && !r.now().Before(ws.ExpiresAt):
 		return errWorkSessionExpired
 	}
@@ -723,65 +716,69 @@ func (r *WorkSessionRegistry) expiredLocked(s *trackedWorkSession) bool {
 }
 
 func (r *WorkSessionRegistry) refreshExpired(ctx context.Context, id string) error {
-	return r.readControlState(ctx, id, true, nil)
+	return r.readControlState(ctx, id, true)
 }
 
 // reconcile reads the server's control state of one session and applies it.
 func (r *WorkSessionRegistry) reconcile(ctx context.Context, id string) error {
-	return r.readControlState(ctx, id, false, nil)
+	return r.readControlState(ctx, id, false)
 }
 
-func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, expiredOnly bool, command *protocol.WorkSession) error {
+func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, expiredOnly bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	r.mu.Lock()
 	s := r.sessions[id]
-	timeout := workSessionControlStateWait
-	if expiredOnly {
-		if !r.expiredLocked(s) {
-			r.mu.Unlock()
-			return nil
-		}
-		if r.now().Before(s.retryExpiryAt) {
-			err := s.retryExpiryErr
-			r.mu.Unlock()
-			return err
-		}
-		timeout = 2 * time.Second
+	defer r.mu.Unlock()
+	if expiredOnly && (!r.expiredLocked(s) || r.now().Before(s.retryExpiryAt)) {
+		return nil
 	}
 	if r.readState == nil {
-		r.mu.Unlock()
 		return errWorkSessionStateUnknown
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, sessionReadTimeout(expiredOnly))
 	defer cancel()
 	s = r.session(id)
-	pending := s.reading
-	joined := pending != nil
-	if !joined {
-		pending = r.startReadLocked(ctx, time.Now().Add(timeout), id, s, expiredOnly)
+	err := r.readLocked(waitCtx, id, s, expiredOnly)
+	if waitCtx.Err() != nil && r.sessions[id] == s {
+		r.forget(id, s)
 	}
-	err := r.waitReadLocked(waitCtx, id, s, pending)
-	if joined && command != nil && waitCtx.Err() == nil {
-		s = r.session(id)
-		err = nil
-		if r.admissible(s, *command) != nil {
-			deadline, _ := waitCtx.Deadline()
-			pending = r.startReadLocked(ctx, deadline, id, s, expiredOnly)
-			err = r.waitReadLocked(waitCtx, id, s, pending)
-		}
-	}
-	r.mu.Unlock()
 	return err
 }
 
-// startReadLocked reserves a fresh read after any read already in progress.
-func (r *WorkSessionRegistry) startReadLocked(ctx context.Context, deadline time.Time, id string, s *trackedWorkSession, expiredOnly bool) *workSessionRead {
-	prior := s.reading
+func sessionReadTimeout(expiredOnly bool) time.Duration {
+	if expiredOnly {
+		return 2 * time.Second
+	}
+	return workSessionControlStateWait
+}
+
+// readLocked shares one bounded read and returns holding the registry lock.
+func (r *WorkSessionRegistry) readLocked(ctx context.Context, id string, s *trackedWorkSession, expiredOnly bool) error {
+	if s.reading == nil {
+		r.startReadLocked(ctx, time.Now().Add(sessionReadTimeout(expiredOnly)), id, s, expiredOnly)
+	}
+	pending := s.reading
+	s.readWaiters++
+	r.mu.Unlock()
+	select {
+	case <-pending.done:
+	case <-ctx.Done():
+	}
+	r.mu.Lock()
+	s.readWaiters--
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return pending.err
+}
+
+// startReadLocked starts the shared read.
+func (r *WorkSessionRegistry) startReadLocked(ctx context.Context, deadline time.Time, id string, s *trackedWorkSession, expiredOnly bool) {
 	pending := &workSessionRead{done: make(chan struct{})}
 	s.reading = pending
-	version, expiry := s.controlVersion, s.expiresAt
+	version, expiry, hint := s.controlVersion, s.expiresAt, s.deadlineHint
 	readCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	safego.Go("work session state read", func() {
 		defer cancel()
@@ -790,47 +787,17 @@ func (r *WorkSessionRegistry) startReadLocked(ctx context.Context, deadline time
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			pending.err = err
-			if s.reading == pending {
-				s.reading = nil
-			}
+			s.reading = nil
 			close(pending.done)
-			if pending.waiters == 0 && r.sessions[id] == s {
+			if s.readWaiters == 0 && r.sessions[id] == s {
 				r.forget(id, s)
 			}
 		}()
-		if prior != nil {
-			<-prior.done
-			r.mu.Lock()
-			version, expiry = s.controlVersion, s.expiresAt
-			r.mu.Unlock()
-		}
-		if err = readCtx.Err(); err == nil {
-			err = r.fetchControlState(readCtx, id, s, version, expiry, expiredOnly)
-		}
+		err = r.fetchControlState(readCtx, id, s, version, expiry, hint, expiredOnly)
 	}, nil)
-	return pending
 }
 
-// waitReadLocked releases the registry lock while waiting and returns holding it.
-func (r *WorkSessionRegistry) waitReadLocked(ctx context.Context, id string, s *trackedWorkSession, pending *workSessionRead) error {
-	pending.waiters++
-	r.mu.Unlock()
-	select {
-	case <-pending.done:
-	case <-ctx.Done():
-	}
-	r.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		pending.waiters--
-		if pending.waiters == 0 && s.reading == nil && r.sessions[id] == s {
-			r.forget(id, s)
-		}
-		return err
-	}
-	return pending.err
-}
-
-func (r *WorkSessionRegistry) fetchControlState(ctx context.Context, id string, s *trackedWorkSession, version uint64, expiry time.Time, expiredOnly bool) error {
+func (r *WorkSessionRegistry) fetchControlState(ctx context.Context, id string, s *trackedWorkSession, version uint64, expiry, hint time.Time, expiredOnly bool) error {
 	snapshot, err := r.readState(ctx, id)
 	r.actions.Lock()
 	defer r.actions.Unlock()
@@ -845,18 +812,18 @@ func (r *WorkSessionRegistry) fetchControlState(ctx context.Context, id string, 
 		return err
 	}
 	defer func() {
-		if !r.expiredLocked(s) {
+		if !r.expiredLocked(s) || s.deadlineHint.After(hint) {
 			return
 		}
 		const cooldown = 5 * time.Second
 		until := r.now().Add(cooldown)
-		s.retryExpiryAt, s.retryExpiryErr = until, err
+		s.retryExpiryAt = until
 		time.AfterFunc(cooldown, func() {
 			defer safego.Recover("work session expiry cooldown", nil)
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if r.sessions[id] == s && s.retryExpiryAt.Equal(until) {
-				s.retryExpiryAt, s.retryExpiryErr = time.Time{}, nil
+				s.retryExpiryAt = time.Time{}
 				r.forget(id, s)
 			}
 		})
@@ -1699,9 +1666,7 @@ func (s *trackedWorkSession) invalidSudoAttempts() []*sudoAffirmativeAttempt {
 
 func (b *workSessionBinding) registerSudoAttempt(fence context.Context, attempt *sudoAffirmativeAttempt) (time.Time, func(), bool) {
 	r := b.registry
-	if err := r.refreshExpired(fence, b.attribution.ID); err != nil {
-		return time.Time{}, func() {}, false
-	}
+	_ = r.refreshExpired(fence, b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	session := b.sudoSessionLocked()
@@ -1731,9 +1696,7 @@ func (b *workSessionBinding) sudoSessionLocked() *trackedWorkSession {
 
 func (b *workSessionBinding) sudoFence() context.Context {
 	r := b.registry
-	if err := r.refreshExpired(context.Background(), b.attribution.ID); err != nil {
-		return nil
-	}
+	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := b.sudoSessionLocked()
@@ -1770,9 +1733,7 @@ func (b *workSessionBinding) inputToken() (uint64, bool) {
 		return 0, true
 	}
 	r := b.registry
-	if err := r.refreshExpired(context.Background(), b.attribution.ID); err != nil {
-		return 0, false
-	}
+	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.sessions[b.attribution.ID]
@@ -1812,9 +1773,7 @@ func (b *workSessionBinding) beginInput(token uint64) (release func(), allowed b
 	if s == nil {
 		return func() {}, false
 	}
-	if err := r.refreshExpired(context.Background(), b.attribution.ID); err != nil {
-		return func() {}, false
-	}
+	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	s.input.RLock()
 	r.mu.Lock()
 	allowed = r.sessions[b.attribution.ID] == s && s.controlVersion == token && s.known && s.state == workSessionActive &&
@@ -1832,9 +1791,7 @@ func (b *workSessionBinding) beginProcessStart() (func(), error) {
 		return func() {}, nil
 	}
 	r := b.registry
-	if err := r.refreshExpired(context.Background(), b.attribution.ID); err != nil {
-		return nil, errWorkSessionStateUnknown
-	}
+	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.sessions[b.attribution.ID]
