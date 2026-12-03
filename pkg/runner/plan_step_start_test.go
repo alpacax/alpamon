@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,7 +34,7 @@ func TestPlanStepStartAllowsPauseAndRechecksSessionExpiryAfterStoreWait(t *testi
 			close(waiting)
 			<-unblock
 			return 0, nil
-		}, deadline, deadline.Unix())
+		}, deadline, deadline.Unix(), func(int64, int64) error { return nil })
 		type outcome struct {
 			starts int
 			err    error
@@ -69,10 +71,45 @@ func TestPlanStepStartRechecksGrantAfterTakingSessionLock(t *testing.T) {
 		guard := planStepStartGuard(func() (func(), error) {
 			time.Sleep(time.Second)
 			return func() { released = true }, nil
-		}, func() (int64, error) { return 0, nil }, deadline, deadline.Unix())
+		}, func() (int64, error) { return 0, nil }, deadline, deadline.Unix(), func(int64, int64) error { return nil })
 		release, err := guard()
 		assert.ErrorIs(t, err, planstep.ErrExpired)
 		assert.Nil(t, release)
 		assert.True(t, released)
+	})
+}
+
+func TestPlanStepStartRechecksFloorAfterGuard(t *testing.T) {
+	now := time.Now()
+	floor := now.Unix()
+	expiry := now.Unix() + 30
+	released := false
+	guard := planStepStartGuard(func() (func(), error) {
+		floor = expiry
+		return func() { released = true }, nil
+	}, func() (int64, error) { return 0, nil }, now.Add(time.Minute), expiry,
+		func(_, expiry int64) error {
+			if floor >= expiry {
+				return planstep.ErrExpired
+			}
+			return nil
+		})
+	_, err := guard()
+	assert.ErrorIs(t, err, planstep.ErrExpired)
+	assert.True(t, released)
+}
+
+func TestPlanStepExitWriteRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		err := retryPlanStepExit(t.Context(), time.Now().Add(5*time.Second), func(context.Context) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("transient write failure")
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
 	})
 }

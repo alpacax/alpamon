@@ -91,6 +91,9 @@ func (wc *WebsocketClient) monitorPlanStepCapabilities(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			store := localPlanStepStore()
+			publishServerData(wc.apiSession, store != nil && store.AwaitingServerTime())
+			continue
 		case <-capabilityRefresh:
 		}
 		publishServerData(wc.apiSession, false)
@@ -169,11 +172,43 @@ func (wc *WebsocketClient) dispatchPlanStep(grant *signing.PlanStepGrant, revisi
 }
 
 func (wc *WebsocketClient) refusePlanStep(p *planStepAdmission, reason string) {
-	safego.Go("report refused plan step", func() {
+	wc.queuePlanStepRefusal(func() {
 		if p.canReportFailure(context.Background(), wc) {
 			wc.rejectCommand(p.claim.CommandID, reason)
 		}
-	}, nil)
+	})
+}
+
+func (wc *WebsocketClient) queuePlanStepRefusal(report func()) bool {
+	wc.planStepRefusalMu.Lock()
+	defer wc.planStepRefusalMu.Unlock()
+	if wc.planStepRefusals == nil {
+		queue := make(chan func(), 32)
+		wc.planStepRefusals = queue
+		safego.Go("plan-step refusals", func() {
+			for {
+				wc.planStepRefusalMu.Lock()
+				select {
+				case next := <-queue:
+					wc.planStepRefusalMu.Unlock()
+					func() {
+						defer safego.Recover("plan-step refusal", nil)
+						next()
+					}()
+				default:
+					wc.planStepRefusals = nil
+					wc.planStepRefusalMu.Unlock()
+					return
+				}
+			}
+		}, nil)
+	}
+	select {
+	case wc.planStepRefusals <- report:
+		return true
+	default:
+		return false
+	}
 }
 
 type planStepIdentityResolver func(username, group string) (*syscall.SysProcAttr, error)
@@ -232,11 +267,33 @@ func committedRefusal(err error) bool {
 }
 
 func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	if err := p.store.RecordExit(recordCtx, p.claim, exitCode); err != nil {
+	err := retryPlanStepExit(ctx, time.Unix(p.claim.SessionExpiresAt, 0), func(ctx context.Context) error {
+		return p.store.RecordExit(ctx, p.claim, exitCode)
+	})
+	if err != nil {
 		log.Warn().Err(err).Str("command_id", p.claim.CommandID).Msg("Unable to record plan-step exit code.")
 	}
+}
+
+func retryPlanStepExit(ctx context.Context, expiry time.Time, write func(context.Context) error) error {
+	expiry = time.Now().Add(time.Until(expiry))
+	var lastErr error
+	for delay := time.Second; ctx.Err() == nil && time.Now().Before(expiry); delay = min(2*delay, 30*time.Second) {
+		attempt, cancel := context.WithTimeout(ctx, min(time.Until(expiry), 2*time.Second))
+		lastErr = write(attempt)
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		timer := time.NewTimer(min(delay, time.Until(expiry)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
 }
 
 func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Session, commandID string) (context.Context, error) {
@@ -275,10 +332,15 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 	}
 	return common.WithProcessStartGuard(ctx, planStepStartGuard(workSessionGuard, func() (int64, error) {
 		return p.store.CheckStart(ctx, deadline, p.claim.IssuedAt, p.claim.ExpiresAt)
-	}, deadline, p.claim.ExpiresAt)), nil
+	}, deadline, p.claim.ExpiresAt, func(now, expiry int64) error {
+		if !p.store.Current() {
+			return errors.New("plan_step store unavailable")
+		}
+		return p.store.CheckLatestFloor(now, expiry)
+	})), nil
 }
 
-func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func() (int64, error), deadline time.Time, expiresAt int64) func() (func(), error) {
+func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func() (int64, error), deadline time.Time, expiresAt int64, checkFloor func(int64, int64) error) func() (func(), error) {
 	var startAttempted atomic.Bool
 	return func() (func(), error) {
 		if !startAttempted.CompareAndSwap(false, true) {
@@ -293,6 +355,10 @@ func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func
 			return nil, err
 		}
 		now := time.Now()
+		if err := checkFloor(now.Unix(), expiresAt); err != nil {
+			release()
+			return nil, err
+		}
 		if now.Unix() < earliest {
 			release()
 			return nil, planstep.ErrClock

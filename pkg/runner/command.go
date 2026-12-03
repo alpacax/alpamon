@@ -124,7 +124,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		if reportFinish && cr.planStep != nil {
 			if cr.planStep.consumed {
 				if planStepFinished {
-					cr.planStep.recordExit(ctx, exitCode)
+					cr.planStep.recordExit(cr.wsClient.ctxManager.Root(), exitCode)
 				}
 			} else {
 				reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)

@@ -465,3 +465,39 @@ func TestStoreCheckpointAfterCommitFailure(t *testing.T) {
 	assert.Equal(t, claim.IssuedAt, floor)
 	assert.Zero(t, n)
 }
+
+func TestStoreWaitsForAuthenticatedTimeAfterReset(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
+	var elapsed time.Duration
+	wall := time.Unix(1000, 0)
+	var sample *serverTimeSample
+	open := func() *Store {
+		s, err := openStore(ctx, path, "s1", "prod", false, func() time.Time { return wall },
+			func() (string, time.Duration, error) { return "boot", elapsed, nil },
+			func() *serverTimeSample { return sample })
+		require.NoError(t, err)
+		return s
+	}
+	s := open()
+	elapsed = quarantine
+	require.False(t, s.CanAdmit(ctx))
+	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1000}
+	require.True(t, s.CanAdmit(ctx))
+	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 1000, ExpiresAt: 1200, SessionExpiresAt: 2000}
+	_, err := s.Consume(ctx, claim)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	require.NoError(t, os.Truncate(path, 0))
+	elapsed++
+	s = open()
+	defer func() { assert.NoError(t, s.Close()) }()
+	elapsed++
+	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1001}
+	elapsed += quarantine
+	require.False(t, s.CanAdmit(ctx))
+	sample = &serverTimeSample{epoch: "boot", elapsed: elapsed, unix: 1300}
+	_, err = s.Consume(ctx, claim)
+	require.ErrorIs(t, err, ErrClock)
+	assert.False(t, s.CanAdmit(ctx))
+}

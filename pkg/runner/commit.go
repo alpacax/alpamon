@@ -204,10 +204,10 @@ func commitAndNotify(data *commitData) {
 
 // WithReportBody samples capabilities at delivery, including each queued retry.
 func (data *commitData) WithReportBody(send func(any) bool) {
-	serverPublisher.publish(true, agentCapabilities, func(caps []string) bool {
+	serverPublisher.commission(func() {
 		snapshot := *data
-		snapshot.Capabilities = caps
-		return send(&snapshot)
+		snapshot.Capabilities = agentCapabilities()
+		send(&snapshot)
 	})
 }
 
@@ -332,21 +332,50 @@ func takeExposureKey(keys []string) (rest []string, exposureOnly bool) {
 }
 
 type capabilityPublisher struct {
-	mu   sync.Mutex
-	last []string
+	mu         sync.Mutex
+	last       []string
+	sending    bool
+	dirty      bool
+	generation uint64
+}
+
+func (p *capabilityPublisher) commission(send func()) {
+	send()
+	p.mu.Lock()
+	p.generation++
+	p.last = nil
+	p.mu.Unlock()
+	notifyCapabilityRefresh()
 }
 
 func (p *capabilityPublisher) publish(force bool, capabilities func() []string, send func([]string) bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	current := capabilities()
-	if !force && p.last != nil && slices.Equal(current, p.last) {
+	if p.sending {
+		p.dirty = true
+		p.mu.Unlock()
 		return
 	}
-	if send(current) {
+	p.sending = true
+	generation := p.generation
+	last := p.last
+	p.mu.Unlock()
+
+	current := capabilities()
+	skip := !force && last != nil && slices.Equal(current, last)
+	ok := skip || send(current)
+
+	p.mu.Lock()
+	if ok && p.generation == generation && !p.dirty {
 		p.last = slices.Clone(current)
 	} else {
 		p.last = nil
+	}
+	refresh := p.dirty || p.generation != generation
+	p.dirty = false
+	p.sending = false
+	p.mu.Unlock()
+	if refresh {
+		notifyCapabilityRefresh()
 	}
 }
 

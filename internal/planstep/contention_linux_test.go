@@ -20,7 +20,7 @@ func TestStoreContentionBetweenProcesses(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 	store, err := Open(ctx, path, "s1", "prod", false)
 	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(quarantine))
+	_, err = store.db.ExecContext(ctx, "UPDATE state SET version = 2, anchor_boot = 0, admit_after = ?", int64(quarantine))
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
 
@@ -46,7 +46,7 @@ func TestStoreReplayAfterProcessDies(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 			store, err := Open(ctx, path, "s1", "prod", false)
 			require.NoError(t, err)
-			_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(quarantine))
+			_, err = store.db.ExecContext(ctx, "UPDATE state SET version = 2, anchor_boot = 0, admit_after = ?", int64(quarantine))
 			require.NoError(t, err)
 			require.NoError(t, store.Close())
 
@@ -94,7 +94,7 @@ func TestStoreRejectsJournalFaults(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 			store, err := Open(ctx, path, "s1", "prod", false)
 			require.NoError(t, err)
-			_, err = store.db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(quarantine))
+			_, err = store.db.ExecContext(ctx, "UPDATE state SET version = 2, anchor_boot = 0, admit_after = ?", int64(quarantine))
 			require.NoError(t, err)
 			require.NoError(t, store.Close())
 

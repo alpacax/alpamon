@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/glebarez/go-sqlite"
@@ -34,15 +35,18 @@ var (
 )
 
 type Store struct {
-	initialized bool
-	commit      func(context.Context, *sql.Conn) error
-	path        string
-	file        os.FileInfo
-	db          *sql.DB
-	server      string
-	environment string
-	wall        func() time.Time
-	clock       func() (string, time.Duration, error)
+	initialized  bool
+	latestFloor  atomic.Int64
+	awaitingTime atomic.Bool
+	serverTime   func() *serverTimeSample
+	commit       func(context.Context, *sql.Conn) error
+	path         string
+	file         os.FileInfo
+	db           *sql.DB
+	server       string
+	environment  string
+	wall         func() time.Time
+	clock        func() (string, time.Duration, error)
 }
 
 type Claim struct {
@@ -80,11 +84,42 @@ func Open(ctx context.Context, path, server, environment string, replacement boo
 	if epoch, _, err := clock(); err != nil || epoch == "" {
 		clock = processClock
 	}
-	return OpenWithClocks(ctx, path, server, environment, replacement, time.Now, clock)
+	return openStore(ctx, path, server, environment, replacement, time.Now, clock, func() *serverTimeSample {
+		sample := observedServerTime.Load()
+		if sample != nil && sample.server == server && sample.environment == environment {
+			return sample
+		}
+		return nil
+	})
 }
 
 // OpenWithClocks opens a store using the supplied wall and boot clocks.
 func OpenWithClocks(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
+	return openStore(ctx, path, server, environment, replacement, wall, clock, nil)
+}
+
+type serverTimeSample struct {
+	server      string
+	environment string
+	epoch       string
+	elapsed     time.Duration
+	unix        int64
+}
+
+var observedServerTime atomic.Pointer[serverTimeSample]
+
+// ObserveServerTime records a Date received over authenticated, verified HTTPS.
+func ObserveServerTime(server, environment string, date time.Time) {
+	epoch, elapsed, err := bootClock()
+	if err != nil || epoch == "" {
+		epoch, elapsed, err = processClock()
+	}
+	if err == nil && date.Unix() > 0 {
+		observedServerTime.Store(&serverTimeSample{server: server, environment: environment, epoch: epoch, elapsed: elapsed, unix: date.Unix()})
+	}
+}
+
+func openStore(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error), serverTime func() *serverTimeSample) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -130,7 +165,7 @@ func OpenWithClocks(ctx context.Context, path, server, environment string, repla
 	}
 	store := &Store{
 		path: abs, file: info, db: db, server: server, environment: environment,
-		wall: wall, clock: clock, commit: commitTransaction,
+		wall: wall, clock: clock, serverTime: serverTime, commit: commitTransaction,
 	}
 	if err := store.initialize(ctx, replacement); err != nil {
 		_ = db.Close()
@@ -160,7 +195,7 @@ func (s *Store) initialize(ctx context.Context, replacement bool) error {
 			}
 			st, err := s.readState(ctx, conn)
 			if err == nil && !replacement {
-				if _, err := s.refreshEpoch(ctx, conn, st); err != nil {
+				if _, err := s.refreshEpoch(ctx, conn, &st); err != nil {
 					return err
 				}
 				return prune(ctx, conn, st.Floor)
@@ -179,8 +214,9 @@ func (s *Store) initialize(ctx context.Context, replacement bool) error {
 		if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
 			return errStoreState
 		}
+		s.awaitingTime.Store(s.serverTime != nil)
 		if tables != 0 {
-			_, err := conn.ExecContext(ctx, "UPDATE state SET server = ?, environment = ?, epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
+			_, err := conn.ExecContext(ctx, "UPDATE state SET version = 1, server = ?, environment = ?, epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
 				s.server, s.environment, epoch, int64(elapsed), int64(elapsed+quarantine))
 			return err
 		}
@@ -231,7 +267,7 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 			refusal = errUnattributed
 			return nil
 		}
-		quarantined, err := s.refreshEpoch(ctx, conn, st)
+		quarantined, err := s.refreshEpoch(ctx, conn, &st)
 		if err != nil {
 			return err
 		}
@@ -288,12 +324,16 @@ func (s *Store) observe(ctx context.Context, conn *sql.Conn, claim Claim) (state
 	if err != nil {
 		return st, err
 	}
+	if _, err := s.refreshEpoch(ctx, conn, &st); err != nil {
+		return st, err
+	}
 	if claim.IssuedAt > st.Floor && claim.IssuedAt <= s.wall().Unix()+skew {
 		st.Floor = claim.IssuedAt
 		if _, err = conn.ExecContext(ctx, "UPDATE state SET signed_floor=? WHERE id=1", st.Floor); err != nil {
 			return st, err
 		}
 	}
+	s.noteFloor(st.Floor)
 	return st, prune(ctx, conn, st.Floor)
 }
 
@@ -326,6 +366,32 @@ func (s *Store) RecordExit(ctx context.Context, claim Claim, exitCode int) error
 	})
 }
 
+// LatestFloor reports the newest verified floor observed by this store handle.
+func (s *Store) LatestFloor() int64 { return s.latestFloor.Load() }
+
+// AwaitingServerTime reports whether readiness needs another server response.
+func (s *Store) AwaitingServerTime() bool { return s.awaitingTime.Load() }
+
+// CheckLatestFloor revalidates clock evidence without waiting on SQLite.
+func (s *Store) CheckLatestFloor(now, expiry int64) error {
+	floor := s.LatestFloor()
+	if floor >= expiry {
+		return ErrExpired
+	}
+	if now < floor-skew {
+		return ErrClock
+	}
+	return nil
+}
+
+func (s *Store) noteFloor(floor int64) {
+	for previous := s.latestFloor.Load(); floor > previous; previous = s.latestFloor.Load() {
+		if s.latestFloor.CompareAndSwap(previous, floor) {
+			return
+		}
+	}
+}
+
 // CheckStart rechecks time and persisted state without extending the grant.
 // The caller completes this database check before taking the Work Session start guard.
 func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, expiresAt int64) (int64, error) {
@@ -336,7 +402,7 @@ func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, ex
 		if err != nil {
 			return err
 		}
-		quarantined, err := s.refreshEpoch(ctx, conn, st)
+		quarantined, err := s.refreshEpoch(ctx, conn, &st)
 		if err != nil {
 			return err
 		}
@@ -376,7 +442,7 @@ func (s *Store) CanAdmit(ctx context.Context) bool {
 		if err != nil {
 			return err
 		}
-		quarantined, err := s.refreshEpoch(ctx, conn, st)
+		quarantined, err := s.refreshEpoch(ctx, conn, &st)
 		if err != nil {
 			return err
 		}
@@ -412,7 +478,7 @@ func (s *Store) readState(ctx context.Context, conn *sql.Conn) (state, error) {
 	if err != nil {
 		return state{}, err
 	}
-	if st.Version != 1 || st.Server == "" || st.Environment == "" ||
+	if (st.Version != 1 && st.Version != 2) || st.Server == "" || st.Environment == "" ||
 		st.Epoch == "" ||
 		st.AnchorBoot < 0 || st.AnchorBoot > 1<<63-1-int64(quarantine) || st.AdmitAfter != st.AnchorBoot+int64(quarantine) ||
 		st.Floor < 0 || st.Floor > 1<<53 {
@@ -424,7 +490,7 @@ func (s *Store) readState(ctx context.Context, conn *sql.Conn) (state, error) {
 	return st, nil
 }
 
-func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st state) (bool, error) {
+func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st *state) (bool, error) {
 	epoch, elapsed, err := s.clock()
 	if err != nil {
 		return true, err
@@ -435,9 +501,33 @@ func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st state) (boo
 	if epoch != st.Epoch || elapsed < time.Duration(st.AnchorBoot) {
 		// A changed boot epoch intentionally starts a fresh quarantine to defend
 		// against rollback. Elapsed time from the old epoch cannot prove readiness.
-		_, err := conn.ExecContext(ctx, "UPDATE state SET epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
+		_, err := conn.ExecContext(ctx, "UPDATE state SET version = 1, epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
 			epoch, int64(elapsed), int64(elapsed+quarantine))
-		return true, err
+		if err != nil {
+			return true, err
+		}
+		s.awaitingTime.Store(s.serverTime != nil)
+		st.Version, st.Epoch, st.AnchorBoot, st.AdmitAfter = 1, epoch, int64(elapsed), int64(elapsed+quarantine)
+		return true, nil
+	}
+	if s.serverTime != nil && st.Version == 1 {
+		s.awaitingTime.Store(true)
+		sample := s.serverTime()
+		if sample == nil || sample.epoch != epoch || sample.elapsed <= time.Duration(st.AnchorBoot) || sample.elapsed > elapsed {
+			return true, nil
+		}
+		st.Floor = max(st.Floor, sample.unix)
+		// A sample taken during quarantine raises the floor. Readiness also
+		// needs a sample at or after the deadline.
+		if sample.elapsed >= time.Duration(st.AdmitAfter) {
+			st.Version = 2
+		}
+		if _, err := conn.ExecContext(ctx, "UPDATE state SET version = ?, signed_floor = ? WHERE id = 1", st.Version, st.Floor); err != nil {
+			return true, err
+		}
+		s.noteFloor(st.Floor)
+		s.awaitingTime.Store(st.Version == 1)
+		return st.Version == 1, nil
 	}
 	return elapsed < time.Duration(st.AdmitAfter), nil
 }

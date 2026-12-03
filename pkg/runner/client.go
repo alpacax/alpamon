@@ -74,8 +74,10 @@ type WebsocketClient struct {
 	connectBackoff *authBackoff
 
 	// workSessions admits governed commands and fences paused sessions.
-	workSessions     *WorkSessionRegistry
-	planStepIdentity planStepIdentityResolver
+	workSessions      *WorkSessionRegistry
+	planStepIdentity  planStepIdentityResolver
+	planStepRefusalMu sync.Mutex
+	planStepRefusals  chan func()
 
 	// onAuthenticated holds a callback invoked from Serve after the
 	// first successful ReadMessage on each new connection. Used by the
@@ -807,7 +809,9 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 			)
 		}
 		if plan != nil {
-			safego.Go("report plan-step submission failure", report, nil)
+			if !wc.queuePlanStepRefusal(report) {
+				commandRunner.finishCancellation()
+			}
 		} else {
 			report()
 		}

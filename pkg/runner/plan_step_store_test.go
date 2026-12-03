@@ -143,3 +143,46 @@ func readyPlanStepStore(t *testing.T, path string, uptime time.Duration) *planst
 	require.True(t, store.CanAdmit(t.Context()))
 	return store
 }
+
+func TestPlanStepRefusalBacklogIsBounded(t *testing.T) {
+	var wc WebsocketClient
+	entered, release, drained := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		<-drained
+	})
+	require.True(t, wc.queuePlanStepRefusal(func() {
+		close(entered)
+		<-release
+	}))
+	<-entered
+	for range 31 {
+		require.True(t, wc.queuePlanStepRefusal(func() {}))
+	}
+	require.True(t, wc.queuePlanStepRefusal(func() { close(drained) }))
+	assert.False(t, wc.queuePlanStepRefusal(func() { t.Error("overflow ran") }))
+}
+
+func TestCommissioningDoesNotWaitForCapabilityPatch(t *testing.T) {
+	var publisher capabilityPublisher
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		publisher.publish(true, func() []string { return []string{"old"} }, func([]string) bool {
+			close(entered)
+			<-release
+			return true
+		})
+	}()
+	defer func() { close(release); <-done }()
+	<-entered
+	reported := make(chan struct{})
+	go func() {
+		publisher.commission(func() { close(reported) })
+	}()
+	select {
+	case <-reported:
+	case <-time.After(time.Second):
+		t.Fatal("commissioning waited for the capability PATCH")
+	}
+}
