@@ -958,42 +958,56 @@ func TestExpiryReadSurvivesFirstCallerCancellation(t *testing.T) {
 }
 
 func TestAdmissionDuringExpiryRead(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		server := &fakeControlServer{}
-		server.set(workSessionActive, 1)
-		r := newTestRegistry(server)
-		ws := attribution(1)
-		done, err := r.admit(t.Context(), ws, "original")
-		require.NoError(t, err)
-		defer done()
-		r.now = func() time.Time { return ws.ExpiresAt }
-		finish := make(chan struct{})
-		reads := 0
-		r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
-			reads++
-			if reads == 1 {
-				<-finish
-				return server.state, nil
-			}
-			return WorkSessionSnapshot{State: workSessionActive, Revision: 2, ExpiresAt: ws.ExpiresAt.Add(time.Hour)}, nil
-		}
-		go func() { _ = r.refreshExpired(t.Context(), ws.ID) }()
-		synctest.Wait()
-		next := attribution(2)
-		next.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
-		result := make(chan error, 1)
-		go func() {
-			release, err := r.admit(t.Context(), next, "next")
-			if err == nil {
-				release()
-			}
-			result <- err
-		}()
-		synctest.Wait()
-		close(finish)
-		require.NoError(t, <-result)
-		require.Equal(t, 2, reads)
-	})
+	for _, scenario := range []string{"revision", "timeout", "extension", "reconnect"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &fakeControlServer{}
+				server.set(workSessionActive, 1)
+				r := newTestRegistry(server)
+				ws := attribution(1)
+				done, err := r.admit(t.Context(), ws, "original")
+				require.NoError(t, err)
+				defer done()
+				r.now = func() time.Time { return ws.ExpiresAt }
+				finish := make(chan struct{})
+				next := attribution(2)
+				if scenario == "extension" || scenario == "reconnect" {
+					next = ws
+				}
+				next.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+				reads := 0
+				r.readState = func(ctx context.Context, _ string) (WorkSessionSnapshot, error) {
+					reads++
+					if reads == 1 {
+						if scenario == "timeout" {
+							<-ctx.Done()
+							return WorkSessionSnapshot{}, ctx.Err()
+						}
+						<-finish
+						return server.state, nil
+					}
+					return WorkSessionSnapshot{State: workSessionActive, Revision: protocol.Uint64String(next.Revision), ExpiresAt: ws.ExpiresAt.Add(time.Hour)}, nil
+				}
+				go func() { _ = r.refreshExpired(t.Context(), ws.ID) }()
+				synctest.Wait()
+				if scenario == "reconnect" {
+					r.invalidateAll()
+				}
+				result := make(chan error, 1)
+				go func() {
+					release, err := r.admit(t.Context(), next, "next")
+					if err == nil {
+						release()
+					}
+					result <- err
+				}()
+				synctest.Wait()
+				close(finish)
+				require.NoError(t, <-result)
+				require.Equal(t, 2, reads)
+			})
+		})
+	}
 }
 
 func TestExpiryWaitBoundDuringCleanup(t *testing.T) {
@@ -1016,4 +1030,54 @@ func TestExpiryWaitBoundDuringCleanup(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("expiry check waited for the cleanup lock")
 	}
+}
+
+func TestRepeatedCommandDeadlineDuringCooldown(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			done, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer done()
+			now := ws.ExpiresAt
+			r.now = func() time.Time { return now }
+			want := errWorkSessionExpired
+			if failed {
+				server.readErr = errors.New("unavailable")
+				want = errWorkSessionStateUnknown
+			}
+			for _, offset := range []time.Duration{0, time.Hour, 2 * time.Hour} {
+				ws.ExpiresAt = now.Add(offset)
+				before := server.reads
+				for range 3 {
+					_, err := r.admit(t.Context(), ws, "pending")
+					assert.ErrorIs(t, err, want)
+				}
+				assert.Equal(t, before+1, server.reads)
+			}
+		})
+	}
+}
+
+func TestIdleExpiredCommandCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		server.state.ExpiresAt = time.Now()
+		r := newTestRegistry(server)
+		r.now = time.Now
+		ws := attribution(1)
+		ws.ExpiresAt = r.now().Add(time.Hour)
+		for range 3 {
+			_, err := r.admit(t.Context(), ws, "pending")
+			require.ErrorIs(t, err, errWorkSessionExpired)
+		}
+		require.Equal(t, 1, server.reads)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.Empty(t, r.sessions)
+	})
 }

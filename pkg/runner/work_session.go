@@ -311,12 +311,14 @@ type processStartBatch struct {
 }
 
 type trackedWorkSession struct {
-	starts        *processStartBatch
-	startFences   []<-chan struct{}
-	state         string
-	revision      uint64
-	expiresAt     time.Time
-	retryExpiryAt time.Time
+	starts         *processStartBatch
+	startFences    []<-chan struct{}
+	state          string
+	revision       uint64
+	expiresAt      time.Time
+	retryExpiryAt  time.Time
+	retryExpiryErr error
+	deadlineHint   time.Time
 	// known is true once the state is authoritative for this connection: read
 	// from the server or set by a control message. Unknown state starts nothing.
 	known            bool
@@ -548,7 +550,7 @@ func (r *WorkSessionRegistry) session(id string) *trackedWorkSession {
 // ended one stays to answer a resent End until workSessionEndedLimit newer
 // ones push it out; dropped, it is fenced again by reading the server.
 func (r *WorkSessionRegistry) forget(id string, s *trackedWorkSession) {
-	if s.idle() && s.state == workSessionActive {
+	if s.idle() && s.state == workSessionActive && s.retryExpiryAt.IsZero() {
 		delete(r.sessions, id)
 	}
 	r.trimEnded()
@@ -596,10 +598,15 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 	for {
 		r.mu.Lock()
 		s := r.session(ws.ID)
-		if !reconciled && s.known && s.state == workSessionActive && s.revision == ws.Revision &&
+		if s.known && s.state == workSessionActive && s.revision == ws.Revision &&
 			!s.expiresAt.IsZero() && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
-			s.retryExpiryAt = time.Time{}
-			if r.now().Before(s.expiresAt) {
+			if ws.ExpiresAt.After(s.deadlineHint) {
+				s.deadlineHint = ws.ExpiresAt
+				if !reconciled {
+					s.retryExpiryAt = time.Time{}
+				}
+			}
+			if !reconciled && r.now().Before(s.expiresAt) {
 				s.expiresAt = ws.ExpiresAt
 			}
 		}
@@ -619,13 +626,7 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 		r.mu.Unlock()
 
 		reconciled = true
-		var readErr error
-		if needsRead {
-			readErr = r.readControlState(ctx, ws.ID, false, ws.Revision)
-		} else {
-			readErr = r.refreshExpired(ctx, ws.ID)
-		}
-		if readErr != nil {
+		if readErr := r.readControlState(ctx, ws.ID, expired, &ws); readErr != nil {
 			log.Warn().Err(readErr).Str("work_session_id", ws.ID).Msg("Could not read work session control state; starting nothing for it.")
 			r.mu.Lock()
 			if s, ok := r.sessions[ws.ID]; ok {
@@ -722,15 +723,15 @@ func (r *WorkSessionRegistry) expiredLocked(s *trackedWorkSession) bool {
 }
 
 func (r *WorkSessionRegistry) refreshExpired(ctx context.Context, id string) error {
-	return r.readControlState(ctx, id, true, 0)
+	return r.readControlState(ctx, id, true, nil)
 }
 
 // reconcile reads the server's control state of one session and applies it.
 func (r *WorkSessionRegistry) reconcile(ctx context.Context, id string) error {
-	return r.readControlState(ctx, id, false, 0)
+	return r.readControlState(ctx, id, false, nil)
 }
 
-func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, expiredOnly bool, requiredRevision uint64) error {
+func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, expiredOnly bool, command *protocol.WorkSession) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -743,8 +744,9 @@ func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, e
 			return nil
 		}
 		if r.now().Before(s.retryExpiryAt) {
+			err := s.retryExpiryErr
 			r.mu.Unlock()
-			return errWorkSessionExpired
+			return err
 		}
 		timeout = 2 * time.Second
 	}
@@ -752,61 +754,80 @@ func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, e
 		r.mu.Unlock()
 		return errWorkSessionStateUnknown
 	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	s = r.session(id)
 	pending := s.reading
 	joined := pending != nil
 	if !joined {
-		pending = &workSessionRead{done: make(chan struct{})}
-		s.reading = pending
-		version, expiry := s.controlVersion, s.expiresAt
-		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		safego.Go("work session state read", func() {
-			defer cancel()
-			err := errWorkSessionStateUnknown
-			defer func() {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				pending.err = err
-				s.reading = nil
-				if s.controlVersion == version && r.expiredLocked(s) {
-					s.retryExpiryAt = r.now().Add(5 * time.Second)
-				}
-				close(pending.done)
-				if pending.waiters == 0 && r.sessions[id] == s {
-					r.forget(id, s)
-				}
-			}()
-			err = r.fetchControlState(readCtx, id, s, version, expiry, expiredOnly)
-		}, nil)
+		pending = r.startReadLocked(ctx, time.Now().Add(timeout), id, s, expiredOnly)
 	}
+	err := r.waitReadLocked(waitCtx, id, s, pending)
+	if joined && command != nil && waitCtx.Err() == nil {
+		s = r.session(id)
+		err = nil
+		if r.admissible(s, *command) != nil {
+			deadline, _ := waitCtx.Deadline()
+			pending = r.startReadLocked(ctx, deadline, id, s, expiredOnly)
+			err = r.waitReadLocked(waitCtx, id, s, pending)
+		}
+	}
+	r.mu.Unlock()
+	return err
+}
+
+// startReadLocked reserves a fresh read after any read already in progress.
+func (r *WorkSessionRegistry) startReadLocked(ctx context.Context, deadline time.Time, id string, s *trackedWorkSession, expiredOnly bool) *workSessionRead {
+	prior := s.reading
+	pending := &workSessionRead{done: make(chan struct{})}
+	s.reading = pending
+	version, expiry := s.controlVersion, s.expiresAt
+	readCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	safego.Go("work session state read", func() {
+		defer cancel()
+		err := errWorkSessionStateUnknown
+		defer func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			pending.err = err
+			if s.reading == pending {
+				s.reading = nil
+			}
+			close(pending.done)
+			if pending.waiters == 0 && r.sessions[id] == s {
+				r.forget(id, s)
+			}
+		}()
+		if prior != nil {
+			<-prior.done
+			r.mu.Lock()
+			version, expiry = s.controlVersion, s.expiresAt
+			r.mu.Unlock()
+		}
+		if err = readCtx.Err(); err == nil {
+			err = r.fetchControlState(readCtx, id, s, version, expiry, expiredOnly)
+		}
+	}, nil)
+	return pending
+}
+
+// waitReadLocked releases the registry lock while waiting and returns holding it.
+func (r *WorkSessionRegistry) waitReadLocked(ctx context.Context, id string, s *trackedWorkSession, pending *workSessionRead) error {
 	pending.waiters++
 	r.mu.Unlock()
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	select {
-	case <-waitCtx.Done():
-		r.mu.Lock()
+	case <-pending.done:
+	case <-ctx.Done():
+	}
+	r.mu.Lock()
+	if err := ctx.Err(); err != nil {
 		pending.waiters--
 		if pending.waiters == 0 && s.reading == nil && r.sessions[id] == s {
 			r.forget(id, s)
 		}
-		r.mu.Unlock()
-		return waitCtx.Err()
-	case <-pending.done:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if joined && requiredRevision > 0 && (pending.err == nil || errors.Is(pending.err, errWorkSessionStale)) {
-			r.mu.Lock()
-			current := r.sessions[id]
-			behind := current != nil && current.state != workSessionEnded && current.revision < requiredRevision
-			r.mu.Unlock()
-			if behind {
-				return r.reconcile(ctx, id)
-			}
-		}
-		return pending.err
+		return err
 	}
+	return pending.err
 }
 
 func (r *WorkSessionRegistry) fetchControlState(ctx context.Context, id string, s *trackedWorkSession, version uint64, expiry time.Time, expiredOnly bool) error {
@@ -823,6 +844,23 @@ func (r *WorkSessionRegistry) fetchControlState(ctx context.Context, id string, 
 		}
 		return err
 	}
+	defer func() {
+		if !r.expiredLocked(s) {
+			return
+		}
+		const cooldown = 5 * time.Second
+		until := r.now().Add(cooldown)
+		s.retryExpiryAt, s.retryExpiryErr = until, err
+		time.AfterFunc(cooldown, func() {
+			defer safego.Recover("work session expiry cooldown", nil)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.sessions[id] == s && s.retryExpiryAt.Equal(until) {
+				s.retryExpiryAt, s.retryExpiryErr = time.Time{}, nil
+				r.forget(id, s)
+			}
+		})
+	}()
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -876,6 +914,9 @@ func (r *WorkSessionRegistry) applySnapshot(id string, s *trackedWorkSession, sn
 	case revision < s.revision:
 		// A control message applied a newer revision while the read was in flight.
 	default:
+		if revision != s.revision {
+			s.deadlineHint = time.Time{}
+		}
 		if revision != s.revision || snapshot.State != s.state {
 			s.transitionID = ""
 			s.lastResult = nil
@@ -1360,6 +1401,9 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 	}
 	newlyEnded := end && s.state != workSessionEnded
 	expiryChanged := !s.expiresAt.Equal(expiresAt)
+	if revision > s.revision {
+		s.deadlineHint = time.Time{}
+	}
 	s.state, s.revision, s.expiresAt, s.known, s.transitionID = target, max(s.revision, revision), expiresAt, true, msg.TransitionID
 	s.retryExpiryAt = time.Time{}
 	s.hasState = true
