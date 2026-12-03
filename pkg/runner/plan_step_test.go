@@ -48,14 +48,10 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "nonce.sqlite3")
-			store, err := planstep.Open(ctx, path, "s1", "prod")
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			store := readyPlanStepStore(t, path, 0)
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
-			require.NoError(t, err)
 
 			now := time.Now().Unix()
 			admission := planStepAdmission{

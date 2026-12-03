@@ -28,7 +28,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
 
 type planStepDispatchTestExecutor struct {
@@ -80,11 +79,6 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 	oldPrivileges := planStepCanSetIdentity
 	t.Cleanup(func() { planStepCanSetIdentity = oldPrivileges })
 	planStepCanSetIdentity = func() bool { return true }
-	var uptime unix.Timespec
-	require.NoError(t, unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime))
-	if uptime.Sec < 360 {
-		t.Skip("the test fixture requires at least six minutes of boot time")
-	}
 	for _, tc := range []struct {
 		name            string
 		state           string
@@ -115,14 +109,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "nonces.sqlite3")
-			store, err := planstep.Open(ctx, path, "s1", "prod")
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			store := readyPlanStepStore(t, path, 90*24*time.Hour)
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
-			require.NoError(t, err)
 
 			previousStore := localPlanStepStore
 			localPlanStepStore = func() *planstep.Store { return store }

@@ -80,10 +80,11 @@ func Open(ctx context.Context, path, server, environment string) (*Store, error)
 	if epoch, _, err := clock(); err != nil || epoch == "" {
 		clock = processClock
 	}
-	return openWithClocks(ctx, path, server, environment, time.Now, clock)
+	return OpenWithClocks(ctx, path, server, environment, time.Now, clock)
 }
 
-func openWithClocks(ctx context.Context, path, server, environment string, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
+// OpenWithClocks opens a store using the supplied wall and boot clocks.
+func OpenWithClocks(ctx context.Context, path, server, environment string, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err

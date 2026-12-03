@@ -17,7 +17,7 @@ import (
 func testBootClock() (string, time.Duration, error) { return "test-boot", time.Second, nil }
 
 func openTestStore(ctx context.Context, path string) (*Store, error) {
-	return openWithClocks(ctx, path, "s1", "prod", func() time.Time { return time.Unix(600, 0) }, testBootClock)
+	return OpenWithClocks(ctx, path, "s1", "prod", func() time.Time { return time.Unix(600, 0) }, testBootClock)
 }
 
 func TestStoreQuarantineAndReplay(t *testing.T) {
@@ -84,7 +84,7 @@ func TestStoreClockCorrection(t *testing.T) {
 			wall := time.Unix(1000, 0).Add(fast)
 			tick := time.Duration(0)
 			clock := func() (string, time.Duration, error) { return "boot", tick, nil }
-			store, err := openWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", func() time.Time { return wall }, clock)
+			store, err := OpenWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", func() time.Time { return wall }, clock)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, store.Close()) })
 			tick = quarantine
@@ -108,7 +108,7 @@ func TestStoreRetryCreation(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "store")
 	calls := 0
-	_, err := openWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) {
+	_, err := OpenWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) {
 		calls++
 		if calls == 1 {
 			return "first", 0, nil
@@ -172,7 +172,7 @@ func TestStoreQuarantineAfterWipeAndLostEpoch(t *testing.T) {
 	require.NoError(t, first.Close())
 	require.NoError(t, os.Remove(path))
 
-	second, err := openWithClocks(ctx, path, "s1", "prod", func() time.Time { return time.Unix(wall, 0) }, testBootClock)
+	second, err := OpenWithClocks(ctx, path, "s1", "prod", func() time.Time { return time.Unix(wall, 0) }, testBootClock)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, second.Close()) })
 	_, elapsed, err = second.clock()
@@ -340,7 +340,7 @@ func TestStoreSignedFloorAcrossEpochs(t *testing.T) {
 	epoch := "first"
 	tick := time.Duration(0)
 	wall := int64(2000)
-	store, err := openWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", func() time.Time { return time.Unix(wall, 0) }, func() (string, time.Duration, error) { return epoch, tick, nil })
+	store, err := OpenWithClocks(ctx, filepath.Join(t.TempDir(), "store"), "s1", "prod", func() time.Time { return time.Unix(wall, 0) }, func() (string, time.Duration, error) { return epoch, tick, nil })
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, store.Close()) }()
 	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 2061, ExpiresAt: 2300, SessionExpiresAt: 2500}
@@ -398,16 +398,16 @@ func TestStoreProcessEpochHasOneOwner(t *testing.T) {
 	epoch := "process:first"
 	tick := time.Duration(0)
 	clock := func() (string, time.Duration, error) { return epoch, tick, nil }
-	first, err := openWithClocks(ctx, path, "s1", "prod", time.Now, clock)
+	first, err := OpenWithClocks(ctx, path, "s1", "prod", time.Now, clock)
 	require.NoError(t, err)
 	tick = quarantine
 	assert.True(t, first.CanAdmit(ctx))
-	_, err = openWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) { return "process:second", 0, nil })
+	_, err = OpenWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) { return "process:second", 0, nil })
 	require.Error(t, err)
 	require.NoError(t, first.Close())
 	epoch = "process:second"
 	tick = 0
-	second, err := openWithClocks(ctx, path, "s1", "prod", time.Now, clock)
+	second, err := OpenWithClocks(ctx, path, "s1", "prod", time.Now, clock)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, second.Close()) }()
 	assert.False(t, second.CanAdmit(ctx))

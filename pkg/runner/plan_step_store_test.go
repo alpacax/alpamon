@@ -13,25 +13,19 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
 
 func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
-	var uptime unix.Timespec
-	require.NoError(t, unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime))
-	if uptime.Sec < 360 {
-		t.Skip("store readiness requires six minutes of boot clock")
-	}
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
-	initialization, err := planstep.Open(ctx, path, "s1", "prod")
+	var clock planStepTestClock
+	initialization, err := clock.open(ctx, path)
 	require.NoError(t, err)
 	require.NoError(t, initialization.Close())
+	clock.uptime += 360 * time.Second
 	db, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
-	_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
-	require.NoError(t, err)
 	nonce := []byte("0123456789abcdef")
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO consumed (enrollment, environment, nonce, command_id, session_expiry) VALUES (?, ?, ?, ?, ?)",
@@ -47,7 +41,7 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	attempts := 0
 	get := newPlanStepStoreGetter(func() (*planstep.Store, error) {
 		attempts++
-		return planstep.Open(ctx, path, "s1", "prod")
+		return clock.open(ctx, path)
 	}, func() time.Time { return now })
 	assert.Nil(t, get())
 	assert.Equal(t, 1, attempts)
@@ -96,4 +90,24 @@ func TestCapabilityPublisherConnectAndChanges(t *testing.T) {
 	publisher.publish(false, caps, send)
 	publisher.publish(true, caps, send)
 	assert.Equal(t, [][]string{{"plan_step_signature_v1"}, {}, {"plan_step_signature_v1"}, {"plan_step_signature_v1"}}, reports)
+}
+
+type planStepTestClock struct{ uptime time.Duration }
+
+func (clock *planStepTestClock) open(ctx context.Context, path string) (*planstep.Store, error) {
+	return planstep.OpenWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) {
+		return "fixture", clock.uptime, nil
+	})
+}
+
+func readyPlanStepStore(t *testing.T, path string, uptime time.Duration) *planstep.Store {
+	t.Helper()
+	clock := planStepTestClock{uptime: uptime}
+	store, err := clock.open(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	require.False(t, store.CanAdmit(t.Context()))
+	clock.uptime += 360 * time.Second
+	require.True(t, store.CanAdmit(t.Context()))
+	return store
 }
