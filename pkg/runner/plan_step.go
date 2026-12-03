@@ -212,6 +212,7 @@ func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketC
 	_, err := p.consume(ctx)
 	switch {
 	case err == nil || committedRefusal(err):
+		p.consumed = true
 		return true
 	case errors.Is(err, planstep.ErrNonceConflict):
 		wc.rejectCommand(p.claim.CommandID, planstep.ErrNonceConflict.Error())

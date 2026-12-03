@@ -778,7 +778,9 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 	baseCtx, cancel := wc.ctxManager.NewContext(safetyTimeout)
 	ctx, state := wc.cancellations.register(baseCtx, command.ID)
 	ctx = context.WithValue(ctx, cancellationRegistryKey{}, &wc.cancellations)
-	commandRunner.finishCancellation = func() (bool, []int) { return wc.cancellations.finish(command.ID, state) }
+	commandRunner.finishCancellation = func() (bool, []int) {
+		return wc.cancellations.unregister(command.ID, state, plan == nil || plan.consumed)
+	}
 
 	err := wc.pool.Submit(baseCtx, func() error {
 		defer cancel()
@@ -792,9 +794,10 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 		// Send failure notification
 		start := time.Now()
 		payload := protocol.NewCommandResponse(false, fmt.Sprintf("Failed to submit command: %v", err), time.Since(start).Seconds(), 1)
-		payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
 		report := func() {
-			if plan != nil && !plan.canReportFailure(ctx, wc) {
+			reportable := plan == nil || plan.canReportFailure(ctx, wc)
+			payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
+			if !reportable {
 				return
 			}
 			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),

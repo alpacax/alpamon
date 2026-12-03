@@ -133,13 +133,17 @@ func TestStoreRebindsAndPreservesCorruption(t *testing.T) {
 	_, err = store.db.Exec("INSERT INTO consumed VALUES ('e','prod',zeroblob(16),'c',2000,NULL)")
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
-	for _, binding := range [][2]string{{"s2", "prod"}, {"s2", "dev"}} {
+	for _, binding := range [][2]string{{"s2", "prod"}, {"s2", "dev"}, {"s1", "prod"}} {
 		rebound, err := Open(ctx, path, binding[0], binding[1])
 		require.NoError(t, err)
 		assert.False(t, rebound.CanAdmit(ctx))
 		var rows int
 		require.NoError(t, rebound.db.QueryRow("SELECT count(*) FROM consumed").Scan(&rows))
-		assert.Zero(t, rows)
+		assert.Equal(t, 1, rows)
+		if binding[0] == "s1" {
+			_, err := rebound.Consume(ctx, Claim{Enrollment: "e", Nonce: make([]byte, 16), CommandID: "c", IssuedAt: 1000, ExpiresAt: 1200, SessionExpiresAt: 2000})
+			assert.ErrorIs(t, err, ErrConsumed)
+		}
 		require.NoError(t, rebound.Close())
 	}
 	for _, content := range [][]byte{[]byte("SQLite format 3\x00"), []byte("corrupt bytes")} {

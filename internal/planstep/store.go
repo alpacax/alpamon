@@ -167,9 +167,6 @@ func (s *Store) initialize(ctx context.Context) error {
 			if !errors.Is(err, errBinding) {
 				return err
 			}
-			if _, err = conn.ExecContext(ctx, "DROP TABLE consumed; DROP TABLE state"); err != nil {
-				return err
-			}
 		}
 		if s.server == "" || s.environment == "" {
 			return errStoreState
@@ -180,6 +177,11 @@ func (s *Store) initialize(ctx context.Context) error {
 		}
 		if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
 			return errStoreState
+		}
+		if tables != 0 {
+			_, err := conn.ExecContext(ctx, "UPDATE state SET server = ?, environment = ?, epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
+				s.server, s.environment, epoch, int64(elapsed), int64(elapsed+quarantine))
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `
 				CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id = 1),

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/signing"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -88,6 +90,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		state           string
 		file            bool
 		queueFull       bool
+		outage          string
 		reject          string
 		fileUnavailable bool
 		legacy          bool
@@ -96,6 +99,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		refusal         string
 	}{
 		{name: "cancelled during identity lookup", state: workSessionActive, cancelIdentity: true, refusal: "cancel"},
+		{name: "unavailable store", outage: "open", state: workSessionActive, refusal: "cancel"},
+		{name: "locked store", outage: "lock", state: workSessionActive, refusal: "cancel"},
+		{name: "full queue unavailable store", outage: "open", queueFull: true, state: workSessionActive, refusal: "cancel"},
+		{name: "full queue locked store", outage: "lock", queueFull: true, state: workSessionActive, refusal: "cancel"},
 		{name: "queue at capacity", state: workSessionActive, queueFull: true, refusal: "queue is full"},
 		{name: "identity support", state: workSessionActive, reject: "plan_step execution identity unavailable"},
 		{name: "file support", state: workSessionActive, file: true, fileUnavailable: true, reject: "file_exec unavailable"},
@@ -243,12 +250,85 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				assert.Empty(t, rejected)
 				return
 			}
+			var releaseQueue func()
+			drained := make(chan struct{})
 			if tc.queueFull {
 				entered, release := make(chan struct{}), make(chan struct{})
-				defer close(release)
+				releaseQueue = sync.OnceFunc(func() { close(release) })
+				defer releaseQueue()
 				require.NoError(t, workers.Submit(ctx, func() error { close(entered); <-release; return nil }))
 				<-entered
-				require.NoError(t, workers.Submit(ctx, func() error { return nil }))
+				require.NoError(t, workers.Submit(ctx, func() error { close(drained); return nil }))
+			}
+			if tc.outage != "" {
+				var unavailable atomic.Bool
+				unavailable.Store(true)
+				entered, resume := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(resume) })
+				defer unblock()
+				localPlanStepStore = func() *planstep.Store {
+					if unavailable.Load() {
+						close(entered)
+						<-resume
+						if tc.outage == "open" {
+							return nil
+						}
+					}
+					return store
+				}
+				if tc.outage == "lock" {
+					_, err := db.Exec("BEGIN IMMEDIATE")
+					require.NoError(t, err)
+				}
+				handled := make(chan struct{})
+				url := newKeepaliveServer(t, func(_ int, conn *websocket.Conn) {
+					if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+						return
+					}
+					if err := conn.WriteMessage(websocket.TextMessage, []byte("barrier")); err != nil {
+						return
+					}
+					_ = readUntilError(conn)
+				})
+				useWSPath(t, url)
+				transport := &WebsocketClient{connectBackoff: newAuthBackoff(minConnectInterval, maxConnectInterval)}
+				stop := startReadLoop(t, transport, func(ctx context.Context) {
+					transport.Serve(ctx, func(frame []byte) bool {
+						if string(frame) == "barrier" {
+							close(handled)
+							return false
+						}
+						return wc.commandRequestHandler(frame) == outcomeReconnect
+					})
+				})
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("store lookup did not start")
+				}
+				select {
+				case <-handled:
+				case <-time.After(5 * time.Second):
+					t.Fatal("message handler waited for store lookup")
+				}
+				stop()
+				unblock()
+				require.Eventually(t, func() bool {
+					wc.cancellations.mu.Lock()
+					defer wc.cancellations.mu.Unlock()
+					return len(wc.cancellations.active["c1"]) == 0
+				}, 5*time.Second, time.Millisecond)
+				wc.cancellations.cancel("c1")
+				require.True(t, wc.cancellations.wasCancelled("c1"))
+				unavailable.Store(false)
+				if tc.outage == "lock" {
+					_, err := db.Exec("ROLLBACK")
+					require.NoError(t, err)
+				}
+				if releaseQueue != nil {
+					releaseQueue()
+					<-drained
+				}
 			}
 			if tc.reject != "" {
 				if tc.fileUnavailable {
@@ -320,7 +400,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				} else {
 					assert.Equal(t, 1, consumed)
 					assert.Zero(t, acks.Load())
-					if tc.cancelIdentity {
+					if tc.cancelIdentity || tc.outage != "" {
 						assert.True(t, result.Cancelled)
 					}
 					if tc.state == workSessionPaused || tc.cancelIdentity {
