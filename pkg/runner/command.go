@@ -273,6 +273,6 @@ func (cr *CommandRunner) admitWorkSession(ctx context.Context) (context.Context,
 		if commandID == "" {
 			commandID = admittedCommandID
 		}
-		binding.registry.trackProcess(ws.ID, ownedKindCommand, commandID, pid)
+		binding.registry.trackProcessAt(ws, ownedKindCommand, commandID, pid)
 	}), release, nil
 }
