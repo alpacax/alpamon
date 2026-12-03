@@ -302,10 +302,14 @@ func TestPtyCloseBehindFullQueueAfterExpiryRead(t *testing.T) {
 	defer release()
 	r.sessions[ws.ID].expiresAt = wsNow
 	started, finish := make(chan struct{}), make(chan struct{})
-	r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+	r.readState = func(ctx context.Context, _ string) (WorkSessionSnapshot, error) {
 		close(started)
-		<-finish
-		return server.state, nil
+		select {
+		case <-finish:
+			return server.state, nil
+		case <-ctx.Done():
+			return WorkSessionSnapshot{}, ctx.Err()
+		}
 	}
 	s := newWshServerWith(t, func(_ int, c *websocket.Conn) {
 		for range channelCapacity + 2 {
@@ -330,7 +334,11 @@ func TestPtyCloseBehindFullQueueAfterExpiryRead(t *testing.T) {
 	wg.Go(func() { pc.writeToPty(ctx, cancel) })
 	t.Cleanup(func() { cancel(); pc.close(); wg.Wait() })
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the expiry read never started")
+	}
 	require.Eventually(t, func() bool { return len(pc.wsToPty) == channelCapacity }, time.Second, time.Millisecond)
 	close(finish)
 	select {

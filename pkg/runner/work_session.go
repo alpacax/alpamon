@@ -421,15 +421,19 @@ func awaitProcessStarts(fences []<-chan struct{}) {
 	}
 }
 
-func (s *trackedWorkSession) idle() bool {
+func (s *trackedWorkSession) controlBusy() bool {
 	if s.controlEffect != nil {
 		select {
 		case <-s.controlEffect:
 		default:
-			return false
+			return true
 		}
 	}
-	return s.starts == nil && len(s.startFence(false)) == 0 && len(s.commands) == 0 && len(s.terminals) == 0 && len(s.processes) == 0 && s.reading == nil && s.readWaiters == 0 && len(s.stopPending) == 0
+	return s.reading != nil || s.readWaiters > 0
+}
+
+func (s *trackedWorkSession) idle() bool {
+	return !s.controlBusy() && s.starts == nil && len(s.startFence(false)) == 0 && len(s.commands) == 0 && len(s.terminals) == 0 && len(s.processes) == 0 && len(s.stopPending) == 0
 }
 
 // WorkSessionRegistry indexes commands and terminals by Work Session and
@@ -681,13 +685,7 @@ func (r *WorkSessionRegistry) releaseIdle(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if s, ok := r.sessions[id]; ok {
-		if s.state == workSessionActive && s.controlEffect != nil {
-			select {
-			case <-s.controlEffect:
-			default:
-				s.retryIdleCleanup = true
-			}
-		}
+		s.retryIdleCleanup = s.retryIdleCleanup || s.state == workSessionActive && s.controlBusy()
 		r.forget(id, s)
 	}
 }
@@ -1061,10 +1059,25 @@ func (r *WorkSessionRegistry) reconcileIDs(ctx context.Context, ids []string) {
 		}
 		if err != nil {
 			log.Warn().Err(err).Str("work_session_id", id).Msg("Could not read work session control state after reconnect; the session stays fenced.")
-			continue
+		} else {
+			r.reportInventory(id, true)
 		}
-		r.reportInventory(id, true)
+		r.mu.Lock()
+		if s := r.sessions[id]; s != nil {
+			r.retryCleanupLocked(id, s)
+		}
+		r.mu.Unlock()
 	}
+}
+
+// retryCleanupLocked retries a cleanup that a control effect or state read
+// held up, and keeps it pending while another one still runs.
+func (r *WorkSessionRegistry) retryCleanupLocked(id string, s *trackedWorkSession) {
+	if !s.retryIdleCleanup && s.state != workSessionEnded {
+		return
+	}
+	s.retryIdleCleanup = s.retryIdleCleanup && s.controlBusy()
+	r.forget(id, s)
 }
 
 // handleControl waits for the effect of a submitted frame.
@@ -1145,9 +1158,8 @@ func (r *WorkSessionRegistry) queueControlEffectLocked(id string, s *trackedWork
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			close(done)
-			if r.sessions[id] == s && s.controlEffect == done && s.retryIdleCleanup {
-				s.retryIdleCleanup = false
-				r.forget(id, s)
+			if r.sessions[id] == s && s.controlEffect == done {
+				r.retryCleanupLocked(id, s)
 			}
 		}()
 		if prior != nil {
