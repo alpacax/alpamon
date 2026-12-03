@@ -104,7 +104,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(360*time.Second))
+			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
 			require.NoError(t, err)
 
 			previousStore := localPlanStepStore
@@ -246,8 +246,24 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 					require.NoError(t, db.QueryRowContext(ctx, "SELECT exit_code FROM consumed").Scan(&exitCode))
 					assert.False(t, exitCode.Valid)
 				} else {
-					assert.Zero(t, consumed)
+					assert.Equal(t, 1, consumed)
 					assert.Zero(t, acks.Load())
+					if tc.state == workSessionPaused {
+						registry.mu.Lock()
+						tracked.state = workSessionActive
+						registry.mu.Unlock()
+						close(dispatcher.resume)
+						wc.handlePlanStep(payload)
+						require.NoError(t, workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }))
+						select {
+						case <-reportsDrained:
+						case <-time.After(5 * time.Second):
+							t.Fatal("missing report barrier")
+						}
+						assert.Empty(t, results)
+						assert.Zero(t, dispatcher.starts.Load())
+						assert.Zero(t, acks.Load())
+					}
 				}
 				return
 			}

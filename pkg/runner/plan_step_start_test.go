@@ -28,10 +28,10 @@ func TestPlanStepStartAllowsPauseAndRechecksSessionExpiryAfterStoreWait(t *testi
 		waiting := make(chan struct{})
 		unblock := make(chan struct{})
 		deadline := time.Now().Add(time.Minute)
-		guard := planStepStartGuard(binding.beginProcessStart, func() error {
+		guard := planStepStartGuard(binding.beginProcessStart, func() (int64, error) {
 			close(waiting)
 			<-unblock
-			return nil
+			return 0, nil
 		}, deadline, deadline.Unix())
 		type outcome struct {
 			starts int
@@ -69,7 +69,7 @@ func TestPlanStepStartRechecksGrantAfterTakingSessionLock(t *testing.T) {
 		guard := planStepStartGuard(func() (func(), error) {
 			time.Sleep(time.Second)
 			return func() { released = true }, nil
-		}, func() error { return nil }, deadline, deadline.Unix())
+		}, func() (int64, error) { return 0, nil }, deadline, deadline.Unix())
 		release, err := guard()
 		assert.ErrorIs(t, err, planstep.ErrExpired)
 		assert.Nil(t, release)

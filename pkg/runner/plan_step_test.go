@@ -54,7 +54,7 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 			db, err := sql.Open("sqlite", path)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Close()) })
-			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(360*time.Second))
+			_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
 			require.NoError(t, err)
 
 			now := time.Now().Unix()

@@ -300,7 +300,7 @@ func (wc *WebsocketClient) SetReadDeadline(t time.Time) error {
 
 // RunForever serves the command channel; see Serve.
 func (wc *WebsocketClient) RunForever(ctx context.Context) {
-	safego.Go("plan-step nonce cleanup", func() { wc.prunePlanStepNonces(ctx) }, nil)
+	safego.Go("plan-step capability reporting", func() { wc.monitorPlanStepCapabilities(ctx) }, nil)
 	wc.Serve(ctx, func(message []byte) bool {
 		return wc.commandRequestHandler(message) == outcomeReconnect
 	})

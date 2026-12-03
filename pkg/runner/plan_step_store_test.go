@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	db, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
-	_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, anchor_wall = 0, floor = 0, admit_after = ?", int64(360*time.Second))
+	_, err = db.ExecContext(ctx, "UPDATE state SET anchor_boot = 0, admit_after = ?", int64(360*time.Second))
 	require.NoError(t, err)
 	nonce := []byte("0123456789abcdef")
 	_, err = db.ExecContext(ctx,
@@ -48,15 +49,7 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 		attempts++
 		return planstep.Open(ctx, path, "s1", "prod")
 	}, func() time.Time { return now })
-	reports := 0
-	report := func() bool {
-		reports++
-		store := get()
-		return store != nil && store.CanAdmit(ctx)
-	}
-	advertised := refreshPlanStepStore(ctx, get(), false, report)
-	assert.False(t, advertised)
-	assert.Zero(t, reports)
+	assert.Nil(t, get())
 	assert.Equal(t, 1, attempts)
 	_, err = conn.ExecContext(ctx, "ROLLBACK")
 	require.NoError(t, err)
@@ -70,10 +63,37 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, recovered.Close()) })
 	assert.Same(t, recovered, get())
 	assert.Equal(t, 2, attempts)
-	assert.True(t, refreshPlanStepStore(ctx, recovered, advertised, report))
-	assert.Equal(t, 1, reports)
+	assert.True(t, recovered.CanAdmit(ctx))
 
 	var recorded []byte
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT nonce FROM consumed WHERE command_id = 'c1'").Scan(&recorded))
 	assert.Equal(t, nonce, recorded)
+	require.NoError(t, os.Remove(path))
+	reopened := get()
+	require.NotNil(t, reopened)
+	require.NotSame(t, recovered, reopened)
+	defer func() { assert.NoError(t, reopened.Close()) }()
+	assert.False(t, reopened.CanAdmit(ctx))
+	require.NoError(t, os.Truncate(path, 0))
+	restored := get()
+	require.NotNil(t, restored)
+	require.NotSame(t, reopened, restored)
+	defer func() { assert.NoError(t, restored.Close()) }()
+	assert.False(t, restored.CanAdmit(ctx))
+}
+
+func TestCapabilityPublisherConnectAndChanges(t *testing.T) {
+	var publisher capabilityPublisher
+	current := []string{"plan_step_signature_v1"}
+	caps := func() []string { return current }
+	var reports [][]string
+	send := func(list []string) bool { reports = append(reports, list); return true }
+	publisher.publish(true, caps, send)
+	current = []string{}
+	publisher.publish(false, caps, send)
+	publisher.publish(false, caps, send)
+	current = []string{"plan_step_signature_v1"}
+	publisher.publish(false, caps, send)
+	publisher.publish(true, caps, send)
+	assert.Equal(t, [][]string{{"plan_step_signature_v1"}, {}, {"plan_step_signature_v1"}, {"plan_step_signature_v1"}}, reports)
 }

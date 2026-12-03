@@ -41,7 +41,11 @@ func newPlanStepStoreGetter(open func() (*planstep.Store, error), now func() tim
 		mu.Lock()
 		defer mu.Unlock()
 		if store != nil {
-			return store
+			if store.Current() {
+				return store
+			}
+			_ = store.Close()
+			store = nil
 		}
 		if now().Before(nextAttempt) {
 			return nil
@@ -65,40 +69,27 @@ func planSignerEnvironment() string {
 	return "prod"
 }
 
-func (wc *WebsocketClient) prunePlanStepNonces(ctx context.Context) {
-	if !planStepConfigured() {
-		return
+var capabilityRefresh = make(chan struct{}, 1)
+
+func notifyCapabilityRefresh() {
+	select {
+	case capabilityRefresh <- struct{}{}:
+	default:
 	}
+}
+
+func (wc *WebsocketClient) monitorPlanStepCapabilities(ctx context.Context) {
 	ticker := time.NewTicker(planStepStoreRetryInterval)
 	defer ticker.Stop()
-	var advertised bool
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			advertised = refreshPlanStepStore(ctx, localPlanStepStore(), advertised, func() bool {
-				if wc.apiSession == nil || scheduler.Rqueue == nil {
-					return advertised
-				}
-				return syncServerData(wc.apiSession)
-			})
+		case <-capabilityRefresh:
 		}
+		publishServerData(wc.apiSession, false)
 	}
-}
-
-func refreshPlanStepStore(ctx context.Context, store *planstep.Store, advertised bool, report func() bool) bool {
-	ready := false
-	if store != nil {
-		if err := store.Prune(ctx); err != nil && ctx.Err() == nil {
-			log.Warn().Err(err).Msg("Plan-step nonce cleanup failed.")
-		}
-		ready = store.CanAdmit(ctx)
-	}
-	if ready != advertised && ctx.Err() == nil {
-		return report()
-	}
-	return advertised
 }
 
 func hasPlanStepFields(message []byte) bool {
@@ -123,7 +114,7 @@ func hasGrantFields(fields map[string]json.RawMessage) bool {
 }
 
 func (wc *WebsocketClient) handlePlanStep(raw []byte) {
-	if wc.dispatcher == nil || wc.keyManager == nil {
+	if wc.keyManager == nil {
 		return
 	}
 	grant, err := signing.VerifyPlanStep(raw, wc.serverID,
@@ -192,16 +183,20 @@ type planStepAdmission struct {
 	claim           planstep.Claim
 	resolveIdentity planStepIdentityResolver
 	consumed        bool
+	attempted       bool
 }
 
 func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketClient) bool {
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	err := p.store.CheckReplay(checkCtx, p.claim)
+	if p.attempted {
+		return false
+	}
+	_, err := p.store.Consume(checkCtx, p.claim)
+	notifyCapabilityRefresh()
 	switch {
-	case err == nil:
-		// After the retention window an expired grant has no durable attribution.
-		return time.Now().Unix() < p.claim.ExpiresAt
+	case err == nil || committedRefusal(err):
+		return true
 	case errors.Is(err, planstep.ErrNonceConflict):
 		wc.rejectCommand(p.claim.CommandID, planstep.ErrNonceConflict.Error())
 	case errors.Is(err, planstep.ErrConsumed):
@@ -210,6 +205,10 @@ func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketC
 		log.Warn().Err(err).Msg("Plan-step result attribution unavailable.")
 	}
 	return false
+}
+
+func committedRefusal(err error) bool {
+	return errors.Is(err, planstep.ErrQuarantine) || errors.Is(err, planstep.ErrClock) || errors.Is(err, planstep.ErrExpired)
 }
 
 func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {
@@ -228,7 +227,10 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 	if !planStepCanSetIdentity() {
 		return ctx, errors.New("plan_step execution identity unavailable")
 	}
+	p.attempted = true
 	deadline, err := p.store.Consume(ctx, p.claim)
+	notifyCapabilityRefresh()
+	p.consumed = err == nil || committedRefusal(err)
 	if err != nil {
 		if errors.Is(err, planstep.ErrConsumed) || errors.Is(err, planstep.ErrNonceConflict) ||
 			errors.Is(err, planstep.ErrClock) ||
@@ -238,7 +240,6 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 		log.Warn().Err(err).Msg("Plan-step consumption failed.")
 		return ctx, errors.New("plan_step consumption failed")
 	}
-	p.consumed = true
 	ackSession := *session
 	ackClient := *session.Client
 	ackClient.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -249,18 +250,19 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return ctx, errors.New("plan_step acknowledgement failed")
 	}
-	return common.WithProcessStartGuard(ctx, planStepStartGuard(workSessionGuard, func() error {
+	return common.WithProcessStartGuard(ctx, planStepStartGuard(workSessionGuard, func() (int64, error) {
 		return p.store.CheckStart(ctx, deadline, p.claim.IssuedAt, p.claim.ExpiresAt)
 	}, deadline, p.claim.ExpiresAt)), nil
 }
 
-func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func() error, deadline time.Time, expiresAt int64) func() (func(), error) {
+func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func() (int64, error), deadline time.Time, expiresAt int64) func() (func(), error) {
 	var startAttempted atomic.Bool
 	return func() (func(), error) {
 		if !startAttempted.CompareAndSwap(false, true) {
 			return nil, planstep.ErrConsumed
 		}
-		if err := checkStart(); err != nil {
+		earliest, err := checkStart()
+		if err != nil {
 			return nil, err
 		}
 		release, err := workSessionGuard()
@@ -268,6 +270,10 @@ func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func
 			return nil, err
 		}
 		now := time.Now()
+		if now.Unix() < earliest {
+			release()
+			return nil, planstep.ErrClock
+		}
 		if !now.Before(deadline) || now.Unix() >= expiresAt {
 			release()
 			return nil, planstep.ErrExpired

@@ -3,13 +3,16 @@ package planstep
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
 	"time"
 
 	_ "github.com/glebarez/go-sqlite"
@@ -32,6 +35,7 @@ var (
 )
 
 type Store struct {
+	initialized bool
 	commit      func(context.Context, *sql.Conn) error
 	path        string
 	file        os.FileInfo
@@ -52,20 +56,32 @@ type Claim struct {
 }
 
 type state struct {
-	Version        int
-	Server         string
-	Environment    string
-	Epoch          string
-	AnchorWall     int64
-	AnchorBoot     int64
-	AdmitAfter     int64
-	Highest        int64
-	Floor          int64
-	ClockViolation bool
+	Version     int
+	Server      string
+	Environment string
+	Epoch       string
+	AnchorBoot  int64
+	AdmitAfter  int64
+	Floor       int64
+}
+
+var processStart = time.Now()
+var processEpoch, processEpochError = func() (string, error) {
+	var id [16]byte
+	_, err := rand.Read(id[:])
+	return "process:" + hex.EncodeToString(id[:]), err
+}()
+
+func processClock() (string, time.Duration, error) {
+	return processEpoch, time.Since(processStart), processEpochError
 }
 
 func Open(ctx context.Context, path, server, environment string) (*Store, error) {
-	return openWithClocks(ctx, path, server, environment, time.Now, bootClock)
+	clock := bootClock
+	if epoch, _, err := clock(); err != nil || epoch == "" {
+		clock = processClock
+	}
+	return openWithClocks(ctx, path, server, environment, time.Now, clock)
 }
 
 func openWithClocks(ctx context.Context, path, server, environment string, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
@@ -86,7 +102,7 @@ func openWithClocks(ctx context.Context, path, server, environment string, wall 
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxFileBytes || (!created && info.Size() == 0) {
+	if !info.Mode().IsRegular() || info.Size() > maxFileBytes {
 		return nil, errStoreState
 	}
 	sqlitePath := filepath.ToSlash(abs)
@@ -95,18 +111,32 @@ func openWithClocks(ctx context.Context, path, server, environment string, wall 
 		sqlitePath = "/" + sqlitePath
 	}
 	pathURL := url.URL{Scheme: "file", Path: sqlitePath}
-	db, err := sql.Open("sqlite", pathURL.String()+"?mode=rw&_pragma=busy_timeout(1500)&_pragma=synchronous(FULL)")
+	epoch, _, err := clock()
 	if err != nil {
 		return nil, err
+	}
+	dsn := pathURL.String() + "?mode=rw&_pragma=busy_timeout(1500)&_pragma=synchronous(EXTRA)"
+	exclusive := strings.HasPrefix(epoch, "process:")
+	if exclusive {
+		dsn += "&_pragma=locking_mode(EXCLUSIVE)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if exclusive {
+		// A process epoch is comparable only while this owner holds the database.
+		db.SetMaxOpenConns(1)
 	}
 	store := &Store{
 		path: abs, file: info, db: db, server: server, environment: environment,
 		wall: wall, clock: clock, commit: commitTransaction,
 	}
-	if err := store.initialize(ctx, created); err != nil {
+	if err := store.initialize(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	store.initialized = true
 	return store, nil
 }
 
@@ -114,23 +144,26 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) initialize(ctx context.Context, created bool) error {
+func (s *Store) initialize(ctx context.Context) error {
 	return s.transaction(ctx, func(conn *sql.Conn) error {
-		if created {
+		var tables int
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master").Scan(&tables); err != nil {
+			return err
+		}
+		if tables == 0 {
 			epoch, elapsed, err := s.clock()
 			if err != nil {
 				return err
 			}
-			wall := s.wall().Unix()
-			if wall < 0 || wall > 1<<53 || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
+			if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
 				return errStoreState
 			}
 			if _, err := conn.ExecContext(ctx, `
 				CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id = 1),
 					version INTEGER NOT NULL, server TEXT NOT NULL, environment TEXT NOT NULL,
-					epoch TEXT NOT NULL, anchor_wall INTEGER NOT NULL, anchor_boot INTEGER NOT NULL,
+					epoch TEXT NOT NULL, anchor_boot INTEGER NOT NULL,
 					admit_after INTEGER NOT NULL,
-					highest INTEGER NOT NULL, floor INTEGER NOT NULL, clock_violation INTEGER NOT NULL);
+					signed_floor INTEGER NOT NULL);
 				CREATE TABLE consumed (enrollment TEXT NOT NULL, environment TEXT NOT NULL,
 					nonce BLOB NOT NULL, command_id TEXT NOT NULL,
 					session_expiry INTEGER NOT NULL, exit_code INTEGER,
@@ -139,8 +172,8 @@ func (s *Store) initialize(ctx context.Context, created bool) error {
 			`); err != nil {
 				return err
 			}
-			_, err = conn.ExecContext(ctx, "INSERT INTO state VALUES (1, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
-				s.server, s.environment, epoch, wall, int64(elapsed), int64(elapsed+quarantine), wall)
+			_, err = conn.ExecContext(ctx, "INSERT INTO state VALUES (1, 1, ?, ?, ?, ?, ?, 0)",
+				s.server, s.environment, epoch, int64(elapsed), int64(elapsed+quarantine))
 			return err
 		}
 		var integrity string
@@ -154,7 +187,7 @@ func (s *Store) initialize(ctx context.Context, created bool) error {
 		if err != nil {
 			return err
 		}
-		if _, _, err := s.refreshEpoch(ctx, conn, st); err != nil {
+		if _, err := s.refreshEpoch(ctx, conn, st); err != nil {
 			return err
 		}
 		return prune(ctx, conn, st.Floor)
@@ -168,82 +201,92 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 		claim.ExpiresAt-claim.IssuedAt > 300 {
 		return time.Time{}, errors.New("invalid plan_step claim")
 	}
+	var insertFailed bool
 	var deadline time.Time
 	var refusal error
 	err := s.transaction(ctx, func(conn *sql.Conn) error {
+		st, err := s.observe(ctx, conn, claim)
+		if err != nil {
+			return err
+		}
 		if err := s.checkReplay(ctx, conn, claim); err != nil {
+			if errors.Is(err, ErrConsumed) || errors.Is(err, ErrNonceConflict) {
+				refusal = err
+				return nil
+			}
 			return err
 		}
-		st, err := s.readState(ctx, conn)
-		if err != nil {
-			return err
-		}
-		quarantined, elapsed, err := s.refreshEpoch(ctx, conn, st)
-		if err != nil {
-			return err
-		}
-		if quarantined {
-			refusal = ErrQuarantine
+		// Once attribution can have been pruned, an expired delivery has no reportable outcome.
+		if claim.SessionExpiresAt < st.Floor-skew {
+			refusal = errUnattributed
 			return nil
+		}
+		quarantined, err := s.refreshEpoch(ctx, conn, st)
+		if err != nil {
+			return err
 		}
 		now := s.wall()
 		wall := now.Unix()
-		if st.ClockViolation || wall < st.Floor {
+		expiryClock := max(wall, st.Floor)
+		switch {
+		case quarantined:
+			refusal = ErrQuarantine
+		case wall < max(st.Floor, claim.IssuedAt)-skew:
 			refusal = ErrClock
-			_, err := conn.ExecContext(ctx, "UPDATE state SET clock_violation = 1 WHERE id = 1")
-			return err
-		}
-		if st.behindAnchor(wall, elapsed) || wall < max(st.Highest, claim.IssuedAt)-skew {
-			refusal = ErrClock
-			return nil
-		}
-		st.Highest = max(st.Highest, claim.IssuedAt)
-		st.Floor = max(st.Floor, min(wall, st.Highest+skew))
-		if _, err := conn.ExecContext(ctx, "UPDATE state SET highest = ?, floor = ? WHERE id = 1", st.Highest, st.Floor); err != nil {
-			return err
-		}
-		if err := prune(ctx, conn, st.Floor); err != nil {
-			return err
-		}
-		// Skew is tolerated for clock health, but never extends a grant lifetime.
-		expiryClock := max(wall, st.projectedWall(elapsed))
-		if expiryClock >= claim.ExpiresAt {
+		case expiryClock >= claim.ExpiresAt:
 			refusal = ErrExpired
-			return nil
 		}
 		var count int
 		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&count); err != nil {
 			return err
 		}
 		if count >= maxRows {
-			refusal = errors.New("plan_step store is full")
+			refusal = errFull
 			return nil
 		}
 		if _, err := conn.ExecContext(ctx, "INSERT INTO consumed (enrollment, environment, nonce, command_id, session_expiry) VALUES (?, ?, ?, ?, ?)",
 			claim.Enrollment, s.environment, claim.Nonce, claim.CommandID, claim.SessionExpiresAt); err != nil {
+			insertFailed = true
 			return err
+		}
+		if refusal != nil {
+			return nil
 		}
 		deadline = now.Add(time.Duration(claim.ExpiresAt-expiryClock)*time.Second -
 			time.Duration(now.Nanosecond()))
 		return nil
 	})
 	if err != nil {
+		if insertFailed {
+			// SQLITE_FULL can roll back the whole insert transaction. Checkpoint
+			// the signed evidence separately when storage still permits that write.
+			if checkpointErr := s.transaction(ctx, func(conn *sql.Conn) error { _, e := s.observe(ctx, conn, claim); return e }); checkpointErr != nil {
+				return time.Time{}, errors.Join(err, checkpointErr)
+			}
+		}
 		return time.Time{}, err
 	}
 	return deadline, refusal
 }
 
-// CheckReplay reports whether the nonce has already been assigned a command.
-func (s *Store) CheckReplay(ctx context.Context, claim Claim) error {
-	if err := s.checkIdentity(); err != nil {
-		return err
+var errFull = errors.New("plan_step store is full")
+var errUnattributed = errors.New("plan_step attribution expired")
+
+func (s *Store) observe(ctx context.Context, conn *sql.Conn, claim Claim) (state, error) {
+	st, err := s.readState(ctx, conn)
+	if err != nil {
+		return st, err
 	}
-	return s.checkReplay(ctx, s.db, claim)
+	if claim.IssuedAt > st.Floor && claim.IssuedAt <= s.wall().Unix()+skew {
+		st.Floor = claim.IssuedAt
+		if _, err = conn.ExecContext(ctx, "UPDATE state SET signed_floor=? WHERE id=1", st.Floor); err != nil {
+			return st, err
+		}
+	}
+	return st, prune(ctx, conn, st.Floor)
 }
 
-func (s *Store) checkReplay(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, claim Claim) error {
+func (s *Store) checkReplay(ctx context.Context, q *sql.Conn, claim Claim) error {
 	var commandID string
 	err := q.QueryRowContext(ctx, "SELECT command_id FROM consumed WHERE enrollment = ? AND environment = ? AND nonce = ?",
 		claim.Enrollment, s.environment, claim.Nonce).Scan(&commandID)
@@ -271,14 +314,15 @@ func (s *Store) RecordExit(ctx context.Context, claim Claim, exitCode int) error
 
 // CheckStart rechecks time and persisted state without extending the grant.
 // The caller completes this database check before taking the Work Session start guard.
-func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, expiresAt int64) error {
+func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, expiresAt int64) (int64, error) {
+	var earliest int64
 	var refusal error
 	err := s.transaction(ctx, func(conn *sql.Conn) error {
 		st, err := s.readState(ctx, conn)
 		if err != nil {
 			return err
 		}
-		quarantined, elapsed, err := s.refreshEpoch(ctx, conn, st)
+		quarantined, err := s.refreshEpoch(ctx, conn, st)
 		if err != nil {
 			return err
 		}
@@ -287,29 +331,26 @@ func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, ex
 			return nil
 		}
 		now := s.wall()
+		earliest = max(st.Floor, issuedAt) - skew
 		switch {
-		case st.ClockViolation || now.Unix() < st.Floor:
+		case now.Unix() < earliest:
 			refusal = ErrClock
-			_, err := conn.ExecContext(ctx, "UPDATE state SET clock_violation = 1 WHERE id = 1")
-			return err
-		case st.behindAnchor(now.Unix(), elapsed) || now.Unix() < max(st.Highest, issuedAt)-skew:
-			refusal = ErrClock
-		case !now.Before(deadline) || max(now.Unix(), st.projectedWall(elapsed)) >= expiresAt:
+		case !now.Before(deadline) || max(now.Unix(), st.Floor) >= expiresAt:
 			refusal = ErrExpired
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if refusal != nil {
-		return refusal
+		return 0, refusal
 	}
 	now := s.wall()
 	if !now.Before(deadline) || now.Unix() >= expiresAt {
-		return ErrExpired
+		return 0, ErrExpired
 	}
-	return ctx.Err()
+	return earliest, ctx.Err()
 }
 
 // CanAdmit reports whether the store's quarantine and clock allow admission.
@@ -321,70 +362,67 @@ func (s *Store) CanAdmit(ctx context.Context) bool {
 		if err != nil {
 			return err
 		}
-		quarantined, elapsed, err := s.refreshEpoch(ctx, conn, st)
+		quarantined, err := s.refreshEpoch(ctx, conn, st)
 		if err != nil {
 			return err
 		}
 		now := s.wall().Unix()
-		ready = !quarantined && !st.ClockViolation && now >= st.Floor && now >= st.Highest-skew && !st.behindAnchor(now, elapsed)
+		if quarantined || now < st.Floor-skew {
+			return nil
+		}
+		var count int
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&count); err != nil {
+			return err
+		}
+		if count >= maxRows {
+			return nil
+		}
+
+		// The empty enrollment is reserved for this transactional write probe.
+		if _, err := conn.ExecContext(ctx, "INSERT INTO consumed VALUES ('', '', zeroblob(16), '', 0, NULL)"); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "DELETE FROM consumed WHERE enrollment=''"); err != nil {
+			return err
+		}
+		ready = true
 		return nil
 	})
 	return err == nil && ready
 }
 
-// Prune removes rows whose retention period is over according to the durable
-// floor. This operation never advances the floor from wall-clock time alone.
-func (s *Store) Prune(ctx context.Context) error {
-	return s.transaction(ctx, func(conn *sql.Conn) error {
-		st, err := s.readState(ctx, conn)
-		if err != nil {
-			return err
-		}
-		return prune(ctx, conn, st.Floor)
-	})
-}
-
 func (s *Store) readState(ctx context.Context, conn *sql.Conn) (state, error) {
 	var st state
-	err := conn.QueryRowContext(ctx, "SELECT version, server, environment, epoch, anchor_wall, anchor_boot, admit_after, highest, floor, clock_violation FROM state WHERE id = 1").
-		Scan(&st.Version, &st.Server, &st.Environment, &st.Epoch, &st.AnchorWall, &st.AnchorBoot, &st.AdmitAfter, &st.Highest, &st.Floor, &st.ClockViolation)
+	err := conn.QueryRowContext(ctx, "SELECT version, server, environment, epoch, anchor_boot, admit_after, signed_floor FROM state WHERE id = 1").
+		Scan(&st.Version, &st.Server, &st.Environment, &st.Epoch, &st.AnchorBoot, &st.AdmitAfter, &st.Floor)
 	if err != nil {
 		return state{}, err
 	}
 	if st.Version != 1 || st.Server == "" || st.Server != s.server || st.Environment == "" ||
 		st.Environment != s.environment || st.Epoch == "" ||
 		st.AnchorBoot < 0 || st.AnchorBoot > 1<<63-1-int64(quarantine) || st.AdmitAfter != st.AnchorBoot+int64(quarantine) ||
-		st.AnchorWall < 0 || st.AnchorWall > 1<<53 ||
-		st.Highest < 0 || st.Highest > 1<<53 || st.Floor < st.AnchorWall || st.Floor > max(st.AnchorWall, st.Highest+skew) {
+		st.Floor < 0 || st.Floor > 1<<53 {
 		return state{}, errStoreState
 	}
 	return st, nil
 }
 
-func (st state) behindAnchor(wall int64, elapsed time.Duration) bool {
-	return wall < st.projectedWall(elapsed)-skew
-}
-
-func (st state) projectedWall(elapsed time.Duration) int64 {
-	return st.AnchorWall + int64((elapsed-time.Duration(st.AnchorBoot))/time.Second)
-}
-
-func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st state) (bool, time.Duration, error) {
+func (s *Store) refreshEpoch(ctx context.Context, conn *sql.Conn, st state) (bool, error) {
 	epoch, elapsed, err := s.clock()
 	if err != nil {
-		return true, 0, err
+		return true, err
 	}
-	if elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
-		return true, 0, errStoreState
+	if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
+		return true, errStoreState
 	}
 	if epoch != st.Epoch || elapsed < time.Duration(st.AnchorBoot) {
 		// A changed boot epoch intentionally starts a fresh quarantine to defend
 		// against rollback. Elapsed time from the old epoch cannot prove readiness.
-		_, err := conn.ExecContext(ctx, "UPDATE state SET epoch = ?, anchor_wall = floor, anchor_boot = ?, admit_after = ? WHERE id = 1",
+		_, err := conn.ExecContext(ctx, "UPDATE state SET epoch = ?, anchor_boot = ?, admit_after = ? WHERE id = 1",
 			epoch, int64(elapsed), int64(elapsed+quarantine))
-		return true, elapsed, err
+		return true, err
 	}
-	return elapsed < time.Duration(st.AdmitAfter), elapsed, nil
+	return elapsed < time.Duration(st.AdmitAfter), nil
 }
 
 func prune(ctx context.Context, conn *sql.Conn, floor int64) error {
@@ -392,12 +430,15 @@ func prune(ctx context.Context, conn *sql.Conn, floor int64) error {
 	return err
 }
 
+// Current reports whether this handle still names the configured store.
+func (s *Store) Current() bool { return s.checkIdentity() == nil }
+
 func (s *Store) checkIdentity() error {
 	current, err := os.Lstat(s.path)
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(s.file, current) || current.Size() > maxFileBytes {
+	if !os.SameFile(s.file, current) || current.Size() > maxFileBytes || (s.initialized && current.Size() == 0) {
 		return errStoreState
 	}
 	return nil

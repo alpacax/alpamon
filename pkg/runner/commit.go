@@ -18,7 +18,6 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/exposure"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
-	"github.com/alpacax/alpamon/v2/pkg/signing"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/google/go-cmp/cmp"
@@ -203,6 +202,15 @@ func commitAndNotify(data *commitData) {
 		"description": "Committed system information. version: %s"}`, version.Version), 80, time.Time{})
 }
 
+// WithReportBody samples capabilities at delivery, including each queued retry.
+func (data *commitData) WithReportBody(send func(any) bool) {
+	serverPublisher.publish(true, agentCapabilities, func(caps []string) bool {
+		snapshot := *data
+		snapshot.Capabilities = caps
+		return send(&snapshot)
+	})
+}
+
 // collectEssentialData collects only the essential categories (info, os)
 // plus server-level fields (version, pam_version, load). The resulting
 // commitData omits deferred fields via omitempty tags.
@@ -323,25 +331,57 @@ func takeExposureKey(keys []string) (rest []string, exposureOnly bool) {
 	return rest, len(rest) == 0
 }
 
-func syncServerData(session *scheduler.Session) bool {
-	loadAvg, err := getLoadAverage()
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to retrieve load average.")
-	}
-	entry := commitDefs["server"]
-	data := newServerData(loadAvg)
-	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), data, 80, time.Time{})
-	return slices.Contains(data.Capabilities, signing.PlanStepSignatureV1)
+type capabilityPublisher struct {
+	mu   sync.Mutex
+	last []string
 }
 
-func newServerData(load float64) *ServerData {
+func (p *capabilityPublisher) publish(force bool, capabilities func() []string, send func([]string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current := capabilities()
+	if !force && p.last != nil && slices.Equal(current, p.last) {
+		return
+	}
+	if send(current) {
+		p.last = slices.Clone(current)
+	} else {
+		p.last = nil
+	}
+}
+
+var serverPublisher capabilityPublisher
+
+func syncServerData(session *scheduler.Session) { publishServerData(session, true) }
+
+func publishServerData(session *scheduler.Session, force bool) {
+	if session == nil || session.Client == nil {
+		return
+	}
+	serverPublisher.publish(force, agentCapabilities, func(capabilities []string) bool {
+		loadAvg, err := getLoadAverage()
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to retrieve load average.")
+		}
+		data := serverDataWithCapabilities(loadAvg, capabilities)
+		entry := commitDefs["server"]
+		_, status, err := session.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), data, 10*time.Second)
+		if err != nil || status < 200 || status >= 300 {
+			log.Warn().Err(err).Int("status", status).Msg("Server data report failed.")
+			return false
+		}
+		return true
+	})
+}
+
+func serverDataWithCapabilities(load float64, capabilities []string) *ServerData {
 	return &ServerData{
 		Version:      version.Version,
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
 		Load:         load,
-		Capabilities: agentCapabilities(),
+		Capabilities: capabilities,
 	}
 }
 

@@ -806,7 +806,7 @@ func TestCapabilitiesWireShape(t *testing.T) {
 		want = `["file_exec","work_session_control_v1"]`
 	}
 
-	bodies := []any{newServerData(0.5), collectData()}
+	bodies := []any{serverDataWithCapabilities(0.5, agentCapabilities()), collectData()}
 	if essential := collectEssentialData(); essential != nil {
 		bodies = append(bodies, essential)
 	} else {

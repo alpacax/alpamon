@@ -98,7 +98,19 @@ func (r *Reporter) query(entry PriorityEntry) {
 	if entry.headers != nil {
 		headers = *entry.headers
 	}
-	resp, statusCode, respHeader, err := r.session.RequestWithHeaders(entry.method, entry.url, entry.data, 5*time.Second, headers)
+	var resp []byte
+	var statusCode int
+	var respHeader http.Header
+	var err error
+	send := func(body any) bool {
+		resp, statusCode, respHeader, err = r.session.RequestWithHeaders(entry.method, entry.url, body, 5*time.Second, headers)
+		return err == nil && utils.IsSuccessStatusCode(statusCode)
+	}
+	if report, ok := entry.data.(interface{ WithReportBody(func(any) bool) }); ok {
+		report.WithReportBody(send)
+	} else {
+		send(entry.data)
+	}
 
 	var success bool
 	if err != nil {
