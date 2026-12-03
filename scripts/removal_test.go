@@ -19,12 +19,13 @@ import (
 
 func TestPackageRemovalAuthState(t *testing.T) {
 	for _, tc := range []struct {
-		name, hook, arg                                                                                                                 string
-		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind, noSocketTable, badSocket, reusedPID, unlockedListener bool
-		initialActive, initialEnabled, timerState                                                                                       string
+		name, hook, arg                                                                                                                         string
+		systemd, cleared, liveListener, livePID, liveMain, stopFails, beforeBind, noSocketTable, badSocket, reusedPID, unlockedListener, zombie bool
+		initialActive, initialEnabled, timerState                                                                                               string
 	}{
 		{name: "elapsed timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "elapsed"},
 		{name: "waiting timer", hook: "preremove.sh", arg: "remove", systemd: true, livePID: true, initialActive: "inactive", timerState: "waiting"},
+		{name: "reused zombie PID", hook: "postremove.sh", arg: "remove", reusedPID: true, zombie: true, cleared: true},
 		{name: "reused PID before bind", hook: "postremove.sh", arg: "remove", reusedPID: true, beforeBind: true, cleared: true},
 		{name: "active socket without lock", hook: "postremove.sh", arg: "remove", liveListener: true, unlockedListener: true},
 		{name: "deb remove", hook: "preremove.sh", arg: "remove", systemd: true, cleared: true},
@@ -66,7 +67,11 @@ func TestPackageRemovalAuthState(t *testing.T) {
 				if tc.reusedPID {
 					exe = "/usr/bin/other"
 				}
-				require.NoError(t, os.Symlink(exe, filepath.Join(proc, "exe")))
+				if tc.zombie {
+					require.NoError(t, os.WriteFile(filepath.Join(proc, "status"), []byte("State:\tZ (zombie)\n"), 0600))
+				} else {
+					require.NoError(t, os.Symlink(exe, filepath.Join(proc, "exe")))
+				}
 			}
 			replace := strings.NewReplacer(paths...)
 			for _, hook := range []string{"preremove.sh", "postremove.sh"} {

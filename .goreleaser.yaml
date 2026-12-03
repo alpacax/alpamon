@@ -138,7 +138,6 @@ nfpms:
           - sqlite3
           - procps
           - util-linux
-          - python3
           - nftables | iptables
         file_name_template: '{{ .PackageName }}_{{ trimprefix .Version "v" }}_{{ .Os }}_{{ .Arch }}'
         recommends:
@@ -149,7 +148,6 @@ nfpms:
           - sqlite
           - procps-ng
           - util-linux
-          - python3
           - nftables | iptables
         file_name_template: '{{ .PackageName }}-{{ trimprefix .Version "v" }}-1.{{ .Os }}.{{ .Arch }}'
         recommends:
