@@ -19,7 +19,7 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 	var clock planStepTestClock
-	initialization, err := clock.open(ctx, path)
+	initialization, err := clock.open(ctx, path, false)
 	require.NoError(t, err)
 	require.NoError(t, initialization.Close())
 	clock.uptime += 360 * time.Second
@@ -39,9 +39,9 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	require.NoError(t, err)
 	now := time.Now()
 	attempts := 0
-	get := newPlanStepStoreGetter(func() (*planstep.Store, error) {
+	get := newPlanStepStoreGetter(func(replacement bool) (*planstep.Store, error) {
 		attempts++
-		return clock.open(ctx, path)
+		return clock.open(ctx, path, replacement)
 	}, func() time.Time { return now })
 	assert.Nil(t, get())
 	assert.Equal(t, 1, attempts)
@@ -76,6 +76,38 @@ func TestPlanStepStoreRetriesLockedOpenAndPreservesNonces(t *testing.T) {
 	assert.False(t, restored.CanAdmit(ctx))
 }
 
+func TestPlanStepReplacementRestartsQuarantine(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
+	var clock planStepTestClock
+	get := newPlanStepStoreGetter(func(replacement bool) (*planstep.Store, error) { return clock.open(ctx, path, replacement) }, time.Now)
+	store := get()
+	require.NotNil(t, store)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	clock.uptime += 360 * time.Second
+	require.True(t, store.CanAdmit(ctx))
+	now := time.Now().Unix()
+	claim := planstep.Claim{Enrollment: "e", Nonce: make([]byte, 16), CommandID: "c", IssuedAt: now, ExpiresAt: now + 300, SessionExpiresAt: now + 600}
+	_, err := store.Consume(ctx, claim)
+	require.NoError(t, err)
+	snapshot, err := os.ReadFile(path)
+	require.NoError(t, err)
+	replacement := path + ".copy"
+	require.NoError(t, os.WriteFile(replacement, snapshot, 0600))
+	require.NoError(t, os.Rename(replacement, path))
+	store = get()
+	require.NotNil(t, store)
+	clock.uptime += 360*time.Second - time.Nanosecond
+	assert.False(t, store.CanAdmit(ctx))
+	_, err = store.Consume(ctx, claim)
+	assert.ErrorIs(t, err, planstep.ErrConsumed)
+	claim.Nonce[0]++
+	_, err = store.Consume(ctx, claim)
+	assert.ErrorIs(t, err, planstep.ErrQuarantine)
+	clock.uptime++
+	require.True(t, store.CanAdmit(ctx))
+}
+
 func TestCapabilityPublisherConnectAndChanges(t *testing.T) {
 	var publisher capabilityPublisher
 	current := []string{"plan_step_signature_v1"}
@@ -94,8 +126,8 @@ func TestCapabilityPublisherConnectAndChanges(t *testing.T) {
 
 type planStepTestClock struct{ uptime time.Duration }
 
-func (clock *planStepTestClock) open(ctx context.Context, path string) (*planstep.Store, error) {
-	return planstep.OpenWithClocks(ctx, path, "s1", "prod", time.Now, func() (string, time.Duration, error) {
+func (clock *planStepTestClock) open(ctx context.Context, path string, replacement bool) (*planstep.Store, error) {
+	return planstep.OpenWithClocks(ctx, path, "s1", "prod", replacement, time.Now, func() (string, time.Duration, error) {
 		return "fixture", clock.uptime, nil
 	})
 }
@@ -103,7 +135,7 @@ func (clock *planStepTestClock) open(ctx context.Context, path string) (*planste
 func readyPlanStepStore(t *testing.T, path string, uptime time.Duration) *planstep.Store {
 	t.Helper()
 	clock := planStepTestClock{uptime: uptime}
-	store, err := clock.open(t.Context(), path)
+	store, err := clock.open(t.Context(), path, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
 	require.False(t, store.CanAdmit(t.Context()))

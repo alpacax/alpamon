@@ -75,16 +75,16 @@ func processClock() (string, time.Duration, error) {
 	return processEpoch, time.Since(processStart), processEpochError
 }
 
-func Open(ctx context.Context, path, server, environment string) (*Store, error) {
+func Open(ctx context.Context, path, server, environment string, replacement bool) (*Store, error) {
 	clock := bootClock
 	if epoch, _, err := clock(); err != nil || epoch == "" {
 		clock = processClock
 	}
-	return OpenWithClocks(ctx, path, server, environment, time.Now, clock)
+	return OpenWithClocks(ctx, path, server, environment, replacement, time.Now, clock)
 }
 
 // OpenWithClocks opens a store using the supplied wall and boot clocks.
-func OpenWithClocks(ctx context.Context, path, server, environment string, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
+func OpenWithClocks(ctx context.Context, path, server, environment string, replacement bool, wall func() time.Time, clock func() (string, time.Duration, error)) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -132,7 +132,7 @@ func OpenWithClocks(ctx context.Context, path, server, environment string, wall 
 		path: abs, file: info, db: db, server: server, environment: environment,
 		wall: wall, clock: clock, commit: commitTransaction,
 	}
-	if err := store.initialize(ctx); err != nil {
+	if err := store.initialize(ctx, replacement); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) initialize(ctx context.Context) error {
+func (s *Store) initialize(ctx context.Context, replacement bool) error {
 	return s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		var tables int
 		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master").Scan(&tables); err != nil {
@@ -159,13 +159,13 @@ func (s *Store) initialize(ctx context.Context) error {
 				return errStoreState
 			}
 			st, err := s.readState(ctx, conn)
-			if err == nil {
+			if err == nil && !replacement {
 				if _, err := s.refreshEpoch(ctx, conn, st); err != nil {
 					return err
 				}
 				return prune(ctx, conn, st.Floor)
 			}
-			if !errors.Is(err, errBinding) {
+			if err != nil && !errors.Is(err, errBinding) {
 				return err
 			}
 		}

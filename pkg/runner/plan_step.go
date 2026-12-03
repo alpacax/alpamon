@@ -28,17 +28,18 @@ import (
 
 const planStepStoreRetryInterval = time.Minute
 
-var localPlanStepStore = newPlanStepStoreGetter(func() (*planstep.Store, error) {
+var localPlanStepStore = newPlanStepStoreGetter(func(replacement bool) (*planstep.Store, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return planstep.Open(ctx, filepath.Join(utils.DataDir(), "plan-step-nonces.sqlite3"),
-		config.GlobalSettings.ID, planSignerEnvironment())
+		config.GlobalSettings.ID, planSignerEnvironment(), replacement)
 }, time.Now)
 
-func newPlanStepStoreGetter(open func() (*planstep.Store, error), now func() time.Time) func() *planstep.Store {
+func newPlanStepStoreGetter(open func(replacement bool) (*planstep.Store, error), now func() time.Time) func() *planstep.Store {
 	var mu sync.Mutex
 	var store *planstep.Store
 	var nextAttempt time.Time
+	var replacement bool
 	return func() *planstep.Store {
 		mu.Lock()
 		defer mu.Unlock()
@@ -48,16 +49,18 @@ func newPlanStepStoreGetter(open func() (*planstep.Store, error), now func() tim
 			}
 			_ = store.Close()
 			store = nil
+			replacement = true
 		}
 		if now().Before(nextAttempt) {
 			return nil
 		}
-		opened, err := open()
+		opened, err := open(replacement)
 		if err != nil {
 			nextAttempt = now().Add(planStepStoreRetryInterval)
 			log.Warn().Err(err).Msg("Plan-step admission store unavailable.")
 			return nil
 		}
+		replacement = false
 		store = opened
 		return store
 	}
