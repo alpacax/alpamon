@@ -737,3 +737,18 @@ func TestEndedSessionStaysFencedAfterItIsForgotten(t *testing.T) {
 	_, err := r.admit(context.Background(), attribution(1), "cmd-1")
 	assert.ErrorIs(t, err, errWorkSessionEnded)
 }
+
+func TestWorkSessionCommandReferences(t *testing.T) {
+	r := newTestRegistry(&fakeControlServer{})
+	ws := attribution(7)
+	session := r.session(ws.ID)
+	session.known, session.state, session.revision = true, workSessionActive, 7
+	releaseFirst, err := r.admit(context.Background(), ws, "c1")
+	require.NoError(t, err)
+	releaseSecond, err := r.admit(context.Background(), ws, "c1")
+	require.NoError(t, err)
+	releaseSecond()
+	assert.Equal(t, 1, session.commands["c1"])
+	releaseFirst()
+	assert.NotContains(t, session.commands, "c1")
+}

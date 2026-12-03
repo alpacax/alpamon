@@ -84,12 +84,22 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 		t.Skip("the test fixture requires at least six minutes of boot time")
 	}
 	for _, tc := range []struct {
-		name       string
-		state      string
-		file       bool
-		ackFailure bool
-		refusal    string
+		name            string
+		state           string
+		file            bool
+		queueFull       bool
+		reject          string
+		fileUnavailable bool
+		legacy          bool
+		cancelIdentity  bool
+		ackFailure      bool
+		refusal         string
 	}{
+		{name: "cancelled during identity lookup", state: workSessionActive, cancelIdentity: true, refusal: "cancel"},
+		{name: "queue at capacity", state: workSessionActive, queueFull: true, refusal: "queue is full"},
+		{name: "identity support", state: workSessionActive, reject: "plan_step execution identity unavailable"},
+		{name: "file support", state: workSessionActive, file: true, fileUnavailable: true, reject: "file_exec unavailable"},
+		{name: "legacy command envelope", state: workSessionActive, legacy: true},
 		{name: "dispatched", state: workSessionActive},
 		{name: "paused Work Session", state: workSessionPaused, refusal: errWorkSessionPaused.Error()},
 		{name: "ACK rejected", state: workSessionActive, ackFailure: true, refusal: "acknowledgement failed"},
@@ -117,6 +127,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			var acks atomic.Int32
 			results := make(chan protocol.CommandResponse, 4)
 			conflicts := make(chan string, 1)
+			rejected := make(chan string, 1)
 			reportsDrained := make(chan struct{}, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -133,6 +144,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 					var result protocol.CommandResponse
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
 					results <- result
+				case "/api/events/commands/c1/reject/":
+					var reason map[string]string
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&reason))
+					rejected <- reason["reason"]
 				case "/api/events/commands/c2/reject/":
 					var result map[string]string
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
@@ -172,11 +187,17 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			const sessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 			tracked := registry.session(sessionID)
 			tracked.known, tracked.state, tracked.revision = true, tc.state, 7
+			identityEntered := make(chan struct{}, 1)
+			identityReady := make(chan struct{})
 			wc := &WebsocketClient{
 				serverID: "s1", apiSession: session, ctxManager: cm, pool: workers,
 				workSessions: registry, dispatcher: dispatcher,
 				keyManager: signing.NewKeyManager(keyServer.URL, 3600, "", keyServer.Client()),
 				planStepIdentity: func(username, group string) (*syscall.SysProcAttr, error) {
+					if tc.cancelIdentity {
+						identityEntered <- struct{}{}
+						<-identityReady
+					}
 					assert.Equal(t, "operator", username)
 					assert.Equal(t, "ops", group)
 					return credentials, nil
@@ -205,7 +226,58 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				grant.Data = string(data)
 			}
 			payload := signedPlanStepPayload(t, grant, private)
+			if tc.legacy {
+				raw := []byte(`{"query":"command","command":{"id":"c1","shell":"internal","line":"help","nonce":"x"}}`)
+				parsed, err := protocol.ParseMessage(raw)
+				require.NoError(t, err)
+				require.NotNil(t, parsed.Command)
+				wc.commandRequestHandler(raw)
+				require.NoError(t, workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }))
+				select {
+				case <-reportsDrained:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing report barrier")
+				}
+				assert.Zero(t, acks.Load())
+				assert.Empty(t, results)
+				assert.Empty(t, rejected)
+				return
+			}
+			if tc.queueFull {
+				entered, release := make(chan struct{}), make(chan struct{})
+				defer close(release)
+				require.NoError(t, workers.Submit(ctx, func() error { close(entered); <-release; return nil }))
+				<-entered
+				require.NoError(t, workers.Submit(ctx, func() error { return nil }))
+			}
+			if tc.reject != "" {
+				if tc.fileUnavailable {
+					nonce, err := base64.RawURLEncoding.DecodeString(grant.Nonce)
+					require.NoError(t, err)
+					wc.dispatchPlanStep(&grant, 7, nonce, false)
+				} else {
+					wc.planStepIdentity = nil
+					wc.handlePlanStep(payload)
+				}
+				select {
+				case reason := <-rejected:
+					assert.Equal(t, tc.reject, reason)
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing rejection")
+				}
+				var count int
+				require.NoError(t, db.QueryRow("SELECT count(*) FROM consumed WHERE command_id='c1'").Scan(&count))
+				assert.Equal(t, 1, count)
+				assert.Zero(t, acks.Load())
+				assert.Zero(t, dispatcher.starts.Load())
+				return
+			}
 			wc.handlePlanStep(payload)
+			if tc.cancelIdentity {
+				<-identityEntered
+				wc.cancellations.cancel(grant.CommandID)
+				close(identityReady)
+			}
 			if tc.refusal == "" {
 				select {
 				case <-dispatcher.started:
@@ -248,7 +320,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				} else {
 					assert.Equal(t, 1, consumed)
 					assert.Zero(t, acks.Load())
-					if tc.state == workSessionPaused {
+					if tc.cancelIdentity {
+						assert.True(t, result.Cancelled)
+					}
+					if tc.state == workSessionPaused || tc.cancelIdentity {
 						registry.mu.Lock()
 						tracked.state = workSessionActive
 						registry.mu.Unlock()

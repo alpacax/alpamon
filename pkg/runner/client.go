@@ -793,13 +793,20 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 		start := time.Now()
 		payload := protocol.NewCommandResponse(false, fmt.Sprintf("Failed to submit command: %v", err), time.Since(start).Seconds(), 1)
 		payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
-		if plan != nil && !plan.canReportFailure(ctx, wc) {
-			return
+		report := func() {
+			if plan != nil && !plan.canReportFailure(ctx, wc) {
+				return
+			}
+			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),
+				payload,
+				10,
+				time.Time{},
+			)
 		}
-		scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),
-			payload,
-			10,
-			time.Time{},
-		)
+		if plan != nil {
+			safego.Go("report plan-step submission failure", report, nil)
+		} else {
+			report()
+		}
 	}
 }

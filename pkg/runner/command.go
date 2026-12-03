@@ -121,9 +121,6 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 	defer func() {
 		var cancelled bool
 		var survivors []int
-		if cr.finishCancellation != nil {
-			cancelled, survivors = cr.finishCancellation()
-		}
 		if reportFinish && cr.planStep != nil {
 			if cr.planStep.consumed {
 				if planStepFinished {
@@ -132,6 +129,12 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			} else {
 				reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)
 			}
+		}
+		if cr.planStep != nil && !planStepFinished && ctx.Err() != nil {
+			commandcancel.FromContext(ctx).Observe()
+		}
+		if cr.finishCancellation != nil {
+			cancelled, survivors = cr.finishCancellation()
 		}
 		if reportFinish {
 			finURL := fmt.Sprintf(eventCommandFinURL, cr.command.ID)

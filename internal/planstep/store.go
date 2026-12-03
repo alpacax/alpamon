@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
 	"time"
 
 	_ "github.com/glebarez/go-sqlite"
@@ -145,20 +144,44 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) initialize(ctx context.Context) error {
-	return s.transaction(ctx, func(conn *sql.Conn) error {
+	return s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		var tables int
 		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master").Scan(&tables); err != nil {
 			return err
 		}
-		if tables == 0 {
-			epoch, elapsed, err := s.clock()
-			if err != nil {
+		if tables != 0 {
+			var integrity string
+			if err := conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
 				return err
 			}
-			if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
+			if integrity != "ok" {
 				return errStoreState
 			}
-			if _, err := conn.ExecContext(ctx, `
+			st, err := s.readState(ctx, conn)
+			if err == nil {
+				if _, err := s.refreshEpoch(ctx, conn, st); err != nil {
+					return err
+				}
+				return prune(ctx, conn, st.Floor)
+			}
+			if !errors.Is(err, errBinding) {
+				return err
+			}
+			if _, err = conn.ExecContext(ctx, "DROP TABLE consumed; DROP TABLE state"); err != nil {
+				return err
+			}
+		}
+		if s.server == "" || s.environment == "" {
+			return errStoreState
+		}
+		epoch, elapsed, err := s.clock()
+		if err != nil {
+			return err
+		}
+		if epoch == "" || elapsed < 0 || elapsed > time.Duration(1<<63-1)-quarantine {
+			return errStoreState
+		}
+		if _, err := conn.ExecContext(ctx, `
 				CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id = 1),
 					version INTEGER NOT NULL, server TEXT NOT NULL, environment TEXT NOT NULL,
 					epoch TEXT NOT NULL, anchor_boot INTEGER NOT NULL,
@@ -170,27 +193,11 @@ func (s *Store) initialize(ctx context.Context) error {
 					PRIMARY KEY(enrollment, environment, nonce)) WITHOUT ROWID;
 				CREATE INDEX consumed_expiry ON consumed(session_expiry);
 			`); err != nil {
-				return err
-			}
-			_, err = conn.ExecContext(ctx, "INSERT INTO state VALUES (1, 1, ?, ?, ?, ?, ?, 0)",
-				s.server, s.environment, epoch, int64(elapsed), int64(elapsed+quarantine))
 			return err
 		}
-		var integrity string
-		if err := conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
-			return err
-		}
-		if integrity != "ok" {
-			return errStoreState
-		}
-		st, err := s.readState(ctx, conn)
-		if err != nil {
-			return err
-		}
-		if _, err := s.refreshEpoch(ctx, conn, st); err != nil {
-			return err
-		}
-		return prune(ctx, conn, st.Floor)
+		_, err = conn.ExecContext(ctx, "INSERT INTO state VALUES (1, 1, ?, ?, ?, ?, ?, 0)",
+			s.server, s.environment, epoch, int64(elapsed), int64(elapsed+quarantine))
+		return err
 	})
 }
 
@@ -201,10 +208,10 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 		claim.ExpiresAt-claim.IssuedAt > 300 {
 		return time.Time{}, errors.New("invalid plan_step claim")
 	}
-	var insertFailed bool
+	var checkpointNeeded bool
 	var deadline time.Time
 	var refusal error
-	err := s.transaction(ctx, func(conn *sql.Conn) error {
+	err := s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		st, err := s.observe(ctx, conn, claim)
 		if err != nil {
 			return err
@@ -244,9 +251,9 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 			refusal = errFull
 			return nil
 		}
+		checkpointNeeded = true
 		if _, err := conn.ExecContext(ctx, "INSERT INTO consumed (enrollment, environment, nonce, command_id, session_expiry) VALUES (?, ?, ?, ?, ?)",
 			claim.Enrollment, s.environment, claim.Nonce, claim.CommandID, claim.SessionExpiresAt); err != nil {
-			insertFailed = true
 			return err
 		}
 		if refusal != nil {
@@ -257,10 +264,10 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 		return nil
 	})
 	if err != nil {
-		if insertFailed {
+		if checkpointNeeded {
 			// SQLITE_FULL can roll back the whole insert transaction. Checkpoint
 			// the signed evidence separately when storage still permits that write.
-			if checkpointErr := s.transaction(ctx, func(conn *sql.Conn) error { _, e := s.observe(ctx, conn, claim); return e }); checkpointErr != nil {
+			if checkpointErr := s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error { _, e := s.observe(ctx, conn, claim); return e }); checkpointErr != nil {
 				return time.Time{}, errors.Join(err, checkpointErr)
 			}
 		}
@@ -269,6 +276,7 @@ func (s *Store) Consume(ctx context.Context, claim Claim) (time.Time, error) {
 	return deadline, refusal
 }
 
+var errBinding = errors.New("plan_step store binding changed")
 var errFull = errors.New("plan_step store is full")
 var errUnattributed = errors.New("plan_step attribution expired")
 
@@ -304,7 +312,10 @@ func (s *Store) checkReplay(ctx context.Context, q *sql.Conn, claim Claim) error
 
 // RecordExit records the finished command's exit code once.
 func (s *Store) RecordExit(ctx context.Context, claim Claim, exitCode int) error {
-	return s.transaction(ctx, func(conn *sql.Conn) error {
+	return s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		if _, err := s.readState(ctx, conn); err != nil {
+			return err
+		}
 		_, err := conn.ExecContext(ctx, `UPDATE consumed SET exit_code = ?
 			WHERE enrollment = ? AND environment = ? AND nonce = ? AND command_id = ? AND exit_code IS NULL`,
 			exitCode, claim.Enrollment, s.environment, claim.Nonce, claim.CommandID)
@@ -317,7 +328,7 @@ func (s *Store) RecordExit(ctx context.Context, claim Claim, exitCode int) error
 func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, expiresAt int64) (int64, error) {
 	var earliest int64
 	var refusal error
-	err := s.transaction(ctx, func(conn *sql.Conn) error {
+	err := s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		st, err := s.readState(ctx, conn)
 		if err != nil {
 			return err
@@ -357,7 +368,7 @@ func (s *Store) CheckStart(ctx context.Context, deadline time.Time, issuedAt, ex
 // Individual grants still go through Consume.
 func (s *Store) CanAdmit(ctx context.Context) bool {
 	var ready bool
-	err := s.transaction(ctx, func(conn *sql.Conn) error {
+	err := s.transaction(ctx, func(ctx context.Context, conn *sql.Conn) error {
 		st, err := s.readState(ctx, conn)
 		if err != nil {
 			return err
@@ -371,7 +382,7 @@ func (s *Store) CanAdmit(ctx context.Context) bool {
 			return nil
 		}
 		var count int
-		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&count); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM consumed WHERE session_expiry >= ?", max(now, st.Floor)-skew).Scan(&count); err != nil {
 			return err
 		}
 		if count >= maxRows {
@@ -398,11 +409,14 @@ func (s *Store) readState(ctx context.Context, conn *sql.Conn) (state, error) {
 	if err != nil {
 		return state{}, err
 	}
-	if st.Version != 1 || st.Server == "" || st.Server != s.server || st.Environment == "" ||
-		st.Environment != s.environment || st.Epoch == "" ||
+	if st.Version != 1 || st.Server == "" || st.Environment == "" ||
+		st.Epoch == "" ||
 		st.AnchorBoot < 0 || st.AnchorBoot > 1<<63-1-int64(quarantine) || st.AdmitAfter != st.AnchorBoot+int64(quarantine) ||
 		st.Floor < 0 || st.Floor > 1<<53 {
 		return state{}, errStoreState
+	}
+	if st.Server != s.server || st.Environment != s.environment {
+		return state{}, errBinding
 	}
 	return st, nil
 }
@@ -444,7 +458,7 @@ func (s *Store) checkIdentity() error {
 	return nil
 }
 
-func (s *Store) transaction(ctx context.Context, operation func(*sql.Conn) error) error {
+func (s *Store) transaction(ctx context.Context, operation func(context.Context, *sql.Conn) error) error {
 	if err := s.checkIdentity(); err != nil {
 		return err
 	}
@@ -453,6 +467,9 @@ func (s *Store) transaction(ctx context.Context, operation func(*sql.Conn) error
 		return err
 	}
 	defer func() { _ = conn.Close() }()
+	// The caller bounds connection acquisition. Once acquired, SQLite's busy
+	// timeout bounds lock waits and every statement runs to completion.
+	ctx = context.WithoutCancel(ctx)
 	var journal string
 	if err := conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
 		return err
@@ -476,8 +493,8 @@ func (s *Store) transaction(ctx context.Context, operation func(*sql.Conn) error
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
-	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK") }()
-	if err := operation(conn); err != nil {
+	defer func() { _, _ = conn.ExecContext(ctx, "ROLLBACK") }()
+	if err := operation(ctx, conn); err != nil {
 		return err
 	}
 	if err := s.commit(ctx, conn); err != nil {

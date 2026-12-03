@@ -125,16 +125,23 @@ func TestStoreRetryCreation(t *testing.T) {
 	assert.Equal(t, 3, syncMode)
 }
 
-func TestStoreRejectsWrongBindingAndPreservesCorruption(t *testing.T) {
+func TestStoreRebindsAndPreservesCorruption(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "nonces.sqlite3")
 	store, err := Open(ctx, path, "s1", "prod")
 	require.NoError(t, err)
+	_, err = store.db.Exec("INSERT INTO consumed VALUES ('e','prod',zeroblob(16),'c',2000,NULL)")
+	require.NoError(t, err)
 	require.NoError(t, store.Close())
-	_, err = Open(ctx, path, "s2", "prod")
-	require.ErrorIs(t, err, errStoreState)
-	_, err = Open(ctx, path, "s1", "dev")
-	require.ErrorIs(t, err, errStoreState)
+	for _, binding := range [][2]string{{"s2", "prod"}, {"s2", "dev"}} {
+		rebound, err := Open(ctx, path, binding[0], binding[1])
+		require.NoError(t, err)
+		assert.False(t, rebound.CanAdmit(ctx))
+		var rows int
+		require.NoError(t, rebound.db.QueryRow("SELECT count(*) FROM consumed").Scan(&rows))
+		assert.Zero(t, rows)
+		require.NoError(t, rebound.Close())
+	}
 	for _, content := range [][]byte{[]byte("SQLite format 3\x00"), []byte("corrupt bytes")} {
 		require.NoError(t, os.WriteFile(path, content, 0o600))
 		_, err = Open(ctx, path, "s1", "prod")
@@ -204,7 +211,7 @@ func TestStorePruneUsesStrictRetentionBoundary(t *testing.T) {
 	for _, tc := range []struct{ floor, count int }{{1060, 1}, {1061, 0}} {
 		_, err = store.db.ExecContext(ctx, "UPDATE state SET signed_floor = ?", tc.floor)
 		require.NoError(t, err)
-		require.NoError(t, store.transaction(ctx, func(c *sql.Conn) error { return prune(ctx, c, int64(tc.floor)) }))
+		require.NoError(t, store.transaction(ctx, func(ctx context.Context, c *sql.Conn) error { return prune(ctx, c, int64(tc.floor)) }))
 		var count int
 		require.NoError(t, store.db.QueryRowContext(ctx, "SELECT count(*) FROM consumed").Scan(&count))
 		assert.Equal(t, tc.count, count)
@@ -249,9 +256,14 @@ func TestStoreRejectsLockTimeoutAndCapacity(t *testing.T) {
 	var floor int64
 	require.NoError(t, store.db.QueryRow("SELECT signed_floor FROM state").Scan(&floor))
 	assert.Equal(t, claim.IssuedAt, floor)
-	_, err = store.db.Exec("DELETE FROM consumed WHERE nonce IN (SELECT nonce FROM consumed LIMIT 1)")
-	require.NoError(t, err)
-	assert.True(t, store.CanAdmit(ctx))
+	claim.IssuedAt = 1800000061
+	claim.ExpiresAt = claim.IssuedAt + 300
+	claim.SessionExpiresAt = claim.ExpiresAt
+	store.wall = func() time.Time { return time.Unix(claim.IssuedAt, 0) }
+	require.True(t, store.CanAdmit(ctx))
+	var retained int
+	require.NoError(t, store.db.QueryRow("SELECT count(*) FROM consumed").Scan(&retained))
+	assert.Equal(t, maxRows, retained)
 	_, err = store.Consume(ctx, claim)
 	require.NoError(t, err)
 }
@@ -397,4 +409,46 @@ func TestStoreProcessEpochHasOneOwner(t *testing.T) {
 	assert.False(t, second.CanAdmit(ctx))
 	tick = quarantine
 	assert.True(t, second.CanAdmit(ctx))
+}
+
+func TestStoreCommitOwnsTransactionContext(t *testing.T) {
+	ctx := context.Background()
+	store, err := openTestStore(ctx, filepath.Join(t.TempDir(), "store"))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close()) }()
+	store.clock = func() (string, time.Duration, error) { return "test-boot", time.Second + quarantine, nil }
+	for i := range 64 {
+		caller, cancel := context.WithCancel(ctx)
+		claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 600, ExpiresAt: 900, SessionExpiresAt: 1200}
+		claim.Nonce[0] = byte(i)
+		store.commit = func(txCtx context.Context, c *sql.Conn) error {
+			cancel()
+			assert.NoError(t, txCtx.Err())
+			return commitTransaction(txCtx, c)
+		}
+		_, err = store.Consume(caller, claim)
+		cancel()
+		require.NoError(t, err)
+		var rows int
+		require.NoError(t, store.db.QueryRow("SELECT count(*) FROM consumed WHERE nonce=?", claim.Nonce).Scan(&rows))
+		require.Equal(t, 1, rows)
+	}
+}
+
+func TestStoreCheckpointAfterCommitFailure(t *testing.T) {
+	ctx := context.Background()
+	store, err := openTestStore(ctx, filepath.Join(t.TempDir(), "store"))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close()) }()
+	store.commit = func(context.Context, *sql.Conn) error {
+		store.commit = commitTransaction
+		return errors.New("storage full")
+	}
+	claim := Claim{Enrollment: "e", CommandID: "c", Nonce: make([]byte, 16), IssuedAt: 600, ExpiresAt: 900, SessionExpiresAt: 1200}
+	_, err = store.Consume(ctx, claim)
+	require.ErrorContains(t, err, "storage full")
+	var floor, n int64
+	require.NoError(t, store.db.QueryRow("SELECT signed_floor,(SELECT count(*) FROM consumed) FROM state").Scan(&floor, &n))
+	assert.Equal(t, claim.IssuedAt, floor)
+	assert.Zero(t, n)
 }

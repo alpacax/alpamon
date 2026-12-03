@@ -14,8 +14,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -131,12 +133,11 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 	if err != nil {
 		return
 	}
-	store := localPlanStepStore()
-	if store == nil {
-		return
-	}
+	wc.dispatchPlanStep(grant, revision, nonce, fileExecCompiled)
+}
+
+func (wc *WebsocketClient) dispatchPlanStep(grant *signing.PlanStepGrant, revision uint64, nonce []byte, fileAvailable bool) {
 	admission := &planStepAdmission{
-		store:           store,
 		resolveIdentity: wc.planStepIdentity,
 		claim: planstep.Claim{
 			Enrollment: grant.EnrollmentID, Nonce: nonce, CommandID: grant.CommandID,
@@ -145,17 +146,13 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 	}
 	if admission.resolveIdentity == nil {
 		if !planStepConfigured() {
-			if admission.canReportFailure(context.Background(), wc) {
-				wc.rejectCommand(grant.CommandID, "plan_step execution identity unavailable")
-			}
+			wc.refusePlanStep(admission, "plan_step execution identity unavailable")
 			return
 		}
 		admission.resolveIdentity = resolvePlanStepIdentity
 	}
-	if grant.Shell == "file" && !fileExecCompiled {
-		if admission.canReportFailure(context.Background(), wc) {
-			wc.rejectCommand(grant.CommandID, "file_exec unavailable")
-		}
+	if grant.Shell == "file" && !fileAvailable {
+		wc.refusePlanStep(admission, "file_exec unavailable")
 		return
 	}
 	command := protocol.Command{
@@ -166,6 +163,14 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 		WorkSessionExpiresAt: time.Unix(grant.WorkSessionExpiresAt, 0).UTC().Format(time.RFC3339),
 	}
 	wc.submitCommand(command, protocol.CommandData{}, admission)
+}
+
+func (wc *WebsocketClient) refusePlanStep(p *planStepAdmission, reason string) {
+	safego.Go("report refused plan step", func() {
+		if p.canReportFailure(context.Background(), wc) {
+			wc.rejectCommand(p.claim.CommandID, reason)
+		}
+	}, nil)
 }
 
 type planStepIdentityResolver func(username, group string) (*syscall.SysProcAttr, error)
@@ -186,14 +191,25 @@ type planStepAdmission struct {
 	attempted       bool
 }
 
-func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketClient) bool {
-	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+func (p *planStepAdmission) consume(ctx context.Context) (time.Time, error) {
+	if p.store == nil {
+		p.store = localPlanStepStore()
+	}
+	if p.store == nil {
+		return time.Time{}, errors.New("plan_step store unavailable")
+	}
+	burnCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
+	deadline, err := p.store.Consume(burnCtx, p.claim)
+	notifyCapabilityRefresh()
+	return deadline, err
+}
+
+func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketClient) bool {
 	if p.attempted {
 		return false
 	}
-	_, err := p.store.Consume(checkCtx, p.claim)
-	notifyCapabilityRefresh()
+	_, err := p.consume(ctx)
 	switch {
 	case err == nil || committedRefusal(err):
 		return true
@@ -228,9 +244,12 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 		return ctx, errors.New("plan_step execution identity unavailable")
 	}
 	p.attempted = true
-	deadline, err := p.store.Consume(ctx, p.claim)
-	notifyCapabilityRefresh()
+	deadline, err := p.consume(ctx)
 	p.consumed = err == nil || committedRefusal(err)
+	if p.consumed && ctx.Err() != nil {
+		commandcancel.FromContext(ctx).Observe()
+		return ctx, ctx.Err()
+	}
 	if err != nil {
 		if errors.Is(err, planstep.ErrConsumed) || errors.Is(err, planstep.ErrNonceConflict) ||
 			errors.Is(err, planstep.ErrClock) ||
