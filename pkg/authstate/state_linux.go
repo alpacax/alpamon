@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,7 +106,38 @@ func ClearUnder(root string) error {
 	return clear(tree, "var/lib/alpamon", "run/alpamon")
 }
 
+// Resolve existing host directories before opening them beneath /. A runtime
+// directory may still need to be created after reboot.
+func hostDirectory(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return strings.TrimPrefix(resolved, "/"), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return "", err
+	}
+	parent, err := hostDirectory(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(path)), nil
+}
+
 func clear(tree *os.Root, state, runtime string) error {
+	if tree.Name() == "/" {
+		var err error
+		state, err = hostDirectory(filepath.Join("/", state))
+		if err != nil {
+			return err
+		}
+		runtime, err = hostDirectory(filepath.Join("/", runtime))
+		if err != nil {
+			return err
+		}
+	}
 	const dirFlags = unix.O_DIRECTORY | unix.O_RDONLY | unix.O_NOFOLLOW
 	runDir, err := tree.OpenFile(runtime, dirFlags, 0)
 	if errors.Is(err, os.ErrNotExist) {

@@ -90,3 +90,40 @@ func TestClearUnderRejectsExternalDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestClearHostDirectoriesThroughAbsoluteLinks(t *testing.T) {
+	host, err := os.OpenRoot("/")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = host.Close() })
+	dir := t.TempDir()
+	for _, name := range []string{"var", "run"} {
+		target := filepath.Join(dir, "real-"+name)
+		require.NoError(t, os.Mkdir(target, 0750))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, name)))
+	}
+	state := filepath.Join(dir, "var/lib/alpamon")
+	runtime := filepath.Join(dir, "run/alpamon")
+	require.NoError(t, os.MkdirAll(state, 0750))
+	require.NoError(t, os.WriteFile(filepath.Join(state, marker), nil, 0600))
+	stateRel, err := filepath.Rel("/", state)
+	require.NoError(t, err)
+	runRel, err := filepath.Rel("/", runtime)
+	require.NoError(t, err)
+	require.NoError(t, clear(host, stateRel, runRel))
+	_, err = os.Stat(filepath.Join(state, marker))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.DirExists(t, runtime)
+
+	require.NoError(t, os.WriteFile(filepath.Join(state, marker), nil, 0600))
+	socket := filepath.Join(runtime, "auth.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socket})
+	require.NoError(t, err)
+	listener.SetUnlinkOnClose(false)
+	require.NoError(t, listener.Close())
+	require.NoError(t, clear(host, stateRel, runRel))
+	_, err = os.Lstat(socket)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Lstat(filepath.Join(state, marker))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+}

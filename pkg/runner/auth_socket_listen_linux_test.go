@@ -365,3 +365,79 @@ func TestStopDuringMarkerSync(t *testing.T) {
 	default:
 	}
 }
+
+type listenerWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (c listenerWaitContext) Done() <-chan struct{} {
+	c.waiting()
+	return c.Context.Done()
+}
+
+func TestAuthListenerDirectoryContention(t *testing.T) {
+	for _, action := range []string{"release", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			path := shortAuthSocketPath(t)
+			unlock, err := authstate.LockListenerDir(filepath.Dir(path))
+			require.NoError(t, err)
+			release := sync.OnceFunc(unlock)
+			defer release()
+			am := newTestAuthManager()
+			am.authReady = make(chan struct{})
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			waiting := make(chan struct{})
+			ctx := listenerWaitContext{parent, sync.OnceFunc(func() { close(waiting) })}
+			done := make(chan error, 1)
+			go func() { done <- am.serveAuthSocket(ctx, path, func() error { return nil }) }()
+			select {
+			case <-waiting:
+			case err := <-done:
+				t.Fatalf("listener exited before lock release: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("listener did not wait for the lock")
+			}
+			if action == "cancel" {
+				cancel()
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(time.Second):
+					t.Fatal("listener did not stop waiting")
+				}
+				_, err = os.Lstat(path)
+				require.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
+			release()
+			select {
+			case <-am.AuthReady():
+			case err := <-done:
+				t.Fatalf("listener exited after lock release: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("listener did not become ready")
+			}
+			t.Cleanup(func() { am.Stop(); require.NoError(t, <-done) })
+			conn, err := net.Dial("unix", path)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+			sendCheckUser(t, conn, os.Getpid())
+			var resp IsAlpconResponse
+			require.NoError(t, json.NewDecoder(conn).Decode(&resp))
+			assert.Equal(t, "is_alpacon_response", resp.Type)
+		})
+	}
+}
+
+func TestAuthListenerDirectoryError(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "linked")
+	require.NoError(t, os.Symlink(dir, link))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := newTestAuthManager().serveAuthSocket(ctx, filepath.Join(link, "a.sock"), func() error { return nil })
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+}

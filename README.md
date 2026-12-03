@@ -180,9 +180,9 @@ The unit also sets `RestartPreventExitStatus=78`. Alpamon exits with 78 (`EX_CON
 On Linux, Alpamon records the first successful auth listener startup in
 `/var/lib/alpamon/auth-initialized`. Preserve this directory across container
 replacements. Ordinary stops and upgrades retain the marker and the auth socket
-pathname. With alpamon-pam 1.3.3 and the default `failmode=closed`,
-stopping Alpamon blocks sudo while the retained socket refuses connections.
-Use an independent root console to restore service. During a pinned upgrade, the new agent must initialize its auth
+pathname. While Alpamon is stopped, the retained socket refuses connections.
+Keep an independent root console available during maintenance. During a
+pinned upgrade, the new agent must initialize its auth
 listener and sync the marker before it can confirm the upgrade.
 
 On non-systemd hosts running Linux kernels older than 6.5, stop the agent
@@ -190,10 +190,11 @@ before running `alpamon unregister` or `alpamon register --force`.
 
 For a manual uninstall or before capturing a reusable image, run
 `alpamon unregister` as root while the binary is still installed. Final DEB and
-RPM removal also clears this state when alpamon-pam stays installed. If cleanup
+RPM removal also clears this state. If cleanup
 cannot confirm the agent has exited, stop its supervisor from a root console
-and retry the removal. The package hooks check the main service PID or PID file
-and keep the marker if the kernel still lists the auth socket. For an installation that should remain registered,
+and retry the removal. The package hooks check the main service PID and PID file, and
+take the listener directory lock before removing the socket. For an
+installation that should remain registered,
 retain the marker and repair the service from that console.
 
 ### macOS (launchd)

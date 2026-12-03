@@ -2,6 +2,7 @@ package register
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -86,7 +87,12 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("aborted")
 	}
 
-	if _, err := stopAndClearAuth(); err != nil {
+	if restart, err := stopAndClearAuth(); err != nil {
+		if restart != nil {
+			if restartErr := restart(); restartErr != nil {
+				return errors.Join(err, fmt.Errorf("restart previous agent: %w", restartErr))
+			}
+		}
 		return err
 	}
 	if srv != nil {

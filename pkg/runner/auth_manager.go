@@ -351,7 +351,9 @@ func (am *AuthManager) Start(ctx context.Context) {
 	}
 
 	if err := am.startSocketListener(am.ctx); err != nil {
-		log.Error().Err(err).Msg("Failed to start socket listener")
+		if am.ctx.Err() == nil {
+			log.Error().Err(err).Msg("Failed to start socket listener")
+		}
 		return
 	}
 
@@ -370,6 +372,21 @@ func (am *AuthManager) StartAuthListener(ctx context.Context, socketPath, stateD
 	return am.serveAuthSocket(ctx, socketPath, func() error { return authstate.ArmDirectory(stateDir, owner, group) })
 }
 
+func waitForAuthListenerDir(ctx context.Context, dir string) (func(), error) {
+	for ctx.Err() == nil {
+		release, err := authstate.LockListenerDir(dir)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return nil, ctx.Err()
+}
+
 func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, arm func() error) error {
 	socketDir := filepath.Dir(socketPath)
 
@@ -379,7 +396,7 @@ func (am *AuthManager) serveAuthSocket(ctx context.Context, socketPath string, a
 		return fmt.Errorf("failed to create socket directory %q: %w", socketDir, err)
 	}
 
-	release, err := authstate.LockListenerDir(socketDir)
+	release, err := waitForAuthListenerDir(ctx, socketDir)
 	if err != nil {
 		return err
 	}

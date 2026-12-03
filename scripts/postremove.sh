@@ -24,18 +24,44 @@ before-remove|remove|purge|0)
     fi
 
     if [ "$1" = before-remove ] && [ -d /run/systemd/system ]; then
+        # Defer disabling units until cleanup succeeds. Restart only units
+        # that were active when this invocation stopped them.
+        stopped_units=
+        restore_units() {
+            status=$?
+            trap - 0 HUP INT TERM
+            exec 7<&- 8>&-
+            for unit in $stopped_units; do
+                systemctl start "$unit" || echo "Could not restore $unit." >&2
+            done
+            exit "$status"
+        }
+        trap restore_units 0
+        trap 'exit 1' HUP INT TERM
         for unit in alpamon-restart.timer alpamon-restart.service alpamon.service; do
+            activity=$(systemctl show -p ActiveState "$unit") || {
+                state=$(systemctl show -p LoadState "$unit") || exit 1
+                [ "$state" = LoadState=not-found ] || exit 1
+                continue
+            }
+            case "$activity" in
+                ActiveState=active|ActiveState=activating|ActiveState=reloading)
+                    stopped_units="$unit $stopped_units" ;;
+                ActiveState=inactive|ActiveState=failed|ActiveState=deactivating) ;;
+                *) exit 1 ;;
+            esac
             if ! systemctl stop "$unit"; then
                 state=$(systemctl show -p LoadState "$unit") || exit 1
                 [ "$state" = LoadState=not-found ] || exit 1
             fi
-            systemctl disable "$unit" || true
         done
-        systemctl daemon-reload || true
     fi
     if [ -d /run/alpamon ]; then
         exec 7</run/alpamon || exit 1
-        flock -n 7 || exit 1
+        if ! flock -n 7; then
+            echo "Agent exit is unconfirmed; stop its supervisor and retry." >&2
+            exit 1
+        fi
     fi
     # Detached FTP and tunnel workers can outlive the main process.
     if [ -d /run/systemd/system ]; then
@@ -59,18 +85,16 @@ before-remove|remove|purge|0)
     if [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$socket" ] || [ -L "$socket" ]; then
         if [ -e "$socket" ] || [ -L "$socket" ]; then
             [ -S "$socket" ] && [ ! -L "$socket" ] || exit 1
-            # The agent binds an absolute pathname. Keep state if the kernel
-            # still lists it (including its /var/run spelling), or the socket
-            # table cannot be read. This also covers a missing PID file.
-            identity=$(stat -c '%d:%i' "$socket") || exit 1
-            awk -v path="$socket" -v alias="/var/run/alpamon/auth.sock" '
-                $8 == path || $8 == alias { live=1 }
-                END { if (live || !NR) exit 1 }
-            ' /proc/net/unix || exit 1
-            [ "$(stat -c '%d:%i' "$socket")" = "$identity" ] || exit 1
             rm -f "$socket" || exit 1
         fi
         rm -f "$marker" || exit 1
+    fi
+    if [ "$1" = before-remove ] && [ -d /run/systemd/system ]; then
+        trap - 0 HUP INT TERM
+        for unit in alpamon-restart.timer alpamon-restart.service alpamon.service; do
+            systemctl disable "$unit" || true
+        done
+        systemctl daemon-reload || true
     fi
     ;;
 esac

@@ -469,3 +469,41 @@ func TestForceRestoresPreviousServiceAfterAuthCleanupFails(t *testing.T) {
 		})
 	}
 }
+
+func TestUnregisterRestoresServiceAfterAuthCleanupFailure(t *testing.T) {
+	for _, state := range []string{"running", "stopped", "restart failed"} {
+		t.Run(state, func(t *testing.T) {
+			var deleted []string
+			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
+			writeConf(t, cfg, serverURL, "old-id", "old-key")
+			cleanupErr := errors.New("unable to clear auth state")
+			restartErr := errors.New("service restart failed")
+			clearAuthStateFn = func() error { return cleanupErr }
+			restartCount := 0
+			stopServiceFn = func() (func() error, error) {
+				if state == "stopped" {
+					return nil, nil
+				}
+				return func() error {
+					restartCount++
+					if state == "restart failed" {
+						return restartErr
+					}
+					return nil
+				}, nil
+			}
+			err := runUnregister(testCmd(), nil)
+			require.ErrorIs(t, err, cleanupErr)
+			if state == "stopped" {
+				assert.Zero(t, restartCount)
+			} else {
+				assert.Equal(t, 1, restartCount)
+			}
+			if state == "restart failed" {
+				assert.ErrorIs(t, err, restartErr)
+			}
+			assert.Empty(t, deleted)
+			assert.FileExists(t, cfg)
+		})
+	}
+}
