@@ -596,13 +596,12 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.session(ws.ID)
-	if s.known && s.state == workSessionActive && s.revision == ws.Revision &&
-		!s.expiresAt.IsZero() && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
+	if s.revision == ws.Revision && ws.ExpiresAt.After(s.expiresAt) && r.now().Before(ws.ExpiresAt) {
 		if ws.ExpiresAt.After(s.deadlineHint) {
 			s.deadlineHint = ws.ExpiresAt
 			s.retryExpiryAt = time.Time{}
 		}
-		if r.now().Before(s.expiresAt) {
+		if s.known && s.state == workSessionActive && r.now().Before(s.expiresAt) {
 			s.expiresAt = ws.ExpiresAt
 		}
 	}
@@ -623,11 +622,13 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 		behind := ws.Revision > s.revision
 		expired := err == errWorkSessionExpired && r.expiredLocked(s)
 		retry := !s.known || behind || (expired && !r.now().Before(s.retryExpiryAt))
-		if reads == 2 || (reads > 0 && err == errWorkSessionPaused) || !retry || s.state == workSessionEnded || r.readState == nil || waitCtx.Err() != nil || !time.Now().Before(deadline) {
+		if reads == 2 || (reads > 0 && err == errWorkSessionPaused && !behind) || !retry || s.state == workSessionEnded || r.readState == nil || waitCtx.Err() != nil || !time.Now().Before(deadline) {
 			r.forget(ws.ID, s)
 			return nil, err
 		}
-		_ = r.readLocked(waitCtx, ws.ID, s, expired)
+		if readErr := r.readLocked(waitCtx, ws.ID, s, expired); readErr != nil {
+			log.Warn().Err(readErr).Str("work_session_id", ws.ID).Msg("Could not read Work Session state during admission.")
+		}
 	}
 }
 
@@ -741,7 +742,7 @@ func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, e
 	defer cancel()
 	s = r.session(id)
 	err := r.readLocked(waitCtx, id, s, expiredOnly)
-	if waitCtx.Err() != nil && r.sessions[id] == s {
+	if (expiredOnly || waitCtx.Err() != nil) && r.sessions[id] == s {
 		r.forget(id, s)
 	}
 	return err
