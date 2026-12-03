@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -204,7 +205,8 @@ type OwnedSession struct {
 	CommandID string
 	SID       int
 	StartedAt int64
-	missing   bool // preserves a confirmed-absence observation until pruning
+	revision  uint64 // admission revision, including starts registered after a fence
+	missing   bool   // preserves a confirmed-absence observation until pruning
 }
 
 // WorkSessionProcess is one entry of a process inventory.
@@ -332,8 +334,8 @@ type trackedWorkSession struct {
 	reading        *workSessionRead
 	stopPending    map[string]struct{}
 
-	commands  map[string]struct{}
-	terminals map[string]string // terminal session ID -> opening command ID
+	commands  map[string]uint64
+	terminals map[string]terminalOwner
 	processes map[int]OwnedSession
 
 	// stopInventory ends paused inventory or ended-session ownership cleanup.
@@ -355,18 +357,37 @@ type trackedWorkSession struct {
 	endRunning chan struct{}
 }
 
+type terminalOwner struct {
+	commandID string
+	revision  uint64
+}
+
 func (s *trackedWorkSession) owned() OwnedWork {
+	return s.ownedThrough(math.MaxUint64)
+}
+
+// ownedThrough includes delayed registrations from launches admitted before
+// the fence, even when they publish after a later Resume.
+func (s *trackedWorkSession) ownedThrough(revision uint64) OwnedWork {
 	work := OwnedWork{Commands: []string{}, Terminals: []string{}}
-	for id := range s.commands {
+	for id, admitted := range s.commands {
+		if admitted > revision {
+			continue
+		}
 		work.Commands = append(work.Commands, id)
 	}
-	for _, commandID := range s.terminals {
-		work.Terminals = append(work.Terminals, commandID)
+	for _, terminal := range s.terminals {
+		if terminal.revision > revision {
+			continue
+		}
+		work.Terminals = append(work.Terminals, terminal.commandID)
 	}
 	slices.Sort(work.Commands)
 	slices.Sort(work.Terminals)
 	for _, process := range s.processes {
-		work.Sessions = append(work.Sessions, process)
+		if process.revision <= revision {
+			work.Sessions = append(work.Sessions, process)
+		}
 	}
 	slices.SortFunc(work.Sessions, func(a, b OwnedSession) int { return a.SID - b.SID })
 	return work
@@ -510,8 +531,8 @@ func (r *WorkSessionRegistry) session(id string) *trackedWorkSession {
 		s = &trackedWorkSession{
 			state:       workSessionActive,
 			stopResults: map[string]WorkSessionControlResult{},
-			commands:    map[string]struct{}{},
-			terminals:   map[string]string{},
+			commands:    map[string]uint64{},
+			terminals:   map[string]terminalOwner{},
 			processes:   map[int]OwnedSession{},
 		}
 		r.sessions[id] = s
@@ -574,7 +595,7 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 		s := r.session(ws.ID)
 		err := r.admissible(s, ws)
 		if err == nil {
-			s.commands[commandID] = struct{}{}
+			s.commands[commandID] = ws.Revision
 			r.mu.Unlock()
 			return func() { r.releaseCommand(ws.ID, commandID) }, nil
 		}
@@ -627,7 +648,7 @@ func (r *WorkSessionRegistry) releaseWork(id, kind, key string) {
 	commandID := key
 	if s, ok := r.sessions[id]; ok {
 		if kind == ownedKindTerminal {
-			commandID = s.terminals[key]
+			commandID = s.terminals[key].commandID
 			delete(s.terminals, key)
 		} else {
 			delete(s.commands, key)
@@ -651,12 +672,12 @@ func (r *WorkSessionRegistry) releaseIdle(id string) {
 
 // registerTerminal indexes an open terminal under its Work Session until
 // the returned function is called.
-func (r *WorkSessionRegistry) registerTerminal(id, terminalID, commandID string) func() {
+func (r *WorkSessionRegistry) registerTerminalAt(ws protocol.WorkSession, terminalID, commandID string) func() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.session(id).terminals[terminalID] = commandID
+	r.session(ws.ID).terminals[terminalID] = terminalOwner{commandID, ws.Revision}
 	return func() {
-		r.releaseWork(id, ownedKindTerminal, terminalID)
+		r.releaseWork(ws.ID, ownedKindTerminal, terminalID)
 	}
 }
 
@@ -1256,7 +1277,7 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 func (r *WorkSessionRegistry) finishStop(msg workSessionControl, s *trackedWorkSession, state string) {
 	r.pruneProcesses(msg.WorkSessionID)
 	r.mu.Lock()
-	owned := s.owned()
+	owned := s.ownedThrough(uint64(msg.Revision))
 	r.mu.Unlock()
 	effect, err := r.processes.Stop(msg.WorkSessionID, owned)
 	result := r.processResult(msg, state, effect, err)
@@ -1309,18 +1330,18 @@ func processResult(err error) string {
 
 // trackProcess records a process session a command or terminal of the
 // session started, so its children stay owned after the command finishes.
-func (r *WorkSessionRegistry) trackProcess(id, kind, commandID string, pid int) {
+func (r *WorkSessionRegistry) trackProcessAt(ws protocol.WorkSession, kind, commandID string, pid int) {
 	if pid <= 1 {
 		return
 	}
 	started, err := processStartTime(pid)
-	session := OwnedSession{Kind: kind, CommandID: commandID, SID: pid, StartedAt: started, missing: processGone(err)}
+	session := OwnedSession{revision: ws.Revision, Kind: kind, CommandID: commandID, SID: pid, StartedAt: started, missing: processGone(err)}
 	if !session.missing {
 		pinSession(session)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.session(id).processes[pid] = session
+	r.session(ws.ID).processes[pid] = session
 }
 
 // adoptProcesses takes in what the finished command or terminal commandID
@@ -1683,7 +1704,7 @@ func (b *workSessionBinding) beginProcessStart() (func(), error) {
 // terminal's shell.
 func (b *workSessionBinding) trackTerminalProcess(commandID string, pid int) {
 	if b != nil {
-		b.registry.trackProcess(b.attribution.ID, ownedKindTerminal, commandID, pid)
+		b.registry.trackProcessAt(b.attribution, ownedKindTerminal, commandID, pid)
 	}
 }
 
@@ -1692,5 +1713,5 @@ func (b *workSessionBinding) registerTerminal(terminalID, commandID string) func
 	if b == nil {
 		return func() {}
 	}
-	return b.registry.registerTerminal(b.attribution.ID, terminalID, commandID)
+	return b.registry.registerTerminalAt(b.attribution, terminalID, commandID)
 }
