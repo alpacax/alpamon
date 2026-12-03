@@ -402,7 +402,7 @@ func TestReadAuthRequestAcrossReadsAtSizeLimit(t *testing.T) {
 	prefix := `{"type":"check_user","username":"`
 	suffix := `"}`
 	username := strings.Repeat("a", authSocketReadBufferSize-len(prefix)-len(suffix))
-	frame, err := readAuthRequest(io.MultiReader(strings.NewReader(prefix), strings.NewReader(username), strings.NewReader(suffix)))
+	frame, err := readAuthRequest(io.MultiReader(strings.NewReader(prefix), strings.NewReader(username), strings.NewReader(suffix)), func() {})
 	require.NoError(t, err)
 	assert.Equal(t, prefix+username+suffix, string(frame))
 }
