@@ -51,7 +51,7 @@ type PtyClient struct {
 	homeDirectory      string
 	shell              string
 	sessionID          string
-	wsToPty            chan []byte
+	wsToPty            chan terminalFrame
 	ptyToWs            chan []byte
 	isRecovering       atomic.Bool // default : false
 	recoveryMu         sync.Mutex
@@ -104,7 +104,7 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 		homeDirectory: data.HomeDirectory,
 		shell:         data.Shell,
 		sessionID:     data.SessionID,
-		wsToPty:       make(chan []byte, channelCapacity),
+		wsToPty:       make(chan terminalFrame, channelCapacity),
 		ptyToWs:       make(chan []byte, channelCapacity),
 		recoveryDone:  make(chan struct{}),
 		manager:       manager,
@@ -421,6 +421,7 @@ func (pc *PtyClient) readFromWebsocket(ctx context.Context, cancel context.Cance
 				continue
 			}
 			if !pc.enqueueInput(ctx, msg) {
+				cancel()
 				return
 			}
 		}

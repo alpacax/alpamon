@@ -1744,58 +1744,51 @@ func workSessionFromContext(ctx context.Context) *workSessionBinding {
 
 // inputAllowed is nil-safe: session-less terminals always take input.
 func (b *workSessionBinding) inputAllowed() bool {
-	_, allowed := b.inputToken()
-	return allowed
-}
-
-func (b *workSessionBinding) inputToken() (uint64, bool) {
 	if b == nil {
-		return 0, true
+		return true
 	}
 	r := b.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := b.arrivalSessionLocked()
-	if s == nil {
-		return 0, false
+	return b.arrivalSessionLocked() != nil
+}
+
+func (b *workSessionBinding) inputToken() (terminalInputToken, bool) {
+	if b == nil {
+		return terminalInputToken{}, true
 	}
-	return s.controlVersion, true
+	r := b.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sessions[b.attribution.ID]
+	if s == nil || !s.known || s.state != workSessionActive {
+		return terminalInputToken{}, false
+	}
+	return terminalInputToken{s, s.controlVersion}, true
 }
 
 // inputWriteStarted counts a terminal write the caller starts while holding
 // the input fence, until the returned function reports it returned.
-func (b *workSessionBinding) inputWriteStarted() func() {
-	if b == nil {
-		return func() {}
-	}
-	r := b.registry
-	r.mu.Lock()
-	s := r.sessions[b.attribution.ID]
-	r.mu.Unlock()
-	if s == nil {
-		return func() {}
-	}
+func (s *trackedWorkSession) inputWriteStarted() func() {
 	s.inputWrites.Add(1)
 	return sync.OnceFunc(func() { s.inputWrites.Add(-1) })
 }
 
 // beginInput holds the session's input fence and reports whether input
 // tagged with token may be written now. Call release once the write is done.
-func (b *workSessionBinding) beginInput(token uint64) (release func(), allowed bool) {
+func (b *workSessionBinding) beginInput(ctx context.Context, token terminalInputToken) (release func(), allowed bool) {
 	if b == nil {
 		return func() {}, true
 	}
 	r := b.registry
-	r.mu.Lock()
-	s := r.sessions[b.attribution.ID]
-	r.mu.Unlock()
+	s := token.session
 	if s == nil {
 		return func() {}, false
 	}
-	_ = r.refreshExpired(context.Background(), b.attribution.ID)
+	_ = r.refreshExpired(ctx, b.attribution.ID)
 	s.input.RLock()
 	r.mu.Lock()
-	allowed = r.sessions[b.attribution.ID] == s && s.controlVersion == token && s.known && s.state == workSessionActive &&
+	allowed = ctx.Err() == nil && r.sessions[b.attribution.ID] == s && s.controlVersion == token.version && s.known && s.state == workSessionActive &&
 		(s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
 	r.mu.Unlock()
 	if !allowed {

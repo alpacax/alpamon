@@ -181,7 +181,7 @@ func TestReconciledEndFollowsInFlightPause(t *testing.T) {
 	defer release()
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	token, _ := binding.inputToken()
-	releaseInput, allowed := binding.beginInput(token)
+	releaseInput, allowed := binding.beginInput(t.Context(), token)
 	require.True(t, allowed)
 
 	// The Pause waits at the input fence after releasing the action lock.

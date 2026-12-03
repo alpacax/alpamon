@@ -3,7 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -43,14 +42,11 @@ func (s *stalledTerminal) written() int {
 	return total
 }
 
-func governedInput(t *testing.T, binding *workSessionBinding, msg []byte) []byte {
+func governedInput(t *testing.T, binding *workSessionBinding, msg []byte) terminalFrame {
 	t.Helper()
 	token, allowed := binding.inputToken()
 	require.True(t, allowed)
-	queued := make([]byte, terminalInputTokenSize+len(msg))
-	binary.BigEndian.PutUint64(queued, token)
-	copy(queued[terminalInputTokenSize:], msg)
-	return queued
+	return terminalFrame{token, msg}
 }
 
 func TestExpiryReadPreservesArrivalGeneration(t *testing.T) {
@@ -75,13 +71,17 @@ func TestExpiryReadPreservesArrivalGeneration(t *testing.T) {
 					}
 					b := &workSessionBinding{r, ws}
 					var output bytes.Buffer
-					pc := &PtyClient{workSession: b, wsToPty: make(chan []byte, 1), input: terminalInput{writer: &output}}
+					pc := &PtyClient{workSession: b, wsToPty: make(chan terminalFrame, 1), input: terminalInput{writer: &output}}
 					result := make(chan bool, 1)
 					go func() {
 						if operation == "sudo" {
 							result <- b.sudoFence() != nil
 						} else {
-							result <- pc.enqueueInput(t.Context(), []byte("frame"))
+							if !pc.enqueueInput(t.Context(), []byte("frame")) {
+								result <- false
+								return
+							}
+							result <- pc.writeQueuedInput(t.Context(), <-pc.wsToPty) == nil
 						}
 					}()
 					<-started
@@ -105,11 +105,6 @@ func TestExpiryReadPreservesArrivalGeneration(t *testing.T) {
 						return
 					}
 					require.True(t, accepted)
-					select {
-					case frame := <-pc.wsToPty:
-						require.NoError(t, pc.writeQueuedInput(frame))
-					default:
-					}
 					if change == "extension" {
 						assert.Equal(t, "frame", output.String())
 					} else {
@@ -119,6 +114,91 @@ func TestExpiryReadPreservesArrivalGeneration(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestFramesDuringExpiryRead(t *testing.T) {
+	for _, change := range []string{"pause-resume", "extension", "close"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &fakeControlServer{}
+				server.set(workSessionActive, 1)
+				r, ws := newTestRegistry(server), attribution(1)
+				release, err := r.admit(t.Context(), ws, "original")
+				require.NoError(t, err)
+				defer release()
+				r.sessions[ws.ID].expiresAt = wsNow
+				started, finish := make(chan struct{}), make(chan struct{})
+				r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+					close(started)
+					<-finish
+					return server.state, nil
+				}
+				var output bytes.Buffer
+				pc := &PtyClient{workSession: &workSessionBinding{r, ws}, wsToPty: make(chan terminalFrame, 4), input: terminalInput{writer: &output}}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				frames := make(chan string, 3)
+				readDone, writeDone := make(chan struct{}), make(chan struct{})
+				go func() {
+					defer close(readDone)
+					for frame := range frames {
+						if !pc.enqueueInput(ctx, []byte(frame)) {
+							return
+						}
+					}
+				}()
+				go func() { defer close(writeDone); pc.writeToPty(ctx, cancel) }()
+				frames <- "first"
+				<-started
+				cc := &ControlClient{workSessions: r}
+				if change == "pause-resume" {
+					cc.HandleMessage(pauseFrame(t, 2))
+				}
+				frames <- "second"
+				synctest.Wait()
+				assert.Empty(t, frames, "the reader must consume the second frame during the read")
+				if change == "pause-resume" {
+					cc.HandleMessage(resumeFrame(t, 3))
+					frames <- "third"
+				}
+				close(frames)
+				if change == "close" {
+					cancel()
+					synctest.Wait()
+					select {
+					case <-readDone:
+					default:
+						t.Error("reader still waiting after close")
+					}
+					select {
+					case <-writeDone:
+					default:
+						t.Error("writer still waiting after close")
+					}
+				}
+				close(finish)
+				<-readDone
+				synctest.Wait()
+				cancel()
+				<-writeDone
+				want := map[string]string{"pause-resume": "third", "extension": "firstsecond", "close": ""}
+				assert.Equal(t, want[change], output.String())
+			})
+		})
+	}
+}
+
+func TestFullGovernedInputQueueStopsReader(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r, ws := newTestRegistry(server), attribution(1)
+	release, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer release()
+	pc := &PtyClient{workSession: &workSessionBinding{r, ws}, wsToPty: make(chan terminalFrame, 1)}
+	require.True(t, pc.enqueueInput(t.Context(), []byte("first")))
+	require.False(t, pc.enqueueInput(t.Context(), []byte("second")))
+	assert.Equal(t, "first", string((<-pc.wsToPty).data))
 }
 
 func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {
@@ -137,7 +217,9 @@ func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	pc := &PtyClient{sessionID: "websh-1", workSession: binding, input: terminalInput{writer: terminal}}
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(governedInput(t, binding, make([]byte, 8*terminalInputChunk))) }()
+	go func() {
+		written <- pc.writeQueuedInput(t.Context(), governedInput(t, binding, make([]byte, 8*terminalInputChunk)))
+	}()
 	<-terminal.started
 
 	paused := make(chan struct{})
@@ -196,7 +278,7 @@ func stalledSession(t *testing.T) (*WorkSessionRegistry, *fakeControlServer, *re
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	pc := &PtyClient{sessionID: "websh-1", workSession: binding, input: terminalInput{writer: terminal}}
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(governedInput(t, binding, []byte("ls\n"))) }()
+	go func() { written <- pc.writeQueuedInput(t.Context(), governedInput(t, binding, []byte("ls\n"))) }()
 	<-terminal.started
 	t.Cleanup(func() {
 		select {

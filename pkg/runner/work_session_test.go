@@ -877,7 +877,7 @@ func TestActiveMessageExtendsQueuedInputAndSudo(t *testing.T) {
 	finish, err := binding.beginProcessStart()
 	require.NoError(t, err)
 	finish()
-	unlock, allowed := binding.beginInput(token)
+	unlock, allowed := binding.beginInput(t.Context(), token)
 	require.True(t, allowed)
 	unlock()
 	deadline, unregister, valid := binding.registerSudoAttempt(fence, &sudoAffirmativeAttempt{})

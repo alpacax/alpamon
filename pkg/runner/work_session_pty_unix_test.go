@@ -23,7 +23,7 @@ func TestPausedTerminalDropsInputWithoutBufferingIt(t *testing.T) {
 	reader, writer, err := os.Pipe()
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()
-	pc := &PtyClient{sessionID: "websh-1", ptmx: writer, wsToPty: make(chan []byte, channelCapacity)}
+	pc := &PtyClient{sessionID: "websh-1", ptmx: writer, wsToPty: make(chan terminalFrame, channelCapacity)}
 	pc.TrackCommand(withWorkSession(context.Background(), &workSessionBinding{registry: r, attribution: attribution(0)}), "cmd-open")
 	release()
 	_, terminals := r.owned(wsID)

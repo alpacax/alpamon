@@ -2,14 +2,21 @@ package runner
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	"time"
 
 	"github.com/rs/zerolog/log"
 )
 
-const terminalInputTokenSize = 8
+type terminalInputToken struct {
+	session *trackedWorkSession
+	version uint64
+}
+
+type terminalFrame struct {
+	token terminalInputToken
+	data  []byte
+}
 
 // Governed input reaches the terminal in chunks of at most
 // terminalInputChunk bytes, each written while the session's input fence is
@@ -48,14 +55,18 @@ func (pc *PtyClient) enqueueInput(ctx context.Context, msg []byte) bool {
 	if !allowed {
 		return true
 	}
+	frame := terminalFrame{token: token, data: msg}
 	if pc.workSession != nil {
-		queued := make([]byte, terminalInputTokenSize+len(msg))
-		binary.BigEndian.PutUint64(queued, token)
-		copy(queued[terminalInputTokenSize:], msg)
-		msg = queued
+		select {
+		case pc.wsToPty <- frame:
+			return true
+		default:
+			log.Warn().Str("session_id", pc.sessionID).Msg("Closing Websh because the terminal input queue is full.")
+			return false
+		}
 	}
 	select {
-	case pc.wsToPty <- msg:
+	case pc.wsToPty <- frame:
 		return true
 	case <-ctx.Done():
 		return false
@@ -65,28 +76,24 @@ func (pc *PtyClient) enqueueInput(ctx context.Context, msg []byte) bool {
 // writeQueuedInput writes governed input only while the session's input
 // fence is held and the input's fence version is current; the rest is
 // dropped once the session is fenced.
-func (pc *PtyClient) writeQueuedInput(msg []byte) error {
+func (pc *PtyClient) writeQueuedInput(ctx context.Context, frame terminalFrame) error {
+	msg := frame.data
 	if pc.workSession == nil {
 		return pc.writeInput(msg)
 	}
-	if len(msg) < terminalInputTokenSize {
-		return nil
-	}
-	token := binary.BigEndian.Uint64(msg)
-	msg = msg[terminalInputTokenSize:]
 	for len(msg) > 0 {
-		allowed, err := pc.awaitInflightInput(token)
+		allowed, err := pc.awaitInflightInput(ctx, frame.token)
 		if err != nil {
 			return err
 		}
-		release, ok := pc.workSession.beginInput(token)
+		release, ok := pc.workSession.beginInput(ctx, frame.token)
 		if !allowed || !ok {
 			release()
 			log.Debug().Str("session_id", pc.sessionID).Int("size", len(msg)).Msg("Dropped terminal input of a fenced work session.")
 			return nil
 		}
 		chunk := msg[:min(len(msg), terminalInputChunk)]
-		n, err, done := pc.writeChunk(chunk, pc.workSession.inputWriteStarted())
+		n, err, done := pc.writeChunk(chunk, frame.token.session.inputWriteStarted())
 		release()
 		if !done {
 			// The terminal is still taking the chunk.
@@ -131,7 +138,7 @@ func (pc *PtyClient) writeChunk(chunk []byte, returned func()) (int, error, bool
 // awaitInflightInput waits, without the input fence, for a chunk the
 // terminal has not yet taken, and reports false once the session no longer
 // allows input tagged with token.
-func (pc *PtyClient) awaitInflightInput(token uint64) (bool, error) {
+func (pc *PtyClient) awaitInflightInput(ctx context.Context, token terminalInputToken) (bool, error) {
 	if pc.input.inflight == nil {
 		return true, nil
 	}
@@ -142,8 +149,10 @@ func (pc *PtyClient) awaitInflightInput(token uint64) (bool, error) {
 		case written := <-pc.input.inflight:
 			pc.input.inflight = nil
 			return true, written.err
+		case <-ctx.Done():
+			return false, ctx.Err()
 		case <-ticker.C:
-			release, allowed := pc.workSession.beginInput(token)
+			release, allowed := pc.workSession.beginInput(ctx, token)
 			release()
 			if !allowed {
 				return false, nil
@@ -158,7 +167,7 @@ func (pc *PtyClient) writeToPty(ctx context.Context, cancel context.CancelFunc) 
 		case <-ctx.Done():
 			return
 		case msg := <-pc.wsToPty:
-			if err := pc.writeQueuedInput(msg); err != nil {
+			if err := pc.writeQueuedInput(ctx, msg); err != nil {
 				cancel()
 				return
 			}
