@@ -757,3 +757,121 @@ func TestEndedSessionStaysFencedAfterItIsForgotten(t *testing.T) {
 	_, err := r.admit(context.Background(), attribution(1), "cmd-1")
 	assert.ErrorIs(t, err, errWorkSessionEnded)
 }
+
+func TestExtendedSessionDeadline(t *testing.T) {
+	for _, operation := range []string{"command", "input", "sudo", "message"} {
+		t.Run(operation, func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			release, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer release()
+			binding := &workSessionBinding{registry: r, attribution: ws}
+			server.state.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+			r.now = func() time.Time { return ws.ExpiresAt }
+			switch operation {
+			case "command", "message":
+				next := ws
+				next.ExpiresAt = time.Time{}
+				if operation == "message" {
+					next.ExpiresAt = server.state.ExpiresAt
+				}
+				done, err := r.admit(t.Context(), next, "next")
+				require.NoError(t, err)
+				done()
+			case "input":
+				_, allowed := binding.inputToken()
+				require.True(t, allowed)
+			case "sudo":
+				require.NotNil(t, binding.sudoFence())
+			}
+		})
+	}
+}
+
+func TestDelayedDeadlineCannotReopenSession(t *testing.T) {
+	for _, outcome := range []string{"expired", "revoked", "paused", "ended", "new revision"} {
+		t.Run(outcome, func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			release, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer release()
+			r.now = func() time.Time { return wsNow.Add(time.Hour) }
+			switch outcome {
+			case "revoked":
+				server.readErr = errors.New("forbidden")
+			case "paused":
+				server.set(workSessionPaused, 2)
+			case "ended":
+				server.set(workSessionEnded, 2)
+			case "new revision":
+				server.set(workSessionActive, 2)
+			}
+			ws.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+			_, err = r.admit(t.Context(), ws, "delayed")
+			require.Error(t, err)
+			require.Equal(t, 2, server.reads)
+		})
+	}
+}
+
+func TestConcurrentSudoSharesExpiryRead(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r := newTestRegistry(server)
+	ws := attribution(1)
+	release, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer release()
+	r.now = func() time.Time { return ws.ExpiresAt }
+	server.state.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+	binding := &workSessionBinding{registry: r, attribution: ws}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			assert.NotNil(t, binding.sudoFence())
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, 2, server.reads)
+}
+
+func TestActiveMessageExtendsQueuedInputAndSudo(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r := newTestRegistry(server)
+	ws := attribution(1)
+	release, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: ws}
+	token, ok := binding.inputToken()
+	require.True(t, ok)
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	next := ws
+	next.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+	done, err := r.admit(t.Context(), next, "extended")
+	require.NoError(t, err)
+	defer done()
+	r.now = func() time.Time { return ws.ExpiresAt }
+	finish, err := (&workSessionBinding{registry: r, attribution: next}).beginProcessStart()
+	require.NoError(t, err)
+	finish()
+	unlock, allowed := binding.beginInput(token)
+	require.True(t, allowed)
+	unlock()
+	deadline, unregister, valid := binding.registerSudoAttempt(fence, &sudoAffirmativeAttempt{})
+	require.True(t, valid)
+	unregister()
+	assert.Equal(t, next.ExpiresAt, deadline)
+	assert.Equal(t, 1, server.reads)
+	r.now = func() time.Time { return next.ExpiresAt }
+	assert.Nil(t, binding.sudoFence())
+}

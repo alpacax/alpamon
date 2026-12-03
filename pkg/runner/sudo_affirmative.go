@@ -102,8 +102,7 @@ func writeSudoDenial[T SudoApprovalResponse | authRequestDenial](conn net.Conn, 
 // writeSudoInstanceVerdict caps only an affirmative. The fence callback
 // interrupts that attempt and cannot modify a later denial's deadline.
 func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) error {
-	now := time.Now()
-	takenAt := now
+	takenAt := time.Now()
 	if req.writer != nil && !req.writer.takenAt.IsZero() {
 		takenAt = req.writer.takenAt
 	}
@@ -120,7 +119,7 @@ func writeSudoInstanceVerdict(req *SudoRequest, response SudoApprovalResponse) e
 	}
 	defer unregister()
 	cutoff := deadline.Add(-sudoDenyWriteReserve)
-	if response.Approved && (!valid || !now.Before(cutoff)) {
+	if response.Approved && (!valid || !time.Now().Before(cutoff)) {
 		reason := "Work session fenced"
 		if req.fence == nil {
 			reason = context.DeadlineExceeded.Error()
