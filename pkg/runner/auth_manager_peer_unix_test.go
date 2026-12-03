@@ -144,3 +144,17 @@ func TestPeerCredentials_ReportsThisProcess(t *testing.T) {
 	assert.Equal(t, os.Getpid(), peer.pid)
 	assert.Equal(t, os.Geteuid(), peer.uid)
 }
+
+func TestMalformedCheckFromConnectingProcessReceivesDenial(t *testing.T) {
+	am := newTestAuthManager()
+	am.peerCreds = peerCredentials
+	client, server := dialAuthSocket(t)
+	frame, err := json.Marshal(map[string]any{"type": "check_user", "pid": os.Getpid(), "ppid": "invalid"})
+	require.NoError(t, err)
+	_, err = client.Write(frame)
+	require.NoError(t, err)
+	am.handleSudoRequest(server)
+	data, err := io.ReadAll(client)
+	require.NoError(t, err)
+	assertAuthDenial(t, data)
+}

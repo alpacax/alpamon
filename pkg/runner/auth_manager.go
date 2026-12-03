@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -565,6 +566,17 @@ type authRequestDenial struct {
 	Reason   string `json:"reason"`
 }
 
+// authReplyConn records the first write attempt, including partial writes.
+type authReplyConn struct {
+	net.Conn
+	started atomic.Bool
+}
+
+func (c *authReplyConn) Write(data []byte) (int, error) {
+	c.started.Store(true)
+	return c.Conn.Write(data)
+}
+
 func (am *AuthManager) handleSudoRequest(unixConn net.Conn) {
 	am.handleSudoRequestWithIdentity(unixConn, sudoIdentityFor, sessionID)
 }
@@ -586,12 +598,16 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}
 	}()
 
-	// Rejected requests receive a denial. A panic after the read can close
-	// the connection without a reply.
+	reply := &authReplyConn{Conn: unixConn}
+	defer safego.Recover("auth socket response", func() {
+		if !writerOwnsClose && !reply.started.Load() {
+			writeAuthRequestDenial(reply, "Communication error")
+		}
+	})
 	reader := &io.LimitedReader{R: unixConn, N: authRequestDrainLimit}
 	deny := func(reason string) {
 		drainRejectedAuthRequest(unixConn, reader)
-		writeAuthRequestDenial(unixConn, reason)
+		writeAuthRequestDenial(reply, reason)
 	}
 	peer, ok := am.verifyPeer(unixConn)
 	if !ok {
@@ -645,6 +661,14 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		return
 	}
 
+	var isAlpconReq IsAlpconRequest
+	if baseReq.Type == "check_user" {
+		if err := json.Unmarshal(frame, &isAlpconReq); err != nil {
+			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
+			deny("Invalid sudo_approval_request")
+			return
+		}
+	}
 	requestCtx, cancel := context.WithCancel(am.sudoRequestContext())
 	defer cancel()
 	if conn, ok := unixConn.(*net.UnixConn); ok && runtime.GOOS == "linux" && (baseReq.Type == "check_user" || baseReq.Type == "sudo_approval") {
@@ -661,23 +685,16 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	switch baseReq.Type {
 	case "check_user":
-		var isAlpconReq IsAlpconRequest
-		if err := json.Unmarshal(frame, &isAlpconReq); err != nil {
-			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
-			am.sendIsAlpconResponse(unixConn, "", "", 0, 0, false, false)
-			return
-		}
-
 		identity, session, managed, _, abandoned := am.selectSudoRequestFor(requestCtx, isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID, true)
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(unixConn, isAlpconReq, owner, false)
+			am.sendSudoCheck(reply, isAlpconReq, owner, false)
 			return
 		}
 		if abandoned {
 			am.mu.Unlock()
-			writeAuthRequestDenial(unixConn, "Request abandoned")
+			writeAuthRequestDenial(reply, "Request abandoned")
 			return
 		}
 		// PAM uses a positive check to request server approval even if the
@@ -695,10 +712,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		} else if observed != nil {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
 		}
-		am.sendSudoCheck(unixConn, isAlpconReq, session, unmatched)
+		am.sendSudoCheck(reply, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, frame, unixConn, binding, resolve, func(req *SudoRequest) {
+		am.handleBoundSudoApprovalRequestWithOwnership(requestCtx, frame, reply, binding, resolve, func(req *SudoRequest) {
 			writerOwnsClose = true
 			if socket != nil {
 				socket.writer = req.writer
@@ -707,7 +724,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		}, releaseSID...)
 
 	case "session_event":
-		am.handleSessionEvent(frame, unixConn)
+		am.handleSessionEvent(frame, reply)
 
 	default:
 		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
