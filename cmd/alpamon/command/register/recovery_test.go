@@ -84,6 +84,9 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	noRollback = false
 	noCloudProbe = true // keep detectCloudTags from touching the network
 	tags = nil
+	oldRetry := policyRetryPath
+	t.Cleanup(func() { policyRetryPath = oldRetry })
+	policyRetryPath = filepath.Join(filepath.Dir(cfg), "local-sudo-writer-retry")
 	oldPolicyPath := localSudoPolicyPath
 	t.Cleanup(func() { localSudoPolicyPath = oldPolicyPath })
 	localSudoPolicyPath = filepath.Join(filepath.Dir(cfg), "local-sudo-blocked")

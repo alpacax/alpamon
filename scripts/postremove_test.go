@@ -38,4 +38,14 @@ func TestPostremoveLocalSudoPolicy(t *testing.T) {
 			}
 		})
 	}
+	require.NoError(t, os.Remove(filepath.Join(bin, "flock")))
+	cmd := exec.Command("/bin/sh", scriptPath, "purge")
+	cmd.Env = []string{"PATH=" + bin}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), filepath.Join(dir, "local-sudo-blocked"))
+	assert.Contains(t, string(out), "/etc/alpamon/alpamon.conf")
+	assert.Contains(t, string(out), "flock unavailable")
+	assert.Contains(t, string(out), "/run/alpamon/local-sudo-writer-retry")
+
 }

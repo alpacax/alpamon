@@ -5,8 +5,8 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-func (am *AuthManager) loadLocalSudoPolicy(path, workspace string) {
-	write, blocked, err := sudopolicy.OpenWriter(path, workspace)
+func (am *AuthManager) loadLocalSudoPolicy(path, workspace, credential, retryPath string) {
+	write, blocked, err := sudopolicy.OpenWriter(path, workspace, credential, retryPath)
 	am.policyWrite = write
 	am.blockLocalSudo = blocked
 	am.policyDirty = err != nil
@@ -23,6 +23,9 @@ func (am *AuthManager) UpdateBlockLocalSudo(value bool) {
 	am.blockLocalSudo = value
 	am.mu.Unlock()
 	if !changed && !am.policyDirty {
+		return
+	}
+	if am.policyWrite == nil && am.policyDirty {
 		return
 	}
 	if am.policyWrite != nil {

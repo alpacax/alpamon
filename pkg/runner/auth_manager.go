@@ -27,6 +27,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog"
@@ -295,7 +296,7 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			if session != nil {
 				workspace = session.BaseURL
 			}
-			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace)
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace, config.GlobalSettings.ConfigPath, filepath.Join(utils.RunDir(), sudopolicy.RetryFilename))
 		}
 	})
 

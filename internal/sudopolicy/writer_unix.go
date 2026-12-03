@@ -33,18 +33,40 @@ func locked(path string, fn func() error) error {
 	return fn()
 }
 
-func OpenWriter(path, workspace string) (write func(bool, int) error, blocked bool, err error) {
+func OpenWriter(path, workspace, credential, retryPath string) (write func(bool, int) error, blocked bool, err error) {
 	err = locked(path, func() error {
 		state, loadErr := Load(path, workspace)
 		blocked = state
 		lease := filepath.Join(filepath.Dir(path), writerName)
 		generation := rand.Text()
-		if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
+		// A new daemon supersedes any earlier pending retry.
+		if err := removeIfPresent(retryPath); err != nil {
 			return errors.Join(loadErr, err)
+		}
+		initErr := os.WriteFile(lease, []byte(generation), 0600)
+		pending := initErr != nil
+		var registration os.FileInfo
+		if pending {
+			var statErr error
+			registration, statErr = os.Stat(credential)
+			if statErr != nil {
+				return errors.Join(loadErr, initErr, statErr)
+			}
+			// Keep retry authority on the runtime filesystem if the data disk rejects the lease.
+			if err := os.MkdirAll(filepath.Dir(retryPath), 0750); err != nil {
+				return errors.Join(loadErr, initErr, err)
+			}
+			if err := os.WriteFile(retryPath, []byte(generation), 0600); err != nil {
+				return errors.Join(loadErr, initErr, err)
+			}
 		}
 		write = func(value bool, owner int) error {
 			return locked(path, func() error {
-				current, err := os.ReadFile(lease)
+				active := lease
+				if pending {
+					active = retryPath
+				}
+				current, err := os.ReadFile(active)
 				if errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
@@ -54,23 +76,53 @@ func OpenWriter(path, workspace string) (write func(bool, int) error, blocked bo
 				if string(current) != generation {
 					return nil
 				}
+				if pending {
+					info, err := os.Stat(credential)
+					if errors.Is(err, os.ErrNotExist) {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					if !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(registration, info) || registration.ModTime() != info.ModTime() {
+						return nil
+					}
+					if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
+						return err
+					}
+					if err := removeIfPresent(retryPath); err != nil {
+						return err
+					}
+					pending = false
+				}
 				if value {
 					return Store(path, workspace, owner)
 				}
 				return Clear(path)
 			})
 		}
-		return loadErr
+		return errors.Join(loadErr, initErr)
 	})
 	return
 }
 
-func Revoke(path string) error {
+func removeIfPresent(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func Revoke(path, retryPath string) error {
 	err := locked(path, func() error {
 		if err := os.Remove(filepath.Join(filepath.Dir(path), writerName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return Clear(path)
+		if err := Clear(path); err != nil {
+			return err
+		}
+		return removeIfPresent(retryPath)
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

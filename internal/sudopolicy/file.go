@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 )
 
+const RetryFilename = "local-sudo-writer-retry"
+
 const Filename = "local-sudo-blocked"
 
 func syncDir(path string) error {

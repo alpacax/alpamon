@@ -15,13 +15,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var policyRetryPath = filepath.Join(utils.RunDir(), sudopolicy.RetryFilename)
 var localSudoPolicyPath = filepath.Join(utils.DataDir(), sudopolicy.Filename)
 
 func clearLocalSudoPolicy() error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	return sudopolicy.Revoke(localSudoPolicyPath)
+	return sudopolicy.Revoke(localSudoPolicyPath, policyRetryPath)
 }
 
 var (

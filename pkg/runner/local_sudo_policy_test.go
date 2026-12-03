@@ -29,7 +29,7 @@ func TestLocalSudoPolicyRestart(t *testing.T) {
 	start := func(workspace string) *AuthManager {
 		am := newTestAuthManager()
 		am.policyUID = os.Geteuid()
-		am.loadLocalSudoPolicy(path, workspace)
+		am.loadLocalSudoPolicy(path, workspace, filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
 		previous := SwapAuthManager(am)
 		defer SwapAuthManager(previous)
 		syncAccessPolicy(&scheduler.Session{BaseURL: "https://workspace.invalid", Client: &http.Client{Transport: offlinePolicyTransport{}}})
@@ -63,7 +63,7 @@ func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
 	path := filepath.Join(dir, "local-sudo-blocked")
 	am := newTestAuthManager()
 	am.policyUID = os.Geteuid()
-	am.loadLocalSudoPolicy(path, "one")
+	am.loadLocalSudoPolicy(path, "one", filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
 	require.NoError(t, os.Mkdir(path, 0700))
 	child := filepath.Join(path, "child")
 	require.NoError(t, os.WriteFile(child, nil, 0600))
@@ -132,8 +132,8 @@ func TestRevokedDaemonCannotPublishPolicy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "local-sudo-blocked")
 	am := newTestAuthManager()
 	am.policyUID = os.Geteuid()
-	am.loadLocalSudoPolicy(path, "one")
-	require.NoError(t, sudopolicy.Revoke(path))
+	am.loadLocalSudoPolicy(path, "one", filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
+	require.NoError(t, sudopolicy.Revoke(path, filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename)))
 	am.UpdateBlockLocalSudo(true)
 	_, err := os.Stat(path)
 	assert.ErrorIs(t, err, os.ErrNotExist)
@@ -151,4 +151,60 @@ func TestLocalSudoPersistenceOutsideAuthLock(t *testing.T) {
 	}
 	am.UpdateBlockLocalSudo(true)
 	am.UpdateBlockLocalSudo(false)
+}
+
+func TestLocalSudoWriterInitializationRetry(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "registration"), []byte("registered"), 0600))
+		path := filepath.Join(dir, sudopolicy.Filename)
+		if !blocked {
+			require.NoError(t, sudopolicy.Store(path, "one", os.Geteuid()))
+		}
+		lease := filepath.Join(dir, "local-sudo-writer")
+		require.NoError(t, os.Mkdir(lease, 0700))
+		am := newTestAuthManager()
+		am.policyUID = os.Geteuid()
+		am.loadLocalSudoPolicy(path, "one", filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
+		am.UpdateBlockLocalSudo(blocked)
+		assert.True(t, am.policyDirty)
+		require.NoError(t, os.Remove(lease))
+		am.UpdateBlockLocalSudo(blocked)
+		assert.False(t, am.policyDirty)
+		saved, err := sudopolicy.Load(path, "one")
+		require.NoError(t, err)
+		assert.Equal(t, blocked, saved)
+	}
+}
+
+func TestPendingLocalSudoWriterRequiresRegistration(t *testing.T) {
+	for _, state := range []string{"retained", "removed", "replaced"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, sudopolicy.Filename)
+		credential := filepath.Join(dir, "registration")
+		retry := filepath.Join(dir, sudopolicy.RetryFilename)
+		require.NoError(t, os.WriteFile(credential, []byte("registered"), 0600))
+		lease := filepath.Join(dir, "local-sudo-writer")
+		require.NoError(t, os.Mkdir(lease, 0700))
+		am := newTestAuthManager()
+		am.policyUID = os.Geteuid()
+		am.loadLocalSudoPolicy(path, "one", credential, retry)
+		require.True(t, am.policyDirty)
+		require.NoError(t, os.Remove(lease))
+		switch state {
+		case "retained":
+			require.NoError(t, sudopolicy.Revoke(path, retry))
+		case "replaced":
+			replacement := filepath.Join(dir, "replacement")
+			require.NoError(t, os.WriteFile(replacement, []byte("new registration"), 0600))
+			require.NoError(t, os.Rename(replacement, credential))
+		case "removed":
+			require.NoError(t, os.Remove(credential))
+		}
+		am.UpdateBlockLocalSudo(true)
+		_, err := os.Stat(path)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(lease)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
 }

@@ -21,6 +21,9 @@ import (
 func setupTempDataDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	oldRunDir := policyRunDir
+	policyRunDir = func() string { return dir }
+	t.Cleanup(func() { policyRunDir = oldRunDir })
 	orig := dataDirFnAtom.Load().(func() string)
 	dataDirFnAtom.Store(func() string { return dir })
 	t.Cleanup(func() { dataDirFnAtom.Store(orig) })
@@ -165,6 +168,18 @@ func TestRollback_RestoresConf(t *testing.T) {
 	// is queued.
 	assert.FileExists(t, backupPath, "backup unexpectedly removed before restart was scheduled")
 	assert.FileExists(t, MarkerPath(), "marker unexpectedly removed before restart was scheduled")
+}
+
+func TestRollbackPolicyCleanupFailureContinuesToRestart(t *testing.T) {
+	dir := setupTempDataDir(t)
+	lease := filepath.Join(dir, "local-sudo-writer")
+	require.NoError(t, os.Mkdir(lease, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(lease, "entry"), nil, 0600))
+	scheduled := false
+	err := rollback(&PendingState{BackupConfPath: filepath.Join(dir, "missing")}, filepath.Join(dir, "alpamon.conf"), false, "", func(time.Duration) error { scheduled = true; return nil })
+	require.NoError(t, err)
+	assert.True(t, scheduled)
+
 }
 
 func TestRollback_TolerantOfMissingBackup(t *testing.T) {
