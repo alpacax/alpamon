@@ -13,7 +13,7 @@ import (
 )
 
 // v2.9.3 did not join accepted reads at shutdown. Give them a shared
-// grace period without imposing a read deadline on the sockets.
+// grace period; shutdown sets no read deadline on the sockets.
 const authShutdownReadGrace = 10 * time.Second
 
 // acceptedAuthSocket tracks the request handler until it completes or hands
