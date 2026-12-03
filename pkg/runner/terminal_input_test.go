@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -49,6 +51,74 @@ func governedInput(t *testing.T, binding *workSessionBinding, msg []byte) []byte
 	binary.BigEndian.PutUint64(queued, token)
 	copy(queued[terminalInputTokenSize:], msg)
 	return queued
+}
+
+func TestExpiryReadPreservesArrivalGeneration(t *testing.T) {
+	for _, operation := range []string{"frame", "sudo"} {
+		for _, change := range []string{"extension", "pause-resume", "replacement"} {
+			t.Run(operation+"/"+change, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					server := &fakeControlServer{}
+					server.set(workSessionActive, 1)
+					ws := attribution(1)
+					r := newTestRegistry(server)
+					release, err := r.admit(t.Context(), ws, "original")
+					require.NoError(t, err)
+					defer release()
+					s := r.sessions[ws.ID]
+					s.expiresAt = wsNow
+					started, finish := make(chan struct{}), make(chan struct{})
+					r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+						close(started)
+						<-finish
+						return server.state, nil
+					}
+					b := &workSessionBinding{r, ws}
+					var output bytes.Buffer
+					pc := &PtyClient{workSession: b, wsToPty: make(chan []byte, 1), input: terminalInput{writer: &output}}
+					result := make(chan bool, 1)
+					go func() {
+						if operation == "sudo" {
+							result <- b.sudoFence() != nil
+						} else {
+							result <- pc.enqueueInput(t.Context(), []byte("frame"))
+						}
+					}()
+					<-started
+					switch change {
+					case "pause-resume":
+						cc := &ControlClient{workSessions: r}
+						cc.HandleMessage(pauseFrame(t, 2))
+						cc.HandleMessage(resumeFrame(t, 3))
+					case "replacement":
+						r.mu.Lock()
+						delete(r.sessions, ws.ID)
+						replacement := r.session(ws.ID)
+						replacement.known, replacement.state, replacement.expiresAt = true, workSessionActive, ws.ExpiresAt
+						replacement.controlVersion = s.controlVersion
+						r.mu.Unlock()
+					}
+					close(finish)
+					accepted := <-result
+					if operation == "sudo" {
+						assert.Equal(t, change == "extension", accepted)
+						return
+					}
+					require.True(t, accepted)
+					select {
+					case frame := <-pc.wsToPty:
+						require.NoError(t, pc.writeQueuedInput(frame))
+					default:
+					}
+					if change == "extension" {
+						assert.Equal(t, "frame", output.String())
+					} else {
+						assert.Empty(t, output.String())
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestPauseIsBoundedByAStalledTerminalWrite(t *testing.T) {

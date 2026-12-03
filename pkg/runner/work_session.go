@@ -731,8 +731,12 @@ func (r *WorkSessionRegistry) readControlState(ctx context.Context, id string, e
 		return err
 	}
 	r.mu.Lock()
-	s := r.sessions[id]
 	defer r.mu.Unlock()
+	return r.readControlStateLocked(ctx, id, expiredOnly)
+}
+
+func (r *WorkSessionRegistry) readControlStateLocked(ctx context.Context, id string, expiredOnly bool) error {
+	s := r.sessions[id]
 	if expiredOnly && (!r.expiredLocked(s) || r.now().Before(s.retryExpiryAt)) {
 		return nil
 	}
@@ -776,7 +780,6 @@ func (r *WorkSessionRegistry) readLocked(ctx context.Context, id string, s *trac
 	return pending.err
 }
 
-// startReadLocked starts the shared read.
 func (r *WorkSessionRegistry) startReadLocked(ctx context.Context, deadline time.Time, id string, s *trackedWorkSession, expiredOnly bool) {
 	pending := &workSessionRead{done: make(chan struct{})}
 	s.reading = pending
@@ -1671,7 +1674,7 @@ func (b *workSessionBinding) registerSudoAttempt(fence context.Context, attempt 
 	_ = r.refreshExpired(fence, b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	session := b.sudoSessionLocked()
+	session := b.activeSessionLocked()
 	if session == nil || session.sudoContext != fence || fence.Err() != nil {
 		return time.Time{}, func() {}, false
 	}
@@ -1686,7 +1689,7 @@ func (b *workSessionBinding) registerSudoAttempt(fence context.Context, attempt 
 	}, true
 }
 
-func (b *workSessionBinding) sudoSessionLocked() *trackedWorkSession {
+func (b *workSessionBinding) activeSessionLocked() *trackedWorkSession {
 	r := b.registry
 	s := r.sessions[b.attribution.ID]
 	if s == nil || !s.known || s.state != workSessionActive ||
@@ -1696,12 +1699,27 @@ func (b *workSessionBinding) sudoSessionLocked() *trackedWorkSession {
 	return s
 }
 
+// arrivalSessionLocked returns with the registry locked, even when a refresh
+// released it and a control transition invalidated the arriving request.
+func (b *workSessionBinding) arrivalSessionLocked() *trackedWorkSession {
+	r := b.registry
+	s := r.sessions[b.attribution.ID]
+	if !r.expiredLocked(s) {
+		return b.activeSessionLocked()
+	}
+	version := s.controlVersion
+	_ = r.readControlStateLocked(context.Background(), b.attribution.ID, true)
+	if r.sessions[b.attribution.ID] != s || s.controlVersion != version {
+		return nil
+	}
+	return b.activeSessionLocked()
+}
+
 func (b *workSessionBinding) sudoFence() context.Context {
 	r := b.registry
-	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := b.sudoSessionLocked()
+	s := b.arrivalSessionLocked()
 	if s == nil {
 		return nil
 	}
@@ -1735,14 +1753,13 @@ func (b *workSessionBinding) inputToken() (uint64, bool) {
 		return 0, true
 	}
 	r := b.registry
-	_ = r.refreshExpired(context.Background(), b.attribution.ID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := r.sessions[b.attribution.ID]
+	s := b.arrivalSessionLocked()
 	if s == nil {
 		return 0, false
 	}
-	return s.controlVersion, s.known && s.state == workSessionActive && (s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
+	return s.controlVersion, true
 }
 
 // inputWriteStarted counts a terminal write the caller starts while holding
