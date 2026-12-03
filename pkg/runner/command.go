@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -110,6 +111,7 @@ func (cr *CommandRunner) newChunkCallback() func(ctx context.Context, content st
 func (cr *CommandRunner) Run(ctx context.Context) error {
 	var exitCode int
 	var result string
+	reportFinish := cr.command.ID != ""
 	start := time.Now()
 
 	defer func() {
@@ -118,7 +120,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		if cr.finishCancellation != nil {
 			cancelled, survivors = cr.finishCancellation()
 		}
-		if cr.command.ID != "" {
+		if reportFinish {
 			finURL := fmt.Sprintf(eventCommandFinURL, cr.command.ID)
 			payload := protocol.NewCommandResponse(exitCode == 0, result, time.Since(start).Seconds(), exitCode)
 			payload.Cancelled, payload.Survivors = cancelled, survivors
@@ -243,6 +245,12 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 
 	if cr.planStep != nil {
 		startCtx, err := cr.planStep.admit(ctx, cr.apiSession, cr.command.ID)
+		if errors.Is(err, planstep.ErrConsumed) {
+			// Only the original delivery can report the execution outcome.
+			reportFinish = false
+			log.Info().Str("command_id", cr.command.ID).Msg("Ignored consumed plan-step delivery.")
+			return nil
+		}
 		if err != nil {
 			exitCode = 1
 			result = err.Error()

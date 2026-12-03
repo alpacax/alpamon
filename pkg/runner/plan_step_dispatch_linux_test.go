@@ -33,6 +33,8 @@ type planStepDispatchTestExecutor struct {
 	t           *testing.T
 	credentials *syscall.SysProcAttr
 	starts      atomic.Int32
+	started     chan struct{}
+	resume      chan struct{}
 }
 
 func (*planStepDispatchTestExecutor) HasHandler(string) bool { return true }
@@ -58,6 +60,11 @@ func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command stri
 		return 1, err.Error(), err
 	}
 	d.starts.Add(1)
+	close(d.started)
+	select {
+	case <-d.resume:
+	case <-ctx.Done():
+	}
 	if err := cmd.Wait(); err != nil {
 		return 1, err.Error(), err
 	}
@@ -138,7 +145,7 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			})
 
 			credentials := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 12345, Gid: 12346}}
-			dispatcher := &planStepDispatchTestExecutor{t: t, credentials: credentials}
+			dispatcher := &planStepDispatchTestExecutor{t: t, credentials: credentials, started: make(chan struct{}), resume: make(chan struct{})}
 			registry := newWorkSessionRegistry(nil, nil)
 			const sessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 			tracked := registry.session(sessionID)
@@ -185,6 +192,27 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			require.NoError(t, err)
 
 			wc.handlePlanStep(payload)
+			if tc.refusal == "" {
+				select {
+				case <-dispatcher.started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing original start")
+				}
+				// The original worker is occupied. A second worker handles the
+				// identical delivery, then signals when its Run has returned.
+				replays := pool.NewPool(1, 2)
+				defer func() { assert.NoError(t, replays.Shutdown(5*time.Second)) }()
+				wc.pool = replays
+				wc.handlePlanStep(payload)
+				done := make(chan struct{})
+				require.NoError(t, replays.Submit(ctx, func() error { close(done); return nil }))
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("duplicate did not finish")
+				}
+				close(dispatcher.resume)
+			}
 			var result protocol.CommandResponse
 			select {
 			case result = <-results:
