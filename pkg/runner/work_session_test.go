@@ -274,6 +274,32 @@ func TestExpiredSessionIsRefused(t *testing.T) {
 	assert.ErrorIs(t, err, errWorkSessionExpired)
 }
 
+func TestShutdownStopsInputAndStartsButKeepsSudoReplies(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	release, err := r.admit(context.Background(), attribution(0), "cmd-open")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+	token, ok := binding.inputToken()
+	require.True(t, ok)
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	(&ControlClient{workSessions: r}).StopWork()
+
+	assert.False(t, binding.inputAllowed())
+	_, ok = binding.inputToken()
+	assert.False(t, ok)
+	finish, ok := binding.beginInput(context.Background(), token)
+	finish()
+	assert.False(t, ok, "input queued before shutdown must not be written")
+	_, err = binding.beginProcessStart()
+	assert.ErrorIs(t, err, errWorkSessionStateUnknown)
+	assert.NoError(t, fence.Err())
+}
+
 func TestTerminalInputFollowsTheFence(t *testing.T) {
 	server := &fakeControlServer{}
 	server.set(workSessionActive, 0)

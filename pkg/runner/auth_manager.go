@@ -1243,8 +1243,8 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		// Only the release SID or direct parent may establish a route.
 		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
-	// Released PAM interprets a negative check as a local authentication
-	// fallback. Apply ownership and lifecycle vetoes on the approval request.
+	// A check only reports whether the process is tracked. Ownership and
+	// lifecycle vetoes apply to the approval request.
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}

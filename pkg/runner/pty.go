@@ -179,7 +179,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	}
 	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
 		var err error
-		pc.ptmx, err = pty.StartWithSize(cmd, initialSize)
+		pc.ptmx, err = startTerminal(cmd, initialSize)
 		return err
 	})
 	if err != nil {
@@ -771,4 +771,11 @@ func (m *TerminalManager) untrackPID(pid int, owner *SessionInfo) {
 		return
 	}
 	m.auth.removeSudoOwner(pid, owner)
+}
+
+// startTerminal opens a new terminal on every call. A failed start leaves its
+// closed one on cmd, and a retry would reuse it.
+func startTerminal(cmd *exec.Cmd, size *pty.Winsize) (*os.File, error) {
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	return pty.StartWithSize(cmd, size)
 }

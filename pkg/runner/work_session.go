@@ -441,6 +441,8 @@ type WorkSessionRegistry struct {
 	sessions map[string]*trackedWorkSession
 	// ended lists the tracked ended sessions, oldest first.
 	ended []string
+	// stopped refuses terminal input and process starts during shutdown.
+	stopped bool
 
 	// actions orders reconciliation with release/adoption. When both locks
 	// are needed, actions precedes mu. The control reader only takes mu.
@@ -1029,6 +1031,12 @@ func (r *WorkSessionRegistry) endProcesses(id string, s *trackedWorkSession) (Pr
 // control socket, which may have missed control messages.
 func (r *WorkSessionRegistry) reconcileAll(ctx context.Context) {
 	r.reconcileIDs(ctx, r.invalidateAll())
+}
+
+func (r *WorkSessionRegistry) stopWork() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
 }
 
 func (r *WorkSessionRegistry) invalidateAll() []string {
@@ -1755,7 +1763,7 @@ func (b *workSessionBinding) inputAllowed() bool {
 	r := b.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return b.arrivalSessionLocked() != nil
+	return !r.stopped && b.arrivalSessionLocked() != nil
 }
 
 func (b *workSessionBinding) inputToken() (terminalInputToken, bool) {
@@ -1766,7 +1774,7 @@ func (b *workSessionBinding) inputToken() (terminalInputToken, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.sessions[b.attribution.ID]
-	if s == nil || !s.known || s.state != workSessionActive {
+	if r.stopped || s == nil || !s.known || s.state != workSessionActive {
 		return terminalInputToken{}, false
 	}
 	return terminalInputToken{s, s.controlVersion}, true
@@ -1793,7 +1801,7 @@ func (b *workSessionBinding) beginInput(ctx context.Context, token terminalInput
 	_ = r.refreshExpired(ctx, b.attribution.ID)
 	s.input.RLock()
 	r.mu.Lock()
-	allowed = ctx.Err() == nil && r.sessions[b.attribution.ID] == s && s.controlVersion == token.version && s.known && s.state == workSessionActive &&
+	allowed = !r.stopped && ctx.Err() == nil && r.sessions[b.attribution.ID] == s && s.controlVersion == token.version && s.known && s.state == workSessionActive &&
 		(s.expiresAt.IsZero() || r.now().Before(s.expiresAt))
 	r.mu.Unlock()
 	if !allowed {
@@ -1814,7 +1822,7 @@ func (b *workSessionBinding) beginProcessStart() (func(), error) {
 	s := r.sessions[b.attribution.ID]
 	var err error
 	switch {
-	case s == nil:
+	case s == nil, r.stopped:
 		err = errWorkSessionStateUnknown
 	case s.known && s.state == workSessionPaused:
 		err = errWorkSessionPaused

@@ -3,6 +3,7 @@ package runner
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -50,6 +51,30 @@ func TestStartCommandWithoutCgroup(t *testing.T) {
 			assert.Equal(t, 2, calls)
 		})
 	}
+}
+
+func TestTerminalStartRetryUsesANewTerminal(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "test -t 0 && test -t 1 && test -t 2")
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: 123}
+	var ptmx *os.File
+	calls := 0
+	started, err := commandgroup.StartCommand(t.Context(), cmd, func(c *exec.Cmd) error {
+		calls++
+		var err error
+		if calls > 1 {
+			ptmx, err = startTerminal(c, nil)
+			return err
+		}
+		path, attr := c.Path, c.SysProcAttr
+		c.Path, c.SysProcAttr = filepath.Join(t.TempDir(), "missing"), nil
+		_, err = startTerminal(c, nil)
+		c.Path, c.SysProcAttr = path, attr
+		return err
+	})
+	require.NoError(t, err)
+	defer func() { _ = ptmx.Close() }()
+	assert.Equal(t, 2, calls)
+	assert.NoError(t, started.Wait())
 }
 
 func TestPrepareCommandSessionPublishesOnReleaseHook(t *testing.T) {
