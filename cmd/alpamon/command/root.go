@@ -156,9 +156,6 @@ func runAgent(ready chan<- struct{}) {
 
 	log.Info().Msgf("%s initialized and running.", name)
 
-	// Commit - pass context manager for coordinated lifecycle management
-	runner.CommitAsync(session, commissioned, ctxManager)
-
 	// DB
 	client := db.InitDB()
 
@@ -177,6 +174,9 @@ func runAgent(ready chan<- struct{}) {
 	controlClient := runner.NewControlClient()
 	controlClient.SetWorkSessions(wsClient.WorkSessions())
 	authManager := runner.GetAuthManager(controlClient, session)
+	// Commit - pass context manager for coordinated lifecycle management
+	runner.CommitAsync(session, commissioned, ctxManager)
+
 	if client != nil { // a store on a nil client would pass the nil check and panic
 		authManager.UseAccessEventStore(db.NewAccessEventOutboxStore(client))
 	}

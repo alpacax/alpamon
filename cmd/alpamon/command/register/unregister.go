@@ -4,12 +4,25 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 )
+
+var localSudoPolicyPath = filepath.Join(utils.DataDir(), sudopolicy.Filename)
+
+func clearLocalSudoPolicy() error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	return sudopolicy.Clear(localSudoPolicyPath)
+}
 
 var (
 	unregisterSSLVerify  bool
@@ -66,13 +79,13 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	case os.IsNotExist(statErr):
 		fmt.Printf("No registration found at %s.\n", configPath)
 		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
-		return nil
+		return clearLocalSudoPolicy()
 	case statErr != nil:
 		return fmt.Errorf("inspect config %s: %w", configPath, statErr)
 	case info.Size() == 0:
 		fmt.Printf("No registration found at %s (empty config).\n", configPath)
 		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
-		return nil
+		return clearLocalSudoPolicy()
 	}
 
 	// Read best-effort: srv is nil when the config is present but malformed
@@ -111,6 +124,9 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		fmt.Printf("Warning: failed to remove service: %v\n", err)
 	}
 
+	if err := clearLocalSudoPolicy(); err != nil {
+		return fmt.Errorf("clear local sudo policy: %w", err)
+	}
 	if !unregisterKeepConfig {
 		if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove config %s: %w", configPath, err)

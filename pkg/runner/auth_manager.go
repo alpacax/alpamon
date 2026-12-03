@@ -25,6 +25,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -223,10 +224,12 @@ type AuthManager struct {
 	listener        net.Listener  // guarded by socketMu
 	acceptDone      chan struct{} // guarded by socketMu
 	// peerCreds reads the kernel's view of an auth.sock peer; nil drops every connection.
-	peerCreds         func(net.Conn) (peerCred, error)
-	session           *scheduler.Session
-	blockLocalSudo    bool
-	detectLocalAccess bool
+	peerCreds                   func(net.Conn) (peerCred, error)
+	session                     *scheduler.Session
+	policyPath, policyWorkspace string
+	policyUID                   int
+	blockLocalSudo              bool
+	detectLocalAccess           bool
 	// outbox holds non-Alpacon access events until the server has them. Set
 	// once by UseAccessEventStore before Start; nil means events are dropped.
 	outbox *accessEventOutbox
@@ -283,27 +286,29 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			session:         session,
 			peerCreds:       peerCredentials,
 		}
+		if runtime.GOOS != "windows" {
+			workspace := ""
+			if session != nil {
+				workspace = session.BaseURL
+			}
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace)
+		}
 	})
 
 	if authManager.controlClient == nil {
 		authManager.controlClient = controlClient
 	}
 
-	if authManager.session == nil {
+	if authManager.session == nil && session != nil {
+		authManager.mu.Lock()
+		if authManager.policyPath != "" {
+			authManager.loadLocalSudoPolicy(authManager.policyPath, session.BaseURL)
+		}
+		authManager.mu.Unlock()
 		authManager.session = session
 	}
 
 	return authManager
-}
-
-func (am *AuthManager) UpdateBlockLocalSudo(value bool) {
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	if am.blockLocalSudo == value {
-		return
-	}
-	am.blockLocalSudo = value
-	log.Info().Bool("block_local_sudo", value).Msg("Updated block_local_sudo setting")
 }
 
 func (am *AuthManager) UpdateDetectLocalAccess(value bool) {
@@ -648,7 +653,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, false)
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && commandgroup.ContainsCommandGroup(identity.group))
 			return
 		}
 		if abandoned {
@@ -736,7 +741,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case blockLocal:
+		case blockLocal || commandgroup.ContainsCommandGroup(identity.group):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1237,6 +1242,9 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	}
 	// Released PAM interprets a negative check as a local authentication
 	// fallback. Apply ownership and lifecycle vetoes on the approval request.
+	if groupOwner == nil && commandgroup.ContainsCommandGroup(identity.group) {
+		return identity, nil, true, nil, false
+	}
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}

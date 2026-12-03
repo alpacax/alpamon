@@ -19,8 +19,6 @@ type groupKey struct{}
 
 const ownershipAttribute = "trusted.alpamon.command"
 
-const prefix = "alpamon-command-"
-
 func RealUID(pid int) string {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {

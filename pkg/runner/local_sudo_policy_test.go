@@ -1,0 +1,85 @@
+//go:build !windows
+
+package runner
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type offlinePolicyTransport struct{}
+
+func (offlinePolicyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("server unreachable")
+}
+
+func TestLocalSudoPolicyRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local-sudo-blocked")
+	start := func(workspace string) *AuthManager {
+		am := newTestAuthManager()
+		am.policyUID = os.Geteuid()
+		am.loadLocalSudoPolicy(path, workspace)
+		previous := SwapAuthManager(am)
+		defer SwapAuthManager(previous)
+		syncAccessPolicy(&scheduler.Session{BaseURL: "https://workspace.invalid", Client: &http.Client{Transport: offlinePolicyTransport{}}})
+		return am
+	}
+	am := start("one")
+	require.False(t, am.blockLocalSudo)
+	am.UpdateBlockLocalSudo(true)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	assert.True(t, start("one").blockLocalSudo)
+	am.UpdateBlockLocalSudo(false)
+	assert.False(t, start("one").blockLocalSudo)
+	_, err = os.Stat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	am.UpdateBlockLocalSudo(true)
+	assert.False(t, start("two").blockLocalSudo)
+	_, err = os.Stat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bad", "local-sudo-blocked")
+	am := newTestAuthManager()
+	am.loadLocalSudoPolicy(path, "one")
+	require.NoError(t, os.WriteFile(filepath.Dir(path), nil, 0600))
+	am.UpdateBlockLocalSudo(true)
+	assert.True(t, am.blockLocalSudo)
+	am.UpdateBlockLocalSudo(false)
+	assert.True(t, am.blockLocalSudo)
+}
+
+func TestRetiredCommandGroupSelection(t *testing.T) {
+	const group = "/agent/alpamon-command-retired"
+	am := newTestAuthManager()
+	am.addPIDCommandMapping(42, "retired", "alice", group)
+	am.RemovePIDCommandMapping(42, "retired")
+	for _, manager := range []*AuthManager{am, newTestAuthManager()} {
+		for _, path := range []string{group, group + "/worker", "/user.slice"} {
+			resolve := func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{group: path, processUID: "1000"} }
+			client, agent := net.Pipe()
+			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+			go manager.handleSudoRequestWithIdentity(agent, resolve)
+			req := SudoApprovalRequest{Type: "sudo_approval", PID: 900, PPID: 901, RequestID: "900"}
+			require.NoError(t, json.NewEncoder(client).Encode(req))
+			var response SudoApprovalResponse
+			require.NoError(t, json.NewDecoder(client).Decode(&response))
+			require.NoError(t, client.Close())
+			assert.Equal(t, path == "/user.slice", response.Approved)
+		}
+	}
+}

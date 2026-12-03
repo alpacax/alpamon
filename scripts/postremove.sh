@@ -1,5 +1,9 @@
 #!/bin/sh
 
+case "$1" in
+    remove|purge|0) rm -f /var/lib/alpamon/local-sudo-blocked || exit 1 ;;
+esac
+
 FILES_TO_REMOVE="
   /etc/alpamon/alpamon.conf
   /usr/lib/tmpfiles.d/alpamon.conf

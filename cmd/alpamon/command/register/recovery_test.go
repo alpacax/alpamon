@@ -84,6 +84,9 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	noRollback = false
 	noCloudProbe = true // keep detectCloudTags from touching the network
 	tags = nil
+	oldPolicyPath := localSudoPolicyPath
+	t.Cleanup(func() { localSudoPolicyPath = oldPolicyPath })
+	localSudoPolicyPath = filepath.Join(filepath.Dir(cfg), "local-sudo-blocked")
 	configPath = cfg
 	detectCloud = func(context.Context) (*cloud.Metadata, error) { return nil, cloud.ErrNoCloudProvider }
 
@@ -321,8 +324,13 @@ func TestRunUnregister_DeletesRemoteServiceAndConfig(t *testing.T) {
 	var removeCalled bool
 	removeServiceFn = func() error { removeCalled = true; return nil }
 
+	require.NoError(t, os.WriteFile(localSudoPolicyPath, nil, 0600))
 	err := runUnregister(testCmd(), nil)
 	require.NoError(t, err)
+	if runtime.GOOS != "windows" {
+		_, err = os.Stat(localSudoPolicyPath)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
 	assert.True(t, deleted, "unregister must DELETE the remote record")
 	assert.Contains(t, auth, `id="srv-1"`, "unregister must authenticate with the server id/key")
 	assert.True(t, removeCalled, "unregister must remove the OS service")
