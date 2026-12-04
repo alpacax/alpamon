@@ -9,13 +9,22 @@ import (
 
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/tunnel"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
 
 // platformCommands returns the subcommands that exist on Unix only.
 func platformCommands() []*cobra.Command {
-	return []*cobra.Command{tunnel.TunnelDaemonCmd}
+	return []*cobra.Command{tunnel.TunnelDaemonCmd, {
+		Use:          "file-entrypoint <path>",
+		Hidden:       true,
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		RunE: func(_ *cobra.Command, args []string) error {
+			return runner.CopyFileEntrypoint(os.Stdout, args[0])
+		},
+	}}
 }
 
 func setupSignalHandler(ctxManager *agent.ContextManager) {

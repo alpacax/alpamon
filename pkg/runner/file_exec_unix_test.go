@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +21,63 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == "file-entrypoint" && os.Args[2] == "--" {
+		if err := CopyFileEntrypoint(os.Stdout, os.Args[3]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestPrepareFileCommand_RefusesDifferentAccountWhenNonRoot(t *testing.T) {
+	skipIfNoVerifiedFileExec(t)
+	if os.Geteuid() == 0 {
+		t.Skip("the root agent can use the requested account")
+	}
+	content := []byte("printf 'fixture\\n'\n")
+	path := writeScript(t, content)
+	cr := &CommandRunner{command: fileCommand(t, "", path, "/bin/sh", nil, digestOf(content))}
+	cr.command.User = "root"
+
+	args, refusal := cr.prepareFileCommand(t.Context())
+
+	if args != nil {
+		t.Cleanup(func() { _ = args.VerifiedFile.Close() })
+	}
+	require.NotNil(t, refusal)
+	assert.Equal(t, FileOpenFailedCode, refusal.code)
+	assert.ErrorContains(t, refusal.err, "cannot read the entrypoint as root")
+}
+
+func TestFileEntrypointHonorsReadPermissionsWhenRootOrNonRoot(t *testing.T) {
+	base := t.TempDir()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	attr := &syscall.SysProcAttr{}
+	mode := os.FileMode(0000)
+	if os.Geteuid() == 0 {
+		base = makeWorkerTestDirectory(t)
+		executable = copyWorkerTestExecutable(t, base, executable)
+		uid, gid := lookupNobodyIDs(t)
+		attr.Credential = &syscall.Credential{Uid: uid, Gid: gid}
+		mode = 0600
+	}
+
+	path := filepath.Join(base, "entrypoint")
+	content := []byte("printf 'fixture\\n'\n")
+	require.NoError(t, os.WriteFile(path, content, mode))
+	var output bytes.Buffer
+	require.Error(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr))
+	assert.Empty(t, output.Bytes())
+
+	require.NoError(t, os.Chmod(path, 0644))
+	require.NoError(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr))
+	assert.Equal(t, content, output.Bytes())
+}
 
 // runVerifiedFile executes the copy openVerifiedFile returned, the way the
 // executor does: inherited at VerifiedFileChildFD and named by its descriptor

@@ -40,6 +40,12 @@ func skipIfNoVerifiedFileExec(t *testing.T) {
 	}
 }
 
+func openVerifiedFile(path, expectedDigest string) (*os.File, error) {
+	return verifyFileCopy(expectedDigest, func(dst io.Writer) error {
+		return copyFileEntrypointAs(context.Background(), dst, path, "", "")
+	})
+}
+
 // fileCommand builds a "file" shell command carrying the structured payload.
 func fileCommand(t *testing.T, id, path, interpreter string, args []string, digest string) protocol.Command {
 	t.Helper()
@@ -55,7 +61,6 @@ func fileCommand(t *testing.T, id, path, interpreter string, args []string, dige
 		Shell: "file",
 		// Deliberately at odds with the payload: nothing may be derived from it.
 		Line: "/bin/echo this line is decoration",
-		User: "root",
 		Data: string(data),
 	}
 }
@@ -280,6 +285,24 @@ func TestPrepareFileCommand_HashMismatchRefusesWithoutDescriptor(t *testing.T) {
 	require.NotNil(t, refusal)
 	assert.Equal(t, FileHashMismatchCode, refusal.code)
 	assert.Contains(t, refusal.String(), FileHashMismatchCode)
+}
+
+func TestPrepareFileCommand_RequiresValidTargetAccount(t *testing.T) {
+	skipIfNoVerifiedFileExec(t)
+	content := []byte("printf 'fixture\\n'\n")
+	path := writeScript(t, content)
+	cr := &CommandRunner{command: fileCommand(t, "", path, "/bin/sh", nil, digestOf(content))}
+	cr.command.User = "alpamon-test-account-does-not-exist"
+	cr.command.Group = "alpamon-test-group-does-not-exist"
+
+	args, refusal := cr.prepareFileCommand(t.Context())
+
+	if args != nil {
+		t.Cleanup(func() { _ = args.VerifiedFile.Close() })
+	}
+	require.NotNil(t, refusal)
+	assert.Equal(t, FileOpenFailedCode, refusal.code)
+	assert.ErrorContains(t, refusal.err, "username")
 }
 
 func TestPrepareFileCommand_RefusalCodes(t *testing.T) {
