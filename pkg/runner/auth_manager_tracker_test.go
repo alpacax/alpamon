@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"strconv"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -174,38 +177,6 @@ func TestAddPIDSessionMapping_NormalisesWebshKind(t *testing.T) {
 	assert.False(t, entry.StartedAt.IsZero(), "StartedAt should be populated by AddPIDSessionMapping when unset")
 }
 
-// TestRegisterCommandPID_NoopWithoutManager verifies that the package-
-// level helper degrades gracefully when the AuthManager singleton has
-// not been initialised (tests, early boot, non-agent binaries).
-func TestRegisterCommandPID_NoopWithoutManager(t *testing.T) {
-	prev := authManager
-	authManager = nil
-	t.Cleanup(func() { authManager = prev })
-
-	cleanup := RegisterCommandPID(123, "cmd", "user")
-	require.NotNil(t, cleanup, "RegisterCommandPID should always return a non-nil cleanup closure")
-	// Must not panic even when the AuthManager is absent.
-	assert.NotPanics(t, cleanup)
-}
-
-// TestRegisterCommandPID_RoundTrip exercises the package-level helper
-// against a real AuthManager singleton (Register -> Lookup -> cleanup).
-func TestRegisterCommandPID_RoundTrip(t *testing.T) {
-	prev := authManager
-	authManager = newTestAuthManager()
-	t.Cleanup(func() { authManager = prev })
-
-	cleanup := RegisterCommandPID(9001, "cmd-round", "eve")
-	require.NotNil(t, cleanup, "RegisterCommandPID returned a nil cleanup closure")
-	entry, ok := authManager.LookupPID(9001)
-	require.True(t, ok, "entry should be present after RegisterCommandPID")
-	assert.Equal(t, "cmd-round", entry.CommandID)
-
-	cleanup()
-	_, ok = authManager.LookupPID(9001)
-	assert.False(t, ok, "entry should be gone after cleanup()")
-}
-
 // TestSudoApprovalRequest_JSONTagsOmitEmpty is a guardrail against
 // accidentally sending both session_id and command_id (or neither) on
 // the wire. It marshals the struct and inspects the serialized keys so
@@ -368,4 +339,259 @@ func TestSudoApprovalResponse_ApprovalDetailsPassthrough(t *testing.T) {
 			assert.NotContains(t, frame, "unknown")
 		})
 	}
+}
+
+func TestUnattributedSudoForTrackedUsername(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newTestAuthManager()
+		am.AddPIDCommandMapping(2147483645, "command-id", "alice")
+		am.UpdateBlockLocalSudo(false)
+		req := SudoApprovalRequest{
+			Type: "check_user", Username: "alice",
+			PID: 2147483647, PPID: 2147483646, RequestID: "2147483647",
+		}
+		client, _ := startPAMClient(t, am, req)
+		var classification map[string]any
+		require.NoError(t, json.Unmarshal([]byte(client.output(t)), &classification))
+		assert.Equal(t, "is_alpacon_response", classification["type"])
+		assert.Equal(t, false, classification["is_alpacon_user"])
+		assert.NotContains(t, classification, "unmatched_session")
+
+		req.Type = "sudo_approval"
+		client, _ = startPAMClient(t, am, req)
+		var verdict SudoApprovalResponse
+		require.NoError(t, json.Unmarshal([]byte(client.output(t)), &verdict))
+		assert.Equal(t, "sudo_approval_response", verdict.Type)
+		assert.Equal(t, req.RequestID, verdict.RequestID)
+		assert.True(t, verdict.Approved)
+		assert.Empty(t, verdict.CommandID)
+		assert.Empty(t, verdict.SessionID)
+	})
+}
+
+func TestSudoSessionIdentity(t *testing.T) {
+	command := &SessionInfo{Kind: TrackerKindCommand, Username: "managed", groupPath: "/agent/alpamon-command-one"}
+	websh := &SessionInfo{Kind: TrackerKindWebsh}
+	am := AuthManager{pidToSessionMap: map[int]*SessionInfo{70: command, 80: websh}}
+	for _, tc := range []struct {
+		name    string
+		id      sudoIdentity
+		want    *SessionInfo
+		managed bool
+	}{
+		{"command subgroup", sudoIdentity{group: command.groupPath + "/worker"}, command, true},
+		{"different group with tracked parent", sudoIdentity{parent: 70, group: "/local"}, command, true},
+		{"retired command group", sudoIdentity{group: "/agent/alpamon-command-ended"}, nil, false},
+		{"unplaced ancestor falls through", sudoIdentity{ancestors: []int{90, 80}}, nil, false},
+		{"unmatched account alias", sudoIdentity{}, nil, false},
+		{"unmatched process uid", sudoIdentity{processUID: "4100"}, nil, false},
+		{"local account", sudoIdentity{}, nil, false},
+		{"managed process with root claim", sudoIdentity{processUID: "4100"}, nil, false},
+		{"local process with managed claim", sudoIdentity{processUID: "4300"}, nil, false},
+		{"root process with managed claim", sudoIdentity{processUID: "0"}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, managed := am.sudoSessionLocked(tc.id)
+			assert.Same(t, tc.want, session)
+			assert.Equal(t, tc.managed, managed)
+		})
+	}
+}
+
+func TestLocalSudoApproval(t *testing.T) {
+	for _, username := range []string{"root", "local-user"} {
+		t.Run(username, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				am.AddPIDCommandMapping(2147483645, "command-id", "root")
+				am.UpdateBlockLocalSudo(false)
+				req := SudoApprovalRequest{Type: "check_user", Username: username, PID: 2147483647, PPID: 2147483646, RequestID: "2147483647"}
+				client, _ := startPAMClient(t, am, req)
+				var classification IsAlpconResponse
+				require.NoError(t, json.Unmarshal([]byte(client.output(t)), &classification))
+				assert.False(t, classification.IsAlpconUser)
+				assert.False(t, classification.UnmatchedSession)
+				req.Type = "sudo_approval"
+				client, _ = startPAMClient(t, am, req)
+				var response SudoApprovalResponse
+				require.NoError(t, json.Unmarshal([]byte(client.output(t)), &response))
+				assert.True(t, response.Approved)
+
+				am.UpdateBlockLocalSudo(true)
+				client, _ = startPAMClient(t, am, req)
+				require.NoError(t, json.Unmarshal([]byte(client.output(t)), &response))
+				assert.False(t, response.Approved)
+				assert.Equal(t, "No Authority", response.Reason)
+			})
+		})
+	}
+}
+
+func TestRegisteredSessionDuringAnotherStart(t *testing.T) {
+	for _, typ := range []string{"check_user", "sudo_approval"} {
+		t.Run(typ, func(t *testing.T) {
+			am := newTestAuthManager()
+			// An unknown kind returns a local approval verdict without contacting a server.
+			const parent = 2147483646
+			am.AddPIDSessionMapping(parent, &SessionInfo{Kind: "unknown"})
+			finish := am.beginCommandStart("")
+			defer finish()
+			req := SudoApprovalRequest{Type: typ, PID: os.Getpid(), PPID: parent, RequestID: strconv.Itoa(os.Getpid())}
+			client, _ := startPAMClient(t, am, req)
+			select {
+			case <-client.done:
+				if typ == "check_user" {
+					var response IsAlpconResponse
+					require.NoError(t, json.Unmarshal(client.got.Bytes(), &response))
+					assert.True(t, response.IsAlpconUser)
+				} else {
+					var response SudoApprovalResponse
+					require.NoError(t, json.Unmarshal(client.got.Bytes(), &response))
+					assert.Equal(t, "Unknown session kind", response.Reason)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("registered session waited for unrelated start")
+			}
+		})
+	}
+}
+
+func TestUnrelatedLocalSudoDuringCommandStart(t *testing.T) {
+	for _, typ := range []string{"check_user", "sudo_approval"} {
+		t.Run(typ, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				am.UpdateBlockLocalSudo(false)
+				finish := am.beginCommandStart("")
+				defer finish()
+				req := SudoApprovalRequest{Type: typ, Username: "local-user", PID: os.Getpid(), RequestID: strconv.Itoa(os.Getpid())}
+				client, _ := startPAMClient(t, am, req)
+				output := []byte(client.output(t))
+				if typ == "check_user" {
+					var response IsAlpconResponse
+					require.NoError(t, json.Unmarshal(output, &response))
+					assert.False(t, response.IsAlpconUser)
+					assert.False(t, response.UnmatchedSession)
+				} else {
+					var response SudoApprovalResponse
+					require.NoError(t, json.Unmarshal(output, &response))
+					assert.True(t, response.Approved)
+				}
+			})
+		})
+	}
+}
+
+func TestSudoLookupWaitsForRelevantCommandStart(t *testing.T) {
+	const group = "/agent/alpamon-command-test"
+	for _, tc := range []struct {
+		name        string
+		id          sudoIdentity
+		wantSession bool
+	}{
+		{"cgroup", sudoIdentity{group: group + "/child"}, true},
+		{"cgroup with different UID", sudoIdentity{group: group + "/child", processUID: "4300"}, true},
+		{"managed UID", sudoIdentity{processUID: "4100"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				finishUnrelated := am.beginCommandStart("")
+				defer finishUnrelated()
+				finish := am.beginCommandStart(group)
+				type lookupResult struct {
+					session *SessionInfo
+					managed bool
+				}
+				result := make(chan lookupResult, 1)
+				go func() {
+					s, managed := am.lockSudoSession(am.sudoRequestContext(), tc.id)
+					am.mu.Unlock()
+					result <- lookupResult{s, managed}
+				}()
+
+				synctest.Wait()
+				published := &SessionInfo{groupPath: group}
+				am.mu.Lock()
+				am.pidToSessionMap[42] = published
+				am.mu.Unlock()
+				finish()
+				synctest.Wait()
+
+				select {
+				case got := <-result:
+					assert.Equal(t, tc.wantSession, got.managed)
+					if tc.wantSession {
+						assert.Same(t, published, got.session)
+					} else {
+						assert.Nil(t, got.session)
+					}
+				default:
+					t.Fatal("lookup waited for the unrelated command start")
+				}
+			})
+		})
+	}
+}
+
+func TestStalledCommandStartLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		uid       string
+		group     string
+		ancestors []int
+		managed   bool
+		wait      time.Duration
+	}{
+		{name: "verified root PID candidate", ancestors: []int{os.Getpid()}},
+		{name: "exact cgroup unmanaged UID", group: "/agent/cmd", managed: true, wait: 2 * time.Second},
+		{name: "unrelated UID"},
+		{name: "unrelated UID with agent ancestor", ancestors: []int{os.Getpid()}},
+		{name: "pending managed UID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				finish := am.beginCommandStart("/agent/cmd")
+				defer finish()
+				result := make(chan bool, 1)
+				start := time.Now()
+				go func() {
+					session, managed := am.lockSudoSession(am.sudoRequestContext(), sudoIdentity{processUID: tc.uid, ancestors: tc.ancestors, group: tc.group})
+					am.mu.Unlock()
+					assert.Nil(t, session)
+					result <- managed
+				}()
+				select {
+				case managed := <-result:
+					assert.Equal(t, tc.managed, managed)
+					assert.Equal(t, tc.wait, time.Since(start))
+				case <-time.After(3 * time.Second):
+					t.Fatal("classification still waiting on stalled registration")
+				}
+			})
+		})
+	}
+}
+
+func TestSudoFindsReleaseOwnerPublishedDuringGroupWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		am := newTestAuthManager()
+		const pid, parent = 44, 123
+		const group = "/agent/cmd"
+		finish := am.beginCommandStart(group)
+		result := make(chan *SessionInfo, 1)
+		go func() {
+			_, owner, _, _, _ := am.selectSudoRequest(t.Context(), pid, parent, sudoPeerBinding{}, func(int, int, sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{parent: parent, processUID: "1000", group: group}
+			}, nil)
+			am.mu.Unlock()
+			result <- owner
+		}()
+		synctest.Wait()
+		require.Empty(t, result, "the request should be waiting for publication")
+		owner := am.addPIDCommandMapping(parent, "command", "alice", group)
+		finish()
+		assert.Same(t, owner, <-result)
+	})
 }

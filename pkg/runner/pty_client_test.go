@@ -50,8 +50,9 @@ func TestPtyClientClose_RemovesPIDMappingFromInjectedAuthManager(t *testing.T) {
 	cmd := exec.Command("sleep", "60")
 	require.NoError(t, cmd.Start())
 	pid := cmd.Process.Pid
-	am.AddPIDSessionMapping(pid, &SessionInfo{SessionID: "s1"})
-	pc := &PtyClient{sessionID: "s1", cmd: cmd, manager: NewTerminalManager(am)}
+	owner := &SessionInfo{SessionID: "s1"}
+	am.AddPIDSessionMapping(pid, owner)
+	pc := &PtyClient{sessionID: "s1", cmd: cmd, manager: NewTerminalManager(am), sudoOwner: owner}
 
 	pc.close()
 

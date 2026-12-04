@@ -181,7 +181,7 @@ func TestReconciledEndFollowsInFlightPause(t *testing.T) {
 	defer release()
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	token, _ := binding.inputToken()
-	releaseInput, allowed := binding.beginInput(token)
+	releaseInput, allowed := binding.beginInput(t.Context(), token)
 	require.True(t, allowed)
 
 	// The Pause waits at the input fence after releasing the action lock.
@@ -223,7 +223,7 @@ func TestRetentionKeepsAnEndAppliedAtTheLimit(t *testing.T) {
 		id := fmt.Sprintf("44444444-4444-4444-8444-%012d", i)
 		older := r.session(id)
 		older.state, older.known, older.hasState = workSessionEnded, true, true
-		older.commands["cmd"] = struct{}{}
+		older.commands["cmd"] = older.revision
 		r.markEnded(id)
 	}
 	r.mu.Unlock()

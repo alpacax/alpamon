@@ -327,10 +327,14 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 		wsClient.Close()
 	}
 	if controlClient != nil {
-		controlClient.Close()
+		controlClient.StopWork()
 	}
+	// Settle PAM writes before a control disconnect invalidates their fences.
 	if authManager != nil {
 		timedOut = authManager.StopAndReportTimeout() || timedOut
+	}
+	if controlClient != nil {
+		controlClient.Close()
 	}
 	// Shutdown reporters before worker pool
 	if reporters != nil {

@@ -7,6 +7,7 @@ package runner
 
 import (
 	"context"
+	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ func startKeepalivePty(t *testing.T, s *wshServer) (pc *PtyClient, ctx context.C
 	pc = &PtyClient{
 		apiSession:   &scheduler.Session{BaseURL: s.ts.URL, Client: s.ts.Client()},
 		sessionID:    "keepalive-test",
-		wsToPty:      make(chan []byte, channelCapacity),
+		wsToPty:      make(chan terminalFrame, channelCapacity),
 		ptyToWs:      make(chan []byte, channelCapacity),
 		recoveryDone: make(chan struct{}),
 		manager:      NewTerminalManager(nil),
@@ -290,4 +291,59 @@ func TestPtyKeepalive_PeerIgnoringPingsStaysUpOnFrames(t *testing.T) {
 	assert.Zero(t, s.recoveryPosts.Load(), "frames from a peer that ignores pings must keep the channel up")
 	assert.Same(t, first, pc.getConn(), "a channel carrying frames must not be replaced")
 	require.NoError(t, ctx.Err(), "a channel carrying frames must not end the shell")
+}
+
+func TestPtyCloseBehindFullQueueAfterExpiryRead(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r, ws := newTestRegistry(server), attribution(1)
+	release, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer release()
+	r.sessions[ws.ID].expiresAt = wsNow
+	started, finish := make(chan struct{}), make(chan struct{})
+	r.readState = func(ctx context.Context, _ string) (WorkSessionSnapshot, error) {
+		close(started)
+		select {
+		case <-finish:
+			return server.state, nil
+		case <-ctx.Done():
+			return WorkSessionSnapshot{}, ctx.Err()
+		}
+	}
+	s := newWshServerWith(t, func(_ int, c *websocket.Conn) {
+		for range channelCapacity + 2 {
+			_ = c.WriteMessage(websocket.BinaryMessage, []byte("x"))
+		}
+		_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_ = readUntilError(c)
+	})
+	conn, _, err := websocket.DefaultDialer.Dial(s.wsURL(), nil)
+	require.NoError(t, err)
+	pc := &PtyClient{
+		workSession:  &workSessionBinding{r, ws},
+		wsToPty:      make(chan terminalFrame, channelCapacity),
+		recoveryDone: make(chan struct{}),
+		manager:      NewTerminalManager(nil),
+		input:        terminalInput{writer: io.Discard},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	pc.installConn(ctx, conn)
+	var wg sync.WaitGroup
+	wg.Go(func() { pc.readFromWebsocket(ctx, cancel, make(chan struct{}, 1)) })
+	wg.Go(func() { pc.writeToPty(ctx, cancel) })
+	t.Cleanup(func() { cancel(); pc.close(); wg.Wait() })
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the expiry read never started")
+	}
+	require.Eventually(t, func() bool { return len(pc.wsToPty) == channelCapacity }, time.Second, time.Millisecond)
+	close(finish)
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the close behind the queued input never ended the session")
+	}
 }

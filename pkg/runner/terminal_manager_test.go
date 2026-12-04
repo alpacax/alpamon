@@ -134,6 +134,6 @@ func TestTerminalManager_TrackPID_NoopWithoutAuthManager(t *testing.T) {
 
 	assert.NotPanics(t, func() {
 		m.trackPID(4242, &SessionInfo{SessionID: "s1", PID: 4242})
-		m.untrackPID(4242)
+		m.untrackPID(4242, nil)
 	})
 }

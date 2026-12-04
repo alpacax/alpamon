@@ -44,7 +44,7 @@ type PtyClient struct {
 	homeDirectory      string
 	shell              string
 	sessionID          string
-	wsToPty            chan []byte
+	wsToPty            chan terminalFrame
 	ptyToWs            chan []byte
 	isRecovering       atomic.Bool
 	manager            *TerminalManager
@@ -79,7 +79,7 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 		homeDirectory: data.HomeDirectory,
 		shell:         data.Shell,
 		sessionID:     data.SessionID,
-		wsToPty:       make(chan []byte, channelCapacity),
+		wsToPty:       make(chan terminalFrame, channelCapacity),
 		ptyToWs:       make(chan []byte, channelCapacity),
 		manager:       manager,
 	}
