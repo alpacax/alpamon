@@ -163,8 +163,10 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 			name      string
 			uid       string
 			cancel    bool
+			stop      bool
 			unmatched bool
 		}{
+			{name: "different UID during shutdown", uid: "4300", cancel: true, stop: true, unmatched: true},
 			{name: "different UID times out", uid: "4300", unmatched: true},
 			{name: "different UID cancels", uid: "4300", cancel: true, unmatched: true},
 			{name: "unreadable UID cancels", cancel: true, unmatched: true},
@@ -196,6 +198,11 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 					_, err = client.Write(body)
 					require.NoError(t, err)
 					synctest.Wait()
+					if tc.stop {
+						am.mu.Lock()
+						am.sudoStopped = true
+						am.mu.Unlock()
+					}
 					if tc.cancel {
 						cancel()
 					}

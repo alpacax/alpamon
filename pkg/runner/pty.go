@@ -51,7 +51,7 @@ type PtyClient struct {
 	homeDirectory      string
 	shell              string
 	sessionID          string
-	wsToPty            chan []byte
+	wsToPty            chan terminalFrame
 	ptyToWs            chan []byte
 	isRecovering       atomic.Bool // default : false
 	recoveryMu         sync.Mutex
@@ -104,7 +104,7 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 		homeDirectory: data.HomeDirectory,
 		shell:         data.Shell,
 		sessionID:     data.SessionID,
-		wsToPty:       make(chan []byte, channelCapacity),
+		wsToPty:       make(chan terminalFrame, channelCapacity),
 		ptyToWs:       make(chan []byte, channelCapacity),
 		recoveryDone:  make(chan struct{}),
 		manager:       manager,
@@ -179,7 +179,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	}
 	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
 		var err error
-		pc.ptmx, err = pty.StartWithSize(cmd, initialSize)
+		pc.ptmx, err = startTerminal(cmd, initialSize)
 		return err
 	})
 	if err != nil {
@@ -771,4 +771,11 @@ func (m *TerminalManager) untrackPID(pid int, owner *SessionInfo) {
 		return
 	}
 	m.auth.removeSudoOwner(pid, owner)
+}
+
+// startTerminal opens a new terminal on every call. A failed start leaves its
+// closed one on cmd, and a retry would reuse it.
+func startTerminal(cmd *exec.Cmd, size *pty.Winsize) (*os.File, error) {
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	return pty.StartWithSize(cmd, size)
 }

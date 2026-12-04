@@ -576,7 +576,10 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		binding = peerBinding
 	}
 
-	frame, err := readAuthRequest(reader)
+	frame, err := readAuthRequest(reader, func() {
+		_ = unixConn.SetReadDeadline(time.Now().Add(authRequestReadTimeout))
+	})
+	_ = unixConn.SetReadDeadline(time.Time{})
 	if socket != nil {
 		socket.readAt = time.Now()
 		close(socket.read)
@@ -632,6 +635,11 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			am.sendSudoApprovalResponse(reply, approvalReq, false, "Invalid sudo_approval_request", "")
 			return
 		}
+	case "session_event":
+		var event SessionEventRequest
+		if err := json.Unmarshal(frame, &event); err != nil || !event.complete() {
+			drainRejectedAuthRequest(unixConn, reader)
+		}
 	}
 	requestCtx, cancel := context.WithCancel(am.sudoRequestContext())
 	defer cancel()
@@ -653,7 +661,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && am.retiredCommandGroup(identity))
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity)))
 			return
 		}
 		if abandoned {
@@ -731,7 +739,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	if am.sudoStopped {
 		am.mu.Unlock()
 		owner, blockLocal := am.releaseAuthOwner(sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
-		sudoApprovalReq.IsAlpconUser = owner != nil
+		sudoApprovalReq.IsAlpconUser = owner != nil || managed
 		switch {
 		case owner != nil:
 			switch owner.effectiveKind() {
@@ -741,7 +749,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case blockLocal || am.retiredCommandGroup(identity):
+		case managed || blockLocal || am.retiredCommandGroup(identity):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1159,18 +1167,17 @@ func (am *AuthManager) deliverVerdict(sudoRequest *SudoRequest, response SudoApp
 	defer sudoRequest.writeMu.Unlock()
 	defer sudoRequest.closeConnection()
 	sudoRequest.final = true
-	if response.Approved && sudoRequest.owner != nil {
+	if response.Approved && sudoRequest.fence != nil {
+		// This read can predate an extension; registering the write reads again.
+		_ = sudoRequest.workSession.registry.refreshExpired(sudoRequest.fence, sudoRequest.workSession.attribution.ID)
+	}
+	ownerInstalled := func() bool {
 		am.mu.RLock()
-		installed := am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
-		am.mu.RUnlock()
-		if !installed {
-			response.Approved = false
-			response.Reason = "Session ended"
-			response.ErrorCode = ""
-		}
+		defer am.mu.RUnlock()
+		return sudoRequest.owner == nil || am.pidToSessionMap[sudoRequest.owner.PID] == sudoRequest.owner
 	}
 	response.ApprovalNonce = ""
-	err := writeSudoInstanceVerdict(sudoRequest, response)
+	err := writeSudoInstanceVerdict(sudoRequest, &response, ownerInstalled)
 	if err != nil {
 		logSudoResponseWriteError(err, response.RequestID)
 		return err
@@ -1247,7 +1254,7 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	if groupOwner == nil && am.retiredCommandGroup(identity) {
 		return identity, nil, true, nil, false
 	}
-	// A live release owner proceeds to approval for its lifecycle checks.
+	// A tracked owner proceeds to approval for its lifecycle checks.
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}

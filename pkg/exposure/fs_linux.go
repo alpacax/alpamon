@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 // directory symlinks reached entirely through root-owned directories without
 // group/world write permission are resolved; account paths use no-follow opens.
 type fsReader struct {
+	scan   *sshdDirectoryBudget
 	rootFD int
 	root   unix.Stat_t
 	// mapOwner turns a file's uid into the uid ownership is judged by. It is
@@ -180,6 +182,11 @@ func failed(status, reason string) loaded {
 // descriptor of the parent with the stats of each directory from the root.
 // The caller closes the descriptor unless it is the root's.
 func (f *fsReader) walkDirs(p string, rule ownerRule, includeLast bool) (int, string, []pathStat, loaded, bool) {
+	return f.walkDirsBefore(p, rule, includeLast, time.Time{})
+}
+
+// A cutoff applies only to links resolving the final directory being inspected.
+func (f *fsReader) walkDirsBefore(p string, rule ownerRule, includeLast bool, cutoff time.Time) (int, string, []pathStat, loaded, bool) {
 	if p != "/" && !validPath(p) {
 		return -1, "", nil, failed(statusUnresolved, reasonPathTokenUnresolved), false
 	}
@@ -201,6 +208,7 @@ func (f *fsReader) walkDirs(p string, rule ownerRule, includeLast bool) (int, st
 	paths := []string{""}
 	trusted := stats[0].uid == 0 && stats[0].mode&0o022 == 0
 	hops := 0
+	viaRun := false
 	keepFD := -1
 	defer func() {
 		for _, fd := range parents[1:] {
@@ -225,6 +233,9 @@ func (f *fsReader) walkDirs(p string, rule ownerRule, includeLast bool) (int, st
 			continue
 		}
 		next := prefix + "/" + c
+		if next == "/run" {
+			viaRun = true
+		}
 		if testHookOpen != nil {
 			if err := testHookOpen(next); err != nil {
 				return -1, "", nil, failed(statusOf(err)), false
@@ -237,6 +248,9 @@ func (f *fsReader) walkDirs(p string, rule ownerRule, includeLast bool) (int, st
 				return -1, "", nil, failed(statusOf(err)), false
 			}
 			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				if !cutoff.IsZero() && len(comps) == 0 && !viaRun && mtimeOf(&st).After(cutoff) {
+					return -1, "", nil, failed(statusRejected, reasonFileRejected), false
+				}
 				var parent unix.Stat_t
 				if err := unix.Fstat(cur, &parent); err != nil {
 					return -1, "", nil, failed(statusUnreadable, reasonFileUnreadable), false
@@ -279,14 +293,14 @@ func (f *fsReader) walkDirs(p string, rule ownerRule, includeLast bool) (int, st
 		trusted = trusted && ps.uid == 0 && ps.mode&0o022 == 0
 	}
 	keepFD = cur
-	return cur, last, stats, loaded{status: statusRead, reasons: reasonSet{}}, true
+	return cur, last, stats, loaded{status: statusRead, reasons: reasonSet{}, viaRun: viaRun}, true
 }
 
 // openRegular opens p for reading and validates the descriptor: a regular
 // file, owned as rule allows, with one hard link for an account source. A
 // FIFO or device is never opened for reading: the first open is O_PATH, and
 // the read descriptor is checked to be the same inode.
-func (f *fsReader) openRegular(p string, rule ownerRule) (*os.File, unix.Stat_t, []pathStat, loaded) {
+func (f *fsReader) openRegular(ctx context.Context, p string, rule ownerRule) (*os.File, unix.Stat_t, []pathStat, loaded) {
 	var st unix.Stat_t
 	dirfd, last, dirs, l, ok := f.walkDirs(p, rule, false)
 	if !ok {
@@ -297,7 +311,7 @@ func (f *fsReader) openRegular(p string, rule ownerRule) (*os.File, unix.Stat_t,
 			_ = unix.Close(dirfd)
 		}
 	}()
-	f.rememberDirectory(p, dirfd, rule)
+	f.rememberDirectory(ctx, path.Dir(p), dirfd, rule, false)
 	if testHookOpen != nil {
 		if err := testHookOpen(p); err != nil {
 			return nil, st, dirs, failed(statusOf(err))
@@ -369,7 +383,11 @@ func changed(a, b *unix.Stat_t) bool {
 // read reads p in full. Content is returned only when the file was read to
 // its end within maxReadBytes and did not change while it was read.
 func (f *fsReader) read(p string, rule ownerRule) (loaded, []pathStat) {
-	file, st, dirs, l := f.openRegular(p, rule)
+	return f.readContext(context.Background(), p, rule)
+}
+
+func (f *fsReader) readContext(ctx context.Context, p string, rule ownerRule) (loaded, []pathStat) {
+	file, st, dirs, l := f.openRegular(ctx, p, rule)
 	defer func() { f.rememberFile(p, rule, st, dirs, l) }()
 	if file == nil {
 		return l, dirs
@@ -408,7 +426,7 @@ func (f *fsReader) read(p string, rule ownerRule) (loaded, []pathStat) {
 // root-owned file. A file longer than that is marked limit_exceeded and its
 // tail is still returned: the newest records are at the end.
 func (f *fsReader) readTail(p string, record int64) loaded {
-	file, st, dirs, l := f.openRegular(p, ownerRule{system: true})
+	file, st, dirs, l := f.openRegular(context.Background(), p, ownerRule{system: true})
 	defer func() { f.rememberFile(p, ownerRule{system: true}, st, dirs, l) }()
 	if file == nil {
 		return l
@@ -443,7 +461,7 @@ func (f *fsReader) readTail(p string, record int64) loaded {
 // readRecords reads fixed-size records at the given offsets of a root-owned
 // file, for lastlog, which is indexed by uid and usually sparse.
 func (f *fsReader) readRecords(p string, size int64, offsets []int64) (loaded, map[int64][]byte) {
-	file, st, dirs, l := f.openRegular(p, ownerRule{system: true})
+	file, st, dirs, l := f.openRegular(context.Background(), p, ownerRule{system: true})
 	defer func() { f.rememberFile(p, ownerRule{system: true}, st, dirs, l) }()
 	if file == nil {
 		return l, nil
@@ -488,21 +506,25 @@ func (f *fsReader) statDir(p string, rule ownerRule) ([]pathStat, loaded) {
 }
 
 // list returns the entry names of directory p.
-func (f *fsReader) list(p string, rule ownerRule, recordsOnly bool) (names []string, result loaded) {
+func (f *fsReader) list(p string, rule ownerRule, recordsOnly bool) ([]string, loaded) {
+	return f.listBefore(context.Background(), p, rule, recordsOnly, time.Time{})
+}
+
+func (f *fsReader) listBefore(ctx context.Context, p string, rule ownerRule, recordsOnly bool, cutoff time.Time) (names []string, result loaded) {
 	defer func() {
 		if f.trace != nil {
 			if !result.complete() {
 				f.trace.failed = true
 			} else if result.status == statusAbsent {
-				f.trace.dependencies = append(f.trace.dependencies, sourceDependency{path: p, rule: rule, directory: true, absent: true})
+				f.trace.dependencies = append(f.trace.dependencies, sourceDependency{path: p, rule: rule, directory: true, listed: true, absent: true})
 			}
 		}
 	}()
-	fd, _, _, l, ok := f.walkDirs(p, rule, true)
+	fd, _, _, l, ok := f.walkDirsBefore(p, rule, true, cutoff)
 	if !ok {
 		return nil, l
 	}
-	f.rememberDirectory(p+"/", fd, rule)
+	f.rememberDirectory(ctx, p, fd, rule, true)
 	readable, err := f.openAt(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY)
 	if fd != f.rootFD {
 		_ = unix.Close(fd)
@@ -513,6 +535,9 @@ func (f *fsReader) list(p string, rule ownerRule, recordsOnly bool) (names []str
 	fd = readable
 	dir := os.NewFile(uintptr(fd), p)
 	defer func() { _ = dir.Close() }()
+	if !f.scan.take(ctx) {
+		return nil, failed(statusUnreadable, reasonLimitExceeded)
+	}
 	names, err = dir.Readdirnames(maxDirEntries + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, failed(statusUnreadable, reasonFileUnreadable)
@@ -534,6 +559,15 @@ func (f *fsReader) list(p string, rule ownerRule, recordsOnly bool) (names []str
 		}
 		names = files
 	}
+	if !cutoff.IsZero() && !l.viaRun {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return nil, failed(statusUnreadable, reasonFileUnreadable)
+		}
+		if mtimeOf(&st).After(cutoff) {
+			return nil, failed(statusRejected, reasonFileRejected)
+		}
+	}
 	l.data = []byte{}
 	return names, l
 }
@@ -553,6 +587,7 @@ func (f *fsReader) exists(p string) (bool, loaded) {
 	var st unix.Stat_t
 	err := unix.Fstatat(fd, last, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err == nil {
+		l.uid, l.mode, l.mtime = f.mapOwner(p, st.Uid), st.Mode, mtimeOf(&st)
 		return true, l
 	}
 	status, reason := statusOf(err)
@@ -565,13 +600,13 @@ func (f *fsReader) exists(p string) (bool, loaded) {
 // systemFiles adapts the reader to systemSource for root-owned sources.
 type systemFiles struct{ f *fsReader }
 
-func (s systemFiles) load(p string) loaded {
-	l, _ := s.f.read(p, ownerRule{system: true})
+func (s systemFiles) load(ctx context.Context, p string) loaded {
+	l, _ := s.f.readContext(ctx, p, ownerRule{system: true})
 	return l
 }
 
-func (s systemFiles) list(p string) ([]string, loaded) {
-	return s.f.list(p, ownerRule{system: true}, false)
+func (s systemFiles) list(ctx context.Context, p string) ([]string, loaded) {
+	return s.f.listBefore(ctx, p, ownerRule{system: true}, false, time.Time{})
 }
 
 func readSized(reader io.Reader, size, limit int64) ([]byte, error) {

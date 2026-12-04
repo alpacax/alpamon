@@ -31,8 +31,7 @@ const (
 	pamReplayRequired   pamReplayControl = "required"
 )
 
-// Replay the released check parser and the unmatched branch added in
-// alpamon-pam#101. The PAM-only authorizer maps a denied approval to PAM_ABORT.
+// replayPAMCheck maps a check reply and an approval reply to the client's result.
 func replayPAMCheck(data []byte, patched bool, control pamReplayControl, approval []byte) pamReplayResult {
 	frame, valid := pamReplayObject(data)
 	tracked, boolean := frame["is_alpacon_user"].(bool)
@@ -68,8 +67,7 @@ func pamReplayObject(data []byte) (map[string]any, bool) {
 	return frame, err == nil && frame != nil
 }
 
-// The plugin uses failmode only before a reply or hold. On EOF it accepts a
-// final object with or without a newline, and rejects malformed nonempty data.
+// replayApprovalPlugin maps the bytes of an approval reply to the plugin's result.
 func replayApprovalPlugin(data []byte, holdCapable, failOpen bool) pamReplayResult {
 	if len(data) == 0 {
 		if failOpen {

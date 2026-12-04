@@ -180,8 +180,6 @@ func TestListenUnixLabeledClosesTheLabeledListenerWhenClearingPanics(t *testing.
 	assertAuthListenerAccepts(t, listener, path)
 }
 
-// PAM 1.3.3 alpacon_approval.c:349–364 distinguishes a missing socket from
-// every other connect error, including refusal.
 func replayPAM133ConnectError(err error, failOpen bool) pamReplayResult {
 	if errors.Is(err, syscall.ENOENT) || failOpen {
 		return pamReplayAllow

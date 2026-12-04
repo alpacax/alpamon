@@ -76,6 +76,7 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			cc.StopWork()
 			cc.closeControlConnection(nil, false)
 			return
 		default:
@@ -238,6 +239,14 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence
 		cc.workSessions.invalidateAll()
 	}
 	return conn, keepalive
+}
+
+// StopWork refuses new terminal input and process starts during shutdown,
+// while sudo replies already being written can finish.
+func (cc *ControlClient) StopWork() {
+	if cc.workSessions != nil {
+		cc.workSessions.stopWork()
+	}
 }
 
 // Close cleanly closes the current WebSocket connection.

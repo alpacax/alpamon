@@ -2,6 +2,7 @@ package exposure
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"testing"
@@ -55,7 +56,7 @@ type mapSource struct {
 	status map[string]string
 }
 
-func (m mapSource) load(p string) loaded {
+func (m mapSource) load(_ context.Context, p string) loaded {
 	if st, ok := m.status[p]; ok {
 		l := loaded{status: st, reasons: reasonSet{}}
 		switch st {
@@ -73,7 +74,7 @@ func (m mapSource) load(p string) loaded {
 	return loaded{status: statusRead, reasons: reasonSet{}, data: []byte(data)}
 }
 
-func (m mapSource) list(p string) ([]string, loaded) {
+func (m mapSource) list(_ context.Context, p string) ([]string, loaded) {
 	names, ok := m.dirs[p]
 	if !ok {
 		return nil, loaded{status: statusAbsent, reasons: reasonSet{}}

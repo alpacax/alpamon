@@ -222,6 +222,37 @@ func TestCommandAheadOfTheAppliedRevisionReconciles(t *testing.T) {
 	release()
 }
 
+func TestNewerCommandRefusalAfterLastRead(t *testing.T) {
+	for _, state := range []string{workSessionActive, workSessionPaused} {
+		for _, lastFailed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/lastFailed=%t", state, lastFailed), func(t *testing.T) {
+				server := &fakeControlServer{}
+				server.set(state, 1)
+				r := newTestRegistry(server)
+				require.NoError(t, r.reconcile(t.Context(), wsID))
+				reads := 0
+				r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+					reads++
+					if (reads == 2) == lastFailed {
+						return WorkSessionSnapshot{}, errors.New("unavailable")
+					}
+					return server.state, nil
+				}
+				release, err := r.admit(t.Context(), attribution(2), "pending")
+				want := errWorkSessionStale
+				if lastFailed {
+					want = errWorkSessionStateUnknown
+				} else if state == workSessionPaused {
+					want = errWorkSessionPaused
+				}
+				require.ErrorIs(t, err, want)
+				assert.Nil(t, release)
+				assert.Equal(t, 2, reads)
+			})
+		}
+	}
+}
+
 func TestCommandBehindTheAppliedRevisionIsRefused(t *testing.T) {
 	server := &fakeControlServer{}
 	server.set(workSessionActive, 4)
@@ -241,6 +272,32 @@ func TestExpiredSessionIsRefused(t *testing.T) {
 	server.state.ExpiresAt = wsNow
 	_, err := r.admit(context.Background(), expired, "cmd-1")
 	assert.ErrorIs(t, err, errWorkSessionExpired)
+}
+
+func TestShutdownStopsInputAndStartsButKeepsSudoReplies(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	release, err := r.admit(context.Background(), attribution(0), "cmd-open")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+	token, ok := binding.inputToken()
+	require.True(t, ok)
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	(&ControlClient{workSessions: r}).StopWork()
+
+	assert.False(t, binding.inputAllowed())
+	_, ok = binding.inputToken()
+	assert.False(t, ok)
+	finish, ok := binding.beginInput(context.Background(), token)
+	finish()
+	assert.False(t, ok, "input queued before shutdown must not be written")
+	_, err = binding.beginProcessStart()
+	assert.ErrorIs(t, err, errWorkSessionStateUnknown)
+	assert.NoError(t, fence.Err())
 }
 
 func TestTerminalInputFollowsTheFence(t *testing.T) {
@@ -846,7 +903,7 @@ func TestActiveMessageExtendsQueuedInputAndSudo(t *testing.T) {
 	finish, err := binding.beginProcessStart()
 	require.NoError(t, err)
 	finish()
-	unlock, allowed := binding.beginInput(token)
+	unlock, allowed := binding.beginInput(t.Context(), token)
 	require.True(t, allowed)
 	unlock()
 	deadline, unregister, valid := binding.registerSudoAttempt(fence, &sudoAffirmativeAttempt{})
@@ -962,10 +1019,12 @@ func TestDelayedDeadlineCannotReopenSession(t *testing.T) {
 }
 
 func TestAdmissionAfterRefresh(t *testing.T) {
-	for _, outcome := range []string{"paused", "unchanged"} {
-		t.Run("reconnect/"+outcome, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, "reconnect", true, outcome == "paused") })
-		})
+	for _, outcome := range []string{"active", "paused", "unknown"} {
+		for _, newer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reconnect/%s/newer=%t", outcome, newer), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, "reconnect", true, newer) })
+			})
+		}
 	}
 	for _, outcome := range []string{"unchanged", "extended", "ended", "error", "timeout"} {
 		for _, state := range []string{"read", "extended", "paused", "ended", "expired", "unknown"} {
@@ -1017,7 +1076,10 @@ func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind b
 		}
 		<-finish
 		switch outcome {
-		case "error":
+		case "active":
+			snapshot.Revision = protocol.Uint64String(ws.Revision)
+			snapshot.ExpiresAt = now.Add(-time.Second)
+		case "error", "unknown":
 			return WorkSessionSnapshot{}, errors.New("unavailable")
 		case "paused", "ended":
 			snapshot.State = outcome
@@ -1068,16 +1130,23 @@ func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind b
 	case waitExpired && (state == "expired" || state == "read" && !behind):
 		want = errWorkSessionExpired
 	case waitExpired && state == "read":
-		want = errWorkSessionStale
+		want = errWorkSessionStateUnknown
 	case state == "ended" || state == "read" && outcome == "ended":
 		want = errWorkSessionEnded
-	case state == "paused":
+	case state == "paused" || state == "reconnect" && outcome == "paused" && !behind:
 		want = errWorkSessionPaused
 	case state == "read" && !joined && !behind && outcome != "extended":
 		want = errWorkSessionExpired
 	}
 	for range 2 {
 		require.ErrorIs(t, <-results, want)
+	}
+	if state == "reconnect" {
+		release, err := r.admit(t.Context(), ws, "later")
+		require.ErrorIs(t, err, want)
+		if release != nil {
+			release()
+		}
 	}
 	synctest.Wait()
 	if want != nil || state == "extended" || state == "read" && outcome == "extended" && !behind {
@@ -1175,8 +1244,8 @@ func TestIdleExpiredCommandCooldown(t *testing.T) {
 		for range 3 {
 			_, err := r.admit(t.Context(), ws, "pending")
 			require.ErrorIs(t, err, errWorkSessionExpired)
+			require.Equal(t, 2, server.reads, "one initial read and one confirmation across all calls")
 		}
-		require.Equal(t, 1, server.reads)
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		require.Empty(t, r.sessions)
