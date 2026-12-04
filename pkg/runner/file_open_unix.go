@@ -4,6 +4,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,10 +20,42 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// CopyFileEntrypoint copies the submitted file with the worker's credentials.
+const (
+	fileEntrypointMissing    = "no such file or directory"
+	fileEntrypointDenied     = "permission denied"
+	fileEntrypointNotRegular = "not a regular file"
+)
+
+var errFileEntrypointNotRegular = errors.New(fileEntrypointNotRegular)
+
+type fileEntrypointStderr struct {
+	data      [128]byte
+	size      int
+	truncated bool
+}
+
+func (s *fileEntrypointStderr) Write(p []byte) (int, error) {
+	n := copy(s.data[s.size:], p)
+	s.size += n
+	s.truncated = s.truncated || n < len(p)
+	return len(p), nil
+}
+
+func (s *fileEntrypointStderr) reason() string {
+	if s.truncated || s.size == 0 || s.data[s.size-1] != '\n' {
+		return ""
+	}
+	switch reason := string(s.data[:s.size-1]); reason {
+	case fileEntrypointMissing, fileEntrypointDenied, fileEntrypointNotRegular:
+		return reason
+	default:
+		return ""
+	}
+}
+
 // O_NONBLOCK lets the descriptor check reject a FIFO without waiting for a writer.
-func CopyFileEntrypoint(dst io.Writer, path string) error {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0) // lgtm[go/path-injection]
+func copyFileEntrypoint(dst io.Writer, path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0) // lgtm[go/path-injection]
 	if err != nil {
 		return &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -34,21 +67,39 @@ func CopyFileEntrypoint(dst io.Writer, path string) error {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", path)
+		return fmt.Errorf("%s is %w", path, errFileEntrypointNotRegular)
 	}
 	_, err = io.Copy(dst, io.LimitReader(source, maxVerifiedFileSize+1))
 	return err
 }
 
+// RunFileEntrypointWorker reports recognized file errors as fixed reasons on stderr.
+func RunFileEntrypointWorker(dst, stderr io.Writer, path string) error {
+	err := copyFileEntrypoint(dst, path)
+	var reason string
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		reason = fileEntrypointMissing
+	case errors.Is(err, os.ErrPermission):
+		reason = fileEntrypointDenied
+	case errors.Is(err, errFileEntrypointNotRegular):
+		reason = fileEntrypointNotRegular
+	default:
+		return err
+	}
+	_, _ = fmt.Fprintln(stderr, reason)
+	return err
+}
+
 func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, groupname string) error {
 	if username == "" {
-		return CopyFileEntrypoint(dst, path)
+		return copyFileEntrypoint(dst, path)
 	}
 	if username == "root" {
 		if os.Geteuid() != 0 {
 			return fmt.Errorf("agent cannot read the entrypoint as root")
 		}
-		return CopyFileEntrypoint(dst, path)
+		return copyFileEntrypoint(dst, path)
 	}
 	result, err := utils.Demote(username, groupname, utils.DemoteOptions{ValidateGroup: true})
 	if err != nil {
@@ -62,7 +113,7 @@ func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, gr
 		if target.Uid != strconv.Itoa(os.Geteuid()) {
 			return fmt.Errorf("agent cannot read the entrypoint as %s", username)
 		}
-		return CopyFileEntrypoint(dst, path)
+		return copyFileEntrypoint(dst, path)
 	}
 
 	executable, err := os.Executable()
@@ -80,6 +131,8 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 	cmd.SysProcAttr.Setsid = true
 	cmd.Env = []string{}
 	cmd.Stdout = dst
+	stderr := &fileEntrypointStderr{}
+	cmd.Stderr = stderr
 	cmd.WaitDelay = time.Second
 	if err := startFileEntrypoint(ctx, cmd); err != nil {
 		return err
@@ -97,6 +150,12 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 		return fmt.Errorf("failed to wait for the file entrypoint worker: %w", exitErr)
 	}
 	if waitErr != nil {
+		var exitStatus *exec.ExitError
+		if errors.As(waitErr, &exitStatus) && exitStatus.ExitCode() == 1 {
+			if reason := stderr.reason(); reason != "" {
+				return fmt.Errorf("could not read %q as %s: %s", path, username, reason)
+			}
+		}
 		return fmt.Errorf("could not read %q as %s: %w", path, username, waitErr)
 	}
 	return nil

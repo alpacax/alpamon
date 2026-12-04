@@ -24,8 +24,7 @@ import (
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 4 && os.Args[1] == "file-entrypoint" && os.Args[2] == "--" {
-		if err := CopyFileEntrypoint(os.Stdout, os.Args[3]); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
+		if err := RunFileEntrypointWorker(os.Stdout, os.Stderr, os.Args[3]); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -71,12 +70,54 @@ func TestFileEntrypointHonorsReadPermissionsWhenRootOrNonRoot(t *testing.T) {
 	content := []byte("printf 'fixture\\n'\n")
 	require.NoError(t, os.WriteFile(path, content, mode))
 	var output bytes.Buffer
-	require.Error(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr))
+	require.ErrorContains(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr), "permission denied")
 	assert.Empty(t, output.Bytes())
 
 	require.NoError(t, os.Chmod(path, 0644))
 	require.NoError(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr))
 	assert.Equal(t, content, output.Bytes())
+}
+
+func TestFileEntrypointWorkerReportsFileErrors(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	for _, tt := range []struct {
+		path string
+		want string
+	}{
+		{filepath.Join(dir, "missing"), "no such file or directory"},
+		{dir, "not a regular file"},
+	} {
+		var output bytes.Buffer
+		err := copyFileEntrypointWorker(t.Context(), &output, executable, tt.path, "test account", &syscall.SysProcAttr{})
+		assert.ErrorContains(t, err, tt.want)
+		assert.Empty(t, output.Bytes())
+	}
+}
+
+func TestFileEntrypointStderrAcceptsOnlyACompleteReason(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		chunks []string
+		reason string
+	}{
+		{"complete reason", []string{"permission ", "denied\n"}, "permission denied"},
+		{"partial reason", []string{"permission denied"}, ""},
+		{"extra line", []string{"permission denied\n", "fixture diagnostic\n"}, ""},
+		{"extra text", []string{"fixture: permission denied\n"}, ""},
+		{"oversized output", []string{strings.Repeat("x", 1024), "permission denied\n"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr fileEntrypointStderr
+			for _, chunk := range tt.chunks {
+				n, err := stderr.Write([]byte(chunk))
+				require.NoError(t, err)
+				assert.Equal(t, len(chunk), n)
+			}
+			assert.Equal(t, tt.reason, stderr.reason())
+		})
+	}
 }
 
 // runVerifiedFile executes the copy openVerifiedFile returned, the way the

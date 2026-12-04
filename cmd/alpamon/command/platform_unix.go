@@ -21,8 +21,9 @@ func platformCommands() []*cobra.Command {
 		Hidden:       true,
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
-		RunE: func(_ *cobra.Command, args []string) error {
-			return runner.CopyFileEntrypoint(os.Stdout, args[0])
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceErrors = true
+			return runner.RunFileEntrypointWorker(os.Stdout, cmd.ErrOrStderr(), args[0])
 		},
 	}}
 }
