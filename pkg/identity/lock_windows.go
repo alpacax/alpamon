@@ -12,28 +12,29 @@ import (
 )
 
 type installationLock struct {
-	file *os.File
-	root *os.File // Keep the installation directory open without delete sharing.
+	file    *os.File
+	parents []*os.File // Keep the resolved path open without delete sharing.
+}
+
+func resolveInstallationPath(path string) (string, error) {
+	return filepath.Clean(path), nil
 }
 
 func (lock *installationLock) Close() error {
 	var offset windows.Overlapped
 	err := windows.UnlockFileEx(windows.Handle(lock.file.Fd()), 0, 1, 0, &offset)
 	err = errors.Join(err, lock.file.Close())
-	if lock.root != nil {
-		err = errors.Join(err, lock.root.Close())
-	}
-	return err
+	return errors.Join(err, closeWindowsInstallationPath(lock.parents))
 }
 
 func acquireLock(root string) (result *installationLock, err error) {
-	directory, err := pinWindowsInstallationRoot(root)
+	parents, err := pinWindowsInstallationPath(root)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if result == nil {
-			err = errors.Join(err, directory.Close())
+			err = errors.Join(err, closeWindowsInstallationPath(parents))
 		}
 	}()
 
@@ -84,14 +85,38 @@ func acquireLock(root string) (result *installationLock, err error) {
 	if !trusted {
 		return nil, errors.Join(errors.New("unsafe installation lock owner"), lock.Close())
 	}
-	if err := checkWindowsWriteACL(windows.Handle(directory.Fd())); err != nil {
+	if err := checkWindowsWriteACL(windows.Handle(parents[len(parents)-1].Fd())); err != nil {
 		return nil, errors.Join(fmt.Errorf("check installation directory ACL: %w", err), lock.Close())
 	}
-	lock.root = directory
+	lock.parents = parents
 	return lock, nil
 }
 
-func pinWindowsInstallationRoot(path string) (*os.File, error) {
+func pinWindowsInstallationPath(path string) ([]*os.File, error) {
+	var parents []*os.File
+	if parent := filepath.Dir(path); parent != path {
+		var err error
+		parents, err = pinWindowsInstallationPath(parent)
+		if err != nil {
+			return nil, err
+		}
+	}
+	directory, err := pinWindowsInstallationDirectory(path)
+	if err != nil {
+		return nil, errors.Join(err, closeWindowsInstallationPath(parents))
+	}
+	return append(parents, directory), nil
+}
+
+func closeWindowsInstallationPath(parents []*os.File) error {
+	var err error
+	for i := len(parents) - 1; i >= 0; i-- {
+		err = errors.Join(err, parents[i].Close())
+	}
+	return err
+}
+
+func pinWindowsInstallationDirectory(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err

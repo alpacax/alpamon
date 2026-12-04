@@ -49,14 +49,39 @@ func TestRestrictTreeACL_PreservesOnlyInstallationIdentityDir(t *testing.T) {
 			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 			user.User.Sid, nil, dacl, nil))
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(root, "data", "alpamon-identity.lock"), nil, 0o600))
-	require.NoError(t, restrictTreeACL(root))
+	require.NoError(t, restrictTreeACL(root, store))
 	storeSD, err := windows.GetNamedSecurityInfo(store, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	require.NoError(t, err)
 	assert.True(t, OwnerOnlyFileACL(storeSD))
 	otherSD, err := windows.GetNamedSecurityInfo(unrelated, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	require.NoError(t, err)
 	assert.False(t, OwnerOnlyFileACL(otherSD))
+}
+
+func TestRestrictTreeACLValidatesProtectedDirectoryContents(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an elevated token")
+	}
+	root := t.TempDir()
+	store := filepath.Join(root, "identity")
+	require.NoError(t, os.Mkdir(store, 0o700))
+	path := filepath.Join(store, "data")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	for _, item := range []struct{ path, acl string }{
+		{store, "D:P(A;;FA;;;" + user.User.Sid.String() + ")"},
+		{path, "D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;GR;;;BU)"},
+	} {
+		sd, err := windows.SecurityDescriptorFromString(item.acl)
+		require.NoError(t, err)
+		dacl, _, err := sd.DACL()
+		require.NoError(t, err)
+		require.NoError(t, windows.SetNamedSecurityInfo(item.path, windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			user.User.Sid, nil, dacl, nil))
+	}
+	assert.Error(t, restrictTreeACL(root, store))
 }
 
 // enablePrivilege enables name on the process token, failing the test when it

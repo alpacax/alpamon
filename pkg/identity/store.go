@@ -44,7 +44,7 @@ type Key struct {
 func (k Key) SignProof(ctx context.Context, proof Proof) (string, error) {
 	return k.sign(ctx, func(row *ent.IdentityRecord, material []byte, private ed25519.PrivateKey) (string, error) {
 		if proof.Purpose == "register" {
-			if row.Scope != registrationScope || row.State != identityrecord.StateSealed || proof.SubjectID != row.ID {
+			if !isRegistrationScope(row.Scope) || row.State != identityrecord.StateSealed || proof.SubjectID != row.ID {
 				return "", errors.New("proof does not match a sealed registration attempt")
 			}
 			body, fingerprint, err := k.store.readBody(row, material)
@@ -146,6 +146,9 @@ func Open(ctx context.Context) (*Store, error) {
 
 // OpenAt opens an installation at an already resolved absolute database path.
 func OpenAt(ctx context.Context, path string) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("installation database path must be absolute")
 	}
@@ -164,6 +167,9 @@ func OpenAt(ctx context.Context, path string) (*Store, error) {
 			return nil, errors.Join(err, store.Close())
 		}
 	}
+	if err := checkMissingJournal(path); err != nil {
+		return nil, errors.Join(err, store.Close())
+	}
 	store.files, err = openProtectedFiles(root)
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
@@ -176,6 +182,22 @@ func OpenAt(ctx context.Context, path string) (*Store, error) {
 		return nil, errors.Join(err, store.Close())
 	}
 	return store, nil
+}
+
+func checkMissingJournal(path string) error {
+	_, err := os.Lstat(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	root := filepath.Dir(path)
+	directory := filepath.Join(root, materialDirName)
+	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return fmt.Errorf("identity journal database %q is missing. Remove the identity directory %q and lock %q, or purge and reinstall Alpamon",
+		path, directory, filepath.Join(root, lockFilename))
 }
 
 // Client supplies the existing metrics and outbox client to the daemon.
@@ -280,6 +302,33 @@ func (s *Store) SealRegistration(ctx context.Context, id string, registration Re
 	return s.attemptFrom(row.ID, material, true), nil
 }
 
+// CompleteRegistration ends the active attempt after registration succeeds.
+// The completed attempt keeps its key, secret and sealed body.
+func (s *Store) CompleteRegistration(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lock == nil {
+		return ErrStoreClosed
+	}
+	row, err := s.client.IdentityRecord.Get(ctx, id)
+	if err != nil {
+		return fmt.Errorf("read registration attempt: %w", err)
+	}
+	if !isRegistrationScope(row.Scope) || row.State != identityrecord.StateSealed {
+		return errors.New("registration attempt is not sealed")
+	}
+	if row.Scope == registrationScope+"/"+row.ID {
+		return nil
+	}
+	if row.Scope != registrationScope {
+		return errCorruptStore
+	}
+	if err := row.Update().SetScope(registrationScope + "/" + row.ID).Exec(ctx); err != nil {
+		return fmt.Errorf("complete registration attempt: %w", err)
+	}
+	return nil
+}
+
 // RegistrationBody returns the exact, committed body for a sealed attempt.
 func (s *Store) RegistrationBody(ctx context.Context, id string) ([]byte, error) {
 	s.mu.Lock()
@@ -291,7 +340,7 @@ func (s *Store) RegistrationBody(ctx context.Context, id string) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("read registration attempt: %w", err)
 	}
-	if row.Scope != registrationScope || row.State != identityrecord.StateSealed {
+	if !isRegistrationScope(row.Scope) || row.State != identityrecord.StateSealed {
 		return nil, errors.New("registration attempt is not sealed")
 	}
 	material, err := s.readMaterial(row)
@@ -388,7 +437,7 @@ func (s *Store) prepareReserved(ctx context.Context, row *ent.IdentityRecord) (*
 }
 
 func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
-	if !validID(row.ID) || !validScope(row.Scope) {
+	if !validID(row.ID) || !validScope(row.Scope, row.ID) {
 		return nil, errCorruptStore
 	}
 	size := materialSize(row.Scope)
@@ -413,7 +462,7 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 	if errors.Is(err, os.ErrNotExist) && row.State != identityrecord.StateSealed {
 		return nil, Fingerprint{}, nil
 	}
-	if err != nil || len(blob) <= sha256.Size || row.Scope != registrationScope || row.State == identityrecord.StateReserved {
+	if err != nil || len(blob) <= sha256.Size || !isRegistrationScope(row.Scope) || row.State == identityrecord.StateReserved {
 		return nil, Fingerprint{}, errCorruptStore
 	}
 	body, checksum := blob[:len(blob)-sha256.Size], blob[len(blob)-sha256.Size:]
@@ -451,7 +500,7 @@ func (s *Store) recover(ctx context.Context) error {
 	}
 	expected := make(map[string]bool, len(rows)*4)
 	for _, row := range rows {
-		if !validID(row.ID) || !validScope(row.Scope) {
+		if !validID(row.ID) || !validScope(row.Scope, row.ID) {
 			return errCorruptStore
 		}
 		switch row.State {
@@ -459,9 +508,12 @@ func (s *Store) recover(ctx context.Context) error {
 		default:
 			return errCorruptStore
 		}
+		if isRegistrationScope(row.Scope) && row.Scope != registrationScope && row.State != identityrecord.StateSealed {
+			return errCorruptStore
+		}
 		expected[row.ID+".material"] = true
 		expected[row.ID+".material.tmp"] = true
-		if row.Scope == registrationScope {
+		if isRegistrationScope(row.Scope) {
 			expected[row.ID+".body"] = true
 			expected[row.ID+".body.tmp"] = true
 		}
@@ -489,7 +541,7 @@ func (s *Store) recover(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if row.Scope != registrationScope {
+		if !isRegistrationScope(row.Scope) {
 			if row.State == identityrecord.StateSealed {
 				return errCorruptStore
 			}
@@ -558,33 +610,28 @@ func secretCommitment(secret string) string {
 }
 
 func materialSize(scope string) int {
-	if scope == registrationScope {
+	if isRegistrationScope(scope) {
 		return ed25519.SeedSize + 32
 	}
 	return 32
 }
 
-func validScope(scope string) bool {
+func isRegistrationScope(scope string) bool {
+	return scope == registrationScope || strings.HasPrefix(scope, registrationScope+"/")
+}
+
+func validScope(scope, recordID string) bool {
 	if scope == registrationScope || scope == installationScope {
 		return true
 	}
 	kind, id, found := strings.Cut(scope, "/")
+	if kind == registrationScope {
+		return id == recordID
+	}
 	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff") && validID(id)
 }
 
 func validID(value string) bool {
 	_, err := wireUUID(value)
 	return err == nil
-}
-
-func resolveInstallationPath(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil || !errors.Is(err, os.ErrNotExist) {
-		return resolved, err
-	}
-	root, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(root, filepath.Base(path)), nil
 }

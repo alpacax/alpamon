@@ -80,6 +80,19 @@ func TestSharedInstallationStartsOneDaemon(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestCanceledInstallationStartupClearsPIDFile(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pidPath := filepath.Join(t.TempDir(), "alpamon.pid")
+	_, err := openDaemonInstallation(ctx, func(ctx context.Context) (*identity.Store, error) {
+		cancel()
+		return nil, ctx.Err()
+	}, pidPath)
+	assert.ErrorIs(t, err, context.Canceled)
+	_, err = os.Lstat(pidPath)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestRestartReleasesLockBeforeReplacementStarts(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "alpamon.db")

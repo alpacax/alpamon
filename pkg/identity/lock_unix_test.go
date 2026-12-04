@@ -25,3 +25,20 @@ func TestNativeUnixInstallationLock(t *testing.T) {
 	require.NoError(t, lock.Close())
 	assert.NoError(t, unix.Flock(int(peer.Fd()), unix.LOCK_EX|unix.LOCK_NB))
 }
+
+func TestInstallationPathChecksParentDirectories(t *testing.T) {
+	other := t.TempDir()
+	db := filepath.Join(other, "alpamon.db")
+	require.NoError(t, os.WriteFile(db, nil, 0o600))
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o777))
+	alias := filepath.Join(parent, "alpamon.db")
+	require.NoError(t, os.Symlink(db, alias))
+
+	_, err := OpenAt(t.Context(), alias)
+	require.ErrorContains(t, err, "installation directory ancestor")
+	entries, err := os.ReadDir(other)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "alpamon.db", entries[0].Name())
+}

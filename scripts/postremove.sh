@@ -23,6 +23,8 @@ if [ "$1" = 'purge' ] || [ "$1" -eq 0 ] 2>/dev/null; then
     for file in $FILES_TO_REMOVE; do
         rm -f "$file" || true
     done
+    rm -rf /var/lib/alpamon/identity || true
+    rm -f /var/lib/alpamon/alpamon-identity.lock || true
 
     if command -v systemctl >/dev/null; then
         systemctl daemon-reload || true

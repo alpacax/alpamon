@@ -43,11 +43,11 @@ func InitDB() *ent.Client {
 
 // Path resolves the installation's existing metrics database location.
 func Path() (string, error) {
-	dataDir := utils.DataDir()
-	if _, err := os.Stat(dataDir); os.IsNotExist(err) {
-		return filepath.Abs(dbFileName)
+	dataDir, err := utils.InstallationDataDir()
+	if err != nil {
+		return "", err
 	}
-	return filepath.Abs(filepath.Join(dataDir, dbFileName))
+	return filepath.Join(dataDir, dbFileName), nil
 }
 
 // Open initializes a database at a resolved installation path.

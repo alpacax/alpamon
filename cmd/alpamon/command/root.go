@@ -130,6 +130,9 @@ func runAgent(ready chan<- struct{}) {
 		return identity.Open(ctx)
 	}, pidFilePath)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		os.Exit(1)
 	}
 	client, err := installation.Client()
@@ -284,7 +287,9 @@ func openDaemonInstallation(ctx context.Context, open func(context.Context) (*id
 	store, err := open(ctx)
 	if err != nil {
 		_ = os.Remove(pidPath)
-		reportInstallationError(err)
+		if !errors.Is(err, context.Canceled) {
+			reportInstallationError(err)
+		}
 		return nil, err
 	}
 	return store, nil

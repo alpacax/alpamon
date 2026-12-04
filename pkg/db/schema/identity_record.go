@@ -19,7 +19,7 @@ func (IdentityRecord) Annotations() []schema.Annotation {
 func (IdentityRecord) Fields() []ent.Field {
 	return []ent.Field{
 		field.String("id").Immutable(),
-		field.String("scope").Unique().Immutable(),
+		field.String("scope").Unique(),
 		field.Enum("state").Values("reserved", "prepared", "sealed").Default("reserved"),
 		field.Bytes("material_digest").Optional(),
 		field.Bytes("body_digest").Optional(),
