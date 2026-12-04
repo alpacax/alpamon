@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Removal is scoped to package paths. Operators own a database symlink's target and adjacent identity state.
 FILES_TO_REMOVE="
   /etc/alpamon/alpamon.conf
   /usr/lib/tmpfiles.d/alpamon.conf
@@ -8,6 +9,9 @@ FILES_TO_REMOVE="
   /lib/systemd/system/alpamon-restart.timer
   /var/log/alpamon/alpamon.log
   /var/lib/alpamon/alpamon.db
+  /var/lib/alpamon/alpamon.db-journal
+  /var/lib/alpamon/alpamon.db-wal
+  /var/lib/alpamon/alpamon.db-shm
 "
 
 # Final removal, spelled differently by each packager:
@@ -23,6 +27,8 @@ if [ "$1" = 'purge' ] || [ "$1" -eq 0 ] 2>/dev/null; then
     for file in $FILES_TO_REMOVE; do
         rm -f "$file" || true
     done
+    rm -rf /var/lib/alpamon/identity || true
+    rm -f /var/lib/alpamon/alpamon-identity.lock || true
 
     if command -v systemctl >/dev/null; then
         systemctl daemon-reload || true

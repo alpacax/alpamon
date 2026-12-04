@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sqlitedsn"
 	_ "github.com/glebarez/go-sqlite"
 	"github.com/rs/zerolog/log"
 )
@@ -34,7 +35,7 @@ func RunMigration(path string, ctx context.Context) error {
 	}
 
 	// Open database connection
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqlitedsn.File(path))
 	if err != nil {
 		log.Error().Err(err).Msg("failed to open database")
 		return fmt.Errorf("failed to open database: %w", err)
