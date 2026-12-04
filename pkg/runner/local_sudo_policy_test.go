@@ -156,7 +156,7 @@ func TestLocalSudoPersistenceOutsideAuthLock(t *testing.T) {
 func TestLocalSudoWriterInitializationRetry(t *testing.T) {
 	for _, blocked := range []bool{true, false} {
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "registration"), []byte("registered"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "registration"), []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=registered\n"), 0600))
 		path := filepath.Join(dir, sudopolicy.Filename)
 		if !blocked {
 			require.NoError(t, sudopolicy.Store(path, "one", os.Geteuid()))
@@ -188,7 +188,7 @@ func TestPendingLocalSudoWriterRequiresRegistration(t *testing.T) {
 		path := filepath.Join(dir, sudopolicy.Filename)
 		credential := filepath.Join(dir, "registration")
 		retry := filepath.Join(dir, sudopolicy.RetryFilename)
-		require.NoError(t, os.WriteFile(credential, []byte("registered"), 0600))
+		require.NoError(t, os.WriteFile(credential, []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=registered\n"), 0600))
 		lease := filepath.Join(dir, "local-sudo-writer")
 		require.NoError(t, os.Mkdir(lease, 0700))
 		am := newTestAuthManager()
@@ -201,7 +201,7 @@ func TestPendingLocalSudoWriterRequiresRegistration(t *testing.T) {
 			require.NoError(t, sudopolicy.Revoke(path, retry))
 		case "replaced":
 			replacement := filepath.Join(dir, "replacement")
-			require.NoError(t, os.WriteFile(replacement, []byte("new registration"), 0600))
+			require.NoError(t, os.WriteFile(replacement, []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=new-registration\n"), 0600))
 			require.NoError(t, os.Rename(replacement, credential))
 		case "removed":
 			require.NoError(t, os.Remove(credential))

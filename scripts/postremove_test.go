@@ -17,6 +17,7 @@ func TestPostremoveLocalSudoPolicy(t *testing.T) {
 	bin := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "rm"), []byte("#!/bin/sh\necho \"$@\"\n"), 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\necho \"$@\"\n"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "rmdir"), []byte("#!/bin/sh\necho rmdir \"$@\"\n"), 0700))
 	script, err := os.ReadFile("postremove.sh")
 	require.NoError(t, err)
 	dir := t.TempDir()
@@ -46,6 +47,7 @@ func TestPostremoveLocalSudoPolicy(t *testing.T) {
 	assert.Contains(t, string(out), filepath.Join(dir, "local-sudo-blocked"))
 	assert.Contains(t, string(out), "/etc/alpamon/alpamon.conf")
 	assert.Contains(t, string(out), "flock unavailable")
+	assert.Contains(t, string(out), "rmdir /run/alpamon-policy")
 	assert.Contains(t, string(out), "/run/alpamon-policy/local-sudo-writer-retry")
 
 }

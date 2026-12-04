@@ -4,11 +4,11 @@ package sudopolicy
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
 
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,13 +51,13 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 		}
 		pending := initErr != nil
 		activeRetry := retryPath
-		var registration [sha256.Size]byte
+		var registration *config.ServerConfig
 		if pending {
-			content, readErr := os.ReadFile(credential)
+			var readErr error
+			registration, readErr = readRegistration(credential)
 			if readErr != nil {
 				return errors.Join(loadErr, initErr, readErr)
 			}
-			registration = sha256.Sum256(content)
 			retryErr := os.MkdirAll(filepath.Dir(retryPath), 0750)
 			if retryErr == nil {
 				retryErr = os.WriteFile(retryPath, []byte(generation), 0600)
@@ -87,20 +87,15 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 					return nil
 				}
 				if pending {
-					content, err := os.ReadFile(credential)
+					currentRegistration, err := readRegistration(credential)
 					if errors.Is(err, os.ErrNotExist) {
 						return nil
 					}
 					if err != nil {
 						return err
 					}
-					if len(content) == 0 || sha256.Sum256(content) != registration {
+					if *currentRegistration != *registration {
 						return nil
-					}
-					if activeRetry == fallback {
-						if err := removeIfPresent(retryPath); err != nil {
-							return err
-						}
 					}
 					if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
 						return err
@@ -109,16 +104,36 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 						return err
 					}
 					pending = false
+					registration = nil
 				}
+				var persistErr error
 				if value {
-					return Store(path, workspace, owner)
+					persistErr = Store(path, workspace, owner)
+				} else {
+					persistErr = Clear(path)
 				}
-				return Clear(path)
+				if activeRetry == fallback {
+					cleanupErr := removeIfPresent(retryPath)
+					if cleanupErr == nil {
+						activeRetry = retryPath
+					}
+					return errors.Join(persistErr, cleanupErr)
+				}
+				return persistErr
 			})
 		}
 		return errors.Join(loadErr, initErr)
 	})
 	return
+}
+
+// Keep registration identity in memory and exclude config contents from errors.
+func readRegistration(path string) (*config.ServerConfig, error) {
+	registration, err := config.ReadServer(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("could not read server registration")
+	}
+	return registration, err
 }
 
 func removeIfPresent(path string) error {

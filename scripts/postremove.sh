@@ -11,6 +11,7 @@ case "$1" in
             rm -f /run/alpamon-policy/local-sudo-writer-retry /var/lib/alpamon/local-sudo-writer-pending /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
         fi
     fi
+    rmdir /run/alpamon-policy 2>/dev/null || true
     ;;
 esac
 
