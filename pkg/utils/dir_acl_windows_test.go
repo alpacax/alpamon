@@ -70,8 +70,9 @@ func TestRestrictTreeACLValidatesProtectedDirectoryContents(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	require.NoError(t, err)
 	for _, item := range []struct{ path, acl string }{
-		{store, "D:P(A;;FA;;;" + user.User.Sid.String() + ")"},
+		// Protect the file before changing the directory's inherited ACLs.
 		{path, "D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;GR;;;BU)"},
+		{store, "D:P(A;;FA;;;" + user.User.Sid.String() + ")"},
 	} {
 		sd, err := windows.SecurityDescriptorFromString(item.acl)
 		require.NoError(t, err)
@@ -79,9 +80,9 @@ func TestRestrictTreeACLValidatesProtectedDirectoryContents(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, windows.SetNamedSecurityInfo(item.path, windows.SE_FILE_OBJECT,
 			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			user.User.Sid, nil, dacl, nil))
+			user.User.Sid, nil, dacl, nil), "%s", item.path)
 	}
-	assert.Error(t, restrictTreeACL(root, store))
+	assert.ErrorContains(t, restrictTreeACL(root, store), "invalid access control on protected identity file")
 }
 
 // enablePrivilege enables name on the process token, failing the test when it
