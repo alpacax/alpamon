@@ -244,7 +244,7 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("schedule restart: %w", err)
 	}
 
-	if err := sudopolicy.Revoke(filepath.Join(utils.DataDir(), sudopolicy.Filename), filepath.Join(utils.RunDir(), sudopolicy.RetryFilename)); err != nil {
+	if err := sudopolicy.Revoke(filepath.Join(utils.DataDir(), sudopolicy.Filename), sudopolicy.RetryPath(utils.RunDir())); err != nil {
 		return fmt.Errorf("migration scheduled, clearing previous workspace sudo policy failed: %w", err)
 	}
 

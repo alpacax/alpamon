@@ -46,6 +46,6 @@ func TestPostremoveLocalSudoPolicy(t *testing.T) {
 	assert.Contains(t, string(out), filepath.Join(dir, "local-sudo-blocked"))
 	assert.Contains(t, string(out), "/etc/alpamon/alpamon.conf")
 	assert.Contains(t, string(out), "flock unavailable")
-	assert.Contains(t, string(out), "/run/alpamon/local-sudo-writer-retry")
+	assert.Contains(t, string(out), "/run/alpamon-policy/local-sudo-writer-retry")
 
 }

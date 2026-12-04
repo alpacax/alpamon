@@ -11,6 +11,11 @@ import (
 
 const RetryFilename = "local-sudo-writer-retry"
 
+// RetryPath keeps revocation state outside the agent runtime directory.
+func RetryPath(runDir string) string {
+	return filepath.Join(runDir+"-policy", RetryFilename)
+}
+
 const Filename = "local-sudo-blocked"
 
 func syncDir(path string) error {

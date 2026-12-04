@@ -296,7 +296,7 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			if session != nil {
 				workspace = session.BaseURL
 			}
-			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace, config.GlobalSettings.ConfigPath, filepath.Join(utils.RunDir(), sudopolicy.RetryFilename))
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace, config.GlobalSettings.ConfigPath, sudopolicy.RetryPath(utils.RunDir()))
 		}
 	})
 

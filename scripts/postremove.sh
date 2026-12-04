@@ -4,11 +4,11 @@ case "$1" in
     remove|purge|0)
     if [ -d /var/lib/alpamon ]; then
         if command -v flock >/dev/null 2>&1; then
-            flock -x /var/lib/alpamon rm -f /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked /run/alpamon/local-sudo-writer-retry || exit 1
+            flock -x /var/lib/alpamon rm -f /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked /run/alpamon-policy/local-sudo-writer-retry || exit 1
         else
             # Without util-linux an in-flight writer can finish after cleanup.
             echo "flock unavailable; removing local sudo policy without locking." >&2
-            rm -f /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked /run/alpamon/local-sudo-writer-retry || exit 1
+            rm -f /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked /run/alpamon-policy/local-sudo-writer-retry || exit 1
         fi
     fi
     ;;

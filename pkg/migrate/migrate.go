@@ -365,7 +365,7 @@ func rollback(state *PendingState, confPath string, sslVerify bool, caCertPath s
 		return fmt.Errorf("stat backup: %w", statErr)
 	}
 
-	if err := sudopolicy.Revoke(filepath.Join(dataDirFn(), sudopolicy.Filename), filepath.Join(policyRunDir(), sudopolicy.RetryFilename)); err != nil {
+	if err := sudopolicy.Revoke(filepath.Join(dataDirFn(), sudopolicy.Filename), sudopolicy.RetryPath(policyRunDir())); err != nil {
 		log.Warn().Err(err).Msg("Rollback: could not clear previous workspace sudo policy.")
 	}
 

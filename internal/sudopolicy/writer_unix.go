@@ -84,7 +84,7 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 					if err != nil {
 						return err
 					}
-					if !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(registration, info) || registration.ModTime() != info.ModTime() {
+					if !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(registration, info) {
 						return nil
 					}
 					if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
