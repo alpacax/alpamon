@@ -64,7 +64,9 @@ func TestWindowsInstallationThroughRestrictedAncestor(t *testing.T) {
 	name, err := windows.UTF16PtrFromString(ancestor)
 	require.NoError(t, err)
 	const sharing = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
-	handle, err := windows.CreateFile(name, windows.WRITE_DAC, sharing, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	// Keep the directory readable through this handle while applying and restoring its ACL.
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.WRITE_DAC, sharing, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		assert.NoError(t, windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, daclInfo, nil, nil, fullDACL, nil))
