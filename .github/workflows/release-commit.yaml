@@ -1,0 +1,17 @@
+name: Release commit
+
+# A tag ruleset requires this check, so a release tag can only be created on a
+# commit that was pushed to main.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-commit:
+    name: Release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "Pushed to main."
