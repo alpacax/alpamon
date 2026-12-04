@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -338,10 +339,10 @@ func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID stri
 		originalHook := pidHook
 		pidHook = func(pid int) {
 			defer releaseStart()
-			invokePIDHook(originalHook, pid)
 			if observer != nil {
 				observer(commandID, pid)
 			}
+			invokePIDHook(originalHook, pid)
 		}
 	}
 	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil)
@@ -352,6 +353,8 @@ func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID stri
 		}
 		return nil, err
 	}
+	ctx = commandgroup.PrepareAdmitted(ctx)
+	commandgroup.Configure(ctx, cmd)
 	return runTrackedCommand(ctx, cmd, cleanup, cw, pidHook, commandID)
 }
 

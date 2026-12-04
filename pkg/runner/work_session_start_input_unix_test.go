@@ -48,6 +48,7 @@ func TestAdmittedCommandRechecksOriginalAttributionAtStartup(t *testing.T) {
 			now := wsNow
 			r.now = func() time.Time { return now }
 			expiresAt := now.Add(time.Minute)
+			server.state.ExpiresAt = expiresAt
 			cr := &CommandRunner{command: protocol.Command{
 				ID: "command-start", WorkSessionID: wsID, WorkSessionExpiresAt: expiresAt.Format(time.RFC3339),
 			}, workSessions: r}

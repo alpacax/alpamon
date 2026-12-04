@@ -224,6 +224,10 @@ func (am *AuthManager) resolveSessionEvent(req SessionEventRequest) (NonAlpaconA
 	}, true
 }
 
+func (req SessionEventRequest) complete() bool {
+	return req.Username != "" && req.Service != "" && req.PID > 0
+}
+
 // handleSessionEvent processes a session_event from the PAM session
 // hook. The ack is written first, then the event is stored in the outbox,
 // whose drain goroutine delivers it, so PAM (and thus sshd) never waits on
@@ -240,7 +244,7 @@ func (am *AuthManager) handleSessionEvent(data []byte, unixConn net.Conn) {
 	// A well-formed envelope can still carry a useless event (missing user
 	// or pid). Reject it here rather than forwarding a blank audit record
 	// upstream; the ack still goes out so PAM never waits on us.
-	if req.Username == "" || req.Service == "" || req.PID <= 0 {
+	if !req.complete() {
 		log.Warn().
 			Bool("has_username", req.Username != "").
 			Str("service", req.Service).
