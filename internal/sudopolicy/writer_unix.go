@@ -4,6 +4,7 @@ package sudopolicy
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 // The directory lock also covers package removal. Replacing or unlinking the
 // writer file retires the previous daemon, including fetches still in flight.
 const writerName = "local-sudo-writer"
+const fallbackName = "local-sudo-writer-pending"
 
 func locked(path string, fn func() error) error {
 	d, err := os.Open(filepath.Dir(path))
@@ -39,32 +41,40 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 		blocked = state
 		lease := filepath.Join(filepath.Dir(path), writerName)
 		generation := rand.Text()
-		// A new daemon supersedes any earlier pending retry.
-		if err := removeIfPresent(retryPath); err != nil {
-			return errors.Join(loadErr, err)
+		fallback := filepath.Join(filepath.Dir(path), fallbackName)
+		initErr := removeIfPresent(retryPath)
+		if initErr == nil {
+			initErr = removeIfPresent(fallback)
 		}
-		initErr := os.WriteFile(lease, []byte(generation), 0600)
+		if initErr == nil {
+			initErr = os.WriteFile(lease, []byte(generation), 0600)
+		}
 		pending := initErr != nil
-		var registration os.FileInfo
+		activeRetry := retryPath
+		var registration [sha256.Size]byte
 		if pending {
-			var statErr error
-			registration, statErr = os.Stat(credential)
-			if statErr != nil {
-				return errors.Join(loadErr, initErr, statErr)
+			content, readErr := os.ReadFile(credential)
+			if readErr != nil {
+				return errors.Join(loadErr, initErr, readErr)
 			}
-			// Keep retry authority on the runtime filesystem if the data disk rejects the lease.
-			if err := os.MkdirAll(filepath.Dir(retryPath), 0750); err != nil {
-				return errors.Join(loadErr, initErr, err)
+			registration = sha256.Sum256(content)
+			retryErr := os.MkdirAll(filepath.Dir(retryPath), 0750)
+			if retryErr == nil {
+				retryErr = os.WriteFile(retryPath, []byte(generation), 0600)
 			}
-			if err := os.WriteFile(retryPath, []byte(generation), 0600); err != nil {
-				return errors.Join(loadErr, initErr, err)
+			if retryErr != nil {
+				// Keep a revocable retry when the runtime token cannot be written.
+				activeRetry = fallback
+				if err := os.WriteFile(fallback, []byte(generation), 0600); err != nil {
+					return errors.Join(loadErr, initErr, retryErr, err)
+				}
 			}
 		}
 		write = func(value bool, owner int) error {
 			return locked(path, func() error {
 				active := lease
 				if pending {
-					active = retryPath
+					active = activeRetry
 				}
 				current, err := os.ReadFile(active)
 				if errors.Is(err, os.ErrNotExist) {
@@ -77,20 +87,25 @@ func OpenWriter(path, workspace, credential, retryPath string) (write func(bool,
 					return nil
 				}
 				if pending {
-					info, err := os.Stat(credential)
+					content, err := os.ReadFile(credential)
 					if errors.Is(err, os.ErrNotExist) {
 						return nil
 					}
 					if err != nil {
 						return err
 					}
-					if !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(registration, info) {
+					if len(content) == 0 || sha256.Sum256(content) != registration {
 						return nil
+					}
+					if activeRetry == fallback {
+						if err := removeIfPresent(retryPath); err != nil {
+							return err
+						}
 					}
 					if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
 						return err
 					}
-					if err := removeIfPresent(retryPath); err != nil {
+					if err := removeIfPresent(activeRetry); err != nil {
 						return err
 					}
 					pending = false
@@ -116,13 +131,11 @@ func removeIfPresent(path string) error {
 
 func Revoke(path, retryPath string) error {
 	err := locked(path, func() error {
+		retryErr := errors.Join(removeIfPresent(retryPath), removeIfPresent(filepath.Join(filepath.Dir(path), fallbackName)))
 		if err := os.Remove(filepath.Join(filepath.Dir(path), writerName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return errors.Join(retryErr, err)
 		}
-		if err := Clear(path); err != nil {
-			return err
-		}
-		return removeIfPresent(retryPath)
+		return errors.Join(retryErr, Clear(path))
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
