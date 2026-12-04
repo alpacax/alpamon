@@ -11,6 +11,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Traverse access makes the directory handle participate in delete sharing.
+const installationPathAccess = windows.FILE_READ_ATTRIBUTES | windows.FILE_TRAVERSE
+
 type installationLock struct {
 	file    *os.File
 	parents []*os.File // Keep the resolved path open without delete sharing.
@@ -28,7 +31,7 @@ func (lock *installationLock) Close() error {
 }
 
 func acquireLock(root string) (result *installationLock, err error) {
-	parents, err := pinWindowsInstallationPath(root)
+	parents, err := pinWindowsInstallationPath(root, installationPathAccess|windows.READ_CONTROL)
 	if err != nil {
 		return nil, err
 	}
@@ -92,16 +95,16 @@ func acquireLock(root string) (result *installationLock, err error) {
 	return lock, nil
 }
 
-func pinWindowsInstallationPath(path string) ([]*os.File, error) {
+func pinWindowsInstallationPath(path string, access uint32) ([]*os.File, error) {
 	var parents []*os.File
 	if parent := filepath.Dir(path); parent != path {
 		var err error
-		parents, err = pinWindowsInstallationPath(parent)
+		parents, err = pinWindowsInstallationPath(parent, installationPathAccess)
 		if err != nil {
 			return nil, err
 		}
 	}
-	directory, err := pinWindowsInstallationDirectory(path)
+	directory, err := pinWindowsInstallationDirectory(path, access)
 	if err != nil {
 		return nil, errors.Join(err, closeWindowsInstallationPath(parents))
 	}
@@ -116,12 +119,12 @@ func closeWindowsInstallationPath(parents []*os.File) error {
 	return err
 }
 
-func pinWindowsInstallationDirectory(path string) (*os.File, error) {
+func pinWindowsInstallationDirectory(path string, access uint32) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+	handle, err := windows.CreateFile(name, access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {

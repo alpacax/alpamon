@@ -1,7 +1,9 @@
 package identity
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -41,4 +43,73 @@ func TestWindowsInstallationRejectsUntrustedDatabaseWriter(t *testing.T) {
 
 	_, err = OpenAt(t.Context(), path)
 	assert.ErrorContains(t, err, "grants write access outside its trusted accounts")
+}
+
+func TestWindowsInstallationThroughRestrictedAncestor(t *testing.T) {
+	ancestor := filepath.Join(t.TempDir(), "ancestor")
+	installation := filepath.Join(ancestor, "installation")
+	require.NoError(t, os.MkdirAll(installation, 0o700))
+
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	sid := user.User.Sid.String()
+	fullAccess, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + sid + ")")
+	require.NoError(t, err)
+	fullDACL, _, err := fullAccess.DACL()
+	require.NoError(t, err)
+	const daclInfo = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
+	// Keep the installation directory's access independent of its ancestor.
+	require.NoError(t, windows.SetNamedSecurityInfo(installation, windows.SE_FILE_OBJECT, daclInfo, nil, nil, fullDACL, nil))
+
+	name, err := windows.UTF16PtrFromString(ancestor)
+	require.NoError(t, err)
+	const sharing = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	handle, err := windows.CreateFile(name, windows.WRITE_DAC, sharing, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, daclInfo, nil, nil, fullDACL, nil))
+		assert.NoError(t, windows.CloseHandle(handle))
+	})
+
+	const access = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
+	// Owner Rights replaces the implicit rights of the owner for this fixture.
+	restricted, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;;0x%x;;;%s)(A;;0x%x;;;OW)", access, sid, access))
+	require.NoError(t, err)
+	restrictedDACL, _, err := restricted.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, daclInfo, nil, nil, restrictedDACL, nil))
+
+	securityHandle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		sharing, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err == nil {
+		require.NoError(t, windows.CloseHandle(securityHandle))
+	}
+	require.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED)
+
+	store, err := OpenAt(t.Context(), filepath.Join(installation, "alpamon.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	installationName, err := windows.UTF16PtrFromString(installation)
+	require.NoError(t, err)
+	deleteHandle, err := windows.CreateFile(installationName, windows.DELETE, sharing, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err == nil {
+		require.NoError(t, windows.CloseHandle(deleteHandle))
+	}
+	assert.ErrorIs(t, err, windows.ERROR_SHARING_VIOLATION)
+}
+
+func TestWindowsInstallationRejectsJunctionAncestor(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "target", "installation"), 0o700))
+	cmd := exec.CommandContext(t.Context(), "cmd.exe", "/d", "/c", "mklink", "/j", "alias", "target")
+	cmd.Dir = root
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	_, err = OpenAt(t.Context(), filepath.Join(root, "alias", "installation", "alpamon.db"))
+	require.ErrorContains(t, err, "unsafe installation directory")
+	_, err = os.Stat(filepath.Join(root, "target", "installation", "alpamon.db"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
