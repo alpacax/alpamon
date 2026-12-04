@@ -10,6 +10,8 @@ import (
 
 const materialDirName = "identity"
 
+var errProtectedOwnerMismatch = errors.New("identity directory or file is owned by a different account than the one running Alpamon")
+
 func openProtectedFiles(root string) (*os.Root, error) {
 	path := filepath.Join(root, materialDirName)
 	if err := createProtectedDir(path); err != nil && !errors.Is(err, os.ErrExist) {

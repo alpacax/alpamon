@@ -22,8 +22,8 @@ const protectedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 // holds the configuration, data, log and run directories) and restricts its
 // ACL to SYSTEM and Administrators.
 //
-// The ACL is applied to the directory and to everything already inside it,
-// since an existing child keeps the ACEs it was created with.
+// Existing children keep their original ACEs until the ACL is applied to them.
+// The identity store's separate owner-only ACL is verified in place.
 func SecureConfigDir() error {
 	configDirSecured.Store(false)
 	dir := ConfigDir()

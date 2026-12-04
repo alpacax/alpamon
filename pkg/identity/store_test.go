@@ -197,6 +197,19 @@ func TestCompletedRegistrationAllowsNewAttempt(t *testing.T) {
 	assert.True(t, string(body) == string(recovered), "completion must retain the sealed body")
 }
 
+func TestMissingDatabaseWithEmptyIdentityDirectory(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "alpamon.db")
+	files, err := openProtectedFiles(root)
+	require.NoError(t, err)
+	require.NoError(t, files.Close())
+
+	store, err := OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	assert.FileExists(t, path)
+}
+
 func TestMissingDatabaseKeepsProtectedState(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()

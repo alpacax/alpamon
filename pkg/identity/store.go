@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,10 +90,10 @@ func (k Key) sign(ctx context.Context, sign func(*ent.IdentityRecord, []byte, ed
 	if err != nil {
 		return "", err
 	}
+	defer clear(material)
 	if len(material) < ed25519.SeedSize {
 		return "", errCorruptStore
 	}
-	defer clear(material)
 	private := ed25519.NewKeyFromSeed(material[:ed25519.SeedSize])
 	defer clear(private)
 	return sign(row, material, private)
@@ -113,7 +114,7 @@ type registrationBody struct {
 	Tags              map[string]string `json:"tags"`
 	Fingerprint       Fingerprint       `json:"host_fingerprint"`
 	Attempt           string            `json:"registration_attempt"`
-	ProspectiveSecret string            `json:"prospective_secret"`
+	ProspectiveSecret json.RawMessage   `json:"prospective_secret"`
 	Intent            string            `json:"intent,omitempty"`
 }
 
@@ -170,11 +171,11 @@ func OpenAt(ctx context.Context, path string) (*Store, error) {
 	if err := checkMissingJournal(path); err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
-	store.files, err = openProtectedFiles(root)
+	store.client, err = db.Open(ctx, path)
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
-	store.client, err = db.Open(ctx, path)
+	store.files, err = openProtectedFiles(root)
 	if err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
@@ -191,10 +192,27 @@ func checkMissingJournal(path string) error {
 	}
 	root := filepath.Dir(path)
 	directory := filepath.Join(root, materialDirName)
-	if _, err := os.Lstat(directory); errors.Is(err, os.ErrNotExist) {
+	info, err := os.Lstat(directory)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: invalid identity directory %q", errCorruptStore, directory)
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	_, err = dir.Readdirnames(1)
+	closeErr := dir.Close()
+	if errors.Is(err, io.EOF) {
+		return closeErr
+	}
+	if err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
 	}
 	return fmt.Errorf("identity journal database %q is missing. Remove the identity directory %q and lock %q, or purge and reinstall Alpamon",
 		path, directory, filepath.Join(root, lockFilename))
@@ -280,17 +298,18 @@ func (s *Store) SealRegistration(ctx context.Context, id string, registration Re
 	if err != nil {
 		return Attempt{}, err
 	}
+	defer clear(body)
 	existing, _, err := s.readBody(row, material)
 	if err != nil {
 		return Attempt{}, err
 	}
+	defer clear(existing)
 	if existing != nil && !bytes.Equal(existing, body) {
 		return Attempt{}, errors.New("registration body differs from the journaled attempt")
 	}
 	if row.State != identityrecord.StateSealed {
 		if existing == nil {
-			checksum := sha256.Sum256(body)
-			if err := writeProtected(s.files, row.ID+".body", append(body, checksum[:]...)); err != nil {
+			if err := s.writeChecksummed(row.ID+".body", body); err != nil {
 				return Attempt{}, err
 			}
 		}
@@ -386,7 +405,9 @@ func (s *Store) PrepareHandoff(ctx context.Context, claim string) (string, error
 		return "", err
 	}
 	defer clear(material)
-	return base64.RawURLEncoding.EncodeToString(material), nil
+	secret := base64.RawURLEncoding.AppendEncode(nil, material)
+	defer clear(secret)
+	return string(secret), nil
 }
 
 func (s *Store) prepare(ctx context.Context, scope string) (*ent.IdentityRecord, []byte, error) {
@@ -419,21 +440,33 @@ func (s *Store) prepareReserved(ctx context.Context, row *ent.IdentityRecord) (*
 	if material == nil {
 		material = make([]byte, materialSize(row.Scope))
 		if _, err := rand.Read(material); err != nil {
+			clear(material)
 			return nil, nil, err
 		}
-		checksum := sha256.Sum256(material)
-		if err := writeProtected(s.files, row.ID+".material", append(material, checksum[:]...)); err != nil {
+		if err := s.writeChecksummed(row.ID+".material", material); err != nil {
+			clear(material)
 			return nil, nil, err
 		}
 	} else if err := syncDirectory(s.files.Name()); err != nil {
+		clear(material)
 		return nil, nil, fmt.Errorf("sync recovered proof material: %w", err)
 	}
 	digest := sha256.Sum256(material)
 	row, err = row.Update().SetState(identityrecord.StatePrepared).SetMaterialDigest(digest[:]).Save(ctx)
 	if err != nil {
+		clear(material)
 		return nil, nil, fmt.Errorf("commit proof material: %w", err)
 	}
 	return row, material, nil
+}
+
+func (s *Store) writeChecksummed(name string, data []byte) error {
+	checksum := sha256.Sum256(data)
+	blob := make([]byte, len(data)+len(checksum))
+	copy(blob, data)
+	copy(blob[len(data):], checksum[:])
+	defer clear(blob)
+	return writeProtected(s.files, name, blob)
 }
 
 func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
@@ -445,13 +478,18 @@ func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
 	if errors.Is(err, os.ErrNotExist) && row.State == identityrecord.StateReserved {
 		return nil, nil
 	}
+	if errors.Is(err, errProtectedOwnerMismatch) {
+		return nil, err
+	}
 	if err != nil || len(blob) != size+sha256.Size {
+		clear(blob)
 		return nil, errCorruptStore
 	}
 	material, checksum := blob[:size], blob[size:]
 	digest := sha256.Sum256(material)
 	if !bytes.Equal(digest[:], checksum) ||
 		(row.State != identityrecord.StateReserved && !bytes.Equal(digest[:], row.MaterialDigest)) {
+		clear(blob)
 		return nil, errCorruptStore
 	}
 	return material, nil
@@ -462,20 +500,27 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 	if errors.Is(err, os.ErrNotExist) && row.State != identityrecord.StateSealed {
 		return nil, Fingerprint{}, nil
 	}
+	if errors.Is(err, errProtectedOwnerMismatch) {
+		return nil, Fingerprint{}, err
+	}
 	if err != nil || len(blob) <= sha256.Size || !isRegistrationScope(row.Scope) || row.State == identityrecord.StateReserved {
+		clear(blob)
 		return nil, Fingerprint{}, errCorruptStore
 	}
 	body, checksum := blob[:len(blob)-sha256.Size], blob[len(blob)-sha256.Size:]
 	digest := sha256.Sum256(body)
 	if !bytes.Equal(digest[:], checksum) ||
 		(row.State == identityrecord.StateSealed && !bytes.Equal(digest[:], row.BodyDigest)) {
+		clear(blob)
 		return nil, Fingerprint{}, errCorruptStore
 	}
 	var stored registrationBody
-	if err := json.Unmarshal(body, &stored); err != nil || stored.Attempt != row.ID ||
-		stored.ProspectiveSecret != registrationSecret(material) || stored.Platform == "" ||
+	err = json.Unmarshal(body, &stored)
+	defer clear(stored.ProspectiveSecret)
+	if err != nil || stored.Attempt != row.ID || stored.Platform == "" ||
 		stored.Fingerprint.Version != 1 || stored.Name == "" || stored.Tags == nil ||
-		!validRegistrationIntent(stored.Intent) {
+		!validRegistrationIntent(stored.Intent) || !matchesRegistrationSecret(stored.ProspectiveSecret, material) {
+		clear(blob)
 		return nil, Fingerprint{}, errCorruptStore
 	}
 	return body, stored.Fingerprint, nil
@@ -537,27 +582,34 @@ func (s *Store) recover(ctx context.Context) error {
 		}
 	}
 	for _, row := range rows {
-		material, err := s.readMaterial(row)
-		if err != nil {
+		if err := s.recoverRecord(ctx, row); err != nil {
 			return err
-		}
-		if !isRegistrationScope(row.Scope) {
-			if row.State == identityrecord.StateSealed {
-				return errCorruptStore
-			}
-			continue
-		}
-		body, _, err := s.readBody(row, material)
-		if err != nil {
-			return err
-		}
-		if row.State == identityrecord.StatePrepared && body != nil {
-			if _, err := s.markSealed(ctx, row, body); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) recoverRecord(ctx context.Context, row *ent.IdentityRecord) error {
+	material, err := s.readMaterial(row)
+	if err != nil {
+		return err
+	}
+	defer clear(material)
+	if !isRegistrationScope(row.Scope) {
+		if row.State == identityrecord.StateSealed {
+			return errCorruptStore
+		}
+		return nil
+	}
+	body, _, err := s.readBody(row, material)
+	if err != nil {
+		return err
+	}
+	defer clear(body)
+	if row.State == identityrecord.StatePrepared && body != nil {
+		_, err = s.markSealed(ctx, row, body)
+	}
+	return err
 }
 
 func registrationBytes(id string, input Registration, material []byte) ([]byte, error) {
@@ -571,14 +623,17 @@ func registrationBytes(id string, input Registration, material []byte) ([]byte, 
 	if tags == nil {
 		tags = map[string]string{}
 	}
+	secret := quotedRegistrationSecret(material)
+	defer clear(secret)
 	body, err := json.Marshal(registrationBody{
 		Name: input.Name, Platform: input.Platform, Tags: tags, Fingerprint: input.Fingerprint,
-		Attempt: id, ProspectiveSecret: registrationSecret(material), Intent: input.Intent,
+		Attempt: id, ProspectiveSecret: secret, Intent: input.Intent,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if len(body) > maxRegistrationBody {
+		clear(body)
 		return nil, errors.New("registration body too large")
 	}
 	return body, nil
@@ -589,8 +644,10 @@ func validRegistrationIntent(intent string) bool {
 }
 
 func (s *Store) attemptFrom(id string, material []byte, sealed bool) Attempt {
+	secret := base64.RawURLEncoding.AppendEncode(nil, material[ed25519.SeedSize:])
+	defer clear(secret)
 	return Attempt{ID: id, Key: s.keyFromSeed(id, material[:ed25519.SeedSize]),
-		ClientNonce: secretCommitment(registrationSecret(material)), Sealed: sealed}
+		ClientNonce: secretCommitment(secret), Sealed: sealed}
 }
 
 func (s *Store) keyFromSeed(id string, seed []byte) Key {
@@ -600,12 +657,28 @@ func (s *Store) keyFromSeed(id string, seed []byte) Key {
 	return Key{PublicKey: base64.RawURLEncoding.EncodeToString(public), store: s, recordID: id}
 }
 
-func registrationSecret(material []byte) string {
-	return base64.RawURLEncoding.EncodeToString(material[ed25519.SeedSize:])
+func quotedRegistrationSecret(material []byte) []byte {
+	secret := material[ed25519.SeedSize:]
+	encoded := make([]byte, 2+base64.RawURLEncoding.EncodedLen(len(secret)))
+	encoded[0], encoded[len(encoded)-1] = '"', '"'
+	base64.RawURLEncoding.Encode(encoded[1:len(encoded)-1], secret)
+	return encoded
 }
 
-func secretCommitment(secret string) string {
-	digest := sha256.Sum256([]byte(secret))
+func matchesRegistrationSecret(stored, material []byte) bool {
+	expected := quotedRegistrationSecret(material)
+	defer clear(expected)
+	if bytes.Equal(stored, expected) {
+		return true
+	}
+	// Preserve JSON string equality for escaped spellings of the same secret.
+	var decoded string
+	return bytes.ContainsRune(stored, '\\') && json.Unmarshal(stored, &decoded) == nil &&
+		decoded == string(expected[1:len(expected)-1])
+}
+
+func secretCommitment(secret []byte) string {
+	digest := sha256.Sum256(secret)
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 

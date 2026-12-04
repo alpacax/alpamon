@@ -2,6 +2,7 @@ package identity
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -46,7 +47,8 @@ func createProtectedDir(path string) error {
 }
 
 func createProtectedFile(root *os.Root, name string) (*os.File, error) {
-	path, err := windows.UTF16PtrFromString(filepath.Join(root.Name(), name))
+	fullPath := filepath.Join(root.Name(), name)
+	path, err := windows.UTF16PtrFromString(fullPath)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +61,7 @@ func createProtectedFile(root *os.Root, name string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(handle), name), nil
+	return os.NewFile(uintptr(handle), fullPath), nil
 }
 
 func checkProtected(file *os.File, before os.FileInfo, directory bool) error {
@@ -78,10 +80,10 @@ func checkProtected(file *os.File, before os.FileInfo, directory bool) error {
 	if attributes.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (!directory && attributes.NumberOfLinks != 1) {
 		return errCorruptStore
 	}
-	return checkOwnerSecurity(handle)
+	return checkOwnerSecurity(handle, file.Name())
 }
 
-func checkOwnerSecurity(handle windows.Handle) error {
+func checkOwnerSecurity(handle windows.Handle, path string) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
@@ -94,7 +96,10 @@ func checkOwnerSecurity(handle windows.Handle) error {
 	if err != nil {
 		return err
 	}
-	if !windows.EqualSid(user.User.Sid, owner) || !utils.OwnerOnlyFileACL(sd) {
+	if !windows.EqualSid(user.User.Sid, owner) {
+		return fmt.Errorf("%w: %q", errProtectedOwnerMismatch, path)
+	}
+	if !utils.OwnerOnlyFileACL(sd) {
 		return errCorruptStore
 	}
 	return nil

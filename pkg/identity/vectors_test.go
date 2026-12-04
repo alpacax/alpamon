@@ -142,7 +142,7 @@ func TestFingerprintAndProofVectors(t *testing.T) {
 		require.NoError(t, err)
 		secret := base64.RawURLEncoding.EncodeToString(raw)
 		assert.True(t, secret == fixture.Secret.Text)
-		assert.Equal(t, fixture.Secret.ClientNonce, secretCommitment(secret))
+		assert.Equal(t, fixture.Secret.ClientNonce, secretCommitment([]byte(secret)))
 	})
 }
 

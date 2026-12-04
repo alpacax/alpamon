@@ -13,7 +13,18 @@ type IdentityRecord struct {
 }
 
 func (IdentityRecord) Annotations() []schema.Annotation {
-	return []schema.Annotation{entsql.Annotation{Table: "identity_records"}}
+	return []schema.Annotation{entsql.Annotation{
+		Table: "identity_records",
+		Check: "(state IN ('reserved', 'prepared', 'sealed'))",
+		Checks: map[string]string{
+			"": `(
+    (state = 'reserved' AND material_digest IS NULL AND body_digest IS NULL)
+    OR (state = 'prepared' AND material_digest IS NOT NULL AND length(material_digest) = 32 AND body_digest IS NULL)
+    OR (state = 'sealed' AND material_digest IS NOT NULL AND length(material_digest) = 32
+      AND body_digest IS NOT NULL AND length(body_digest) = 32)
+  )`,
+		},
+	}}
 }
 
 func (IdentityRecord) Fields() []ent.Field {

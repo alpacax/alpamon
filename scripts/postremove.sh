@@ -8,6 +8,9 @@ FILES_TO_REMOVE="
   /lib/systemd/system/alpamon-restart.timer
   /var/log/alpamon/alpamon.log
   /var/lib/alpamon/alpamon.db
+  /var/lib/alpamon/alpamon.db-journal
+  /var/lib/alpamon/alpamon.db-wal
+  /var/lib/alpamon/alpamon.db-shm
 "
 
 # Final removal, spelled differently by each packager:

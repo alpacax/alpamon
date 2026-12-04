@@ -14,7 +14,14 @@ import (
 
 func TestPostremoveKeepsInstallationStateUntilFinalRemoval(t *testing.T) {
 	const data = "/var/lib/alpamon"
-	files := []string{data + "/alpamon.db", data + "/alpamon-identity.lock", data + "/identity/test.material"}
+	files := []string{
+		data + "/alpamon.db",
+		data + "/alpamon.db-journal",
+		data + "/alpamon.db-wal",
+		data + "/alpamon.db-shm",
+		data + "/alpamon-identity.lock",
+		data + "/identity/test.material",
+	}
 	for _, tc := range []struct {
 		arg    string
 		remove bool
