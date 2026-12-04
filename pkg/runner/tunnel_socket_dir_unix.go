@@ -7,11 +7,43 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func ensureTunnelSocketDir(runDir string, daemon *syscall.Credential) (*os.File, error) {
+	if err := os.Mkdir(runDir, 0750); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("failed to create runtime directory: %w", err)
+	}
+	parent, err := unix.Open(runDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open runtime directory: %w", err)
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(parent, &st); err != nil {
+		return nil, fmt.Errorf("failed to stat runtime directory: %w", err)
+	}
+	euid := uint32(os.Geteuid())
+	if st.Uid != euid || st.Mode&0022 != 0 {
+		return nil, fmt.Errorf("runtime directory must be owned by the agent and writable only by its owner")
+	}
+
+	const name = "tunnels"
+	if err := unix.Mkdirat(parent, name, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return nil, fmt.Errorf("failed to create tunnel socket directory: %w", err)
+	}
+	allowed, owner := tunnelSocketDirPolicy(daemon, euid)
+	fd, err := openTunnelSocketDir(parent, name, owner, allowed...)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(runDir, name)), nil
+}
 
 // tunnelSocketDirPolicy returns the owners a pre-existing tunnel socket dir may have
 // and the owner to give it; a nil owner keeps the dir's current one.
@@ -31,32 +63,35 @@ func credentialIDs(cred *syscall.Credential) (int, int, error) {
 	return int(uid), int(gid), nil
 }
 
-// secureTunnelSocketDir rejects a dir that is a symlink, not a directory, or owned by
-// a uid outside allowedOwners, then forces mode 0700 and, when owner is non-nil, the owner.
-// Every step runs on one open fd, so the dir cannot be swapped for a symlink in between.
-func secureTunnelSocketDir(dir string, owner *syscall.Credential, allowedOwners ...uint32) error {
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+func openTunnelSocketDir(parent int, name string, owner *syscall.Credential, allowedOwners ...uint32) (int, error) {
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
-			return fmt.Errorf("refusing symlink at %s", dir)
+			return -1, fmt.Errorf("refusing symlink at %s", name)
 		}
 		if errors.Is(err, unix.ENOTDIR) {
-			// O_DIRECTORY|O_NOFOLLOW reports a symlink as ENOTDIR on some kernels; Lstat only words the error.
-			if fi, lerr := os.Lstat(dir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing symlink at %s", dir)
+			var st unix.Stat_t
+			if statErr := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				return -1, fmt.Errorf("refusing symlink at %s", name)
 			}
-			return fmt.Errorf("%s is not a directory", dir)
+			return -1, fmt.Errorf("%s is not a directory", name)
 		}
-		return fmt.Errorf("failed to open tunnel socket directory: %w", err)
+		return -1, fmt.Errorf("failed to open tunnel socket directory: %w", err)
 	}
-	defer func() { _ = unix.Close(fd) }()
+	if err := secureTunnelSocketDirFD(fd, name, owner, allowedOwners); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
 
+func secureTunnelSocketDirFD(fd int, name string, owner *syscall.Credential, allowedOwners []uint32) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		return fmt.Errorf("failed to stat tunnel socket directory: %w", err)
 	}
 	if !slices.Contains(allowedOwners, st.Uid) {
-		return fmt.Errorf("%s is owned by uid %d, which is not allowed", dir, st.Uid)
+		return fmt.Errorf("%s is owned by uid %d, which is not allowed", name, st.Uid)
 	}
 	if err := unix.Fchmod(fd, 0700); err != nil {
 		return fmt.Errorf("failed to restrict tunnel socket directory: %w", err)

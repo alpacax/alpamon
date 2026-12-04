@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -46,13 +47,14 @@ func (tc *TunnelClient) startTunnelRelay() error {
 		return fmt.Errorf("failed to get tunnel daemon credentials: %w", err)
 	}
 
-	socketDir, err := ensureTunnelSocketDir(daemonCred)
+	socketDir, err := ensureTunnelSocketDir(utils.RunDir(), daemonCred)
 	if err != nil {
 		return fmt.Errorf("failed to ensure tunnel socket directory: %w", err)
 	}
-	tc.daemonSocket = filepath.Join(socketDir, tc.sessionID+".sock")
+	defer func() { _ = socketDir.Close() }()
+	tc.daemonSocket = filepath.Join(socketDir.Name(), rand.Text()+".sock")
 
-	cmd, err := spawnTunnelDaemon(tc.daemonSocket, daemonCred)
+	cmd, err := spawnTunnelDaemon(tc.daemonSocket, socketDir, daemonCred)
 	if err != nil {
 		return fmt.Errorf("failed to spawn tunnel daemon: %w", err)
 	}

@@ -4,7 +4,9 @@ package runner
 
 import (
 	"os"
+	"os/exec"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -114,6 +116,9 @@ func TestTunnelDaemonCredential_RootChildRunsAsNobodyWithoutSupplementaryGroups(
 
 func TestTunnelDaemonCommand_CarriesTheDaemonCredential(t *testing.T) {
 	uid, gid := lookupNobodyIDs(t)
+	dir, err := ensureTunnelSocketDir(t.TempDir(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
 	cases := []struct {
 		name   string
 		daemon *syscall.Credential
@@ -123,15 +128,55 @@ func TestTunnelDaemonCommand_CarriesTheDaemonCredential(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd, err := tunnelDaemonCommand("/usr/local/bin/alpamon", "/tmp/alpamon-tunnels/t.sock", tc.daemon)
+			cmd, err := tunnelDaemonCommand("/usr/local/bin/alpamon", "t.sock", dir, tc.daemon)
 			require.NoError(t, err)
 
-			assert.Equal(t, []string{"/usr/local/bin/alpamon", "tunnel-daemon", "/tmp/alpamon-tunnels/t.sock"}, cmd.Args)
+			assert.Equal(t, []string{"/usr/local/bin/alpamon", "tunnel-daemon", "--socket-dir-fd", "--", "t.sock"}, cmd.Args)
+			assert.Equal(t, []*os.File{dir}, cmd.ExtraFiles)
 			require.NotNil(t, cmd.SysProcAttr)
 			assert.Same(t, tc.daemon, cmd.SysProcAttr.Credential)
 			assert.True(t, cmd.SysProcAttr.Setpgid)
 		})
 	}
+}
+
+func TestTunnelDaemonUsesInheritedDirectoryWhenRootOrNonRoot(t *testing.T) {
+	const socketName = "relay.sock"
+	if len(os.Args) == 4 && os.Args[2] == "--" && os.Args[3] == socketName {
+		require.NoError(t, RunTunnelDaemonAt(socketName))
+		return
+	}
+
+	base := makeWorkerTestDirectory(t)
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	var daemon *syscall.Credential
+	if os.Geteuid() == 0 {
+		uid, gid := lookupNobodyIDs(t)
+		daemon = &syscall.Credential{Uid: uid, Gid: gid}
+		executable = copyWorkerTestExecutable(t, base, executable)
+	}
+	runDir := filepath.Join(base, "run")
+	dir, err := ensureTunnelSocketDir(runDir, daemon)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
+
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^"+t.Name()+"$", "--", socketName)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: daemon}
+	cmd.ExtraFiles = []*os.File{dir}
+	cmd.Env = []string{}
+	cmd.Stderr = os.Stderr
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	tc := &TunnelClient{ctx: t.Context(), daemonSocket: filepath.Join(dir.Name(), socketName)}
+	require.NoError(t, tc.waitForDaemonReady())
+	info, err := os.Stat(runDir)
+	require.NoError(t, err)
+	assert.Zero(t, info.Mode().Perm()&0007)
 }
 
 func TestTunnelDaemonEnvironment(t *testing.T) {
@@ -144,13 +189,16 @@ func TestTunnelDaemonEnvironment(t *testing.T) {
 	nobodyUID, nobodyGID := lookupNobodyIDs(t)
 	nobody, err := user.LookupId(strconv.FormatUint(uint64(nobodyUID), 10))
 	require.NoError(t, err)
+	dir, err := ensureTunnelSocketDir(t.TempDir(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dir.Close() })
 	for _, tc := range []struct {
 		cred *syscall.Credential
 		usr  *user.User
 	}{
 		{nil, current}, {&syscall.Credential{Uid: nobodyUID, Gid: nobodyGID}, nobody},
 	} {
-		cmd, err := tunnelDaemonCommand("/bin/sh", "/unused.sock", tc.cred)
+		cmd, err := tunnelDaemonCommand("/bin/sh", "unused.sock", dir, tc.cred)
 		require.NoError(t, err)
 		assert.Contains(t, cmd.Env, "HOME="+tc.usr.HomeDir)
 		assert.Contains(t, cmd.Env, "USER="+tc.usr.Username)
