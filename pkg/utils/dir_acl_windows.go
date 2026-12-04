@@ -5,7 +5,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -49,8 +51,69 @@ func restrictTreeACL(root string) error {
 		if d.Type()&fs.ModeSymlink != 0 || d.Type()&fs.ModeIrregular != 0 {
 			return fmt.Errorf("unexpected link %s in %s", path, root)
 		}
+		// The identity store sets a separate DACL on its directory and files.
+		// Preserve an existing owner-only boundary during config ACL refresh.
+		if d.IsDir() && strings.EqualFold(d.Name(), "identity") {
+			preserve, err := isProtectedInstallationDir(path)
+			if err != nil {
+				return err
+			}
+			if preserve {
+				return filepath.SkipDir
+			}
+		}
 		return restrictDirACL(path)
 	})
+}
+
+func isProtectedInstallationDir(path string) (bool, error) {
+	lock := filepath.Join(filepath.Dir(path), "alpamon-identity.lock")
+	info, err := os.Lstat(lock)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	lockSD, err := windows.GetNamedSecurityInfo(lock, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err
+	}
+	trusted, err := trustedACLOwner(lockSD)
+	if err != nil || !trusted {
+		return false, err
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err
+	}
+	trusted, err = trustedACLOwner(sd)
+	return trusted && OwnerOnlyFileACL(sd), err
+}
+
+// OwnerOnlyFileACL reports whether the DACL is protected from inheritance and
+// contains exactly one allowance for the owner.
+func OwnerOnlyFileACL(sd *windows.SECURITY_DESCRIPTOR) bool {
+	control, _, err := sd.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return false
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil || dacl.AceCount != 1 {
+		return false
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(dacl, 0, &ace); err != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		return false
+	}
+	return windows.EqualSid(owner, (*windows.SID)(unsafe.Pointer(&ace.SidStart)))
 }
 
 // restrictDirACL sets the protected DACL on one file or directory.
@@ -85,6 +148,10 @@ func HandleOwnedByAdministrators(h windows.Handle) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return trustedACLOwner(sd)
+}
+
+func trustedACLOwner(sd *windows.SECURITY_DESCRIPTOR) (bool, error) {
 	owner, _, err := sd.Owner()
 	if err != nil {
 		return false, err

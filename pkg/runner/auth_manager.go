@@ -1048,6 +1048,11 @@ func (am *AuthManager) signalCompletion(req *SudoRequest) {
 }
 
 func (am *AuthManager) Stop() {
+	am.StopAndReportTimeout()
+}
+
+// StopAndReportTimeout reports whether the outbox outlived its bounded stop.
+func (am *AuthManager) StopAndReportTimeout() bool {
 	if am.cancel != nil {
 		am.cancel()
 	}
@@ -1059,8 +1064,10 @@ func (am *AuthManager) Stop() {
 	if am.outbox != nil && am.cancel != nil {
 		if !am.outbox.stop(accessOutboxStopTimeout) {
 			log.Warn().Msg("Access event outbox did not stop in time")
+			return true
 		}
 	}
+	return false
 }
 
 // finalizeRequest is the single owner of the final response for a registered

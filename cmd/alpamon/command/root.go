@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/executor"
 	"github.com/alpacax/alpamon/v2/pkg/exposure"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/logger"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/pidfile"
@@ -119,18 +121,22 @@ func runAgent(ready chan<- struct{}) {
 		log.Error().Err(err).Msg("Failed to restrict the alpamon directory ACL; pinned upgrades are disabled.")
 	}
 
-	// Pid
-	pidFilePath, err := pidfile.WritePID(pidfile.FilePath(name))
+	pidFilePath := pidfile.FilePath(name)
+	var settings config.Settings
+	installation, err := openDaemonInstallation(ctx, func(ctx context.Context) (*identity.Store, error) {
+		log.Info().Msgf("Starting alpamon... (version: %s)", version.Version)
+		settings = config.LoadConfig(config.Files(name), wsPath, controlWsPath)
+		config.InitSettings(settings)
+		return identity.Open(ctx)
+	}, pidFilePath)
 	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, "Failed to create PID file", err.Error())
 		os.Exit(1)
 	}
-
-	log.Info().Msgf("Starting alpamon... (version: %s)", version.Version)
-
-	// Config & Settings
-	settings := config.LoadConfig(config.Files(name), wsPath, controlWsPath)
-	config.InitSettings(settings)
+	client, err := installation.Client()
+	if err != nil {
+		reportInstallationError(err)
+		os.Exit(1)
+	}
 
 	// Create global worker pool for the entire application using config settings
 	workerPool := pool.NewPool(settings.PoolMaxWorkers, settings.PoolQueueSize)
@@ -158,9 +164,6 @@ func runAgent(ready chan<- struct{}) {
 
 	// Commit - pass context manager for coordinated lifecycle management
 	runner.CommitAsync(session, commissioned, ctxManager)
-
-	// DB
-	client := db.InitDB()
 
 	// Collector - pass context manager for centralized context management
 	metricCollector := collector.InitCollector(session, client, ctxManager)
@@ -230,22 +233,28 @@ func runAgent(ready chan<- struct{}) {
 	// Auth Manager for sudo approval and access event delivery
 	go authManager.Start(ctx)
 
+	shutdown := func(restart func()) {
+		finishDaemon(func() bool {
+			return gracefulShutdown(metricCollector, wsClient, controlClient, authManager,
+				workerPool, logServer, reporters, pidFilePath)
+		}, installation, restart)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			log.Info().Msg("Received termination signal. Shutting down...")
-			gracefulShutdown(metricCollector, wsClient, controlClient, authManager, workerPool, logServer, reporters, pidFilePath)
+			shutdown(nil)
 			return
 		case <-wsClient.ShutDownChan:
 			log.Info().Msg("Shutdown command received. Shutting down...")
 			ctxManager.Shutdown()
-			gracefulShutdown(metricCollector, wsClient, controlClient, authManager, workerPool, logServer, reporters, pidFilePath)
+			shutdown(nil)
 			return
 		case <-wsClient.RestartChan:
 			log.Info().Msg("Restart command received. Restarting...")
 			ctxManager.Shutdown()
-			gracefulShutdown(metricCollector, wsClient, controlClient, authManager, workerPool, logServer, reporters, pidFilePath)
-			restartAgent()
+			shutdown(restartAgent)
 			return
 		case <-wsClient.CollectorRestartChan:
 			log.Info().Msg("Collector restart command received. Restarting Collector...")
@@ -266,12 +275,48 @@ func runAgent(ready chan<- struct{}) {
 	}
 }
 
-func gracefulShutdown(collector *collector.Collector, wsClient *runner.WebsocketClient, controlClient *runner.ControlClient, authManager *runner.AuthManager, workerPool *pool.Pool, logServer *logger.LogServer, reporters *scheduler.ReporterManager, pidPath string) {
+func openDaemonInstallation(ctx context.Context, open func(context.Context) (*identity.Store, error), pidPath string) (*identity.Store, error) {
+	pidPath, err := pidfile.WritePID(pidPath)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "Failed to create PID file", err.Error())
+		return nil, err
+	}
+	store, err := open(ctx)
+	if err != nil {
+		_ = os.Remove(pidPath)
+		reportInstallationError(err)
+		return nil, err
+	}
+	return store, nil
+}
+
+func reportInstallationError(err error) {
+	if errors.Is(err, identity.ErrAlreadyRunning) {
+		_, _ = fmt.Fprintln(os.Stderr, "Alpamon is already running for this installation")
+		return
+	}
+	log.Error().Err(err).Msg("Failed to open installation identity store")
+}
+
+func finishDaemon(stop func() bool, installation *identity.Store, restart func()) {
+	if stop() {
+		log.Warn().Msg("Shutdown timed out with workers still running at installation lock release")
+	}
+	if err := installation.Close(); err != nil {
+		log.Error().Err(err).Msg("Failed to close installation identity store")
+	}
+	if restart != nil {
+		restart()
+	}
+}
+
+func gracefulShutdown(collector *collector.Collector, wsClient *runner.WebsocketClient, controlClient *runner.ControlClient, authManager *runner.AuthManager, workerPool *pool.Pool, logServer *logger.LogServer, reporters *scheduler.ReporterManager, pidPath string) bool {
 	runner.CloseAllActiveTunnels()
 	runner.CloseAllActiveFtpWorkers()
 
+	timedOut := false
 	if collector != nil {
-		collector.Stop()
+		timedOut = collector.StopAndReportTimeout()
 	}
 	if wsClient != nil {
 		wsClient.Close()
@@ -280,11 +325,12 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 		controlClient.Close()
 	}
 	if authManager != nil {
-		authManager.Stop()
+		timedOut = authManager.StopAndReportTimeout() || timedOut
 	}
 	// Shutdown reporters before worker pool
 	if reporters != nil {
 		if err := reporters.Shutdown(1 * time.Second); err != nil {
+			timedOut = true
 			log.Error().Err(err).Msg("Failed to shutdown reporters gracefully")
 		}
 	}
@@ -292,6 +338,7 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 	if workerPool != nil {
 		log.Info().Msg("Shutting down global worker pool...")
 		if err := workerPool.Shutdown(1 * time.Second); err != nil {
+			timedOut = true
 			log.Error().Err(err).Msg("Failed to shutdown worker pool gracefully")
 		}
 	}
@@ -302,6 +349,7 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 	log.Debug().Msg("Bye.")
 
 	_ = os.Remove(pidPath)
+	return timedOut
 }
 
 // wirePendingMigration inspects the migration marker on startup. When a
