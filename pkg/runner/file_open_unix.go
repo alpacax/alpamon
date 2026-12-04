@@ -3,32 +3,180 @@
 package runner
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"os/user"
+	"strconv"
+	"syscall"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"golang.org/x/sys/unix"
 )
 
-// openEntrypoint opens the submitted path for reading without blocking.
-//
-// O_NONBLOCK is the whole point. A read-only open of a FIFO blocks until a
-// writer appears, and this runs before dispatcher.Execute, so no ShellTimeout
-// deadline covers it: a requester could mkfifo a path in its own account and
-// park the runner goroutine forever, leaking a goroutine and a descriptor per
-// attempt with nothing to bound it. The flag is a no-op on regular files,
-// which is the only kind the caller proceeds with.
-//
-// O_CLOEXEC keeps this descriptor out of the child; the child receives the
-// sealed copy through ExtraFiles instead.
-func openEntrypoint(path string) (*os.File, error) {
-	// codeql[go/path-injection]: Intentional - the path names a file the operator
-	// asked to run on their own host, arriving over the authenticated channel that
-	// already carries arbitrary command lines (the `system` shell), so it crosses
-	// no privilege boundary and there is no root to confine it to. Payload
-	// validation requires a POSIX-absolute path, and what bounds this lane is the
-	// digest verified over the sealed copy before anything executes.
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0) // lgtm[go/path-injection]
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+const (
+	fileEntrypointMissing    = "no such file or directory"
+	fileEntrypointDenied     = "permission denied"
+	fileEntrypointNotRegular = "not a regular file"
+)
+
+var errFileEntrypointNotRegular = errors.New(fileEntrypointNotRegular)
+
+type fileEntrypointStderr struct {
+	data      [128]byte
+	size      int
+	truncated bool
+}
+
+func (s *fileEntrypointStderr) Write(p []byte) (int, error) {
+	n := copy(s.data[s.size:], p)
+	s.size += n
+	s.truncated = s.truncated || n < len(p)
+	return len(p), nil
+}
+
+func (s *fileEntrypointStderr) reason() string {
+	if s.truncated || s.size == 0 || s.data[s.size-1] != '\n' {
+		return ""
 	}
-	return os.NewFile(uintptr(fd), path), nil
+	switch reason := string(s.data[:s.size-1]); reason {
+	case fileEntrypointMissing, fileEntrypointDenied, fileEntrypointNotRegular:
+		return reason
+	default:
+		return ""
+	}
+}
+
+// O_NONBLOCK lets the descriptor check reject a FIFO without waiting for a writer.
+func copyFileEntrypoint(dst io.Writer, path string) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0) // lgtm[go/path-injection]
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	source := os.NewFile(uintptr(fd), path)
+	defer func() { _ = source.Close() }()
+
+	info, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is %w", path, errFileEntrypointNotRegular)
+	}
+	_, err = io.Copy(dst, io.LimitReader(source, maxVerifiedFileSize+1))
+	return err
+}
+
+// RunFileEntrypointWorker reports recognized file errors as fixed reasons on stderr.
+func RunFileEntrypointWorker(dst, stderr io.Writer, path string) error {
+	err := copyFileEntrypoint(dst, path)
+	var reason string
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		reason = fileEntrypointMissing
+	case errors.Is(err, os.ErrPermission):
+		reason = fileEntrypointDenied
+	case errors.Is(err, errFileEntrypointNotRegular):
+		reason = fileEntrypointNotRegular
+	default:
+		return err
+	}
+	_, _ = fmt.Fprintln(stderr, reason)
+	return err
+}
+
+func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, groupname string) error {
+	if username == "" {
+		return copyFileEntrypoint(dst, path)
+	}
+	if username == "root" {
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("agent cannot read the entrypoint as root")
+		}
+		return copyFileEntrypoint(dst, path)
+	}
+	result, err := utils.Demote(username, groupname, utils.DemoteOptions{ValidateGroup: true})
+	if err != nil {
+		return err
+	}
+	if result == nil {
+		target, err := user.Lookup(username)
+		if err != nil {
+			return fmt.Errorf("failed to resolve the file entrypoint account: %w", err)
+		}
+		if target.Uid != strconv.Itoa(os.Geteuid()) {
+			return fmt.Errorf("agent cannot read the entrypoint as %s", username)
+		}
+		return copyFileEntrypoint(dst, path)
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to locate the Alpamon binary: %w", err)
+	}
+	return copyFileEntrypointWorker(ctx, dst, executable, path, username, result.SysProcAttr)
+}
+
+func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, path, username string, attr *syscall.SysProcAttr) error {
+	ctx, cancel := common.WithHandlerTimeout(ctx, common.ShellTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
+	cmd.SysProcAttr = attr
+	cmd.SysProcAttr.Setsid = true
+	cmd.Env = []string{}
+	cmd.Stdout = dst
+	stderr := &fileEntrypointStderr{}
+	cmd.Stderr = stderr
+	cmd.WaitDelay = time.Second
+	if err := startFileEntrypoint(ctx, cmd); err != nil {
+		return err
+	}
+	pid := cmd.Process.Pid
+	exitErr := commandcancel.WaitExited(pid)
+	if exitErr != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := commandcancel.ReapLeader(pid, cmd.Wait)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if exitErr != nil {
+		return fmt.Errorf("failed to wait for the file entrypoint worker: %w", exitErr)
+	}
+	if waitErr != nil {
+		var exitStatus *exec.ExitError
+		if errors.As(waitErr, &exitStatus) && exitStatus.ExitCode() == 1 {
+			if reason := stderr.reason(); reason != "" {
+				return fmt.Errorf("could not read %q as %s: %s", path, username, reason)
+			}
+		}
+		return fmt.Errorf("could not read %q as %s: %w", path, username, waitErr)
+	}
+	return nil
+}
+
+func startFileEntrypoint(ctx context.Context, cmd *exec.Cmd) error {
+	if guard := common.ProcessStartGuardFromContext(ctx); guard != nil {
+		release, err := guard()
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	commandcancel.HoldLeader(cmd.Process.Pid)
+	if observe := common.ProcessObserverFromContext(ctx); observe != nil {
+		observe("", cmd.Process.Pid)
+	}
+	return nil
 }

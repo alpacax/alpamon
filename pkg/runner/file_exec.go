@@ -59,12 +59,27 @@ func (e *hashMismatchError) Error() string {
 
 func (e *hashMismatchError) Unwrap() error { return errHashMismatch }
 
-// Observed is the digest the file actually hashed to. Log-only: see the
-// construction site for why it must never reach the command result.
+// Observed returns the digest for local logging.
 func (e *hashMismatchError) Observed() string { return e.observed }
 
 // errFileTooLarge is the sentinel behind FileTooLargeCode.
 var errFileTooLarge = errors.New("file is larger than the agent will execute")
+
+type verifiedFileWriter struct {
+	file     *os.File
+	size     int64
+	tooLarge bool
+}
+
+func (w *verifiedFileWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > maxVerifiedFileSize-w.size {
+		w.tooLarge = true
+		return 0, errFileTooLarge
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
 
 // fileRefusal is a file command that must be reported instead of executed.
 type fileRefusal struct {
@@ -78,61 +93,21 @@ func (r *fileRefusal) String() string {
 	return fmt.Sprintf("%s: %s", r.code, r.err)
 }
 
-// openVerifiedFile reads path once into a sealed copy the requester cannot
-// reach, hashes that copy, and returns it for execution.
-//
-// Executing the on-disk inode is not enough, even through a descriptor opened
-// before the check. The principal this lane constrains is the requester, and
-// the requester owns the file it submitted: it can rewrite those very bytes in
-// place, through its own handle, in the window between the digest matching and
-// the interpreter reading. That needs no compromise of anything—only a retry
-// until the timing lands—so "the bytes approved are the bytes run" would be
-// false against exactly the party the approval binds.
-//
-// Copying into a sealed object removes the window. Once sealFile returns, the
-// copy is immutable (Linux) or nameless (macOS), so no write the requester can
-// issue reaches the bytes that run. The digest is then computed over the
-// sealed copy rather than over the source, so what is hashed is literally what
-// executes: by that point nothing can change it, and a source rewritten
-// mid-copy yields a digest that does not match and a command that is refused.
-//
-// On any failure the copy is closed before returning: no descriptor carrying
-// unverified bytes reaches a caller.
-func openVerifiedFile(path, expectedDigest string) (*os.File, error) {
-	source, err := openEntrypoint(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = source.Close() }()
-
-	// Refuse anything but a regular file, on the descriptor rather than the
-	// path: a fifo or a device says nothing about what a later read would
-	// produce, and re-stating the path here would reintroduce a lookup.
-	info, err := source.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-
+func verifyFileCopy(expectedDigest string, copySource func(io.Writer) error) (*os.File, error) {
 	sealed, err := newSealedFile()
 	if err != nil {
 		return nil, err
 	}
 
-	// Read the source exactly once, straight into the copy. Reading it a
-	// second time would invite the two reads to disagree, which is the race
-	// this function exists to remove. The limit runs one byte past the cap so
-	// a file sitting exactly on it is still accepted.
-	copied, err := io.Copy(sealed, io.LimitReader(source, maxVerifiedFileSize+1))
+	writer := &verifiedFileWriter{file: sealed}
+	err = copySource(writer)
+	if writer.tooLarge {
+		_ = sealed.Close()
+		return nil, fmt.Errorf("%w (over %d bytes)", errFileTooLarge, maxVerifiedFileSize)
+	}
 	if err != nil {
 		_ = sealed.Close()
 		return nil, err
-	}
-	if copied > maxVerifiedFileSize {
-		_ = sealed.Close()
-		return nil, fmt.Errorf("%w (over %d bytes)", errFileTooLarge, maxVerifiedFileSize)
 	}
 
 	if err := sealFile(sealed); err != nil {
@@ -147,15 +122,6 @@ func openVerifiedFile(path, expectedDigest string) (*os.File, error) {
 	}
 	if digest != expectedDigest {
 		_ = sealed.Close()
-		// The observed digest is deliberately absent from the error. The
-		// error text is reported back to the requester as the command result,
-		// and the requester chose this path: returning what the file hashed to
-		// would turn a refusal into "tell me the sha256 of any file on this
-		// host, read as root". The assessor judges the submitted *content*, so
-		// a benign script paired with /etc/shadow auto-approves and the refusal
-		// itself becomes the disclosure. Only the expected digest — which the
-		// requester supplied — may be echoed. The real value goes to the local
-		// log below, where the operator can see it and the requester cannot.
 		return nil, &hashMismatchError{expected: expectedDigest, observed: digest}
 	}
 
@@ -208,7 +174,9 @@ func (cr *CommandRunner) prepareFileCommand(ctx context.Context) (*common.Comman
 		return nil, &fileRefusal{code: FilePayloadInvalidCode, err: err}
 	}
 
-	file, err := openVerifiedFile(payload.Path, payload.ExpectedDigest())
+	file, err := verifyFileCopy(payload.ExpectedDigest(), func(dst io.Writer) error {
+		return copyFileEntrypointAs(ctx, dst, payload.Path, cr.command.User, cr.command.Group)
+	})
 	if err != nil {
 		code := FileOpenFailedCode
 		switch {

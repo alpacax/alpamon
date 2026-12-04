@@ -11,12 +11,44 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
+
+func secureTunnelSocketDir(dir string, owner *syscall.Credential, allowedOwners ...uint32) error {
+	fd, err := openTunnelSocketDir(unix.AT_FDCWD, dir, owner, allowedOwners...)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
 
 func makeOpenDir(t *testing.T, path string) {
 	t.Helper()
 	require.NoError(t, os.Mkdir(path, 0777))
 	require.NoError(t, os.Chmod(path, 0777))
+}
+
+func TestTunnelSocketDirLivesUnderRunDir(t *testing.T) {
+	runDir := t.TempDir()
+
+	dir, err := ensureTunnelSocketDir(runDir, nil)
+	require.NoError(t, err)
+	defer func() { _ = dir.Close() }()
+	assert.Equal(t, filepath.Join(runDir, "tunnels"), dir.Name())
+	fi, err := dir.Stat()
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0700), fi.Mode().Perm())
+}
+
+func TestTunnelSocketDirRejectsWritableRuntimeParent(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run")
+	makeOpenDir(t, runDir)
+
+	_, err := ensureTunnelSocketDir(runDir, nil)
+
+	require.ErrorContains(t, err, "writable only by its owner")
+	_, err = os.Stat(filepath.Join(runDir, "tunnels"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestSecureTunnelSocketDir_TightensAPreMadeOpenDirectory(t *testing.T) {

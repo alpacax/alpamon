@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +21,104 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == "file-entrypoint" && os.Args[2] == "--" {
+		if err := RunFileEntrypointWorker(os.Stdout, os.Stderr, os.Args[3]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestPrepareFileCommand_RefusesDifferentAccountWhenNonRoot(t *testing.T) {
+	skipIfNoVerifiedFileExec(t)
+	if os.Geteuid() == 0 {
+		t.Skip("the root agent can use the requested account")
+	}
+	content := []byte("printf 'fixture\\n'\n")
+	path := writeScript(t, content)
+	cr := &CommandRunner{command: fileCommand(t, "", path, "/bin/sh", nil, digestOf(content))}
+	cr.command.User = "root"
+
+	args, refusal := cr.prepareFileCommand(t.Context())
+
+	if args != nil {
+		t.Cleanup(func() { _ = args.VerifiedFile.Close() })
+	}
+	require.NotNil(t, refusal)
+	assert.Equal(t, FileOpenFailedCode, refusal.code)
+	assert.ErrorContains(t, refusal.err, "cannot read the entrypoint as root")
+}
+
+func TestFileEntrypointHonorsReadPermissionsWhenRootOrNonRoot(t *testing.T) {
+	base := t.TempDir()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	attr := &syscall.SysProcAttr{}
+	mode := os.FileMode(0000)
+	if os.Geteuid() == 0 {
+		base = makeWorkerTestDirectory(t)
+		executable = copyWorkerTestExecutable(t, base, executable)
+		uid, gid := lookupNobodyIDs(t)
+		attr.Credential = &syscall.Credential{Uid: uid, Gid: gid}
+		mode = 0600
+	}
+
+	path := filepath.Join(base, "entrypoint")
+	content := []byte("printf 'fixture\\n'\n")
+	require.NoError(t, os.WriteFile(path, content, mode))
+	var output bytes.Buffer
+	require.ErrorContains(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr), "permission denied")
+	assert.Empty(t, output.Bytes())
+
+	require.NoError(t, os.Chmod(path, 0644))
+	require.NoError(t, copyFileEntrypointWorker(t.Context(), &output, executable, path, "test account", attr))
+	assert.Equal(t, content, output.Bytes())
+}
+
+func TestFileEntrypointWorkerReportsFileErrors(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	for _, tt := range []struct {
+		path string
+		want string
+	}{
+		{filepath.Join(dir, "missing"), "no such file or directory"},
+		{dir, "not a regular file"},
+	} {
+		var output bytes.Buffer
+		err := copyFileEntrypointWorker(t.Context(), &output, executable, tt.path, "test account", &syscall.SysProcAttr{})
+		assert.ErrorContains(t, err, tt.want)
+		assert.Empty(t, output.Bytes())
+	}
+}
+
+func TestFileEntrypointStderrAcceptsOnlyACompleteReason(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		chunks []string
+		reason string
+	}{
+		{"complete reason", []string{"permission ", "denied\n"}, "permission denied"},
+		{"partial reason", []string{"permission denied"}, ""},
+		{"extra line", []string{"permission denied\n", "fixture diagnostic\n"}, ""},
+		{"extra text", []string{"fixture: permission denied\n"}, ""},
+		{"oversized output", []string{strings.Repeat("x", 1024), "permission denied\n"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stderr fileEntrypointStderr
+			for _, chunk := range tt.chunks {
+				n, err := stderr.Write([]byte(chunk))
+				require.NoError(t, err)
+				assert.Equal(t, len(chunk), n)
+			}
+			assert.Equal(t, tt.reason, stderr.reason())
+		})
+	}
+}
 
 // runVerifiedFile executes the copy openVerifiedFile returned, the way the
 // executor does: inherited at VerifiedFileChildFD and named by its descriptor
