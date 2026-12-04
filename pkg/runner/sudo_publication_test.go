@@ -176,11 +176,12 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					server := &fakeAlpacon{approvalBody: "{}"}
 					am := newHoldTestManager(t, server)
+					am.systemdService = true
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					am.ctx = ctx
 					am.UpdateBlockLocalSudo(false)
-					const group = "/agent/command-a"
+					const group = "/agent/alpamon-command-a"
 					am.commandOwners = map[string]*SessionInfo{group: {groupPath: group}}
 					finish := am.beginCommandStart(group)
 					defer finish()

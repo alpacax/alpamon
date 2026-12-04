@@ -25,7 +25,9 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog"
@@ -225,6 +227,11 @@ type AuthManager struct {
 	// peerCreds reads the kernel's view of an auth.sock peer; nil drops every connection.
 	peerCreds         func(net.Conn) (peerCred, error)
 	session           *scheduler.Session
+	policyUID         int
+	policyWrite       func(bool, int) error
+	policyMu          sync.Mutex
+	policyDirty       bool
+	systemdService    bool
 	blockLocalSudo    bool
 	detectLocalAccess bool
 	// outbox holds non-Alpacon access events until the server has them. Set
@@ -282,6 +289,14 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			pidToSessionMap: make(map[int]*SessionInfo),
 			session:         session,
 			peerCreds:       peerCredentials,
+			systemdService:  utils.HasSystemd() && filepath.Base(commandgroup.Path(os.Getpid())) == "alpamon.service",
+		}
+		if runtime.GOOS != "windows" {
+			workspace := ""
+			if session != nil {
+				workspace = session.BaseURL
+			}
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace, config.GlobalSettings.ConfigPath, sudopolicy.RetryPath(utils.RunDir()))
 		}
 	})
 
@@ -289,21 +304,11 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 		authManager.controlClient = controlClient
 	}
 
-	if authManager.session == nil {
+	if authManager.session == nil && session != nil {
 		authManager.session = session
 	}
 
 	return authManager
-}
-
-func (am *AuthManager) UpdateBlockLocalSudo(value bool) {
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	if am.blockLocalSudo == value {
-		return
-	}
-	am.blockLocalSudo = value
-	log.Info().Bool("block_local_sudo", value).Msg("Updated block_local_sudo setting")
 }
 
 func (am *AuthManager) UpdateDetectLocalAccess(value bool) {
@@ -656,7 +661,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, managed && owner == nil)
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity)))
 			return
 		}
 		if abandoned {
@@ -744,7 +749,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case managed || blockLocal:
+		case managed || blockLocal || am.retiredCommandGroup(identity):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1209,6 +1214,10 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 	return am.selectSudoRequestFor(ctx, pid, parent, binding, resolve, releaseSID, false)
 }
 
+func (am *AuthManager) retiredCommandGroup(id sudoIdentity) bool {
+	return am.systemdService && id.processUID != "0" && commandgroup.ContainsCommandGroup(id.group)
+}
+
 func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
 	var owner *SessionInfo
 	var identity sudoIdentity
@@ -1242,8 +1251,10 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		// Only the release SID or direct parent may establish a route.
 		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
-	// A check only reports whether the process is tracked. Ownership and
-	// lifecycle vetoes apply to the approval request.
+	if groupOwner == nil && am.retiredCommandGroup(identity) {
+		return identity, nil, true, nil, false
+	}
+	// A tracked owner proceeds to approval for its lifecycle checks.
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}

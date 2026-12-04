@@ -257,6 +257,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
+	if priorReg != nil && priorReg.URL != serverURL {
+		if err := clearLocalSudoPolicy(); err != nil {
+			return fmt.Errorf("clear previous workspace sudo policy: %w", err)
+		}
+	}
+
 	// Registration is durably usable from here (config + dirs written).
 	committed = true
 

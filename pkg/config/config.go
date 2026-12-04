@@ -125,6 +125,7 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 		log.Fatal().Msg("Aborting...")
 	}
 
+	settings.ConfigPath = validConfigFile
 	return settings
 }
 

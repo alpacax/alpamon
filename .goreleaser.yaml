@@ -131,6 +131,7 @@ nfpms:
     overrides:
       deb:
         dependencies:
+          - util-linux
           - zip
           - sqlite3
           - nftables | iptables
@@ -139,6 +140,7 @@ nfpms:
           - alpamon-pam
       rpm:
         dependencies:
+          - util-linux
           - zip
           - sqlite
           - nftables | iptables

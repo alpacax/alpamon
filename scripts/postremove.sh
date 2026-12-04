@@ -1,5 +1,20 @@
 #!/bin/sh
 
+case "$1" in
+    remove|purge|0)
+    if [ -d /var/lib/alpamon ]; then
+        if command -v flock >/dev/null 2>&1; then
+            flock -x /var/lib/alpamon rm -f /run/alpamon-policy/local-sudo-writer-retry /var/lib/alpamon/local-sudo-writer-pending /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
+        else
+            # Without util-linux an in-flight writer can finish after cleanup.
+            echo "flock unavailable; removing local sudo policy without locking." >&2
+            rm -f /run/alpamon-policy/local-sudo-writer-retry /var/lib/alpamon/local-sudo-writer-pending /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
+        fi
+    fi
+    rmdir /run/alpamon-policy 2>/dev/null || true
+    ;;
+esac
+
 FILES_TO_REMOVE="
   /etc/alpamon/alpamon.conf
   /usr/lib/tmpfiles.d/alpamon.conf
