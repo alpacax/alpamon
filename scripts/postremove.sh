@@ -1,5 +1,6 @@
 #!/bin/sh
 
+# Removal is scoped to package paths. Operators own a database symlink's target and adjacent identity state.
 FILES_TO_REMOVE="
   /etc/alpamon/alpamon.conf
   /usr/lib/tmpfiles.d/alpamon.conf
