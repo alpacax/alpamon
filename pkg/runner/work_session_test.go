@@ -817,6 +817,21 @@ func TestEndedSessionStaysFencedAfterItIsForgotten(t *testing.T) {
 	assert.ErrorIs(t, err, errWorkSessionEnded)
 }
 
+func TestWorkSessionCommandReferences(t *testing.T) {
+	r := newTestRegistry(&fakeControlServer{})
+	ws := attribution(7)
+	session := r.session(ws.ID)
+	session.known, session.state, session.revision = true, workSessionActive, 7
+	releaseFirst, err := r.admit(context.Background(), ws, "c1")
+	require.NoError(t, err)
+	releaseSecond, err := r.admit(context.Background(), ws, "c1")
+	require.NoError(t, err)
+	releaseSecond()
+	assert.Equal(t, []uint64{ws.Revision}, session.commands["c1"])
+	releaseFirst()
+	assert.NotContains(t, session.commands, "c1")
+}
+
 func TestExtendedSessionDeadline(t *testing.T) {
 	for _, operation := range []string{"command", "input", "sudo", "message"} {
 		t.Run(operation, func(t *testing.T) {
