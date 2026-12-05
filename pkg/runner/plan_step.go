@@ -337,9 +337,13 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return ctx, errors.New("plan_step acknowledgement failed")
 	}
+	expiresAt := p.claim.ExpiresAt
+	ctx = common.WithProcessLaunchCheck(ctx, func() error {
+		return checkPlanStepExpiry(time.Now(), deadline, expiresAt)
+	})
 	return common.WithProcessStartGuard(ctx, planStepStartGuard(workSessionGuard, func() (int64, error) {
-		return p.store.CheckStart(ctx, deadline, p.claim.IssuedAt, p.claim.ExpiresAt)
-	}, deadline, p.claim.ExpiresAt, func(now, expiry int64) error {
+		return p.store.CheckStart(ctx, deadline, p.claim.IssuedAt, expiresAt)
+	}, deadline, expiresAt, func(now, expiry int64) error {
 		if !p.store.Current() {
 			return errors.New("plan_step store unavailable")
 		}
@@ -370,10 +374,17 @@ func planStepStartGuard(workSessionGuard func() (func(), error), checkStart func
 			release()
 			return nil, planstep.ErrClock
 		}
-		if !now.Before(deadline) || now.Unix() >= expiresAt {
+		if err := checkPlanStepExpiry(now, deadline, expiresAt); err != nil {
 			release()
-			return nil, planstep.ErrExpired
+			return nil, err
 		}
 		return release, nil
 	}
+}
+
+func checkPlanStepExpiry(now, deadline time.Time, expiresAt int64) error {
+	if !now.Before(deadline) || now.Unix() >= expiresAt {
+		return planstep.ErrExpired
+	}
+	return nil
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 )
 
 // Own the pipe drain so the leader stays unreaped until cancellation can no
@@ -47,7 +48,16 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 	}
 	release := sync.OnceFunc(commandgroup.BeginStart(ctx, cmd))
 	defer release()
-	cmd, err = commandgroup.StartCommand(ctx, cmd, (*exec.Cmd).Start)
+	start := (*exec.Cmd).Start
+	if check := common.ProcessLaunchCheckFromContext(ctx); check != nil {
+		start = func(cmd *exec.Cmd) error {
+			if err := check(); err != nil {
+				return err
+			}
+			return cmd.Start()
+		}
+	}
+	cmd, err = commandgroup.StartCommand(ctx, cmd, start)
 	if err != nil {
 		release()
 		if errors.Is(err, context.Canceled) {

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -37,6 +38,7 @@ type planStepDispatchTestExecutor struct {
 	starts      atomic.Int32
 	started     chan struct{}
 	resume      chan struct{}
+	execute     func(context.Context, *common.CommandArgs) (int, string, error)
 }
 
 func (*planStepDispatchTestExecutor) HasHandler(string) bool { return true }
@@ -46,6 +48,9 @@ func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command stri
 	assert.True(d.t, args.SingleStart)
 	assert.Equal(d.t, "/bin/true ignored", args.Command)
 	assert.Same(d.t, d.credentials, common.CommandCredentialsFromContext(ctx))
+	if d.execute != nil {
+		return d.execute(ctx, args)
+	}
 	guard := common.ProcessStartGuardFromContext(ctx)
 	if !assert.NotNil(d.t, guard) {
 		return 1, "missing process-start guard", nil
@@ -74,6 +79,113 @@ func (d *planStepDispatchTestExecutor) Execute(ctx context.Context, command stri
 		return 1, err.Error(), err
 	}
 	return 0, "started", nil
+}
+
+// CheckPlanStepExpiryDuringProcessSetup exercises the finish report using the supplied executor.
+func CheckPlanStepExpiryDuringProcessSetup(t *testing.T, execute func(context.Context, *common.CommandArgs, func(int)) (int, string, error)) {
+	t.Helper()
+	previousPrivileges := planStepCanSetIdentity
+	previousQueue := scheduler.Rqueue
+	previousSettings := config.GlobalSettings
+	t.Cleanup(func() {
+		planStepCanSetIdentity = previousPrivileges
+		scheduler.Rqueue = previousQueue
+		config.GlobalSettings = previousSettings
+	})
+	planStepCanSetIdentity = func() bool { return true }
+	config.GlobalSettings.HTTPThreads = 1
+
+	for _, name := range []string{"without cgroup", "with cgroup"} {
+		t.Run(name, func(t *testing.T) {
+			store, db := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonces.sqlite3"), 0)
+			acks := make(chan struct{}, 1)
+			results := make(chan protocol.CommandResponse, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/events/commands/c1/ack/":
+					acks <- struct{}{}
+				case "/api/events/commands/c1/fin/":
+					var result protocol.CommandResponse
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
+					results <- result
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			api := &scheduler.Session{BaseURL: server.URL, Client: server.Client()}
+			cm := agent.NewContextManager()
+			reporters := scheduler.StartReporters(api, cm)
+			t.Cleanup(func() {
+				cm.Shutdown()
+				assert.NoError(t, reporters.Shutdown(5*time.Second))
+			})
+
+			credentials := &syscall.SysProcAttr{}
+			dispatcher := &planStepDispatchTestExecutor{t: t, credentials: credentials}
+			dispatcher.execute = func(ctx context.Context, args *common.CommandArgs) (int, string, error) {
+				return execute(ctx, args, func(int) { dispatcher.starts.Add(1) })
+			}
+			var groupDir *os.File
+			if name == "with cgroup" {
+				var err error
+				groupDir, err = os.Open(t.TempDir())
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, groupDir.Close()) })
+			}
+			now := time.Now()
+			expiry := time.Unix(now.Unix()+4, 0)
+			var prepared, startLockReleased bool
+			ctx := commandgroup.WithPreparation(t.Context(), func(ctx context.Context) context.Context {
+				prepared = true
+				assert.True(t, time.Now().Before(expiry))
+				if groupDir != nil {
+					credentials.UseCgroupFD = true
+					credentials.CgroupFD = int(groupDir.Fd())
+				}
+				timer := time.NewTimer(time.Until(expiry))
+				defer timer.Stop()
+				<-timer.C
+				return ctx
+			})
+			ctx = commandgroup.WithStartHook(ctx, func(string) func() {
+				assert.True(t, prepared)
+				return func() { startLockReleased = true }
+			})
+
+			ws := attribution(7)
+			ws.ExpiresAt = now.Add(time.Minute)
+			command := protocol.Command{
+				ID: "c1", Shell: "system", Line: "/bin/true ignored",
+				WorkSessionID: ws.ID, WorkSessionRevision: protocol.Uint64String(ws.Revision),
+				WorkSessionExpiresAt: ws.ExpiresAt.UTC().Format(time.RFC3339),
+			}
+			cr := NewCommandRunner(&WebsocketClient{ctxManager: cm}, api, command, protocol.CommandData{}, dispatcher)
+			cr.workSessions = newWorkSessionRegistry(nil, nil)
+			tracked := cr.workSessions.session(ws.ID)
+			tracked.known, tracked.revision, tracked.expiresAt = true, ws.Revision, ws.ExpiresAt
+			cr.planStep = &planStepAdmission{
+				store: store,
+				claim: planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: command.ID,
+					IssuedAt: now.Unix(), ExpiresAt: expiry.Unix(), SessionExpiresAt: ws.ExpiresAt.Unix()},
+				resolveIdentity: func(string, string) (*syscall.SysProcAttr, error) { return credentials, nil },
+			}
+			require.NoError(t, cr.Run(ctx))
+			assert.Len(t, acks, 1)
+			assert.True(t, prepared)
+			assert.True(t, startLockReleased)
+			assert.Zero(t, dispatcher.starts.Load())
+			select {
+			case result := <-results:
+				assert.False(t, result.Success)
+				assert.Equal(t, planstep.ErrExpired.Error(), result.Result)
+			case <-time.After(time.Second):
+				t.Fatal("missing command finish report")
+			}
+			var exitCode sql.NullInt64
+			require.NoError(t, db.QueryRow("SELECT exit_code FROM consumed").Scan(&exitCode))
+			assert.False(t, exitCode.Valid)
+		})
+	}
 }
 
 func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
