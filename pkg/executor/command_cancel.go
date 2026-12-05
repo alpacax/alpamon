@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
-	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 )
 
 // Own the pipe drain so the leader stays unreaped until cancellation can no
@@ -45,18 +45,11 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 		}
 		return buf.Bytes(), err
 	}
-	releaseStart := func() {}
-	if guard := common.ProcessStartGuardFromContext(ctx); guard != nil {
-		release, err := guard()
-		if err != nil {
-			return finish(err)
-		}
-		if release != nil {
-			releaseStart = sync.OnceFunc(release)
-		}
-		defer releaseStart()
-	}
-	if err := cmd.Start(); err != nil {
+	release := sync.OnceFunc(commandgroup.BeginStart(ctx, cmd))
+	defer release()
+	cmd, err = commandgroup.StartCommand(ctx, cmd, (*exec.Cmd).Start)
+	if err != nil {
+		release()
 		if errors.Is(err, context.Canceled) {
 			state.Observe()
 		}
@@ -66,6 +59,7 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 	_ = writer.Close()
 	if err := cleanup.afterStart(cmd); err != nil {
 		_, _ = cleanup.cancel(cmd)
+		release()
 		_ = cmd.Wait()
 		return finish(err)
 	}
@@ -74,11 +68,9 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 	}
 	// Held until its reap, the leader pins its group for Work Session End.
 	commandcancel.HoldLeader(cmd.Process.Pid)
+	invokePIDHook(commandgroup.ReleasePublication(ctx), cmd.Process.Pid)
 	invokePIDHook(pidHook, cmd.Process.Pid)
-	if observer := common.ProcessObserverFromContext(ctx); observer != nil {
-		invokePIDHook(func(pid int) { observer(commandID, pid) }, cmd.Process.Pid)
-	}
-	releaseStart()
+	release()
 	copied := make(chan error, 1)
 	go func() { _, err := io.Copy(sink, reader); copied <- err }()
 	exited, watchErr := watchCommandExit(cmd, cleanup)

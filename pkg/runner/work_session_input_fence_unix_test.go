@@ -4,7 +4,6 @@ package runner
 
 import (
 	"context"
-	"encoding/binary"
 	"os"
 	"testing"
 	"time"
@@ -31,20 +30,10 @@ func fencedTerminal(t *testing.T) (*PtyClient, *WorkSessionRegistry, *fakeContro
 	return pc, r, server
 }
 
-func queuedInput(t *testing.T, pc *PtyClient, msg []byte) []byte {
-	t.Helper()
-	token, allowed := pc.workSession.inputToken()
-	require.True(t, allowed)
-	queued := make([]byte, terminalInputTokenSize+len(msg))
-	binary.BigEndian.PutUint64(queued, token)
-	copy(queued[terminalInputTokenSize:], msg)
-	return queued
-}
-
 func TestCheckedTerminalInputCannotCrossAPause(t *testing.T) {
 	pc, r, server := fencedTerminal(t)
 	token, _ := pc.workSession.inputToken()
-	releaseInput, allowed := pc.workSession.beginInput(token)
+	releaseInput, allowed := pc.workSession.beginInput(t.Context(), token)
 	require.True(t, allowed)
 
 	paused := make(chan struct{})
@@ -58,16 +47,24 @@ func TestCheckedTerminalInputCannotCrossAPause(t *testing.T) {
 	<-paused
 	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
 
-	releaseInput, allowed = pc.workSession.beginInput(token)
+	releaseInput, allowed = pc.workSession.beginInput(t.Context(), token)
 	releaseInput()
 	assert.False(t, allowed, "input checked before the Pause is not written after it")
 }
 
 func TestPauseWaitsAtMostOneWriteTimeoutForABlockedTerminal(t *testing.T) {
 	pc, r, server := fencedTerminal(t)
+	// Fill the pipe before starting the governed write so the first chunk
+	// stays in flight regardless of the host's pipe capacity or scheduling.
+	require.NoError(t, pc.ptmx.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+	_, err := pc.ptmx.Write(make([]byte, 4<<20))
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, pc.ptmx.SetWriteDeadline(time.Time{}))
+	session := r.sessions[wsID]
+	input := governedInput(t, pc.workSession, make([]byte, 2*terminalInputChunk))
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(queuedInput(t, pc, make([]byte, 4<<20))) }()
-	time.Sleep(100 * time.Millisecond)
+	go func() { written <- pc.writeQueuedInput(t.Context(), input) }()
+	require.Eventually(t, func() bool { return session.inputWrites.Load() > 0 }, time.Second, time.Millisecond)
 
 	start := time.Now()
 	(&ControlClient{workSessions: r}).HandleMessage(pauseFrame(t, 1))
@@ -90,7 +87,9 @@ func TestPauseIsBoundedByARealTerminal(t *testing.T) {
 	// Nobody reads the terminal, so its input queue fills.
 	pc.ptmx = ptmx
 	written := make(chan error, 1)
-	go func() { written <- pc.writeQueuedInput(queuedInput(t, pc, make([]byte, 4<<20))) }()
+	go func() {
+		written <- pc.writeQueuedInput(t.Context(), governedInput(t, pc.workSession, make([]byte, 4<<20)))
+	}()
 	time.Sleep(100 * time.Millisecond)
 
 	start := time.Now()

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -221,6 +222,37 @@ func TestCommandAheadOfTheAppliedRevisionReconciles(t *testing.T) {
 	release()
 }
 
+func TestNewerCommandRefusalAfterLastRead(t *testing.T) {
+	for _, state := range []string{workSessionActive, workSessionPaused} {
+		for _, lastFailed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/lastFailed=%t", state, lastFailed), func(t *testing.T) {
+				server := &fakeControlServer{}
+				server.set(state, 1)
+				r := newTestRegistry(server)
+				require.NoError(t, r.reconcile(t.Context(), wsID))
+				reads := 0
+				r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+					reads++
+					if (reads == 2) == lastFailed {
+						return WorkSessionSnapshot{}, errors.New("unavailable")
+					}
+					return server.state, nil
+				}
+				release, err := r.admit(t.Context(), attribution(2), "pending")
+				want := errWorkSessionStale
+				if lastFailed {
+					want = errWorkSessionStateUnknown
+				} else if state == workSessionPaused {
+					want = errWorkSessionPaused
+				}
+				require.ErrorIs(t, err, want)
+				assert.Nil(t, release)
+				assert.Equal(t, 2, reads)
+			})
+		}
+	}
+}
+
 func TestCommandBehindTheAppliedRevisionIsRefused(t *testing.T) {
 	server := &fakeControlServer{}
 	server.set(workSessionActive, 4)
@@ -237,8 +269,35 @@ func TestExpiredSessionIsRefused(t *testing.T) {
 
 	expired := attribution(0)
 	expired.ExpiresAt = wsNow
+	server.state.ExpiresAt = wsNow
 	_, err := r.admit(context.Background(), expired, "cmd-1")
 	assert.ErrorIs(t, err, errWorkSessionExpired)
+}
+
+func TestShutdownStopsInputAndStartsButKeepsSudoReplies(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	release, err := r.admit(context.Background(), attribution(0), "cmd-open")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
+	token, ok := binding.inputToken()
+	require.True(t, ok)
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	(&ControlClient{workSessions: r}).StopWork()
+
+	assert.False(t, binding.inputAllowed())
+	_, ok = binding.inputToken()
+	assert.False(t, ok)
+	finish, ok := binding.beginInput(context.Background(), token)
+	finish()
+	assert.False(t, ok, "input queued before shutdown must not be written")
+	_, err = binding.beginProcessStart()
+	assert.ErrorIs(t, err, errWorkSessionStateUnknown)
+	assert.NoError(t, fence.Err())
 }
 
 func TestTerminalInputFollowsTheFence(t *testing.T) {
@@ -622,6 +681,26 @@ func TestStaleStopOnAnUntrackedSessionReportsAValidState(t *testing.T) {
 	assert.Contains(t, []string{workSessionActive, workSessionPaused, workSessionEnded}, stale.State)
 }
 
+func TestRepeatedUntrackedStopDoesNotCreateRecord(t *testing.T) {
+	server := &fakeControlServer{}
+	r := newTestRegistry(server)
+	cc := &ControlClient{workSessions: r}
+	frame := stopProcessesFrame(t, 1)
+	for range 2 {
+		cc.HandleMessage(frame)
+		result := server.lastResult(t)
+		assert.Equal(t, "stale", result.Error)
+		r.mu.Lock()
+		_, tracked := r.sessions[wsID]
+		r.mu.Unlock()
+		assert.False(t, tracked)
+	}
+	assert.Equal(t, 2, server.resultCount())
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	assert.Zero(t, server.reads)
+}
+
 func TestProcessActionErrorIsAShortCode(t *testing.T) {
 	server := &fakeControlServer{}
 	r := newTestRegistry(server)
@@ -748,7 +827,442 @@ func TestWorkSessionCommandReferences(t *testing.T) {
 	releaseSecond, err := r.admit(context.Background(), ws, "c1")
 	require.NoError(t, err)
 	releaseSecond()
-	assert.Equal(t, 1, session.commands["c1"])
+	assert.Equal(t, []uint64{ws.Revision}, session.commands["c1"])
 	releaseFirst()
 	assert.NotContains(t, session.commands, "c1")
+}
+
+func TestExtendedSessionDeadline(t *testing.T) {
+	for _, operation := range []string{"command", "input", "sudo", "message"} {
+		t.Run(operation, func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			release, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer release()
+			binding := &workSessionBinding{registry: r, attribution: ws}
+			server.state.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+			r.now = func() time.Time { return ws.ExpiresAt }
+			switch operation {
+			case "command", "message":
+				next := ws
+				next.ExpiresAt = time.Time{}
+				if operation == "message" {
+					next.ExpiresAt = server.state.ExpiresAt
+				}
+				done, err := r.admit(t.Context(), next, "next")
+				require.NoError(t, err)
+				done()
+			case "input":
+				_, allowed := binding.inputToken()
+				require.True(t, allowed)
+			case "sudo":
+				require.NotNil(t, binding.sudoFence())
+			}
+		})
+	}
+}
+
+func TestConcurrentSudoSharesExpiryRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		r := newTestRegistry(server)
+		ws := attribution(1)
+		release, err := r.admit(t.Context(), ws, "original")
+		require.NoError(t, err)
+		defer release()
+		r.now = func() time.Time { return ws.ExpiresAt }
+		server.state.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+		binding := &workSessionBinding{registry: r, attribution: ws}
+		finish := make(chan struct{})
+		r.readState = func(ctx context.Context, id string) (WorkSessionSnapshot, error) {
+			<-finish
+			return server.read(ctx, id)
+		}
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Go(func() {
+				assert.NotNil(t, binding.sudoFence())
+			})
+		}
+		synctest.Wait()
+		close(finish)
+		wg.Wait()
+		assert.Equal(t, 2, server.reads)
+	})
+}
+
+func TestActiveMessageExtendsQueuedInputAndSudo(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r := newTestRegistry(server)
+	ws := attribution(1)
+	release, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer release()
+	binding := &workSessionBinding{registry: r, attribution: ws}
+	token, ok := binding.inputToken()
+	require.True(t, ok)
+	fence := binding.sudoFence()
+	require.NotNil(t, fence)
+
+	next := ws
+	next.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+	done, err := r.admit(t.Context(), next, "extended")
+	require.NoError(t, err)
+	defer done()
+	r.now = func() time.Time { return ws.ExpiresAt }
+	finish, err := binding.beginProcessStart()
+	require.NoError(t, err)
+	finish()
+	unlock, allowed := binding.beginInput(t.Context(), token)
+	require.True(t, allowed)
+	unlock()
+	deadline, unregister, valid := binding.registerSudoAttempt(fence, &sudoAffirmativeAttempt{})
+	require.True(t, valid)
+	unregister()
+	assert.Equal(t, next.ExpiresAt, deadline)
+	assert.Equal(t, 1, server.reads)
+	r.now = func() time.Time { return next.ExpiresAt }
+	assert.Nil(t, binding.sudoFence())
+}
+
+func TestExpiredInputReadCooldown(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			done, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer done()
+			now := ws.ExpiresAt
+			r.now = func() time.Time { return now }
+			b := &workSessionBinding{r, ws}
+			if failed {
+				server.readErr = errors.New("unavailable")
+			}
+			for range 50 {
+				require.False(t, b.inputAllowed())
+			}
+			require.Equal(t, 2, server.reads)
+			now = now.Add(5 * time.Second)
+			require.False(t, b.inputAllowed())
+			require.Equal(t, 3, server.reads)
+			server.readErr = nil
+			ws.ExpiresAt = now.Add(time.Hour)
+			server.state.ExpiresAt = ws.ExpiresAt
+			release, err := r.admit(t.Context(), ws, "extended")
+			require.NoError(t, err)
+			defer release()
+			require.True(t, b.inputAllowed())
+			require.Equal(t, 4, server.reads)
+		})
+	}
+}
+
+func TestExpiryReadSurvivesFirstCallerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		r := newTestRegistry(server)
+		ws := attribution(1)
+		done, err := r.admit(t.Context(), ws, "original")
+		require.NoError(t, err)
+		defer done()
+		r.now = func() time.Time { return ws.ExpiresAt }
+		started, finish := make(chan struct{}), make(chan struct{})
+		r.readState = func(ctx context.Context, _ string) (WorkSessionSnapshot, error) {
+			close(started)
+			select {
+			case <-finish:
+				return WorkSessionSnapshot{State: workSessionActive, Revision: 1, ExpiresAt: ws.ExpiresAt.Add(time.Hour)}, nil
+			case <-ctx.Done():
+				return WorkSessionSnapshot{}, ctx.Err()
+			}
+		}
+		first, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- r.refreshExpired(first, ws.ID) }()
+		<-started
+		allowed := make(chan bool, 1)
+		go func() { allowed <- (&workSessionBinding{r, ws}).inputAllowed() }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+		close(finish)
+		require.True(t, <-allowed)
+	})
+}
+
+func TestDelayedDeadlineCannotReopenSession(t *testing.T) {
+	for _, outcome := range []string{"expired", "revoked", "paused", "ended", "new revision"} {
+		t.Run(outcome, func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			release, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer release()
+			r.now = func() time.Time { return wsNow.Add(time.Hour) }
+			want := errWorkSessionExpired
+			switch outcome {
+			case "revoked":
+				server.readErr = errors.New("forbidden")
+			case "paused":
+				want = errWorkSessionPaused
+				server.set(workSessionPaused, 2)
+			case "ended":
+				want = errWorkSessionEnded
+				server.set(workSessionEnded, 2)
+			case "new revision":
+				want = errWorkSessionStale
+				server.set(workSessionActive, 2)
+			}
+			ws.ExpiresAt = ws.ExpiresAt.Add(time.Hour)
+			_, err = r.admit(t.Context(), ws, "delayed")
+			require.ErrorIs(t, err, want)
+			require.Equal(t, 2, server.reads)
+		})
+	}
+}
+
+func TestAdmissionAfterRefresh(t *testing.T) {
+	for _, outcome := range []string{"active", "paused", "unknown"} {
+		for _, newer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reconnect/%s/newer=%t", outcome, newer), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, "reconnect", true, newer) })
+			})
+		}
+	}
+	for _, outcome := range []string{"unchanged", "extended", "ended", "error", "timeout"} {
+		for _, state := range []string{"read", "extended", "paused", "ended", "expired", "unknown"} {
+			for _, joined := range []bool{false, true} {
+				for _, behind := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/joined=%t/behind=%t", outcome, state, joined, behind), func(t *testing.T) {
+						synctest.Test(t, func(t *testing.T) { checkAdmissionRefresh(t, outcome, state, joined, behind) })
+					})
+				}
+			}
+		}
+	}
+}
+
+func checkAdmissionRefresh(t *testing.T, outcome, state string, joined, behind bool) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r := newTestRegistry(server)
+	ws := attribution(1)
+	done, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer done()
+	defer func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if s := r.sessions[ws.ID]; s != nil && s.stopInventory != nil {
+			close(s.stopInventory)
+			s.stopInventory = nil
+		}
+	}()
+	now := ws.ExpiresAt
+	r.now = func() time.Time { return now }
+	ws.ExpiresAt = now.Add(time.Hour)
+	if behind {
+		ws.Revision++
+	}
+	finish := make(chan struct{})
+	reads := 0
+	r.readState = func(ctx context.Context, _ string) (WorkSessionSnapshot, error) {
+		reads++
+		snapshot := server.state
+		if reads > 1 {
+			snapshot.ExpiresAt, snapshot.Revision = ws.ExpiresAt, protocol.Uint64String(ws.Revision)
+			return snapshot, nil
+		}
+		if outcome == "timeout" {
+			<-ctx.Done()
+			return WorkSessionSnapshot{}, ctx.Err()
+		}
+		<-finish
+		switch outcome {
+		case "active":
+			snapshot.Revision = protocol.Uint64String(ws.Revision)
+			snapshot.ExpiresAt = now.Add(-time.Second)
+		case "error", "unknown":
+			return WorkSessionSnapshot{}, errors.New("unavailable")
+		case "paused", "ended":
+			snapshot.State = outcome
+		case "extended":
+			snapshot.ExpiresAt = ws.ExpiresAt
+		}
+		return snapshot, nil
+	}
+	if state == "reconnect" {
+		r.invalidateAll()
+		go func() { _ = r.reconcile(t.Context(), ws.ID) }()
+		synctest.Wait()
+	} else if joined {
+		go func() { _ = r.refreshExpired(t.Context(), ws.ID) }()
+		synctest.Wait()
+	}
+	results := make(chan error, 2)
+	for _, id := range []string{"first", "second"} {
+		go func() {
+			release, err := r.admit(t.Context(), ws, id)
+			if release != nil {
+				release()
+			}
+			results <- err
+		}()
+		synctest.Wait()
+	}
+	if state == "unknown" {
+		r.invalidateAll()
+	} else if state != "read" && state != "reconnect" {
+		snapshot := WorkSessionSnapshot{State: workSessionActive, Revision: protocol.Uint64String(ws.Revision), ExpiresAt: ws.ExpiresAt}
+		switch state {
+		case "paused", "ended":
+			snapshot.State = state
+		case "expired":
+			snapshot.ExpiresAt = now
+		}
+		r.mu.Lock()
+		r.applySnapshot(ws.ID, r.sessions[ws.ID], snapshot)
+		r.mu.Unlock()
+	}
+	close(finish)
+	waitExpired := outcome == "timeout" && (!joined || !behind)
+	var want error
+	switch {
+	case waitExpired && state == "unknown":
+		want = errWorkSessionStateUnknown
+	case waitExpired && (state == "expired" || state == "read" && !behind):
+		want = errWorkSessionExpired
+	case waitExpired && state == "read":
+		want = errWorkSessionStateUnknown
+	case state == "ended" || state == "read" && outcome == "ended":
+		want = errWorkSessionEnded
+	case state == "paused" || state == "reconnect" && outcome == "paused" && !behind:
+		want = errWorkSessionPaused
+	case state == "read" && !joined && !behind && outcome != "extended":
+		want = errWorkSessionExpired
+	}
+	for range 2 {
+		require.ErrorIs(t, <-results, want)
+	}
+	if state == "reconnect" {
+		release, err := r.admit(t.Context(), ws, "later")
+		require.ErrorIs(t, err, want)
+		if release != nil {
+			release()
+		}
+	}
+	synctest.Wait()
+	if want != nil || state == "extended" || state == "read" && outcome == "extended" && !behind {
+		require.Equal(t, 1, reads)
+	} else {
+		require.Equal(t, 2, reads)
+	}
+}
+
+func TestTerminalClosedDuringExpiryRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		r := newTestRegistry(server)
+		ws := attribution(1)
+		release, err := r.admit(t.Context(), ws, "original")
+		require.NoError(t, err)
+		closeTerminal := r.registerTerminalAt(ws, "terminal", "original")
+		release()
+		r.now = func() time.Time { return ws.ExpiresAt }
+		finish := make(chan struct{})
+		r.readState = func(context.Context, string) (WorkSessionSnapshot, error) {
+			<-finish
+			return WorkSessionSnapshot{State: workSessionActive, Revision: 1, ExpiresAt: ws.ExpiresAt.Add(time.Hour)}, nil
+		}
+		allowed := make(chan bool, 1)
+		go func() { allowed <- (&workSessionBinding{r, ws}).inputAllowed() }()
+		synctest.Wait()
+		closeTerminal()
+		close(finish)
+		require.False(t, <-allowed)
+		require.Empty(t, r.sessions)
+	})
+}
+
+func TestExpiryWaitBoundDuringCleanup(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 1)
+	r := newTestRegistry(server)
+	ws := attribution(1)
+	done, err := r.admit(t.Context(), ws, "original")
+	require.NoError(t, err)
+	defer done()
+	r.now = func() time.Time { return ws.ExpiresAt }
+	r.actions.Lock()
+	defer r.actions.Unlock()
+	result := make(chan error, 1)
+	go func() { result <- r.refreshExpired(t.Context(), ws.ID) }()
+	// A real mutex wait prevents a synctest clock from advancing.
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(4 * time.Second):
+		t.Fatal("expiry check waited for the cleanup lock")
+	}
+}
+
+func TestRepeatedCommandDeadlineDuringCooldown(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
+			server := &fakeControlServer{}
+			server.set(workSessionActive, 1)
+			r := newTestRegistry(server)
+			ws := attribution(1)
+			done, err := r.admit(t.Context(), ws, "original")
+			require.NoError(t, err)
+			defer done()
+			now := ws.ExpiresAt
+			r.now = func() time.Time { return now }
+			if failed {
+				server.readErr = errors.New("unavailable")
+			}
+			for _, offset := range []time.Duration{0, time.Hour, 2 * time.Hour} {
+				ws.ExpiresAt = now.Add(offset)
+				before := server.reads
+				for range 3 {
+					_, err := r.admit(t.Context(), ws, "pending")
+					assert.ErrorIs(t, err, errWorkSessionExpired)
+				}
+				assert.Equal(t, before+1, server.reads)
+			}
+		})
+	}
+}
+
+func TestIdleExpiredCommandCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		server.set(workSessionActive, 1)
+		server.state.ExpiresAt = time.Now()
+		r := newTestRegistry(server)
+		r.now = time.Now
+		ws := attribution(1)
+		ws.ExpiresAt = r.now().Add(time.Hour)
+		for range 3 {
+			_, err := r.admit(t.Context(), ws, "pending")
+			require.ErrorIs(t, err, errWorkSessionExpired)
+			require.Equal(t, 2, server.reads, "one initial read and one confirmation across all calls")
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.Empty(t, r.sessions)
+	})
 }

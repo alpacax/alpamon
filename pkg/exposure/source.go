@@ -1,6 +1,9 @@
 package exposure
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // loaded is the outcome of reading one source through the secure reader.
 // data is set only when status is read and the content is usable: a file
@@ -11,6 +14,7 @@ type loaded struct {
 	data     []byte
 	mtime    time.Time
 	statTime time.Time
+	viaRun   bool // the rooted directory walk traversed /run
 	uid      uint32
 	mode     uint32
 }
@@ -33,9 +37,9 @@ func (l loaded) envelope(path string) envelope {
 // collector implements it on the secure reader; parser tests use a map.
 type systemSource interface {
 	// load reads a root-owned regular file.
-	load(path string) loaded
+	load(ctx context.Context, path string) loaded
 	// list returns the entry names of a root-owned directory.
-	list(path string) ([]string, loaded)
+	list(ctx context.Context, path string) ([]string, loaded)
 }
 
 // includeWalker shares the traversal bounds and active include stack.
@@ -45,7 +49,7 @@ type includeWalker struct {
 	files int
 }
 
-func (w *includeWalker) file(name string, depth int, visit func(loaded), fail func(string)) {
+func (w *includeWalker) file(ctx context.Context, name string, depth int, visit func(loaded), fail func(string)) {
 	if depth > maxIncludeDepth || w.files >= maxIncludeFiles {
 		fail(reasonLimitExceeded)
 		return
@@ -60,5 +64,5 @@ func (w *includeWalker) file(name string, depth int, visit func(loaded), fail fu
 	w.files++
 	w.stack[name] = true
 	defer delete(w.stack, name)
-	visit(w.src.load(name))
+	visit(w.src.load(ctx, name))
 }

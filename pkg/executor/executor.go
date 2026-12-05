@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -323,8 +324,30 @@ func (e *Executor) Execute(ctx context.Context, opts CommandOptions) (int, strin
 // runCommand uses Start/Wait so platform cleanup can attach process groups or jobs. ctx is the one
 // cmd was built with; its error names why the Cancel hook fired.
 func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID string, pidHook func(pid int), cw *chunkWriter) ([]byte, error) {
-	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil ||
-		common.ProcessObserverFromContext(ctx) != nil || common.ProcessStartGuardFromContext(ctx) != nil)
+	releaseStart := func() {}
+	guard := common.ProcessStartGuardFromContext(ctx)
+	if guard != nil {
+		release, err := guard()
+		if err != nil {
+			return nil, err
+		}
+		if release != nil {
+			releaseStart = sync.OnceFunc(release)
+		}
+		defer releaseStart()
+	}
+	observer := common.ProcessObserverFromContext(ctx)
+	if observer != nil || guard != nil {
+		originalHook := pidHook
+		pidHook = func(pid int) {
+			defer releaseStart()
+			if observer != nil {
+				observer(commandID, pid)
+			}
+			invokePIDHook(originalHook, pid)
+		}
+	}
+	cleanup, err := configureProcessTreeCleanup(cmd, pidHook != nil)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to configure process tree cleanup")
 		if cw != nil {
@@ -332,6 +355,8 @@ func (e *Executor) runCommand(ctx context.Context, cmd *exec.Cmd, commandID stri
 		}
 		return nil, err
 	}
+	ctx = commandgroup.PrepareAdmitted(ctx)
+	commandgroup.Configure(ctx, cmd)
 	return runTrackedCommand(ctx, cmd, cleanup, cw, pidHook, commandID)
 }
 

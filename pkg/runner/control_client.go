@@ -28,6 +28,8 @@ type ControlClient struct {
 	requestHeader http.Header
 	mu            sync.Mutex
 	connected     bool
+	dataWriter    *sync.Mutex
+	writerConn    *websocket.Conn
 
 	// keepalive belongs to Conn and is replaced with it.
 	keepalive *connKeepalive
@@ -74,7 +76,8 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			cc.Close()
+			cc.StopWork()
+			cc.closeControlConnection(nil, false)
 			return
 		default:
 			conn, ka := cc.connState()
@@ -87,7 +90,7 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 
 			err := conn.SetReadDeadline(time.Now().Add(ka.readTimeoutOr(controlReadTimeout)))
 			if err != nil {
-				if err = cc.reconnectAfterDrop(ctx); err != nil {
+				if err = cc.reconnectAfterDrop(ctx, conn); err != nil {
 					return
 				}
 				continue
@@ -98,7 +101,7 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 				if ka.expired(err) {
 					err = cc.reconnectAfterSilence(ctx, conn, ka)
 				} else {
-					err = cc.reconnectAfterDrop(ctx)
+					err = cc.reconnectAfterDrop(ctx, conn)
 				}
 				if err != nil {
 					return
@@ -106,8 +109,18 @@ func (cc *ControlClient) RunForever(ctx context.Context) {
 				continue
 			}
 
-			cc.HandleMessage(message)
+			cc.dispatchConnectionMessage(conn, message)
 		}
+	}
+}
+
+// dispatchConnectionMessage publishes only frames from the installed
+// connection. The dispatch path hands socket I/O and effects to their owners.
+func (cc *ControlClient) dispatchConnectionMessage(conn *websocket.Conn, message []byte) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.Conn == conn {
+		cc.handleMessage(message, false)
 	}
 }
 
@@ -133,16 +146,9 @@ func (cc *ControlClient) reconnectAfterSilence(ctx context.Context, conn *websoc
 	}
 	log.Warn().Msgf("No response from Alpacon control websocket for %s; reconnecting.", keepaliveTimeout)
 
-	cc.mu.Lock()
-	if cc.Conn == conn {
-		if cc.workSessions != nil {
-			cc.workSessions.invalidateAll()
-		}
-		cc.Conn = nil
-		cc.keepalive = nil
-		cc.connected = false
+	if detached, _ := cc.detachControlConnection(conn, true); detached == nil {
+		return nil
 	}
-	cc.mu.Unlock()
 
 	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Debug().Err(err).Msg("Failed to close the unresponsive control websocket connection.")
@@ -170,12 +176,12 @@ func (cc *ControlClient) Connect(ctx context.Context) error {
 
 		ka := newConnKeepalive()
 		watchPongs(conn, ka)
+		cc.mu.Lock()
 		var reconcileIDs []string
 		if cc.workSessions != nil {
 			reconcileIDs = cc.workSessions.invalidateAll()
 		}
 
-		cc.mu.Lock()
 		cc.Conn = conn
 		cc.keepalive = ka
 		cc.connected = true
@@ -195,11 +201,13 @@ func (cc *ControlClient) Connect(ctx context.Context) error {
 
 // reconnectAfterDrop closes a connection that failed a read and dials a new
 // one, paced by waitAfterDrop.
-func (cc *ControlClient) reconnectAfterDrop(ctx context.Context) error {
+func (cc *ControlClient) reconnectAfterDrop(ctx context.Context, conn *websocket.Conn) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	cc.Close()
+	if !cc.closeControlConnection(conn, true) {
+		return nil
+	}
 
 	if err := cc.connectBackoff.waitAfterDrop(ctx); err != nil {
 		return err
@@ -216,46 +224,68 @@ func (cc *ControlClient) CloseAndReconnect(ctx context.Context) error {
 	return cc.Connect(ctx)
 }
 
-// Close cleanly closes the WebSocket connection
-func (cc *ControlClient) Close() {
-	if cc.workSessions != nil {
+// detachControlConnection invalidates the exact installed generation and
+// releases the pointer lock before any socket operation.
+func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence bool) (*websocket.Conn, *connKeepalive) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if expected != nil && cc.Conn != expected {
+		return nil, nil
+	}
+	conn, keepalive := cc.Conn, cc.keepalive
+	cc.Conn, cc.keepalive, cc.writerConn, cc.dataWriter = nil, nil, nil, nil
+	cc.connected = false
+	if fence && cc.workSessions != nil {
 		cc.workSessions.invalidateAll()
 	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-
-	if cc.Conn == nil {
-		return
-	}
-
-	cc.connected = false
-	cc.keepalive.stop()
-	cc.keepalive = nil
-
-	err := cc.Conn.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-		time.Now().Add(5*time.Second),
-	)
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to write close message to control websocket.")
-	}
-
-	_ = cc.Conn.Close()
-	cc.Conn = nil
+	return conn, keepalive
 }
 
-// WriteJSON sends JSON data through the WebSocket connection
+// StopWork refuses new terminal input and process starts during shutdown,
+// while sudo replies already being written can finish.
+func (cc *ControlClient) StopWork() {
+	if cc.workSessions != nil {
+		cc.workSessions.stopWork()
+	}
+}
+
+// Close cleanly closes the current WebSocket connection.
+func (cc *ControlClient) Close() {
+	cc.closeControlConnection(nil, true)
+}
+
+func (cc *ControlClient) closeControlConnection(expected *websocket.Conn, fence bool) bool {
+	conn, keepalive := cc.detachControlConnection(expected, fence)
+	if conn == nil {
+		return false
+	}
+	keepalive.stop()
+	if err := conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+		time.Now().Add(5*time.Second)); err != nil {
+		log.Debug().Err(err).Msg("Failed to write close message to control websocket.")
+	}
+	_ = conn.Close()
+	return true
+}
+
+// WriteJSON serializes Gorilla data writes for the captured connection.
 func (cc *ControlClient) WriteJSON(data any) error {
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
-
-	if cc.Conn == nil {
+	conn := cc.Conn
+	if conn == nil {
+		cc.mu.Unlock()
 		return fmt.Errorf("control WebSocket not connected")
 	}
+	if cc.writerConn != conn {
+		cc.writerConn, cc.dataWriter = conn, &sync.Mutex{}
+	}
+	writer := cc.dataWriter
+	cc.mu.Unlock()
 
-	err := writeJSONWithin(cc.Conn, data)
-	if err != nil {
+	writer.Lock()
+	defer writer.Unlock()
+	if err := writeJSONWithin(conn, data); err != nil {
 		log.Debug().Err(err).Msg("Failed to write JSON to control websocket.")
 		return err
 	}
@@ -277,6 +307,10 @@ type ControlMessage struct {
 
 // HandleMessage processes incoming control messages
 func (cc *ControlClient) HandleMessage(message []byte) {
+	cc.handleMessage(message, true)
+}
+
+func (cc *ControlClient) handleMessage(message []byte, waitForEffects bool) {
 	if len(message) == 0 {
 		return
 	}
@@ -302,7 +336,11 @@ func (cc *ControlClient) HandleMessage(message []byte) {
 			log.Warn().Str("type", kind.Type).Msg("Work session control is not available")
 			return
 		}
-		cc.workSessions.handleControl(ctrlMsg.Data)
+		if waitForEffects {
+			cc.workSessions.handleControl(ctrlMsg.Data)
+		} else {
+			cc.workSessions.dispatchControl(ctrlMsg.Data)
+		}
 		return
 	}
 
@@ -320,7 +358,7 @@ func (cc *ControlClient) HandleMessage(message []byte) {
 		if authManager != nil {
 			// Each failure path logs at its own level inside the handler; a client
 			// that already left is a warning, not an error.
-			_ = authManager.HandleSudoApprovalResponse(response)
+			_, _ = authManager.dispatchSudoApprovalResponse(response)
 		} else {
 			log.Error().Msg("AuthManager not available")
 		}

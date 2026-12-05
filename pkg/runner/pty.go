@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
@@ -50,7 +51,7 @@ type PtyClient struct {
 	homeDirectory      string
 	shell              string
 	sessionID          string
-	wsToPty            chan []byte
+	wsToPty            chan terminalFrame
 	ptyToWs            chan []byte
 	isRecovering       atomic.Bool // default : false
 	recoveryMu         sync.Mutex
@@ -65,6 +66,9 @@ type PtyClient struct {
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
 	releaseWorkSession func()
+	closeSudoGroup     func()
+	sudoOwner          *SessionInfo
+	sudoRegistrationMu sync.Mutex
 	// input carries governed input to the terminal one bounded write at a
 	// time.
 	input terminalInput
@@ -100,7 +104,7 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 		homeDirectory: data.HomeDirectory,
 		shell:         data.Shell,
 		sessionID:     data.SessionID,
-		wsToPty:       make(chan []byte, channelCapacity),
+		wsToPty:       make(chan terminalFrame, channelCapacity),
 		ptyToWs:       make(chan []byte, channelCapacity),
 		recoveryDone:  make(chan struct{}),
 		manager:       manager,
@@ -153,29 +157,59 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pc.ptmx, err = pty.StartWithSize(pc.cmd, initialSize)
+	group := ""
+	finishStart := func() {}
+	if pc.manager.auth != nil {
+		var closeGroup func()
+		ctx, group, closeGroup = commandgroup.Prepare(ctx)
+		pc.closeSudoGroup = closeGroup
+		defer func() {
+			if pc.cmd == nil || pc.cmd.Process == nil {
+				closeGroup()
+				pc.closeSudoGroup = nil
+			}
+		}()
+		finishStart = sync.OnceFunc(pc.manager.auth.beginCommandStart(group))
+		defer finishStart()
+		ctx = commandgroup.WithGroupFallback(ctx, func() {
+			group = ""
+			finishStart()
+		})
+		commandgroup.Configure(ctx, pc.cmd)
+	}
+	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
+		var err error
+		pc.ptmx, err = startTerminal(cmd, initialSize)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("failed to start pty: %w", err)
 	}
 
-	pc.manager.Register(pc.sessionID, pc)
-
-	// Add PID-to-session mapping for auth manager
 	pid := pc.cmd.Process.Pid
-	// Held until its reap, the shell pins its group for Work Session End.
+	// Hold the leader before exposing the terminal to concurrent teardown.
 	commandcancel.HoldLeader(pid)
+
+	// Add PID-to-session mapping for auth manager.
 	sessionInfo := &SessionInfo{
-		Kind:      TrackerKindWebsh,
-		SessionID: pc.sessionID,
-		Username:  pc.username,
-		PID:       pid,
-		PtyClient: pc,
-		Requests:  make(map[string]*SudoRequest),
+		groupPath:   group,
+		workSession: pc.workSession,
+		Kind:        TrackerKindWebsh,
+		SessionID:   pc.sessionID,
+		Username:    pc.username,
+		PID:         pid,
+		PtyClient:   pc,
+		Requests:    make(map[string]*SudoRequest),
 	}
 
-	pc.manager.trackPID(pid, sessionInfo)
 	// The shell leads its own session, so every job-control group it starts
 	// stays owned by the terminal's Work Session.
+	pc.sudoRegistrationMu.Lock()
+	pc.sudoOwner = sessionInfo
+	pc.manager.Register(pc.sessionID, pc)
+	pc.manager.trackPID(pid, sessionInfo)
+	pc.sudoRegistrationMu.Unlock()
+	finishStart()
 	pc.workSession.trackTerminalProcess(pc.commandID, pid)
 
 	return nil
@@ -543,6 +577,9 @@ func (pc *PtyClient) close() {
 }
 
 func (pc *PtyClient) closeSession() {
+	if pc.closeSudoGroup != nil {
+		defer pc.closeSudoGroup()
+	}
 	remote := pc.cancelState != nil && pc.cancelState.StopRequests()
 	if pc.releaseWorkSession != nil {
 		defer pc.releaseWorkSession()
@@ -559,7 +596,9 @@ func (pc *PtyClient) closeSession() {
 
 	// Remove PID-to-session mapping before cleaning up
 	if pc.cmd != nil && pc.cmd.Process != nil {
-		pc.manager.untrackPID(pc.cmd.Process.Pid)
+		pc.sudoRegistrationMu.Lock()
+		pc.manager.untrackPID(pc.cmd.Process.Pid, pc.sudoOwner)
+		pc.sudoRegistrationMu.Unlock()
 	}
 
 	if pc.cmd != nil && pc.cmd.Process != nil {
@@ -727,9 +766,16 @@ func (m *TerminalManager) trackPID(pid int, session *SessionInfo) {
 }
 
 // untrackPID removes the mapping trackPID added. A no-op when auth is nil.
-func (m *TerminalManager) untrackPID(pid int) {
+func (m *TerminalManager) untrackPID(pid int, owner *SessionInfo) {
 	if m.auth == nil {
 		return
 	}
-	m.auth.RemovePIDSessionMapping(pid)
+	m.auth.removeSudoOwner(pid, owner)
+}
+
+// startTerminal opens a new terminal on every call. A failed start leaves its
+// closed one on cmd, and a retry would reuse it.
+func startTerminal(cmd *exec.Cmd, size *pty.Winsize) (*os.File, error) {
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	return pty.StartWithSize(cmd, size)
 }

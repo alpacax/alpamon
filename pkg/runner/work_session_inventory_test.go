@@ -184,3 +184,95 @@ func TestCommandProcessSessionIsOwnedThroughItsContext(t *testing.T) {
 	assert.Equal(t, "cmd-1", sessions[0].CommandID)
 	assert.Equal(t, 4242, sessions[0].SID)
 }
+
+type stopMembershipControl struct {
+	noProcessControl
+	stopped OwnedWork
+}
+
+func (c *stopMembershipControl) Stop(_ string, owned OwnedWork) (ProcessEffect, error) {
+	c.stopped = owned
+	return ProcessEffect{}, nil
+}
+
+func TestQueuedStopExcludesLaunchAfterResume(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	control := &stopMembershipControl{}
+	r.processes = control
+	r.sessionAlive = func(OwnedSession) bool { return true }
+	blocked, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	r.postResult = func(result WorkSessionControlResult) {
+		if result.State == workSessionPaused && result.ActionID == "" {
+			close(blocked)
+			<-release
+		}
+	}
+	cc := &ControlClient{workSessions: r}
+	old, newer := attribution(0), attribution(2)
+	_, err := r.admit(t.Context(), old, "running")
+	require.NoError(t, err)
+	r.trackProcessAt(old, ownedKindCommand, "running", 2000000001)
+	_, err = r.admit(t.Context(), old, "reserved")
+	require.NoError(t, err)
+	binding := &workSessionBinding{registry: r, attribution: old}
+	finish, err := binding.beginProcessStart()
+	require.NoError(t, err)
+	defer finish()
+	cc.handleMessage(pauseFrame(t, 1), false)
+	cc.handleMessage(stopProcessesFrame(t, 1), false)
+	cc.handleMessage(resumeFrame(t, 2), false)
+	_, err = r.admit(t.Context(), newer, "resumed")
+	require.NoError(t, err)
+	next := &workSessionBinding{registry: r, attribution: newer}
+	complete, err := next.beginProcessStart()
+	require.NoError(t, err)
+	r.trackProcessAt(newer, ownedKindCommand, "resumed", 2000000004)
+	next.trackTerminalProcess("resumed", 2000000002)
+	next.registerTerminal("new-terminal", "resumed")
+	complete()
+	binding.trackTerminalProcess("reserved", 2000000003)
+	binding.registerTerminal("old-terminal", "reserved")
+	finish()
+	<-blocked
+	r.mu.Lock()
+	done := r.sessions[wsID].controlEffect
+	r.mu.Unlock()
+	unblock()
+	<-done
+	assert.Equal(t, []string{"reserved", "running"}, control.stopped.Commands)
+	assert.Equal(t, []string{"reserved"}, control.stopped.Terminals)
+	require.Len(t, control.stopped.Sessions, 2)
+	assert.Equal(t, "running", control.stopped.Sessions[0].CommandID)
+	assert.Equal(t, "reserved", control.stopped.Sessions[1].CommandID)
+}
+
+func TestResumeCompletionForgetsSessionReleasedDuringResult(t *testing.T) {
+	server := &fakeControlServer{}
+	server.set(workSessionActive, 0)
+	r := newTestRegistry(server)
+	releaseCommand, err := r.admit(t.Context(), attribution(0), "command")
+	require.NoError(t, err)
+	cc := &ControlClient{workSessions: r}
+	cc.HandleMessage(pauseFrame(t, 1))
+	posting, finish := make(chan struct{}), make(chan struct{})
+	r.postResult = func(WorkSessionControlResult) {
+		close(posting)
+		<-finish
+	}
+	cc.handleMessage(resumeFrame(t, 2), false)
+	<-posting
+	releaseCommand()
+	r.mu.Lock()
+	s := r.sessions[wsID]
+	r.mu.Unlock()
+	close(finish)
+	require.NotNil(t, s)
+	<-s.controlEffect
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	assert.NotContains(t, r.sessions, wsID)
+}

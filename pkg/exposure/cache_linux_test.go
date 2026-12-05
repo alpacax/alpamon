@@ -4,6 +4,7 @@ package exposure
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -355,6 +356,71 @@ func TestCollectionCacheStartAndDailyFullRead(t *testing.T) {
 	// A fresh collector cannot inherit this process's earlier successful reads.
 	assert.Equal(t, first, newCollector(opts).collect(context.Background()))
 	assert.Equal(t, []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, opens.take(paths...))
+}
+
+func TestSSHDCacheWithManyIncludes(t *testing.T) {
+	dir := filepath.Join(fixturesDir, "hosts", "privsep-missing")
+	spec := loadCase(t, dir)
+	root, proc := buildHost(t, dir, spec)
+	const includeDir = "/etc/ssh/sshd_config.d"
+	const policy = includeDir + "/60-cloudimg-settings.conf"
+	for i := range 63 {
+		p := filepath.Join(root, includeDir, fmt.Sprintf("%02d-extra.conf", i))
+		require.NoError(t, os.WriteFile(p, []byte("# included\n"), 0o644))
+	}
+	opts := caseOptions(t, dir, spec, root, proc)
+	opts.now = func() time.Time { return time.Now().Add(time.Minute) }
+	c := newCollector(opts)
+	opens := countSourceOpens(t)
+
+	first := c.collect(t.Context())
+	require.Equal(t, ptr("no"), first.SSHD.Effective["passwordauthentication"])
+	assert.Equal(t, []int{1, 1}, opens.take(sshdConfigPath, policy))
+	assert.Equal(t, first.SSHD.Effective, c.collect(t.Context()).SSHD.Effective)
+	assert.Equal(t, []int{0, 0}, opens.take(sshdConfigPath, policy))
+
+	// Editing the file in place leaves the directory entry names unchanged.
+	require.NoError(t, os.WriteFile(filepath.Join(root, policy), []byte("PasswordAuthentication yes\n"), 0o644))
+	assert.Equal(t, ptr("yes"), c.collect(t.Context()).SSHD.Effective["passwordauthentication"])
+	assert.Equal(t, []int{1, 1}, opens.take(sshdConfigPath, policy))
+}
+
+func TestSSHDCacheRechecksIncludeDirectoryAfterSameTickRename(t *testing.T) {
+	dir := filepath.Join(fixturesDir, "hosts", "privsep-missing")
+	root, _ := buildHost(t, dir, loadCase(t, dir))
+	const includeDir = "/etc/ssh/sshd_config.d"
+	const policy = includeDir + "/60-cloudimg-settings.conf"
+	from := filepath.Join(root, includeDir, "00-options.skip")
+	to := filepath.Join(root, includeDir, "00-options.conf")
+	require.NoError(t, os.WriteFile(from, []byte("PasswordAuthentication yes\n"), 0o644))
+	fs := cacheReader(t, root, nil)
+	var dirStat unix.Stat_t
+	require.NoError(t, unix.Stat(filepath.Join(root, includeDir), &dirStat))
+	var validating, renamed bool
+	var renameErr error
+	fs.cacheStat = func(p string, st *unix.Stat_t) {
+		if p == includeDir {
+			// Model a filesystem that records both name sets in the same tick.
+			st.Mtim, st.Ctim = dirStat.Mtim, dirStat.Ctim
+		}
+		if validating && !renamed && p == policy {
+			// The directory has already been scanned when this file is checked.
+			renameErr = os.Rename(from, to)
+			renamed = true
+		}
+	}
+	config, unchanged := readCachedSSHDConfig(t.Context(), systemFiles{f: fs})
+	require.Equal(t, ptr("no"), config.effective()["passwordauthentication"])
+	validating = true
+	assert.False(t, unchanged(), "the added Include must invalidate the derived settings")
+	require.True(t, renamed)
+	require.NoError(t, renameErr)
+	var after unix.Stat_t
+	require.NoError(t, unix.Stat(filepath.Join(root, includeDir), &after))
+	assert.Equal(t, identityOf(dirStat, 0), fs.cacheIdentity(includeDir, after))
+	updated, unchanged := readCachedSSHDConfig(t.Context(), systemFiles{f: fs})
+	assert.True(t, unchanged())
+	assert.Equal(t, ptr("yes"), updated.effective()["passwordauthentication"])
 }
 
 func TestCategoryWithoutSuccessfulReadIsNotCovered(t *testing.T) {
@@ -714,4 +780,42 @@ func TestSharedHomeParsedSourcesIncludeAccountUID(t *testing.T) {
 		}
 		assert.Contains(t, fs.cache.entries, "ca:/etc/ssh/ca")
 	})
+}
+
+func TestPrivsepRejectsChangedConfigDependencies(t *testing.T) {
+	for _, change := range []string{"main file", "included file", "include directory"} {
+		t.Run(change, func(t *testing.T) {
+			dir := filepath.Join(fixturesDir, "hosts", "privsep-missing")
+			spec := loadCase(t, dir)
+			root, proc := buildHost(t, dir, spec)
+			includes := filepath.Join(root, "/etc/ssh/sshd_config.d")
+			last := "/etc/ssh/sshd_config.d/99-last.conf"
+			require.NoError(t, os.WriteFile(filepath.Join(root, last), []byte("# last file\n"), 0o644))
+			c := newCollector(caseOptions(t, dir, spec, root, proc))
+			var changed bool
+			var writeErr error
+			testHookRead = func(file string) {
+				if file != last || changed {
+					return
+				}
+				changed = true
+				target := filepath.Join(root, sshdConfigPath)
+				switch change {
+				case "included file":
+					target = filepath.Join(includes, "60-cloudimg-settings.conf")
+				case "include directory":
+					target = filepath.Join(includes, "00-first.conf")
+				}
+				writeErr = os.WriteFile(target, []byte("PasswordAuthentication yes\n"), 0o644)
+			}
+			t.Cleanup(func() { testHookRead = nil })
+			r := c.collect(t.Context())
+			require.True(t, changed)
+			require.NoError(t, writeErr)
+			require.Contains(t, r.Categories[catSSHD].Reasons, reasonSSHDPrivsepMissing)
+			require.Nil(t, r.SSHD.Effective)
+			next := c.collect(t.Context())
+			assert.Equal(t, ptr("yes"), next.SSHD.Effective["passwordauthentication"])
+		})
+	}
 }

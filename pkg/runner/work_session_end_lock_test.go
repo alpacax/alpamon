@@ -150,7 +150,7 @@ func TestRetentionKeepsAnEndInFlight(t *testing.T) {
 	// The command releases while its End is still ending processes, and the
 	// in-flight End is the oldest ended session when others push past the
 	// retention limit.
-	r.releaseCommand(wsID, "cmd-1")
+	r.releaseWork(wsID, ownedKindCommand, "cmd-1", 0)
 	r.mu.Lock()
 	for i := range workSessionEndedLimit + 1 {
 		id := fmt.Sprintf("33333333-3333-4333-8333-%012d", i)
@@ -181,7 +181,7 @@ func TestReconciledEndFollowsInFlightPause(t *testing.T) {
 	defer release()
 	binding := &workSessionBinding{registry: r, attribution: attribution(0)}
 	token, _ := binding.inputToken()
-	releaseInput, allowed := binding.beginInput(token)
+	releaseInput, allowed := binding.beginInput(t.Context(), token)
 	require.True(t, allowed)
 
 	// The Pause waits at the input fence after releasing the action lock.
@@ -223,7 +223,7 @@ func TestRetentionKeepsAnEndAppliedAtTheLimit(t *testing.T) {
 		id := fmt.Sprintf("44444444-4444-4444-8444-%012d", i)
 		older := r.session(id)
 		older.state, older.known, older.hasState = workSessionEnded, true, true
-		older.commands["cmd"] = 1
+		older.commands["cmd"] = []uint64{older.revision}
 		r.markEnded(id)
 	}
 	r.mu.Unlock()
