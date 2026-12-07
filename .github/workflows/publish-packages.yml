@@ -98,9 +98,6 @@ jobs:
         if: inputs.tag != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Round-trip the context until actionlint models the hosted workflow fields.
-          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
-          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
 
       - name: Prepare package artifact from the public release
@@ -135,13 +132,24 @@ jobs:
       version: ${{ steps.publish.outputs.version }}
       deb-version: ${{ steps.publish.outputs.deb-version }}
       rpm-version: ${{ steps.publish.outputs.rpm-version }}
+      probe-artifact-id: ${{ steps.probe-script.outputs.artifact-id }}
     steps:
       - name: Check out publisher scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Round-trip the context until actionlint models the hosted workflow fields.
           repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
           ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
+
+      - name: Upload probe script from this publisher revision
+        id: probe-script
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-publish-probe-script-${{ github.run_attempt }}
+          path: .github/scripts/probe_packages.sh
+          include-hidden-files: true
+          if-no-files-found: error
 
       - name: Download package input from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -161,22 +169,10 @@ jobs:
           chmod 0700 "$home"
           printf 'GNUPGHOME=%s\n' "$home" >> "$GITHUB_ENV"
 
-      - name: Mask publishing infrastructure identifiers
-        env:
-          PACKAGE_PUBLISHER_ROLE_ARN: ${{ vars.PACKAGE_PUBLISHER_ROLE_ARN }}
-          PACKAGE_BUCKET: ${{ vars.PACKAGE_BUCKET }}
-          PACKAGE_DISTRIBUTION_ID: ${{ vars.PACKAGE_DISTRIBUTION_ID }}
-        run: |
-          set -euo pipefail
-          for value in "$PACKAGE_PUBLISHER_ROLE_ARN" "$PACKAGE_BUCKET" "$PACKAGE_DISTRIBUTION_ID"; do
-            [[ -n "$value" && "$value" != *$'\n'* && "$value" != *$'\r'* ]]
-            printf '::add-mask::%s\n' "$value"
-          done
-
       - name: Assume package publisher role
         uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
         with:
-          role-to-assume: ${{ vars.PACKAGE_PUBLISHER_ROLE_ARN }}
+          role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
           aws-region: us-east-1
           mask-aws-account-id: true
 
@@ -187,8 +183,8 @@ jobs:
           PACKAGE: ${{ needs.prepare.outputs.package }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           PACKAGE_ARTIFACT: ${{ runner.temp }}/package-input
-          PACKAGE_BUCKET: ${{ vars.PACKAGE_BUCKET }}
-          PACKAGE_DISTRIBUTION_ID: ${{ vars.PACKAGE_DISTRIBUTION_ID }}
+          PACKAGE_BUCKET: ${{ secrets.PACKAGE_BUCKET }}
+          PACKAGE_DISTRIBUTION_ID: ${{ secrets.PACKAGE_DISTRIBUTION_ID }}
           PACKAGE_KEY_OBJECT: ${{ vars.PACKAGE_KEY_OBJECT }}
           PACKAGE_PUBLIC_KEYS: ${{ vars.PACKAGE_PUBLIC_KEYS }}
           PACKAGE_SIGNING_KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
@@ -207,8 +203,7 @@ jobs:
   probe:
     needs: [prepare, publish]
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
-    permissions:
-      contents: read
+    permissions: {}
     timeout-minutes: 20
     continue-on-error: ${{ matrix.best-effort }}
     strategy:
@@ -230,12 +225,20 @@ jobs:
           - {image: 'ubuntu:24.04', family: apt, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
           - {image: 'rockylinux/rockylinux:9', family: rpm, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
     steps:
-      - name: Check out probe scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the publisher's probe artifact ID
+        env:
+          PROBE_ARTIFACT_ID: ${{ needs.publish.outputs.probe-artifact-id }}
+        run: |
+          if [[ ! "$PROBE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'The publisher did not provide its probe artifact ID'
+            exit 1
+          fi
+
+      - name: Download the publisher's probe script
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
-          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
-          persist-credentials: false
+          artifact-ids: ${{ needs.publish.outputs.probe-artifact-id }}
+          path: ${{ runner.temp }}/package-publish-probe
 
       - name: Verify by-name and pinned installs in clean containers
         env:
@@ -249,4 +252,4 @@ jobs:
           RELEASE_VERSION: ${{ needs.publish.outputs.version }}
           DEB_VERSION: ${{ needs.publish.outputs.deb-version }}
           RPM_VERSION: ${{ needs.publish.outputs.rpm-version }}
-        run: bash .github/scripts/probe_packages.sh
+        run: bash "$RUNNER_TEMP/package-publish-probe/probe_packages.sh"
