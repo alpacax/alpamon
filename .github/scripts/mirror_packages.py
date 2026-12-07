@@ -49,6 +49,10 @@ class S3Error(ValueError):
     pass
 
 
+class SnapshotMismatch(ValueError):
+    pass
+
+
 def digest(path, kind="sha256"):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, kind).hexdigest()
@@ -173,7 +177,7 @@ class Snapshot:
         if [line.rstrip(b" \t") for line in signed.splitlines()] != [
             line.rstrip(b" \t") for line in release.read_bytes().splitlines()
         ]:
-            raise ValueError("APT Release and InRelease describe different snapshots")
+            raise SnapshotMismatch("APT Release and InRelease describe different snapshots")
         if b"Acquire-By-Hash: yes\n" not in signed:
             raise ValueError("APT snapshot does not advertise by-hash")
         self.apt_date = inrelease_date(signed)
@@ -437,7 +441,7 @@ def ready_snapshot(staging, channel, origin, key, tag, deadline):
             snapshot = Snapshot(staging, channel, origin, key).load()
             if not tag or snapshot.release(tag):
                 return snapshot
-        except SNAPSHOT_ERRORS as error:
+        except (FetchError, SnapshotMismatch) as error:
             if time.monotonic() >= deadline:
                 raise ValueError(f"Packagecloud snapshot was unavailable: {error}") from error
         else:
@@ -450,7 +454,12 @@ def check_rollback(snapshot, staging, keyring_path, bucket):
     apt_key = f"apt/{snapshot.channel}/dists/any/InRelease"
     current_apt = bucket.get(apt_key, staging / apt_key, allow_missing=True)
     if current_apt is not None:
-        if snapshot.apt_date < inrelease_date(verified_inrelease(keyring_path, current_apt)):
+        try:
+            previous = verified_inrelease(keyring_path, current_apt)
+        except subprocess.CalledProcessError:
+            print("stored InRelease does not verify with the current key; comparing its unsigned Date", flush=True)
+            previous = current_apt.read_bytes()
+        if snapshot.apt_date < inrelease_date(previous):
             raise ValueError("Refusing to roll back the stored APT InRelease date")
 
     for arch, timestamp in snapshot.rpm_timestamps.items():
