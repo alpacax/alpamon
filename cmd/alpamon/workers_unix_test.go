@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/runner"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +129,12 @@ func TestWorkerCommandLinesWhenRootOrNonRoot(t *testing.T) {
 	defer func() { _ = socketDirFile.Close() }()
 
 	const socketName = "relay.sock"
-	tunnelCmd := exec.CommandContext(t.Context(), executable, "tunnel-daemon", "--socket-dir-fd", "--", socketName)
+	tunnelExecutable := executable
+	if runtime.GOOS == "linux" {
+		tunnelExecutable, err = utils.SelfExecPath()
+		require.NoError(t, err)
+	}
+	tunnelCmd := exec.CommandContext(t.Context(), tunnelExecutable, "tunnel-daemon", "--socket-dir-fd", "--", socketName)
 	tunnelCmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
 	tunnelCmd.ExtraFiles = []*os.File{socketDirFile}
 	tunnelCmd.Env = []string{}
@@ -145,6 +152,11 @@ func TestWorkerCommandLinesWhenRootOrNonRoot(t *testing.T) {
 		_ = conn.Close()
 		return true
 	}, 5*time.Second, 50*time.Millisecond)
+	if runtime.GOOS == "linux" {
+		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", tunnelCmd.Process.Pid))
+		require.NoError(t, err)
+		assert.Equal(t, "alpamon\n", string(comm))
+	}
 }
 
 func workerCLI(t *testing.T) (string, string) {
