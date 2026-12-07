@@ -193,6 +193,55 @@ func TestRetiredCommandGroupWithUnknownSudoPeer(t *testing.T) {
 	}
 }
 
+func TestSudoWithUnreadableCgroupUsesConfirmedRootIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		uid       string
+		peer      sudoPeerState
+		blocked   bool
+		unmatched bool
+	}{
+		{name: "root allowed by local policy", uid: "0", peer: sudoPeerLive},
+		{name: "root blocked by local policy", uid: "0", peer: sudoPeerLive, blocked: true},
+		{name: "non-root", uid: "1000", peer: sudoPeerLive, unmatched: true},
+		{name: "UID unavailable", peer: sudoPeerLive, unmatched: true},
+		{name: "peer unconfirmed", uid: "0", peer: sudoPeerUnknown, unmatched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				am.systemdGroup = "/system.slice/alpamon.service"
+				am.UpdateBlockLocalSudo(tc.blocked)
+				resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return tc.peer }}, sudoProcessView{
+						unified: true,
+						start:   func(int) (uint64, bool) { return 42, false },
+						sid:     func(int) (int, bool) { return pid, true },
+						parent:  func(int) (int, bool) { return 1, true },
+						group:   func(int) string { return "" },
+						uid:     func(int) string { return tc.uid },
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					req := SudoApprovalRequest{Type: kind, PID: 900, PPID: 1, RequestID: "900"}
+					require.NoError(t, json.NewEncoder(client).Encode(req))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				var check IsAlpconResponse
+				exchange("check_user", &check)
+				assert.False(t, check.IsAlpconUser)
+				assert.Equal(t, tc.unmatched, check.UnmatchedSession)
+				var approval SudoApprovalResponse
+				exchange("sudo_approval", &approval)
+				assert.Equal(t, !tc.blocked && !tc.unmatched, approval.Approved)
+			})
+		})
+	}
+}
+
 func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 	const service = "/system.slice/alpamon.service"
 	for _, tc := range []struct {

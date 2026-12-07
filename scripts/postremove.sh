@@ -2,6 +2,8 @@
 
 case "$1" in
     remove|purge|0)
+    retry_status=0
+    rm -f /run/alpamon-policy/local-sudo-writer-retry || retry_status=$?
     if [ -d /var/lib/alpamon ]; then
         if command -v flock >/dev/null 2>&1; then
             flock -x /var/lib/alpamon rm -f /run/alpamon-policy/local-sudo-writer-retry /var/lib/alpamon/local-sudo-writer-pending /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
@@ -10,6 +12,8 @@ case "$1" in
             echo "flock unavailable; removing local sudo policy without locking." >&2
             rm -f /run/alpamon-policy/local-sudo-writer-retry /var/lib/alpamon/local-sudo-writer-pending /var/lib/alpamon/local-sudo-writer /var/lib/alpamon/local-sudo-blocked || exit 1
         fi
+    elif [ "$retry_status" -ne 0 ]; then
+        exit 1
     fi
     rmdir /run/alpamon-policy 2>/dev/null || true
     ;;

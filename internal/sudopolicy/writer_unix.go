@@ -18,6 +18,183 @@ import (
 const writerName = "local-sudo-writer"
 const fallbackName = "local-sudo-writer-pending"
 
+type policyWriter struct {
+	mu           sync.Mutex
+	path         string
+	credential   string
+	registration config.ServerConfig
+	retry        string
+	primary      string
+	fallback     string
+	generation   string
+	active       string
+	cleanRetry   bool
+}
+
+// OpenWriter binds policy writes to the registration loaded by the daemon.
+// registration.URL is the normalized URL from the loaded settings.
+func OpenWriter(path, credential, retryPath string, registration config.ServerConfig) (func(bool, int) error, bool, error) {
+	writer := &policyWriter{
+		path:         path,
+		credential:   credential,
+		registration: registration,
+		retry:        retryPath,
+		primary:      filepath.Join(filepath.Dir(path), writerName),
+		fallback:     filepath.Join(filepath.Dir(path), fallbackName),
+		generation:   rand.Text(),
+	}
+	allowed, err := writer.current()
+	if err != nil || !allowed {
+		return nil, true, err
+	}
+
+	// Reserve retry authority before attempting the policy lock. A retry may
+	// promote this lease, but only a new startup can reserve one.
+	reserveErr := reserveRetry(retryPath, writer.generation)
+	if reserveErr == nil {
+		writer.active = retryPath
+	}
+	blocked := true
+	err = locked(path, func() error {
+		allowed, err := writer.current()
+		if err != nil || !allowed {
+			writer.active = ""
+			return err
+		}
+		var loadErr error
+		blocked, loadErr = Load(path, registration.URL)
+		return errors.Join(loadErr, writer.initialize())
+	})
+	if writer.active == "" {
+		return nil, blocked, errors.Join(err, reserveErr)
+	}
+	return writer.write, blocked, err
+}
+
+func (w *policyWriter) initialize() error {
+	var err error
+	if w.active == "" {
+		err = removeIfPresent(w.retry)
+	}
+	if err == nil {
+		err = w.promote()
+	}
+	if err == nil || w.active != "" {
+		return err
+	}
+
+	fallbackErr := os.WriteFile(w.fallback, []byte(w.generation), 0600)
+	if fallbackErr == nil {
+		w.active = w.fallback
+		w.cleanRetry = true
+	}
+	return errors.Join(err, fallbackErr)
+}
+
+// current checks the lease and registration. Only the initial open can check
+// a registration without a lease. Writes check both under the directory lock.
+func (w *policyWriter) current() (bool, error) {
+	if w.active != "" {
+		token, err := os.ReadFile(w.active)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if string(token) != w.generation {
+			return false, nil
+		}
+	}
+	registration, err := readRegistration(w.credential)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	registration.URL = config.NormalizeServerURL(registration.URL)
+	return *registration == w.registration, nil
+}
+
+func (w *policyWriter) promote() error {
+	if w.active != w.fallback {
+		if err := removeIfPresent(w.fallback); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(w.primary, []byte(w.generation), 0600); err != nil {
+		return err
+	}
+	if w.active != "" {
+		if err := removeIfPresent(w.active); err != nil {
+			return err
+		}
+	}
+	w.active = w.primary
+	return nil
+}
+
+func (w *policyWriter) write(value bool, owner int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return locked(w.path, func() error {
+		allowed, err := w.current()
+		if err != nil || !allowed {
+			return err
+		}
+		if w.active != w.primary {
+			if err := w.promote(); err != nil {
+				return err
+			}
+		}
+		if value {
+			err = Store(w.path, w.registration.URL, owner)
+		} else {
+			err = Clear(w.path)
+		}
+		if w.cleanRetry {
+			cleanupErr := clearRetryObstruction(w.retry)
+			w.cleanRetry = cleanupErr != nil
+			return errors.Join(err, cleanupErr)
+		}
+		return err
+	})
+}
+
+func reserveRetry(path, generation string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return errors.Join(err, file.Close())
+	}
+	if !info.Mode().IsRegular() {
+		return errors.Join(errors.New("sudo policy retry lease is not a regular file"), file.Close())
+	}
+	if err = file.Truncate(0); err == nil {
+		_, err = file.WriteString(generation)
+	}
+	return errors.Join(err, file.Close())
+}
+
+// A regular retry file can belong to a newer startup.
+func clearRetryObstruction(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Mode().IsRegular() {
+		return err
+	}
+	return removeIfPresent(path)
+}
+
 func locked(path string, fn func() error) error {
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
@@ -34,138 +211,6 @@ func locked(path string, fn func() error) error {
 		return err
 	}
 	return fn()
-}
-
-func OpenWriter(path, workspace, credential, retryPath string) (func(bool, int) error, bool, error) {
-	registration, registrationErr := readRegistration(credential)
-	write, blocked, err := openWriter(path, workspace, credential, retryPath, nil)
-	if write != nil || err == nil {
-		return write, blocked, err
-	}
-	if registrationErr != nil {
-		return nil, blocked, errors.Join(err, registrationErr)
-	}
-
-	// Retry initialization only while the startup registration is still current.
-	var mu sync.Mutex
-	return func(value bool, owner int) error {
-		mu.Lock()
-		defer mu.Unlock()
-		if write == nil && registration != nil {
-			next, _, err := openWriter(path, workspace, credential, retryPath, registration)
-			if next == nil && err != nil {
-				return err
-			}
-			write = next
-			registration = nil
-		}
-		if write == nil {
-			return nil
-		}
-		return write(value, owner)
-	}, blocked, err
-}
-
-func openWriter(path, workspace, credential, retryPath string, expected *config.ServerConfig) (write func(bool, int) error, blocked bool, err error) {
-	blocked = true
-	err = locked(path, func() error {
-		if expected != nil {
-			current, err := readRegistration(credential)
-			if errors.Is(err, os.ErrNotExist) || err == nil && *current != *expected {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-		}
-		state, loadErr := Load(path, workspace)
-		blocked = state
-		lease := filepath.Join(filepath.Dir(path), writerName)
-		generation := rand.Text()
-		fallback := filepath.Join(filepath.Dir(path), fallbackName)
-		initErr := removeIfPresent(retryPath)
-		if initErr == nil {
-			initErr = removeIfPresent(fallback)
-		}
-		if initErr == nil {
-			initErr = os.WriteFile(lease, []byte(generation), 0600)
-		}
-		pending := initErr != nil
-		activeRetry := retryPath
-		var registration *config.ServerConfig
-		if pending {
-			var readErr error
-			registration, readErr = readRegistration(credential)
-			if readErr != nil {
-				return errors.Join(loadErr, initErr, readErr)
-			}
-			retryErr := os.MkdirAll(filepath.Dir(retryPath), 0750)
-			if retryErr == nil {
-				retryErr = os.WriteFile(retryPath, []byte(generation), 0600)
-			}
-			if retryErr != nil {
-				// Keep a revocable retry when the runtime token cannot be written.
-				activeRetry = fallback
-				if err := os.WriteFile(fallback, []byte(generation), 0600); err != nil {
-					return errors.Join(loadErr, initErr, retryErr, err)
-				}
-			}
-		}
-		write = func(value bool, owner int) error {
-			return locked(path, func() error {
-				active := lease
-				if pending {
-					active = activeRetry
-				}
-				current, err := os.ReadFile(active)
-				if errors.Is(err, os.ErrNotExist) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if string(current) != generation {
-					return nil
-				}
-				if pending {
-					currentRegistration, err := readRegistration(credential)
-					if errors.Is(err, os.ErrNotExist) {
-						return nil
-					}
-					if err != nil {
-						return err
-					}
-					if *currentRegistration != *registration {
-						return nil
-					}
-					if err := os.WriteFile(lease, []byte(generation), 0600); err != nil {
-						return err
-					}
-					if err := removeIfPresent(activeRetry); err != nil {
-						return err
-					}
-					pending = false
-					registration = nil
-				}
-				var persistErr error
-				if value {
-					persistErr = Store(path, workspace, owner)
-				} else {
-					persistErr = Clear(path)
-				}
-				if activeRetry == fallback {
-					cleanupErr := removeIfPresent(retryPath)
-					if cleanupErr == nil {
-						activeRetry = retryPath
-					}
-					return errors.Join(persistErr, cleanupErr)
-				}
-				return persistErr
-			})
-		}
-		return errors.Join(loadErr, initErr)
-	})
-	return
 }
 
 // Keep registration identity in memory and exclude config contents from errors.
@@ -197,16 +242,26 @@ func RevokeExcept(path, retryPath, workspace string) error {
 	})
 }
 
+// RevokeWriter retires the writer without changing the saved block.
+func RevokeWriter(path, retryPath string) error {
+	return revoke(path, retryPath, nil)
+}
+
 func revoke(path, retryPath string, cleanPolicy func() error) error {
+	// A startup retry may hold a lease even while the policy directory is absent.
+	startupErr := removeIfPresent(retryPath)
 	err := locked(path, func() error {
 		retryErr := errors.Join(removeIfPresent(retryPath), removeIfPresent(filepath.Join(filepath.Dir(path), fallbackName)))
-		if err := os.Remove(filepath.Join(filepath.Dir(path), writerName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeIfPresent(filepath.Join(filepath.Dir(path), writerName)); err != nil {
 			return errors.Join(retryErr, err)
+		}
+		if cleanPolicy == nil {
+			return retryErr
 		}
 		return errors.Join(retryErr, cleanPolicy())
 	})
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return startupErr
 	}
 	return err
 }

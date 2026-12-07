@@ -202,14 +202,20 @@ func TestRunRegister_ForceKeepsSudoPolicyWithTrailingSlash(t *testing.T) {
 	}
 	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
 	writeConf(t, cfg, serverURL, "old-id", "old-key")
-	require.NoError(t, sudopolicy.Store(localSudoPolicyPath, serverURL, os.Geteuid()))
+	registration := config.ServerConfig{URL: serverURL, ID: "old-id", Key: "old-key"}
+	write, _, err := sudopolicy.OpenWriter(localSudoPolicyPath, cfg, policyRetryPath, registration)
+	require.NoError(t, err)
+	require.NoError(t, write(true, os.Geteuid()))
 	serverURL += "/"
 	force = true
 	var started bool
 	startServiceFn = func() error {
 		started = true
+		_, err := os.Stat(filepath.Join(filepath.Dir(localSudoPolicyPath), "local-sudo-writer"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
 		settings := config.LoadConfig([]string{cfg}, "", "")
-		_, blocked, err := sudopolicy.OpenWriter(localSudoPolicyPath, settings.ServerURL, cfg, policyRetryPath)
+		registration := config.ServerConfig{URL: settings.ServerURL, ID: settings.ID, Key: settings.Key}
+		_, blocked, err := sudopolicy.OpenWriter(localSudoPolicyPath, cfg, policyRetryPath, registration)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		return nil

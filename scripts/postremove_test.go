@@ -49,6 +49,14 @@ func TestPostremoveLocalSudoPolicy(t *testing.T) {
 	assert.Contains(t, string(out), "flock unavailable")
 	assert.Contains(t, string(out), "rmdir /run/alpamon-policy")
 	assert.Contains(t, string(out), "/run/alpamon-policy/local-sudo-writer-retry")
+
+	missingDir := filepath.Join(dir, "missing")
+	require.NoError(t, os.WriteFile(scriptPath, []byte(strings.ReplaceAll(string(script), "/var/lib/alpamon", missingDir)), 0600))
+	cmd = exec.Command("/bin/sh", scriptPath, "remove")
+	cmd.Env = []string{"PATH=" + bin}
+	out, err = cmd.CombinedOutput()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "/run/alpamon-policy/local-sudo-writer-retry")
 }
 
 func TestPostremoveKeepsInstallationStateUntilFinalRemoval(t *testing.T) {

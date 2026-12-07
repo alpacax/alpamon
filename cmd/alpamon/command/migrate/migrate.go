@@ -331,7 +331,7 @@ func fetchCurrentName(ctx context.Context, sc *config.ServerConfig) (string, err
 }
 
 func normalizeURL(u string) string {
-	return strings.TrimSuffix(strings.TrimSpace(u), "/")
+	return config.NormalizeServerURL(strings.TrimSpace(u))
 }
 
 func buildConfContent(url, id, key string, verify bool, caCertPath string) (string, error) {

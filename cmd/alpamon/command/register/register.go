@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
@@ -257,9 +258,15 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
-	if priorReg != nil && config.NormalizeServerURL(priorReg.URL) != config.NormalizeServerURL(serverURL) {
-		if err := clearLocalSudoPolicy(); err != nil {
-			return fmt.Errorf("clear previous workspace sudo policy: %w", err)
+	if priorReg != nil {
+		var policyErr error
+		if config.NormalizeServerURL(priorReg.URL) == config.NormalizeServerURL(serverURL) {
+			policyErr = sudopolicy.RevokeWriter(localSudoPolicyPath, policyRetryPath)
+		} else {
+			policyErr = clearLocalSudoPolicy()
+		}
+		if policyErr != nil {
+			return fmt.Errorf("retire previous registration's sudo policy writer: %w", policyErr)
 		}
 	}
 

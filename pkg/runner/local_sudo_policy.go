@@ -2,11 +2,12 @@ package runner
 
 import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/rs/zerolog/log"
 )
 
-func (am *AuthManager) loadLocalSudoPolicy(path, workspace, credential, retryPath string) {
-	write, blocked, err := sudopolicy.OpenWriter(path, workspace, credential, retryPath)
+func (am *AuthManager) loadLocalSudoPolicy(path, credential, retryPath string, registration config.ServerConfig) {
+	write, blocked, err := sudopolicy.OpenWriter(path, credential, retryPath, registration)
 	am.policyWrite = write
 	am.blockLocalSudo = blocked
 	am.policyDirty = err != nil

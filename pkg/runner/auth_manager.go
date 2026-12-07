@@ -294,11 +294,13 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			authManager.systemdGroup = group
 		}
 		if runtime.GOOS != "windows" {
-			workspace := ""
-			if session != nil {
-				workspace = session.BaseURL
+			settings := config.GlobalSettings
+			registration := config.ServerConfig{
+				URL: settings.ServerURL,
+				ID:  settings.ID,
+				Key: settings.Key,
 			}
-			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), workspace, config.GlobalSettings.ConfigPath, sudopolicy.RetryPath(utils.RunDir()))
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), settings.ConfigPath, sudopolicy.RetryPath(utils.RunDir()), registration)
 		}
 	})
 
@@ -1251,7 +1253,8 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		peerState = identity.peerState()
 	}
 	peerGone := identity.invalid || peerState == sudoPeerGone
-	unconfirmedGroup := am.systemdGroup != "" && (identity.group == "" || identity.releaseFallback || peerState == sudoPeerUnknown || peerGone)
+	confirmedRoot := identity.peerState != nil && peerState == sudoPeerLive && identity.processUID == "0"
+	unconfirmedGroup := am.systemdGroup != "" && (identity.group == "" && !confirmedRoot || identity.releaseFallback || peerState == sudoPeerUnknown || peerGone)
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
 	if disconnected || peerGone {

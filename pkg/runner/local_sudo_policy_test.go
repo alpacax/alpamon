@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,12 +26,20 @@ func (offlinePolicyTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("server unreachable")
 }
 
+func writePolicyTestRegistration(t *testing.T, path, url, key string) config.ServerConfig {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte("[server]\nurl="+url+"\nid=test-id\nkey="+key+"\n"), 0600))
+	return config.ServerConfig{URL: config.NormalizeServerURL(url), ID: "test-id", Key: key}
+}
+
 func TestLocalSudoPolicyRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "local-sudo-blocked")
 	start := func(workspace string) *AuthManager {
 		am := newTestAuthManager()
 		am.policyUID = os.Geteuid()
-		am.loadLocalSudoPolicy(path, workspace, filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
+		credential := filepath.Join(filepath.Dir(path), "registration")
+		registration := writePolicyTestRegistration(t, credential, workspace, "test-key")
+		am.loadLocalSudoPolicy(path, credential, filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename), registration)
 		previous := SwapAuthManager(am)
 		defer SwapAuthManager(previous)
 		syncAccessPolicy(&scheduler.Session{BaseURL: "https://workspace.invalid", Client: &http.Client{Transport: offlinePolicyTransport{}}})
@@ -64,7 +73,9 @@ func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
 	path := filepath.Join(dir, "local-sudo-blocked")
 	am := newTestAuthManager()
 	am.policyUID = os.Geteuid()
-	am.loadLocalSudoPolicy(path, "one", filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
+	credential := filepath.Join(dir, "registration")
+	registration := writePolicyTestRegistration(t, credential, "one", "test-key")
+	am.loadLocalSudoPolicy(path, credential, filepath.Join(dir, sudopolicy.RetryFilename), registration)
 	require.NoError(t, os.Mkdir(path, 0700))
 	child := filepath.Join(path, "child")
 	require.NoError(t, os.WriteFile(child, nil, 0600))
@@ -117,27 +128,38 @@ func TestRetiredCommandGroupSelection(t *testing.T) {
 }
 
 func TestLocalSudoPolicyRetriesAfterDirectoryLockFailure(t *testing.T) {
-	for _, changed := range []bool{false, true} {
-		name := "same registration"
-		if changed {
-			name = "replacement registration"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		updatedURL   string
+		updatedKey   string
+		saved        bool
+		serverBlocks bool
+		revoke       bool
+		wantBlock    bool
+	}{
+		{name: "same registration", saved: true},
+		{name: "replacement registration", updatedKey: "replacement", saved: true, wantBlock: true},
+		{name: "trailing slash", updatedURL: "https://example.invalid/", serverBlocks: true, wantBlock: true},
+		{name: "revoked registration with config kept", revoke: true, serverBlocks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "data")
 			unavailable := filepath.Join(root, "unavailable")
 			path := filepath.Join(dir, sudopolicy.Filename)
 			credential := filepath.Join(root, "registration")
 			retry := filepath.Join(root, sudopolicy.RetryFilename)
-			const registration = "[server]\nurl=https://example.invalid\nid=test-id\nkey="
-			require.NoError(t, os.WriteFile(credential, []byte(registration+"original\n"), 0600))
+			const workspace = "https://example.invalid"
+			registration := writePolicyTestRegistration(t, credential, workspace, "original")
 			require.NoError(t, os.Mkdir(dir, 0700))
-			require.NoError(t, sudopolicy.Store(path, "one", os.Geteuid()))
+			if tc.saved {
+				require.NoError(t, sudopolicy.Store(path, workspace, os.Geteuid()))
+			}
 			require.NoError(t, os.Rename(dir, unavailable))
 
 			am := newTestAuthManager()
 			am.policyUID = os.Geteuid()
-			am.loadLocalSudoPolicy(path, "one", credential, retry)
+			am.loadLocalSudoPolicy(path, credential, retry, registration)
 			client, agent := net.Pipe()
 			defer func() { _ = client.Close() }()
 			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
@@ -150,20 +172,34 @@ func TestLocalSudoPolicyRetriesAfterDirectoryLockFailure(t *testing.T) {
 			assert.Equal(t, "No Authority", response.Reason)
 
 			require.NoError(t, os.Rename(unavailable, dir))
-			if changed {
-				require.NoError(t, os.WriteFile(credential, []byte(registration+"replacement\n"), 0600))
+			if tc.updatedKey != "" {
+				registration = writePolicyTestRegistration(t, credential, workspace, tc.updatedKey)
+			}
+			if tc.updatedURL != "" {
+				registration = writePolicyTestRegistration(t, credential, tc.updatedURL, "original")
+			}
+			if tc.revoke {
+				require.NoError(t, sudopolicy.Revoke(path, retry))
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(map[string]bool{"block_local_sudo": false})
+				_ = json.NewEncoder(w).Encode(map[string]bool{"block_local_sudo": tc.serverBlocks})
 			}))
 			t.Cleanup(server.Close)
 			previous := SwapAuthManager(am)
 			defer SwapAuthManager(previous)
 			syncAccessPolicy(&scheduler.Session{BaseURL: server.URL, Client: server.Client()})
+			if tc.revoke {
+				for _, retired := range []string{retry, filepath.Join(dir, "local-sudo-writer"), filepath.Join(dir, "local-sudo-writer-pending")} {
+					_, err := os.Stat(retired)
+					assert.ErrorIs(t, err, os.ErrNotExist)
+				}
+			}
 			restarted := newTestAuthManager()
-			restarted.loadLocalSudoPolicy(path, "one", credential, retry)
-			assert.Equal(t, changed, restarted.blockLocalSudo)
-			if !changed {
+			restarted.loadLocalSudoPolicy(path, credential, retry, registration)
+			SwapAuthManager(restarted)
+			syncAccessPolicy(&scheduler.Session{BaseURL: workspace, Client: &http.Client{Transport: offlinePolicyTransport{}}})
+			assert.Equal(t, tc.wantBlock, restarted.blockLocalSudo)
+			if !tc.wantBlock {
 				_, err := os.Stat(path)
 				assert.ErrorIs(t, err, os.ErrNotExist)
 			}
@@ -202,11 +238,15 @@ func TestRetiredCommandGroupDuringShutdown(t *testing.T) {
 }
 
 func TestRevokedDaemonCannotPublishPolicy(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "local-sudo-blocked")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local-sudo-blocked")
+	credential := filepath.Join(dir, "registration")
+	registration := writePolicyTestRegistration(t, credential, "one", "test-key")
+	retry := filepath.Join(dir, sudopolicy.RetryFilename)
 	am := newTestAuthManager()
 	am.policyUID = os.Geteuid()
-	am.loadLocalSudoPolicy(path, "one", filepath.Join(filepath.Dir(path), "registration"), filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename))
-	require.NoError(t, sudopolicy.Revoke(path, filepath.Join(filepath.Dir(path), sudopolicy.RetryFilename)))
+	am.loadLocalSudoPolicy(path, credential, retry, registration)
+	require.NoError(t, sudopolicy.Revoke(path, retry))
 	am.UpdateBlockLocalSudo(true)
 	_, err := os.Stat(path)
 	assert.ErrorIs(t, err, os.ErrNotExist)
@@ -229,7 +269,8 @@ func TestLocalSudoPersistenceOutsideAuthLock(t *testing.T) {
 func TestLocalSudoWriterInitializationRetry(t *testing.T) {
 	for _, blocked := range []bool{true, false} {
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "registration"), []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=registered\n"), 0600))
+		credential := filepath.Join(dir, "registration")
+		registration := writePolicyTestRegistration(t, credential, "one", "registered")
 		path := filepath.Join(dir, sudopolicy.Filename)
 		if !blocked {
 			require.NoError(t, sudopolicy.Store(path, "one", os.Geteuid()))
@@ -240,7 +281,7 @@ func TestLocalSudoWriterInitializationRetry(t *testing.T) {
 		am.policyUID = os.Geteuid()
 		runDir := filepath.Join(dir, "run")
 		require.NoError(t, os.Mkdir(runDir, 0700))
-		am.loadLocalSudoPolicy(path, "one", filepath.Join(dir, "registration"), sudopolicy.RetryPath(runDir))
+		am.loadLocalSudoPolicy(path, credential, sudopolicy.RetryPath(runDir), registration)
 		require.NoError(t, os.Remove(runDir))
 		am.UpdateBlockLocalSudo(blocked)
 		assert.True(t, am.policyDirty)
@@ -261,12 +302,12 @@ func TestPendingLocalSudoWriterRequiresRegistration(t *testing.T) {
 		path := filepath.Join(dir, sudopolicy.Filename)
 		credential := filepath.Join(dir, "registration")
 		retry := filepath.Join(dir, sudopolicy.RetryFilename)
-		require.NoError(t, os.WriteFile(credential, []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=registered\n"), 0600))
+		registration := writePolicyTestRegistration(t, credential, "one", "registered")
 		lease := filepath.Join(dir, "local-sudo-writer")
 		require.NoError(t, os.Mkdir(lease, 0700))
 		am := newTestAuthManager()
 		am.policyUID = os.Geteuid()
-		am.loadLocalSudoPolicy(path, "one", credential, retry)
+		am.loadLocalSudoPolicy(path, credential, retry, registration)
 		require.True(t, am.policyDirty)
 		require.NoError(t, os.Remove(lease))
 		switch state {
@@ -274,7 +315,7 @@ func TestPendingLocalSudoWriterRequiresRegistration(t *testing.T) {
 			require.NoError(t, sudopolicy.Revoke(path, retry))
 		case "replaced":
 			replacement := filepath.Join(dir, "replacement")
-			require.NoError(t, os.WriteFile(replacement, []byte("[server]\nurl=https://example.invalid\nid=test-id\nkey=new-registration\n"), 0600))
+			writePolicyTestRegistration(t, replacement, "one", "new-registration")
 			require.NoError(t, os.Rename(replacement, credential))
 		case "removed":
 			require.NoError(t, os.Remove(credential))

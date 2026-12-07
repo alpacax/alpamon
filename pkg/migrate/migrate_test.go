@@ -210,7 +210,8 @@ func TestRollbackKeepsOriginalSudoPolicyBeforeConfigSwap(t *testing.T) {
 	require.NoError(t, rollback(state, confPath, true, "", func(time.Duration) error { return nil }))
 	settings := config.LoadConfig([]string{confPath}, "", "")
 	assert.Equal(t, workspace, settings.ServerURL)
-	_, blocked, err := sudopolicy.OpenWriter(path, settings.ServerURL, confPath, sudopolicy.RetryPath(policyRunDir()))
+	registration := config.ServerConfig{URL: settings.ServerURL, ID: settings.ID, Key: settings.Key}
+	_, blocked, err := sudopolicy.OpenWriter(path, confPath, sudopolicy.RetryPath(policyRunDir()), registration)
 	require.NoError(t, err)
 	assert.True(t, blocked)
 }
