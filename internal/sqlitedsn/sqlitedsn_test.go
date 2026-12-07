@@ -3,7 +3,9 @@ package sqlitedsn
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	_ "github.com/glebarez/go-sqlite"
@@ -34,4 +36,22 @@ func TestForEnablesForeignKeys(t *testing.T) {
 
 	_, err = conn.ExecContext(ctx, "INSERT INTO children (parent_id) VALUES (1)")
 	require.ErrorContains(t, err, "FOREIGN KEY constraint failed")
+}
+
+func TestFileKeepsDatabasePathLiteral(t *testing.T) {
+	dir := "installation # %23"
+	if runtime.GOOS != "windows" {
+		dir += " ?"
+	}
+	path := filepath.Join(t.TempDir(), dir, "alpamon.db")
+	require.NoError(t, os.Mkdir(filepath.Dir(path), 0o700))
+	db, err := sql.Open("sqlite", File(path))
+	require.NoError(t, err)
+	require.NoError(t, db.PingContext(t.Context()))
+	require.NoError(t, db.Close())
+	require.FileExists(t, path)
+	db, err = sql.Open("sqlite", For(path)+"&mode=rw")
+	require.NoError(t, err)
+	require.NoError(t, db.PingContext(t.Context()))
+	require.NoError(t, db.Close())
 }
