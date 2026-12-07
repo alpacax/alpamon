@@ -3,6 +3,14 @@ set -euo pipefail
 
 if [[ ${1:-} != container ]]; then
   script=$(realpath "$0")
+  key_dir=$(dirname "$script")/../package-keys
+  case "$CHANNEL" in stable|latest|dev) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
+  APT_SHA256=$(awk -v file="$CHANNEL.gpg" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  RPM_SHA256=$(awk -v file="$CHANNEL.asc" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  [[ "$APT_SHA256" =~ ^[a-f0-9]{64}$ && "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]
+  APT_KEY=$(base64 -w0 "$key_dir/$CHANNEL.gpg")
+  RPM_KEY=$(base64 -w0 "$key_dir/$CHANNEL.asc")
+  export APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
   hosts=(packagecloud.io github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
   args=()
   for host in "${hosts[@]}"; do
@@ -62,6 +70,7 @@ apt_install() {
   apt-get update
   apt-get install -y ca-certificates curl systemd
   assert_packagecloud_blocked
+  curl -fsS "$origin/apt/$CHANNEL/alpacax-archive-keyring.gpg" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
   install -d -m 0755 /usr/share/keyrings &&
     echo "$APT_KEY" | base64 -d > /usr/share/keyrings/alpacax-archive-keyring.gpg &&
     echo "$APT_SHA256  /usr/share/keyrings/alpacax-archive-keyring.gpg" | sha256sum -c - &&
@@ -122,6 +131,7 @@ rpm_install() {
     "$manager" -y install ca-certificates curl
   fi
   assert_packagecloud_blocked
+  curl -fsS "$origin/yum/$CHANNEL/RPM-GPG-KEY-alpacax" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
   install -d -m 0755 /etc/pki/rpm-gpg &&
     echo "$RPM_KEY" | base64 -d > /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
     echo "$RPM_SHA256  /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax" | sha256sum -c - &&
@@ -232,7 +242,7 @@ tamper_apt() {
 }
 
 tamper_rpm() {
-  local manager=$1 pkgdir=$2 arch repo file offset
+  local manager=$1 pkgdir=$2 arch repo file offset current replacement=0
   arch=$(rpm --eval '%{_arch}')
   repo="$origin/yum/$CHANNEL/$arch"
   install -d -m 0755 /tmp/rpm-test/repodata
@@ -257,7 +267,13 @@ tamper_rpm() {
   "${before[@]}"
   offset=$(LC_ALL=C grep -abo '<timestamp>' /tmp/rpm-test/repodata/repomd.xml | awk -F: 'NR == 1 {print $1}')
   [[ "$offset" =~ ^[0-9]+$ ]]
-  printf '2' | dd of=/tmp/rpm-test/repodata/repomd.xml bs=1 seek="$((offset + 11))" conv=notrunc status=none
+  offset=$((offset + 11))
+  current=$(dd if=/tmp/rpm-test/repodata/repomd.xml bs=1 skip="$offset" count=1 status=none)
+  [[ "$current" =~ ^[0-9]$ ]]
+  if [[ "$current" == "$replacement" ]]; then
+    replacement=1
+  fi
+  printf '%s' "$replacement" | dd of=/tmp/rpm-test/repodata/repomd.xml bs=1 seek="$offset" conv=notrunc status=none
   if "${after[@]}" > /tmp/tamper.log 2>&1; then
     echo 'RPM client accepted modified repomd.xml'
     exit 1

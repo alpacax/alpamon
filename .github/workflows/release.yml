@@ -2,6 +2,10 @@
 # To resync after another package in the same Packagecloud repository is uploaded,
 # run release.yml on a protected publisher tag with -f channel=<channel> and omit tag.
 # To wait for a specific Alpamon release, add -f tag=<release-tag>.
+# A third queued run cancels the pending second run in its channel. Rerun the skipped tag for its probes and manifest check.
+# The later run mirrors the skipped release from Packagecloud without running its tag-specific checks.
+# The package-signing-test role can flush the whole distribution because IAM cannot scope invalidation paths.
+# An invalidation only flushes the cache. The rehearsal role writes only to apt/dev/ and yum/dev/.
 # RPM package checksums in Packagecloud's signed primary metadata are SHA-1, the same check dnf applies.
 name: Release
 
@@ -433,10 +437,6 @@ jobs:
       MIRROR_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
     outputs:
       channel: ${{ steps.request.outputs.channel }}
-      apt-key: ${{ steps.mirror.outputs.apt-key }}
-      apt-sha256: ${{ steps.mirror.outputs.apt-sha256 }}
-      rpm-key: ${{ steps.mirror.outputs.rpm-key }}
-      rpm-sha256: ${{ steps.mirror.outputs.rpm-sha256 }}
       release-version: ${{ steps.mirror.outputs.release-version }}
       deb-version: ${{ steps.mirror.outputs.deb-version }}
       rpm-version: ${{ steps.mirror.outputs.rpm-version }}
@@ -483,20 +483,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {image: 'ubuntu:18.04', family: apt, best-effort: false, tamper: false}
-          - {image: 'ubuntu:20.04', family: apt, best-effort: false, tamper: false}
-          - {image: 'ubuntu:22.04', family: apt, best-effort: false, tamper: false}
-          - {image: 'ubuntu:24.04', family: apt, best-effort: false, tamper: true}
-          - {image: 'debian:11', family: apt, best-effort: false, tamper: false}
-          - {image: 'debian:12', family: apt, best-effort: false, tamper: false}
-          - {image: 'rockylinux/rockylinux:8', family: rpm, best-effort: false, tamper: false}
-          - {image: 'rockylinux/rockylinux:9', family: rpm, best-effort: false, tamper: true}
-          - {image: 'amazonlinux:2023', family: rpm, best-effort: false, tamper: false}
-          - {image: 'amazonlinux:2', family: rpm, best-effort: true, tamper: false}
-          - {image: 'fedora:latest', family: rpm, best-effort: false, tamper: false}
-          - {image: 'opensuse/leap:15.6', family: suse, best-effort: true, tamper: true}
-          - {image: 'ubuntu:24.04', family: apt, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
-          - {image: 'rockylinux/rockylinux:9', family: rpm, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
+          - {image: 'ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98', family: apt, best-effort: false, tamper: false}
+          - {image: 'ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214', family: apt, best-effort: false, tamper: false}
+          - {image: 'ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb', family: apt, best-effort: false, tamper: false}
+          - {image: 'ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391', family: apt, best-effort: false, tamper: true}
+          - {image: 'debian:11@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9', family: apt, best-effort: false, tamper: false}
+          - {image: 'debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75', family: apt, best-effort: false, tamper: false}
+          - {image: 'rockylinux/rockylinux:8@sha256:e8a49c5403b687db05d4d67333fa45808fbe74f36e683cec7abb1f7d0f2338c6', family: rpm, best-effort: false, tamper: false}
+          - {image: 'rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4', family: rpm, best-effort: false, tamper: true}
+          - {image: 'amazonlinux:2023@sha256:3d8551cc614021b91b8079a8924cc32b8e95c556da686740db2ac38dec438987', family: rpm, best-effort: false, tamper: false}
+          - {image: 'amazonlinux:2@sha256:bd5f27d2bb8c3d27812a04d138e17721ab2d1bc714472d00afbb3658ca3346ee', family: rpm, best-effort: true, tamper: false}
+          - {image: 'fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c', family: rpm, best-effort: false, tamper: false}
+          - {image: 'opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421', family: suse, best-effort: true, tamper: true}
+          - {image: 'ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391', family: apt, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
+          - {image: 'rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4', family: rpm, best-effort: false, tamper: false, runner: ubuntu-24.04-arm}
     steps:
       - name: Check out probe script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -509,10 +509,6 @@ jobs:
           FAMILY: ${{ matrix.family }}
           TAMPER: ${{ matrix.tamper }}
           CHANNEL: ${{ needs.mirror-packages.outputs.channel }}
-          APT_KEY: ${{ needs.mirror-packages.outputs.apt-key }}
-          APT_SHA256: ${{ needs.mirror-packages.outputs.apt-sha256 }}
-          RPM_KEY: ${{ needs.mirror-packages.outputs.rpm-key }}
-          RPM_SHA256: ${{ needs.mirror-packages.outputs.rpm-sha256 }}
           RELEASE_VERSION: ${{ needs.mirror-packages.outputs.release-version }}
           DEB_VERSION: ${{ needs.mirror-packages.outputs.deb-version }}
           RPM_VERSION: ${{ needs.mirror-packages.outputs.rpm-version }}
