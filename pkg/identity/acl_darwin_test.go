@@ -17,16 +17,25 @@ import (
 func TestDarwinACLCheckUsesCallErrno(t *testing.T) {
 	const acl = uintptr(1)
 	for _, tc := range []struct {
-		name      string
-		getACL    uintptr
-		getErrno  syscall.Errno
-		entryErr  syscall.Errno
-		wantError string
+		name        string
+		getACL      uintptr
+		getErrno    syscall.Errno
+		entryErrno  syscall.Errno
+		wantError   bool
+		wantErrno   syscall.Errno
+		wantMessage string
 	}{
 		{name: "no extended ACL", getErrno: syscall.ENOENT},
-		{name: "ACL read failure", getErrno: syscall.ETIMEDOUT, wantError: "operation timed out"},
-		{name: "no entries", getACL: acl, entryErr: syscall.EINVAL},
-		{name: "entry read failure", getACL: acl, entryErr: syscall.EIO, wantError: "input/output error"},
+		{
+			name: "ACL read failure", getErrno: syscall.ETIMEDOUT,
+			wantError: true, wantErrno: syscall.ETIMEDOUT, wantMessage: "operation timed out (errno 60)",
+		},
+		{name: "ACL read failure without errno", wantError: true, wantMessage: "(errno 0)"},
+		{name: "no entries", getACL: acl, entryErrno: syscall.EINVAL},
+		{
+			name: "entry read failure", getACL: acl, entryErrno: syscall.EIO,
+			wantError: true, wantErrno: syscall.EIO, wantMessage: "input/output error (errno 5)",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file, err := os.CreateTemp(t.TempDir(), "acl-seam-")
@@ -44,18 +53,33 @@ func TestDarwinACLCheckUsesCallErrno(t *testing.T) {
 				entry: func(got uintptr, index int32, _ *uintptr) (int32, syscall.Errno) {
 					assert.Equal(t, acl, got)
 					assert.Equal(t, int32(aclFirstEntry), index)
-					return -1, tc.entryErr
+					return -1, tc.entryErrno
 				},
 			}
 			err = checkDarwinACLWith(functions, file, ^uint64(0))
-			if tc.wantError == "" {
-				require.NoError(t, err)
-			} else {
+			if tc.wantError {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tc.wantErrno)
 				assert.ErrorContains(t, err, file.Name())
-				assert.ErrorContains(t, err, tc.wantError)
+				assert.ErrorContains(t, err, tc.wantMessage)
+			} else {
+				require.NoError(t, err)
 			}
 			assert.Equal(t, tc.getACL != 0, freed)
 		})
+	}
+}
+
+func TestDarwinCErrnoKeepsCInt(t *testing.T) {
+	for _, tc := range []struct {
+		raw  uintptr
+		want syscall.Errno
+	}{
+		{raw: 0xdeadbeef_00000002, want: syscall.ENOENT},
+		{raw: uintptr(syscall.EINVAL), want: syscall.EINVAL},
+		{raw: 0, want: 0},
+	} {
+		assert.Equal(t, tc.want, cErrno(tc.raw), "raw %#x", tc.raw)
 	}
 }
 

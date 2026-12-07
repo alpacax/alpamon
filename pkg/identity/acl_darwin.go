@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -67,9 +66,6 @@ func loadDarwinACL() (darwinACLFunctions, error) {
 		return acl, cErrno(errno)
 	}
 	functions.entry = func(acl uintptr, index int32, entry *uintptr) (int32, syscall.Errno) {
-		var pinner runtime.Pinner
-		pinner.Pin(entry)
-		defer pinner.Unpin()
 		result, _, errno := purego.SyscallN(entryAddr, acl, uintptr(index), uintptr(unsafe.Pointer(entry)))
 		return int32(result), cErrno(errno)
 	}
@@ -109,7 +105,7 @@ func checkDarwinACLWith(f darwinACLFunctions, file *os.File, forbidden uint64) (
 		if errno == syscall.ENOENT {
 			return nil
 		}
-		return fmt.Errorf("read extended ACL on %s: %s", file.Name(), errno)
+		return fmt.Errorf("read extended ACL on %s: %w (errno %d)", file.Name(), errno, errno)
 	}
 	defer func() {
 		if f.free(acl) != 0 {
@@ -122,7 +118,7 @@ func checkDarwinACLWith(f darwinACLFunctions, file *os.File, forbidden uint64) (
 			if errno == syscall.EINVAL {
 				return nil // A valid ACL returned by the kernel has no more entries.
 			}
-			return fmt.Errorf("read extended ACL entry on %s: %s", file.Name(), errno)
+			return fmt.Errorf("read extended ACL entry on %s: %w (errno %d)", file.Name(), errno, errno)
 		}
 		var tag int32
 		if f.tag(entry, &tag) != 0 {
