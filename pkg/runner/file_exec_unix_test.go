@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -101,51 +100,6 @@ func TestFileEntrypointWorkerReportsFileErrors(t *testing.T) {
 		assert.ErrorContains(t, err, tt.want)
 		assert.Empty(t, output.Bytes())
 	}
-}
-
-func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
-	skipIfNoVerifiedFileExec(t)
-	if os.Geteuid() != 0 {
-		t.Skip("requires a root agent and a non-root target")
-	}
-	_, gid := lookupNobodyIDs(t)
-	const fixture = "private-agent-directory"
-	if len(os.Args) != 6 || os.Args[4] != fixture {
-		base := makeWorkerTestDirectory(t)
-		private := filepath.Join(base, "agent")
-		require.NoError(t, os.Mkdir(private, 0700))
-		executable, err := os.Executable()
-		require.NoError(t, err)
-		executable = copyWorkerTestExecutable(t, private, executable)
-		cmd := exec.CommandContext(t.Context(), executable, "-test.run=^"+t.Name()+"$", "-test.v", "--", fixture, base)
-		cmd.Env = []string{}
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-		assert.Contains(t, string(output), "--- PASS: "+t.Name())
-		return
-	}
-
-	group, err := user.LookupGroupId(fmt.Sprint(gid))
-	require.NoError(t, err)
-	path := filepath.Join(os.Args[5], "script")
-	content := []byte("printf 'fixture\\n'\n")
-	require.NoError(t, os.WriteFile(path, content, 0644))
-	cr := &CommandRunner{command: fileCommand(t, "", path, "/bin/sh", nil, digestOf(content))}
-	cr.command.User = "nobody"
-	cr.command.Group = group.Name
-
-	args, refusal := cr.prepareFileCommand(t.Context())
-	require.Nil(t, refusal, "%v", refusal)
-	require.NotNil(t, args)
-	t.Cleanup(func() { _ = args.VerifiedFile.Close() })
-	assert.Equal(t, "fixture\n", runVerifiedFile(t, args.VerifiedFile))
-
-	require.NoError(t, os.Chmod(path, 0600))
-	deniedArgs, refusal := cr.prepareFileCommand(t.Context())
-	require.NotNil(t, refusal)
-	assert.Nil(t, deniedArgs)
-	assert.Equal(t, FileOpenFailedCode, refusal.code)
-	assert.ErrorContains(t, refusal.err, "permission denied")
 }
 
 func TestFileEntrypointStderrAcceptsOnlyACompleteReason(t *testing.T) {

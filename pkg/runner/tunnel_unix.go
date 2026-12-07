@@ -53,7 +53,7 @@ func parseUserCredentials(uidStr, gidStr string) (uint32, uint32, error) {
 
 // spawnTunnelDaemon starts tunnelDaemonCommand for the running Alpamon binary.
 func spawnTunnelDaemon(socketPath string, socketDir *os.File, daemon *syscall.Credential) (*exec.Cmd, error) {
-	executable, err := os.Executable()
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get executable path: %w", err)
 	}

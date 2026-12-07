@@ -1,0 +1,80 @@
+package runner
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"testing"
+
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
+	skipIfNoVerifiedFileExec(t)
+	if os.Geteuid() != 0 {
+		t.Skip("requires a root agent and a non-root target")
+	}
+	_, gid := lookupNobodyIDs(t)
+	const fixture = "private-agent-directory"
+	if len(os.Args) != 6 || os.Args[4] != fixture {
+		base := makeWorkerTestDirectory(t)
+		private := t.TempDir()
+		require.NoError(t, os.Chmod(private, 0700))
+		executable, err := os.Executable()
+		require.NoError(t, err)
+		executable = copyWorkerTestExecutable(t, private, executable)
+		cmd := exec.CommandContext(t.Context(), executable, "-test.run=^"+t.Name()+"$", "-test.v", "--", fixture, base)
+		cmd.Env = []string{}
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		assert.Contains(t, string(output), "--- PASS: "+t.Name())
+		return
+	}
+
+	group, err := user.LookupGroupId(fmt.Sprint(gid))
+	require.NoError(t, err)
+	path := filepath.Join(os.Args[5], "script")
+	content := []byte("printf 'fixture\\n'\n")
+	require.NoError(t, os.WriteFile(path, content, 0644))
+	cr := &CommandRunner{command: fileCommand(t, "", path, "/bin/sh", nil, digestOf(content))}
+	cr.command.User = "nobody"
+	cr.command.Group = group.Name
+
+	// Inspect /tmp during startup as well as after the workers exit so a
+	// staged binary that is cleaned up after Wait still fails this check.
+	before := fileWorkerTempEntries(t)
+	starts := 0
+	ctx := common.WithProcessObserver(t.Context(), func(_ string, _ int) {
+		starts++
+		assert.Subset(t, before, fileWorkerTempEntries(t), "worker startup added files under /tmp")
+	})
+	args, refusal := cr.prepareFileCommand(ctx)
+	require.Nil(t, refusal, "%v", refusal)
+	require.NotNil(t, args)
+	t.Cleanup(func() { _ = args.VerifiedFile.Close() })
+	assert.Equal(t, "fixture\n", runVerifiedFile(t, args.VerifiedFile))
+
+	require.NoError(t, os.Chmod(path, 0600))
+	deniedArgs, refusal := cr.prepareFileCommand(ctx)
+	require.NotNil(t, refusal)
+	assert.Nil(t, deniedArgs)
+	assert.Equal(t, FileOpenFailedCode, refusal.code)
+	assert.ErrorContains(t, refusal.err, "permission denied")
+	assert.Equal(t, 2, starts)
+	assert.Subset(t, before, fileWorkerTempEntries(t), "workers left files under /tmp")
+}
+
+func fileWorkerTempEntries(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir("/tmp")
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}

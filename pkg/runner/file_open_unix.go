@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -130,7 +130,7 @@ func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, gr
 		return copyFileEntrypoint(dst, path)
 	}
 
-	executable, err := os.Executable()
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return fmt.Errorf("failed to locate the Alpamon binary: %w", err)
 	}
@@ -141,36 +141,15 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 	ctx, cancel := common.WithHandlerTimeout(ctx, common.ShellTimeout)
 	defer cancel()
 	stderr := &fileEntrypointStderr{}
-	newCommand := func(executable string) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
-		cmd.SysProcAttr = attr
-		cmd.SysProcAttr.Setsid = true
-		cmd.Env = []string{}
-		cmd.Stdout = dst
-		cmd.Stderr = stderr
-		cmd.WaitDelay = time.Second
-		return cmd
-	}
-	cmd := newCommand(executable)
-	if err := startFileEntrypoint(ctx, cmd); err != nil {
-		var startErr *os.PathError
-		if os.Geteuid() != 0 || attr.Credential == nil || !errors.Is(err, os.ErrPermission) ||
-			!errors.As(err, &startErr) || startErr.Op != "fork/exec" || startErr.Path != executable {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// A demoted child may be unable to reach the installed binary.
-		worker, err := stageFileEntrypointWorker(executable, attr.Credential)
-		if err != nil {
-			return fmt.Errorf("failed to stage the file entrypoint worker: %w", err)
-		}
-		defer func() { _ = os.RemoveAll(filepath.Dir(worker)) }()
-		cmd = newCommand(worker)
-		if err := startFileEntrypoint(ctx, cmd); err != nil {
-			return err
-		}
+	cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
+	cmd.SysProcAttr = attr
+	cmd.SysProcAttr.Setsid = true
+	cmd.Env = []string{}
+	cmd.Stdout = dst
+	cmd.Stderr = stderr
+	cmd.WaitDelay = time.Second
+	if err := startFileEntrypoint(ctx, cmd, username); err != nil {
+		return err
 	}
 	pid := cmd.Process.Pid
 	exitErr := commandcancel.WaitExited(pid)
@@ -196,65 +175,7 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 	return nil
 }
 
-func stageFileEntrypointWorker(executable string, credential *syscall.Credential) (string, error) {
-	_, gid, err := credentialIDs(credential)
-	if err != nil {
-		return "", err
-	}
-	source, err := os.OpenFile(executable, os.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = source.Close() }()
-	info, err := source.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("the Alpamon binary is not a regular file")
-	}
-
-	dir, err := os.MkdirTemp("/tmp", "alpamon-file-worker-")
-	if err != nil {
-		return "", err
-	}
-	worker, err := writeFileEntrypointWorker(dir, source, gid)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
-	}
-	return worker, nil
-}
-
-func writeFileEntrypointWorker(dir string, source io.Reader, gid int) (string, error) {
-	worker := filepath.Join(dir, "alpamon")
-	file, err := os.OpenFile(worker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return "", err
-	}
-	_, copyErr := io.Copy(file, source)
-	closeErr := file.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
-		return "", err
-	}
-	if err := os.Chown(worker, -1, gid); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(worker, 0510); err != nil {
-		return "", err
-	}
-	if err := os.Chown(dir, -1, gid); err != nil {
-		return "", err
-	}
-	// The target group can traverse the directory and execute the worker.
-	// Both remain owned by the agent, which alone can change them.
-	if err := os.Chmod(dir, 0710); err != nil {
-		return "", err
-	}
-	return worker, nil
-}
-
-func startFileEntrypoint(ctx context.Context, cmd *exec.Cmd) error {
+func startFileEntrypoint(ctx context.Context, cmd *exec.Cmd, username string) error {
 	if guard := common.ProcessStartGuardFromContext(ctx); guard != nil {
 		release, err := guard()
 		if err != nil {
@@ -265,6 +186,9 @@ func startFileEntrypoint(ctx context.Context, cmd *exec.Cmd) error {
 		}
 	}
 	if err := cmd.Start(); err != nil {
+		if runtime.GOOS == "darwin" && errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("run-as account %s cannot reach the Alpamon binary at %q: %w", username, cmd.Path, err)
+		}
 		return err
 	}
 	commandcancel.HoldLeader(cmd.Process.Pid)
