@@ -4,6 +4,8 @@ package utils
 
 import (
 	"archive/zip"
+	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +15,62 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUnzipCancelPreservesUnprocessedLink(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "entries.zip")
+	writeEntryZip(t, zipPath, []zipEntry{
+		{name: "first", body: "target", mode: os.ModeSymlink | 0777},
+		{name: "second", body: "target", mode: os.ModeSymlink | 0777},
+	})
+	dest := filepath.Join(dir, "output")
+	require.NoError(t, os.Mkdir(dest, 0700))
+	link := filepath.Join(dest, "second")
+	target := filepath.Join(dir, "preserved")
+	require.NoError(t, os.Symlink(target, link))
+	r, err := zip.OpenReader(zipPath)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.RegisterDecompressor(zip.Store, func(src io.Reader) io.ReadCloser {
+		cancel()
+		return io.NopCloser(src)
+	})
+
+	assert.ErrorIs(t, unzipReader(ctx, &r.Reader, dest, nil), context.Canceled)
+	got, err := os.Readlink(link)
+	require.NoError(t, err)
+	assert.Equal(t, target, got)
+}
+
+func TestExtractCanceledDirectoryMode(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "entries.zip")
+	writeEntryZip(t, zipPath, []zipEntry{
+		{name: "tree/", mode: os.ModeDir | 0755},
+		{name: "tree/branch/file", body: "payload"},
+	})
+	dest := filepath.Join(dir, "output")
+	r, err := zip.OpenReader(zipPath)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err = unzipReader(ctx, &r.Reader, dest, func(n int) {
+		if n > 0 {
+			cancel()
+		}
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	for _, path := range []string{dest, filepath.Join(dest, "tree"), filepath.Join(dest, "tree", "branch")} {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0700), info.Mode().Perm(), path)
+	}
+}
 
 func TestCreateZip_IrregularEntriesAreSkipped(t *testing.T) {
 	// Short base directory: a unix socket path must fit in sun_path (104

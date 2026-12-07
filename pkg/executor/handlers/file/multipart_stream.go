@@ -16,7 +16,7 @@ const (
 	multipartBufferedThreshold = 64 << 10 // bytes.Buffer beats streaming up to ~64 KiB — streaming's goroutine + pipe overhead dominates KB-scale bodies; single-iter buffered peak (~2× hint) stays under 128 KiB at this threshold
 	multipartCopyBufSize       = 64 << 10
 	multipartPipeBufSize       = 4 << 20 // bufio flush granularity; one Flush() → one 4 MiB pipe.Write
-	multipartReadBufSize       = 4 << 20 // matches pipe flush so each pr.Read returns a full 4 MiB chunk
+	multipartReadBufSize       = 64 << 10
 
 	multipartFieldContent = "content"
 	multipartFieldName    = "name"
@@ -29,7 +29,6 @@ var multipartCopyPool = sync.Pool{
 	},
 }
 
-// 4 MiB reads collapse net/http's chunkedWriter.Write count from ceil(size/32KiB) to ceil(size/4MiB).
 var multipartReadPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, multipartReadBufSize)
@@ -44,8 +43,8 @@ var multipartPipeWriterPool = sync.Pool{
 	},
 }
 
-// multipartReader exposes WriterTo so net/http's chunkedWriter sees 4 MiB
-// chunks instead of looping reads through its 32 KiB internal buffer.
+// multipartReader uses bounded writes so the reader can report progress
+// between chunks while the transport waits for the peer to drain them.
 type multipartReader struct {
 	*io.PipeReader
 	reader io.Reader
@@ -54,7 +53,7 @@ type multipartReader struct {
 type countingWriter struct{ n int64 }
 
 func (r multipartReader) Read(p []byte) (int, error) {
-	return r.reader.Read(p)
+	return r.reader.Read(p[:min(len(p), multipartReadBufSize)])
 }
 
 func (r multipartReader) WriteTo(dst io.Writer) (int64, error) {
@@ -217,7 +216,7 @@ func buildMultipartStreamSmall(src io.ReadCloser, fileName string, isRecursive b
 	return pr, contentType, contentLength, nil
 }
 
-// buildMultipartStreamLarge pools all three multi-MiB allocations
+// buildMultipartStreamLarge pools its buffers
 // (multipartPipeWriterPool, multipartCopyPool, multipartReadPool) so RSS
 // stays flat across concurrent uploads.
 func buildMultipartStreamLarge(src io.ReadCloser, fileName string, isRecursive bool) (io.ReadCloser, string, int64, error) {

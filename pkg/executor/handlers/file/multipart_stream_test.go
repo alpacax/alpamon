@@ -2,6 +2,7 @@ package file
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -9,11 +10,50 @@ import (
 	"mime/multipart"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type slowMultipartReceiver struct {
+	ctx     context.Context
+	largest int
+}
+
+func (r *slowMultipartReceiver) Write(p []byte) (int, error) {
+	const bytesPerSecond = 32 << 10
+	r.largest = max(r.largest, len(p))
+	timer := time.NewTimer(time.Duration(len(p)) * time.Second / bytesPerSecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return len(p), nil
+	case <-r.ctx.Done():
+		return 0, context.Cause(r.ctx)
+	}
+}
+
+func TestLargeMultipartUploadMakesProgressWithSlowReceiver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := newIdleWatchdog(t.Context(), time.Minute)
+		defer stop()
+		payload := strings.Repeat("a", multipartPipeBufSize)
+		body, _, _, err := buildMultipartStream(io.NopCloser(strings.NewReader(payload)), "file", false, int64(len(payload)))
+		require.NoError(t, err)
+		defer func() { _ = body.Close() }()
+		start := time.Now()
+
+		receiver := &slowMultipartReceiver{ctx: ctx}
+		n, err := io.Copy(receiver, trackMultipartBody(ctx, body, transferProgress(ctx)))
+
+		require.NoError(t, err)
+		assert.LessOrEqual(t, receiver.largest, 64<<10)
+		assert.Greater(t, n, int64(len(payload)))
+		assert.Greater(t, time.Since(start), time.Minute)
+	})
+}
 
 type errReader struct {
 	r          io.Reader

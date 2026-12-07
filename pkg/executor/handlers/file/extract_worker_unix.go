@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
@@ -44,6 +45,8 @@ func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *sys
 
 	cmd := exec.CommandContext(ctx, executable, extractWorkerCommand, srcPath, destDir)
 	cmd.SysProcAttr = sysProcAttr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
 	status := &stderrCap{cap: stderrCapSize}
 	cmd.Stderr = status
 	if runErr := runWorkerWithProgress(ctx, cmd); runErr != nil {

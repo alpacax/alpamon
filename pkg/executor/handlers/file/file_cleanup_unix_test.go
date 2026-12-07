@@ -4,6 +4,7 @@ package file
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -35,9 +36,11 @@ func TestCanceledTeeDownloadRemovesItsPartialFile(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		blockedWrite bool
+		replace      bool
 	}{
 		{name: "blocked stdin write", blockedWrite: true},
 		{name: "between source reads"},
+		{name: "replacement destination", replace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "output")
@@ -92,6 +95,10 @@ func TestCanceledTeeDownloadRemovesItsPartialFile(t *testing.T) {
 				}
 				select {
 				case <-ready:
+					if tc.replace {
+						require.NoError(t, os.Rename(path, path+".original"))
+						require.NoError(t, os.WriteFile(path, []byte("replacement"), 0600))
+					}
 					cancel(errFileIdle)
 					return 0, nil
 				case <-ctx.Done():
@@ -114,6 +121,12 @@ func TestCanceledTeeDownloadRemovesItsPartialFile(t *testing.T) {
 			assert.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.Equal(t, common.TimeoutExitCode, code)
 			assert.Equal(t, "Command timed out after 1m0s", message)
+			if tc.replace {
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, "replacement", string(got))
+				return
+			}
 			_, err = os.Stat(path)
 			assert.ErrorIs(t, err, os.ErrNotExist)
 		})
@@ -126,6 +139,10 @@ func TestTeeStallHelper(t *testing.T) {
 	}
 	dst, err := os.Create(os.Args[3])
 	require.NoError(t, err)
+	info, err := dst.Stat()
+	require.NoError(t, err)
+	_, err = fmt.Fprintln(os.Stdout, testFileIdentity(info))
+	require.NoError(t, err)
 	_, err = io.CopyN(dst, os.Stdin, 1)
 	require.NoError(t, err)
 	require.NoError(t, dst.Close())
@@ -135,6 +152,11 @@ func TestTeeStallHelper(t *testing.T) {
 	require.NoError(t, ready.Close())
 	// Keep the input pipe open until CommandContext kills the helper.
 	time.Sleep(30 * time.Second)
+}
+
+func testFileIdentity(info os.FileInfo) string {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d:%d", stat.Dev, stat.Ino)
 }
 
 func (r *cleanupErrorReader) Read([]byte) (int, error) {
@@ -259,8 +281,8 @@ func TestRequesterCleanupCommandsHaveDetachedDeadline(t *testing.T) {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
 	}
 	attr := &syscall.SysProcAttr{}
-	removeAsRequester(ctx, filepath.Join(t.TempDir(), "output"), attr)
+	removeAsRequester(ctx, filepath.Join(t.TempDir(), "output"), "1:2", attr)
 	root := filepath.Join(t.TempDir(), "new")
 	removeCreatedDirsAsRequester(ctx, root, root, attr)
-	assert.Equal(t, []string{"/bin/rm", "/bin/rmdir", "/bin/sh"}, commands)
+	assert.Equal(t, []string{"/bin/sh", "/bin/rmdir", "/bin/sh"}, commands)
 }

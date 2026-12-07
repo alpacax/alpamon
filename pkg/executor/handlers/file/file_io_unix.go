@@ -3,6 +3,7 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -105,16 +107,25 @@ func firstMissingAncestor(dir string) string {
 	}
 }
 
-// removeAsRequester unlinks path under the requesting user's own permissions instead of the
-// agent's (root), so a symlink swapped into a path component after the caller's Lstat check
-// cannot redirect a root-privileged unlink. Run errors are swallowed: rm -f already reports
-// success on a missing target, and there is no recovery available from a demoted rm failing.
-// context.WithoutCancel is deliberate--context cancellation is one of the ways this cleanup
-// path is reached, and the removal must still run even after ctx is done.
-func removeAsRequester(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) {
+func fileIdentityStatFlag() string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
+		return "-f"
+	}
+	return "-c"
+}
+
+// removeAsRequester checks the recorded identity and removes the matching
+// destination under the requester's credentials, even after cancellation.
+func removeAsRequester(ctx context.Context, path, identity string, sysProcAttr *syscall.SysProcAttr) {
+	if identity == "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	cmd := fileHelperCommand(ctx, "/bin/rm", "-f", path)
+	cmd := fileHelperCommand(ctx, "/bin/sh", "-c", `cd "$1" || exit 0
+current=$(stat "$4" '%d:%i' -- "./$2") || exit 0
+test "$current" = "$3" || exit 0
+exec rm -f -- "./$2"`, "sh", filepath.Dir(path), filepath.Base(path), identity, fileIdentityStatFlag())
 	cmd.SysProcAttr = sysProcAttr
 	env, err := fileHelperEnvironment(sysProcAttr)
 	if err != nil {
@@ -243,18 +254,29 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 	parentDir := filepath.Dir(path)
 	createdRoot := firstMissingAncestor(parentDir)
-	// Only a target this call created may be removed on failure, and only under the
-	// requester's own permissions, never as root--see removeAsRequester and the script's own rm -f.
 	_, targetStatErr := os.Lstat(path)
 	createdTarget := os.IsNotExist(targetStatErr)
 	script := fmt.Sprintf("mkdir -p %s && tee %s > /dev/null", utils.Quote(parentDir), utils.Quote(path))
+	var identity bytes.Buffer
 	if createdTarget {
-		script = fmt.Sprintf("mkdir -p %s && { tee %s > /dev/null || { rm -f %s; exit 1; }; }",
-			utils.Quote(parentDir), utils.Quote(path), utils.Quote(path))
+		// Record the identity of the open file, even if its name has moved.
+		script = fmt.Sprintf(`mkdir -p %s || exit
+set -C
+exec 3>%s
+test -f /dev/fd/3 || exit 1
+stat -L %s '%%d:%%i' -- /dev/fd/3 || exit
+tee >&3`, utils.Quote(parentDir), utils.Quote(path), fileIdentityStatFlag())
 	}
 	// Create parents as the requesting user to preserve filesystem permissions.
-	cmd := fileHelperCommand(ctx, "/bin/sh", "-c", script)
-	cmd.SysProcAttr = sysProcAttr
+	cmd := fileHelperCommand(context.WithoutCancel(ctx), "/bin/sh", "-c", script)
+	attr := *sysProcAttr
+	attr.Setpgid = !attr.Setsid
+	attr.Pgid = 0
+	cmd.SysProcAttr = &attr
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.Stdout = &identity
 	env, err := fileHelperEnvironment(sysProcAttr)
 	if err != nil {
 		return err
@@ -272,27 +294,39 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	cmd.Stderr = errW
 	// A canceled shell can leave a helper holding stderr until it exits.
 	cmd.WaitDelay = time.Second
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = stdin.Close() })
+	canceled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(canceled)
+		_ = cmd.Cancel()
+		_ = stdin.Close()
+	})
 	// Pipe writes can complete only as tee drains the buffer, so writes
 	// to stdin track disk progress to within one pipe buffer.
 	_, writeErr := io.Copy(transferio.Writer(ctx, stdin, progress), transferio.Reader(ctx, erc, progress))
-	stop()
 	_ = stdin.Close()
+	// Join the cancellation callback before reaping the process group leader.
+	exitErr := commandcancel.WaitExited(cmd.Process.Pid)
+	if !stop() {
+		<-canceled
+	} else if exitErr != nil || ctx.Err() != nil {
+		_ = cmd.Cancel()
+	}
 	runErr := cmd.Wait()
 	if runErr == nil {
-		runErr = writeErr
+		runErr = errors.Join(writeErr, exitErr)
 	}
 
 	if runErr != nil {
 		// A canceled copy can stop in a pipe write or between reads without a source error.
 		// Only clean up a new destination, under the requester's permissions.
-		if (erc.err != nil || writeErr != nil || ctx.Err() != nil) && createdTarget {
-			if fi, statErr := os.Lstat(path); statErr == nil && !fi.IsDir() {
-				removeAsRequester(ctx, path, sysProcAttr)
-			}
+		if createdTarget {
+			removeAsRequester(ctx, path, strings.TrimSpace(identity.String()), sysProcAttr)
 		}
 		removeCreatedDirsAsRequester(ctx, parentDir, createdRoot, sysProcAttr)
 		var details []string

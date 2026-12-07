@@ -78,6 +78,64 @@ type deferredEntry struct {
 	path string
 }
 
+type extractionDir struct {
+	name    string
+	mode    os.FileMode
+	created bool
+}
+
+type extractionDirs map[string]extractionDir
+
+func (dirs extractionDirs) mkdir(path string) error {
+	if err := os.Mkdir(path, 0700); err != nil {
+		return err
+	}
+	dirs[path] = extractionDir{name: path, created: true}
+	return nil
+}
+
+func (dirs extractionDirs) ensureRoot(path string) (string, error) {
+	fi, err := os.Stat(path)
+	if err == nil {
+		if !fi.IsDir() {
+			return "", fmt.Errorf("%s is not a directory", path)
+		}
+		return filepath.EvalSymlinks(path)
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return "", err
+	}
+	resolved, err := dirs.ensureRoot(parent)
+	if err != nil {
+		return "", err
+	}
+	path = filepath.Join(resolved, filepath.Base(path))
+	if err := dirs.mkdir(path); err != nil {
+		if os.IsExist(err) {
+			return dirs.ensureRoot(path)
+		}
+		return "", err
+	}
+	return path, nil
+}
+
+func (dirs extractionDirs) record(path string, entry *zip.File) {
+	dir := dirs[path]
+	dir.name = entry.Name
+	// Only Unix creators carry a directory mode. A missing mode keeps
+	// the default for a new directory and leaves an existing one alone.
+	if creator := entry.CreatorVersion >> 8; creator == zipCreatorUnix || creator == zipCreatorMacOSX {
+		if mode := entry.Mode().Perm(); mode != 0 {
+			dir.mode = mode
+		}
+	}
+	dirs[path] = dir
+}
+
 // CreateZipWithProgress creates a zip archive at destPath containing the specified paths.
 // If recursive is true and a path is a directory, its contents are included
 // recursively. A directory holding nothing gets an entry of its own, since it
@@ -421,21 +479,17 @@ func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress fu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// destDir used to appear on its own with the first entry, back when every
-	// entry called os.MkdirAll on its own parent.
-	if err := os.MkdirAll(destDir, 0755); err != nil {
+	dirs := make(extractionDirs)
+	destDir, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	root, err := dirs.ensureRoot(destDir)
+	if err != nil {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	// Unresolved, every extraction under /tmp on darwin reads as an escape,
-	// since /tmp is itself a link.
-	root, err := filepath.EvalSymlinks(destDir)
-	if err != nil {
-		return fmt.Errorf("failed to resolve destination directory: %w", err)
-	}
-
 	var links []deferredEntry
-	var dirs []deferredEntry
 	for _, f := range r.File {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -460,14 +514,14 @@ func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress fu
 		}
 
 		if f.FileInfo().IsDir() {
-			if err := mkdirAllInside(root, fpath, f.Name); err != nil {
+			if err := dirs.mkdirAllInside(root, fpath, f.Name); err != nil {
 				return err
 			}
-			dirs = append(dirs, deferredEntry{file: f, path: fpath})
+			dirs.record(fpath, f)
 			continue
 		}
 
-		if err := mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
+		if err := dirs.mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
 			return err
 		}
 
@@ -485,19 +539,21 @@ func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress fu
 	}
 
 	var failed error
+	processed := 0
 	for _, link := range links {
 		if err := ctx.Err(); err != nil {
 			failed = err
 			break
 		}
-		if err := extractSymlink(link.file, root, link.path); err != nil {
+		if err := extractSymlink(link.file, root, link.path, dirs); err != nil {
 			failed = err
 			break
 		}
+		processed++
 	}
 	// Links already on disk were validated against an archive that was not
 	// fully written yet, so sweep them even when a later entry ended the run.
-	rejected, left := recheckLinks(root, links)
+	rejected, left := recheckLinks(root, links[:processed])
 	switch {
 	case left != nil:
 		return left
@@ -510,48 +566,77 @@ func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress fu
 	return applyDirModes(ctx, dirs)
 }
 
-// applyDirModes lands each directory entry's mode once everything below it is
-// out, because a directory entry from zip -r comes before its children and a
-// read-only mode landing first would block them. Deepest first for the same
-// reason: a parent without search permission blocks the chmod below it. A
-// child's path is longer than its parent's, so longest first is deepest first.
-func applyDirModes(ctx context.Context, dirs []deferredEntry) error {
-	slices.SortStableFunc(dirs, func(a, b deferredEntry) int {
-		return cmp.Compare(len(b.path), len(a.path))
+// applyDirModes commits the final modes deepest first so a parent's mode
+// cannot block changes to directories below it.
+func applyDirModes(ctx context.Context, dirs extractionDirs) (err error) {
+	paths := make([]string, 0, len(dirs))
+	for path := range dirs {
+		paths = append(paths, path)
+	}
+	slices.SortFunc(paths, func(a, b string) int {
+		return cmp.Compare(len(b), len(a))
 	})
 
-	for _, dir := range dirs {
+	var changed []string
+	defer func() {
+		if err != nil {
+			for _, path := range slices.Backward(changed) {
+				err = errors.Join(err, chmodDir(path, 0700))
+			}
+		}
+	}()
+
+	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// A link entry that took the directory's name has nothing for this
-		// mode to land on, and os.Chmod would follow it to whatever it points
-		// at.
-		fi, err := os.Lstat(dir.path)
+		dir := dirs[path]
+		fi, err := os.Lstat(path)
 		if err != nil {
-			return fmt.Errorf("failed to set mode of %q: %w", dir.file.Name, err)
+			return fmt.Errorf("failed to set mode of %q: %w", dir.name, err)
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("illegal entry in zip: %q is no longer a directory", dir.file.Name)
+			return fmt.Errorf("illegal entry in zip: %q is no longer a directory", dir.name)
 		}
-		// A header only carries a mode a Unix host chose; archive/zip derives
-		// 0666 from any other creator's attributes, which would leave the
-		// directory impossible to enter.
-		if creator := dir.file.CreatorVersion >> 8; creator != zipCreatorUnix && creator != zipCreatorMacOSX {
-			continue
+		mode := dir.mode
+		if mode == 0 && dir.created {
+			mode, err = defaultExtractionMode(path)
+			if err != nil {
+				return fmt.Errorf("failed to determine mode of %q: %w", dir.name, err)
+			}
 		}
-		// Perm only, for the reason extractFile gives. Zero is an archive that
-		// carried no mode at all, not a directory nobody may enter.
-		mode := dir.file.Mode().Perm()
 		if mode == 0 {
 			continue
 		}
-		if err := chmodDir(dir.path, mode); err != nil {
-			return fmt.Errorf("failed to set mode of %q: %w", dir.file.Name, err)
+		if err := chmodDir(path, mode); err != nil {
+			return fmt.Errorf("failed to set mode of %q: %w", dir.name, err)
+		}
+		if dir.created {
+			changed = append(changed, path)
 		}
 	}
 
-	return nil
+	return ctx.Err()
+}
+
+// defaultExtractionMode observes the filesystem's creation mode inside a
+// directory we already created. This preserves the umask and inherited mode.
+func defaultExtractionMode(dir string) (_ os.FileMode, err error) {
+	probe, err := os.MkdirTemp(dir, ".alpamon-mode-")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, os.Remove(probe)) }()
+	path := filepath.Join(probe, "mode")
+	if err := os.Mkdir(path, 0755); err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, os.Remove(path)) }()
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), nil
 }
 
 // recheckLinks walks every link the extraction wrote once the archive is fully
@@ -640,7 +725,7 @@ func isInside(root, path string) bool {
 
 // mkdirAllInside walks dir one component at a time because os.MkdirAll follows a
 // symlink, which would put the entries below one outside root.
-func mkdirAllInside(root, dir, name string) error {
+func (dirs extractionDirs) mkdirAllInside(root, dir, name string) error {
 	rel, err := filepath.Rel(root, dir)
 	if err != nil {
 		return fmt.Errorf("illegal file path in zip: %q", name)
@@ -657,7 +742,7 @@ func mkdirAllInside(root, dir, name string) error {
 			// Commands run on a worker pool, so another extraction may win
 			// the create. Not a failure, but the check below still needs
 			// to see what landed.
-			if err := os.Mkdir(current, 0755); err != nil && !os.IsExist(err) {
+			if err := dirs.mkdir(current); err != nil && !os.IsExist(err) {
 				return fmt.Errorf("failed to create directory for %q: %w", name, err)
 			}
 			fi, err = os.Lstat(current)
@@ -681,11 +766,11 @@ func mkdirAllInside(root, dir, name string) error {
 }
 
 // extractSymlink is the mirror of addSymlinkToZip.
-func extractSymlink(f *zip.File, root, fpath string) error {
+func extractSymlink(f *zip.File, root, fpath string, dirs extractionDirs) error {
 	// The first pass checked this parent before any link entry was written,
 	// and a link entry ahead of this one may have swapped a directory on it
 	// for a link since—one to ".." would carry this entry outside root.
-	if err := mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
+	if err := dirs.mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
 		return err
 	}
 

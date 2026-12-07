@@ -2,6 +2,8 @@ package extract
 
 import (
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -22,6 +24,9 @@ var ExtractCmd = &cobra.Command{
 	Args:         cobra.ExactArgs(2),
 	SilenceUsage: true,
 	Run: func(cmd *cobra.Command, args []string) {
-		os.Exit(utils.RunExtractWorker(cmd.Context(), args[0], args[1], os.Stderr, transferio.WorkerProgress()))
+		ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM)
+		code := utils.RunExtractWorker(ctx, args[0], args[1], os.Stderr, transferio.WorkerProgress())
+		stop()
+		os.Exit(code)
 	},
 }
