@@ -35,7 +35,11 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, transferOpenFlags(allowOverwrite), 0644)
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if allowOverwrite {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0644)
 	if err != nil {
 		return err
 	}

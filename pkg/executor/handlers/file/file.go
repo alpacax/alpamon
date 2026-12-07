@@ -677,10 +677,3 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 func (l *limitedReadCloser) Close() error {
 	return l.rc.Close()
 }
-
-func transferOpenFlags(overwrite bool) int {
-	if overwrite {
-		return os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	return os.O_WRONLY | os.O_CREATE | os.O_EXCL
-}

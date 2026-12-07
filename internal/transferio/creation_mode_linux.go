@@ -69,28 +69,3 @@ func readDefaultACL(dir int, buffer []byte) (int, error) {
 	}
 	return size, err
 }
-
-// Linux masks all inherited named user and group entries on creation with 0600.
-func checkStagingACL(*os.File) error { return nil }
-
-func copyDestinationACL(temporary, existing *os.File) error {
-	const accessACL = "system.posix_acl_access"
-	from, to := int(existing.Fd()), int(temporary.Fd())
-	size, err := unix.Fgetxattr(from, accessACL, nil)
-	if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) {
-		err := unix.Fremovexattr(to, accessACL)
-		if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) {
-			return nil
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	acl := make([]byte, size)
-	size, err = unix.Fgetxattr(from, accessACL, acl)
-	if err != nil {
-		return err
-	}
-	return unix.Fsetxattr(to, accessACL, acl[:size], 0)
-}

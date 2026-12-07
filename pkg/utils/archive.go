@@ -527,10 +527,11 @@ func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress fu
 		}
 		// A decodable control character is refused here; an undecodable byte
 		// deliberately passes and is handled by EscapeControlBytes on display.
-		if hasControlBytes(f.Name) {
+		name := filepath.Clean(f.Name)
+		if !filepath.IsLocal(name) || hasControlBytes(f.Name) {
 			return fmt.Errorf("illegal file path in zip: %q", f.Name)
 		}
-		fpath := filepath.Join(root, f.Name)
+		fpath := filepath.Join(root, name)
 		if !isInside(root, fpath) {
 			return fmt.Errorf("illegal file path in zip: %q", f.Name)
 		}

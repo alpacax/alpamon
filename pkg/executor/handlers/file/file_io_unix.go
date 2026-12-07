@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -181,59 +182,28 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 	// No-op for the absolute path SanitizePath produces; it is the sanitizer shape CodeQL recognizes.
 	path = filepath.Clean("/" + path)
-	if os.Geteuid() == 0 && sysProcAttr == nil {
-		parent, err := os.Stat(filepath.Dir(path))
-		if err == nil && parent.Mode()&os.ModeSticky != 0 && parent.Mode().Perm()&0022 != 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-			if err == nil {
-				writeErr := copyTransfer(ctx, f, src)
-				closeErr := f.Close()
-				if err := errors.Join(writeErr, closeErr); err != nil {
-					_ = os.Remove(path)
-					return err
-				}
-				return nil
-			}
-			if !allowOverwrite || !errors.Is(err, os.ErrExist) {
-				return err
-			}
-			// A root-owned regular entry cannot be replaced by another account in this parent.
-			info, err := os.Lstat(path)
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm()&0022 != 0 {
-				return fmt.Errorf("root transfer requires a root-owned regular file: %s", path)
-			}
-			if info.Sys().(*syscall.Stat_t).Nlink != 1 {
-				return fmt.Errorf("root transfer requires a file with one link: %s", path)
-			}
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if sysProcAttr == nil {
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, transferOpenFlags(allowOverwrite), 0644)
-		if err != nil {
-			return err
-		}
-		err = copyTransfer(ctx, f, src)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			_ = os.Remove(path) // drop partial write so retry isn't blocked by AllowOverwrite=false
+		status := &stderrCap{cap: stderrCapSize}
+		err := transferio.WriteFile(ctx, path, temporaryWriteName(filepath.Base(path)), allowOverwrite, src, transferProgress(ctx), status)
+		if msg := strings.TrimSpace(status.buf.String()); msg != "" {
+			log.Warn().Str("detail", msg).Msg("File publication reported a warning")
 		}
 		return err
 	}
 	return writeFileAsRequester(ctx, path, src, sysProcAttr, allowOverwrite)
+}
+
+func temporaryWriteName(base string) string {
+	suffix := ".alpamon-" + rand.Text()
+	// Leave room for the prefix and suffix without splitting a UTF-8 rune.
+	end := min(len(base), 254-len(suffix))
+	for end > 0 && end < len(base) && !utf8.RuneStart(base[end]) {
+		end--
+	}
+	return "." + base[:end] + suffix
 }
 
 func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr *syscall.SysProcAttr, overwrite bool) error {
@@ -243,11 +213,7 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	if err != nil {
 		return fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}
-	suffix := ".alpamon-" + rand.Text()
-	base := filepath.Base(path)
-	// Leave room for the prefix and suffix on filesystems with 255-byte names.
-	base = base[:min(len(base), 254-len(suffix))]
-	temporary := "." + base + suffix
+	temporary := temporaryWriteName(filepath.Base(path))
 	reader, commit, err := os.Pipe()
 	if err != nil {
 		return err
@@ -285,26 +251,31 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	var token [1]byte
 	_, readyErr := io.ReadFull(ready, token[:])
 	_ = ready.Close()
-	created := readyErr == nil && token[0] == transferio.WriteWorkerReady
+	staged := readyErr == nil && token[0] == transferio.WriteWorkerStaged
+	prepared := staged || readyErr == nil && token[0] == transferio.WriteWorkerInPlace
 	source := &errCapReader{r: src}
 	var copyErr error
-	if created {
+	if prepared {
 		// Pipe writes track progress to within one pipe buffer.
 		copyErr = copyTransfer(ctx, stdin, source)
 	}
 	_ = stdin.Close()
-	if created && copyErr == nil && ctx.Err() == nil {
+	if staged && copyErr == nil && ctx.Err() == nil {
 		_, copyErr = commit.Write(token[:])
 	}
 	_ = commit.Close()
 	runErr := cmd.Wait()
 
-	if runErr == nil && created && copyErr == nil {
+	msg := strings.TrimSpace(stderr.buf.String())
+	if runErr == nil && msg != "" {
+		log.Warn().Str("detail", msg).Msg("File write worker reported a warning")
+	}
+	if runErr == nil && prepared && copyErr == nil && ctx.Err() == nil {
 		return nil
 	}
 	// A normal exit runs worker cleanup. After a signal, also try removing
 	// the acknowledged temporary name under the requester's credentials.
-	if created && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+	if staged && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
 		removeTemporaryAsRequester(ctx, filepath.Join(parent, temporary), attr)
 	}
 	removeCreatedDirsAsRequester(ctx, parent, createdRoot, attr)
@@ -317,16 +288,16 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 			runErr = os.ErrPermission
 		}
 	}
-	if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
+	if msg != "" && runErr != nil {
 		runErr = fmt.Errorf("%w: %s", runErr, msg)
 	}
-	if !created && runErr == nil {
+	if !prepared && runErr == nil {
 		runErr = fmt.Errorf("file write worker did not report a destination")
 	}
 	if source.err != nil && source.err != copyErr {
 		copyErr = errors.Join(copyErr, source.err)
 	}
-	return errors.Join(copyErr, runErr)
+	return errors.Join(ctx.Err(), copyErr, runErr)
 }
 
 // fileHelperEnvironment resolves helper commands by name only in system directories.
