@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -98,8 +99,8 @@ const putMaxResponseSize = 1 << 20 // 1 MiB
 // Put issues a PUT request. Pass contentLength=-1 to force chunked transfer.
 //
 // codeql[go/request-forgery]: Intentional - HTTP client for admin-specified URLs
-func Put(url string, body io.Reader, contentLength int64, timeout time.Duration) ([]byte, int, error) {
-	req, err := http.NewRequest(http.MethodPut, url, body) // lgtm[go/request-forgery]
+func Put(ctx context.Context, url string, body io.Reader, contentLength int64, timeout time.Duration) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body) // lgtm[go/request-forgery]
 	if err != nil {
 		return nil, 0, err
 	}

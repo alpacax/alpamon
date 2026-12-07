@@ -2,15 +2,19 @@ package file
 
 import (
 	"context"
-	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"io"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
 // readFileAs reads a file directly on Windows (no privilege demotion available).
 func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, err
@@ -28,11 +32,14 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, transferOpenFlags(allowOverwrite), 0644)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(f, src)
+	err = copyTransfer(ctx, f, src)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

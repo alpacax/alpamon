@@ -3,6 +3,7 @@ package extract
 import (
 	"os"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 )
@@ -21,6 +22,6 @@ var ExtractCmd = &cobra.Command{
 	Args:         cobra.ExactArgs(2),
 	SilenceUsage: true,
 	Run: func(cmd *cobra.Command, args []string) {
-		os.Exit(utils.RunExtractWorker(args[0], args[1], os.Stderr))
+		os.Exit(utils.RunExtractWorker(cmd.Context(), args[0], args[1], os.Stderr, transferio.WorkerProgress()))
 	},
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,20 @@ func TestWriteFileAs_DirectPath_Success(t *testing.T) {
 	got, err := os.ReadFile(path)
 	require.NoError(t, err, "ReadFile")
 	require.Equal(t, payload, got, "content mismatch")
+}
+
+func TestWriteFileAs_DirectPath_LeavesExistingFileOnEarlyCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.bin")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := writeFileAs(ctx, path, bytes.NewReader([]byte("replacement")), nil, true)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
 }
 
 // TestWriteFileAs_DirectPath_RemovesPartialOnReadError verifies the cleanup branch:

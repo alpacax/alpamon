@@ -1306,16 +1306,16 @@ func TestUnzip_ErrorNamesTheEntry(t *testing.T) {
 
 func TestIsEmptyDir(t *testing.T) {
 	dir := t.TempDir()
-	empty, err := isEmptyDir(dir)
+	empty, err := isEmptyDir(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, empty)
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), nil, 0644))
-	empty, err = isEmptyDir(dir)
+	empty, err = isEmptyDir(t.Context(), dir)
 	require.NoError(t, err)
 	assert.False(t, empty)
 
-	_, err = isEmptyDir(filepath.Join(dir, "missing"))
+	_, err = isEmptyDir(t.Context(), filepath.Join(dir, "missing"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 

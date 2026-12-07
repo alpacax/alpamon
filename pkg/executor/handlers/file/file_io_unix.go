@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -38,6 +39,9 @@ func (e *errCapReader) Read(p []byte) (int, error) {
 
 // readFileAs reads a file, using a demoted cat process when privilege demotion is active.
 func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if sysProcAttr == nil {
 		f, err := os.Open(path)
 		if err != nil {
@@ -72,6 +76,8 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 	cmd := fileHelperCommand(ctx, "/bin/cat", "--", path)
 	cmd.SysProcAttr = sysProcAttr
 	cmd.Env = env
+	// Pipe writes can complete only as the reader drains the buffer, so the
+	// parent's cat reads track disk progress to within one pipe buffer.
 	rc, err := newCmdReadCloser(cmd)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to start cat: %w", err)
@@ -186,9 +192,12 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	if os.Geteuid() == 0 && (sysProcAttr == nil || sysProcAttr.Credential == nil || sysProcAttr.Credential.Uid == 0) {
 		parent, err := os.Stat(filepath.Dir(path))
 		if err == nil && parent.Mode()&os.ModeSticky != 0 && parent.Mode().Perm()&0022 != 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 			if err == nil {
-				_, writeErr := io.Copy(f, src)
+				writeErr := copyTransfer(ctx, f, src)
 				closeErr := f.Close()
 				if err := errors.Join(writeErr, closeErr); err != nil {
 					_ = os.Remove(path)
@@ -216,11 +225,14 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f, err := os.OpenFile(path, transferOpenFlags(allowOverwrite), 0644)
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(f, src)
+		err = copyTransfer(ctx, f, src)
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
@@ -248,14 +260,31 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 		return err
 	}
 	cmd.Env = env
-	// Wrap src to preserve its read error even if a subsequent broken-pipe write
-	// overwrites it before cmd.Wait collects the goroutine result.
+	// Preserve source errors even if the pipe write or the helper also fails.
+	progress := transferProgress(ctx)
 	erc := &errCapReader{r: src}
-	cmd.Stdin = erc
-	// capture tee stderr so failures surface a real message, not "exit status 1"
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stdin.Close() }()
 	errW := &stderrCap{cap: stderrCapSize}
 	cmd.Stderr = errW
-	runErr := cmd.Run()
+	// A canceled shell can leave a helper holding stderr until it exits.
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = stdin.Close() })
+	// Pipe writes can complete only as tee drains the buffer, so writes
+	// to stdin track disk progress to within one pipe buffer.
+	_, writeErr := io.Copy(transferio.Writer(ctx, stdin, progress), transferio.Reader(ctx, erc, progress))
+	stop()
+	_ = stdin.Close()
+	runErr := cmd.Wait()
+	if runErr == nil {
+		runErr = writeErr
+	}
 
 	if runErr != nil {
 		// erc.err alone does not prove tee opened path: a tee that cannot open a pre-existing

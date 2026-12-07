@@ -3,6 +3,7 @@ package archive
 import (
 	"os"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 )
@@ -21,6 +22,6 @@ var ArchiveCmd = &cobra.Command{
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	Run: func(cmd *cobra.Command, args []string) {
-		os.Exit(utils.RunArchiveWorker(os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(utils.RunArchiveWorker(cmd.Context(), os.Stdin, os.Stdout, os.Stderr, transferio.WorkerProgress()))
 	},
 }

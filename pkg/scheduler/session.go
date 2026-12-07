@@ -253,10 +253,12 @@ func (session *Session) Delete(url string, rawBody any, timeout time.Duration) (
 // unconditionally because http.NewRequest auto-fills it for bytes/strings
 // readers, which would defeat a caller's -1 chunked opt-in.
 //
+// The caller supplies the request deadline through ctx.
+//
 // A path-only rawURL resolves to the configured server. The agent key goes only
 // to the configured server, including across redirects; any other host is
 // uploaded to without it.
-func (session *Session) MultipartRequest(rawURL string, body io.Reader, contentType string, contentLength int64, timeout time.Duration) ([]byte, int, error) {
+func (session *Session) MultipartRequest(ctx context.Context, rawURL string, body io.Reader, contentType string, contentLength int64) ([]byte, int, error) {
 	server, err := url.Parse(session.BaseURL)
 	if err != nil {
 		return nil, 0, fmt.Errorf("invalid server URL: %w", err)
@@ -266,19 +268,11 @@ func (session *Session) MultipartRequest(rawURL string, body io.Reader, contentT
 		return nil, 0, fmt.Errorf("invalid upload URL: %w", err)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, target.String(), body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), body)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.ContentLength = contentLength
-
-	if err := checkTimeout(timeout); err != nil {
-		return nil, 0, err
-	}
-	ctx, cancel := context.WithTimeout(req.Context(), timeout)
-	defer cancel()
-
-	req = req.WithContext(ctx)
 
 	if utils.IsServerURL(target, server) {
 		req.Header.Set("Authorization", session.Authorization)

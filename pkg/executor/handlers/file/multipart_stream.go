@@ -3,10 +3,13 @@ package file
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"sync"
+
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 )
 
 const (
@@ -45,14 +48,27 @@ var multipartPipeWriterPool = sync.Pool{
 // chunks instead of looping reads through its 32 KiB internal buffer.
 type multipartReader struct {
 	*io.PipeReader
+	reader io.Reader
 }
 
 type countingWriter struct{ n int64 }
 
+func (r multipartReader) Read(p []byte) (int, error) {
+	return r.reader.Read(p)
+}
+
 func (r multipartReader) WriteTo(dst io.Writer) (int64, error) {
 	bufPtr := multipartReadPool.Get().(*[]byte)
 	defer multipartReadPool.Put(bufPtr)
-	return io.CopyBuffer(dst, r.PipeReader, *bufPtr)
+	return io.CopyBuffer(dst, r.reader, *bufPtr)
+}
+
+func trackMultipartBody(ctx context.Context, src io.ReadCloser, progress func(int)) io.ReadCloser {
+	if stream, ok := src.(multipartReader); ok {
+		stream.reader = transferio.Reader(ctx, stream.PipeReader, progress)
+		return stream
+	}
+	return transferio.ReadCloser(ctx, src, progress)
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -271,5 +287,5 @@ func buildMultipartStreamLarge(src io.ReadCloser, fileName string, isRecursive b
 		}
 	}()
 
-	return multipartReader{pr}, contentType, -1, nil
+	return multipartReader{PipeReader: pr, reader: pr}, contentType, -1, nil
 }

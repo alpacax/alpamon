@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,12 @@ type uploadHit struct {
 	server string
 	path   string
 	auth   string
+}
+
+type multipartRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f multipartRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestMultipartRequest_CarriesTheKeyOnlyToTheServer(t *testing.T) {
@@ -67,7 +74,9 @@ func TestMultipartRequest_CarriesTheKeyOnlyToTheServer(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := session.MultipartRequest(tc.target, strings.NewReader("x"), "text/plain", 1, 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, _, err := session.MultipartRequest(ctx, tc.target, strings.NewReader("x"), "text/plain", 1)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				assert.Empty(t, hits, "a refused URL must not reach the network")
@@ -96,7 +105,9 @@ func TestMultipartRequest_KeepsTheClientRedirectPolicy(t *testing.T) {
 	}}
 	session := &Session{BaseURL: srv.URL, Client: client, Authorization: "key"}
 
-	_, code, err := session.MultipartRequest("/start", strings.NewReader("x"), "text/plain", 1, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, code, err := session.MultipartRequest(ctx, "/start", strings.NewReader("x"), "text/plain", 1)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusFound, code)
 	assert.False(t, redirected)
@@ -124,7 +135,9 @@ func TestMultipartRequest_DoesNotFollowA307WithAStreamedBody(t *testing.T) {
 		_ = pw.Close()
 	}()
 
-	_, code, err := session.MultipartRequest("/api/uploads/1/", pr, "text/plain", -1, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, code, err := session.MultipartRequest(ctx, "/api/uploads/1/", pr, "text/plain", -1)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusTemporaryRedirect, code)
 	assert.False(t, otherHit, "the upload must not reach the redirect target")
@@ -136,7 +149,9 @@ func TestMultipartRequest_ErrorNamesOnlyTheHost(t *testing.T) {
 	closed.Close()
 
 	session := &Session{BaseURL: closedURL, Client: &http.Client{}, Authorization: "key"}
-	_, _, err := session.MultipartRequest(closedURL+"/api/uploads/secret-path/?sig=secret-sig", strings.NewReader("x"), "text/plain", 1, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, err := session.MultipartRequest(ctx, closedURL+"/api/uploads/secret-path/?sig=secret-sig", strings.NewReader("x"), "text/plain", 1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), strings.TrimPrefix(closedURL, "http://"))
 	assert.NotContains(t, err.Error(), "secret")
@@ -195,9 +210,41 @@ func TestMultipartRequest_WhenUploading_ThenAsksServerToCloseConnection(t *testi
 	config.GlobalSettings = config.Settings{ServerURL: srv.URL, SSLVerify: true}
 	session := InitSession()
 
-	_, code, err := session.MultipartRequest("/api/uploads/1/", strings.NewReader("x"), "text/plain", 1, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, code, err := session.MultipartRequest(ctx, "/api/uploads/1/", strings.NewReader("x"), "text/plain", 1)
 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, code)
 	assert.True(t, closeRequested.Load(), "a streamed POST is never retried, so it must not stay on a pooled connection")
+}
+
+func TestMultipartRequest_UsesTheCallerDeadline(t *testing.T) {
+	rec := &deadlineRecorder{}
+	session := &Session{BaseURL: "http://alpacon.test", Client: &http.Client{Transport: rec}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	want, ok := ctx.Deadline()
+	require.True(t, ok)
+
+	_, _, err := session.MultipartRequest(ctx, "/x", strings.NewReader("x"), "text/plain", 1)
+
+	require.NoError(t, err)
+	require.True(t, rec.ok)
+	assert.Equal(t, want, rec.deadline)
+}
+
+func TestMultipartRequest_CancelsInFlight(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rt := multipartRoundTripper(func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		cancel()
+		return nil, req.Context().Err()
+	})
+	session := &Session{BaseURL: "http://alpacon.test", Client: &http.Client{Transport: rt}}
+
+	_, _, err := session.MultipartRequest(ctx, "/x", strings.NewReader("x"), "text/plain", 1)
+
+	assert.ErrorIs(t, err, context.Canceled)
 }

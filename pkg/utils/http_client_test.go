@@ -185,7 +185,7 @@ func TestPut_GivenServerDropsIdleConnection_WhenUploadingTwice_ThenSecondUploadS
 	url := serveOnceThenDrop(t)
 	setSettings(t, config.Settings{})
 	upload := func() (int, error) {
-		_, status, err := Put(url, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
+		_, status, err := Put(t.Context(), url, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
 		return status, err
 	}
 	status, err := upload()
@@ -207,7 +207,7 @@ func TestPut_WhenUploading_ThenAsksServerToCloseConnection(t *testing.T) {
 	t.Cleanup(server.Close)
 	setSettings(t, config.Settings{})
 
-	_, status, err := Put(server.URL, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
+	_, status, err := Put(t.Context(), server.URL, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)
