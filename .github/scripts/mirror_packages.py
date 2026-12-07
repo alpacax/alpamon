@@ -30,9 +30,9 @@ POOL_CACHE = "public, max-age=31536000, immutable"
 INDEX_CACHE = "public, max-age=60"
 SIGNED_ROOTS = {"InRelease", "Release", "Release.gpg", "repomd.xml", "repomd.xml.asc"}
 KEYS = Path(__file__).resolve().parents[1] / "package-keys"
-PATH = re.compile(r"[A-Za-z0-9_+~-][A-Za-z0-9._+~-]*(?:/[A-Za-z0-9_+~-][A-Za-z0-9._+~-]*)*")
+PATH = re.compile(r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*")
 TAG = re.compile(r"v?(\d+\.\d+\.\d+)(?:-([A-Za-z0-9.-]+))?")
-APT_INDEX = re.compile(r"(?:[^/]+/)*binary-([^/]+)/(Packages[^/]*)")
+APT_INDEX = re.compile(r"(?:[^/]+/)*?binary-([^/]+)/(.*)")
 APT_OPEN = {"Packages": open, "Packages.gz": gzip.open, "Packages.bz2": bz2.open}
 REPOMD = "{http://linux.duke.edu/metadata/repo}"
 PRIMARY = "{http://linux.duke.edu/metadata/common}"
@@ -103,6 +103,26 @@ def rpm_location(entry, namespace):
     return location.attrib["href"]
 
 
+def verify_signature(key, *files):
+    subprocess.run(["gpgv", "--keyring", key, *files], check=True, stderr=subprocess.DEVNULL)
+
+
+def verified_inrelease(key, path):
+    return subprocess.check_output(["gpgv", "--keyring", key, "--output", "-", path], stderr=subprocess.DEVNULL)
+
+
+def inrelease_date(signed):
+    date = next((line[6:] for line in signed.decode().splitlines() if line.startswith("Date: ")), "")
+    timestamp = parsedate_to_datetime(date)
+    if timestamp.utcoffset() is None:
+        raise ValueError("APT Release Date must include a time zone")
+    return timestamp
+
+
+def repomd_timestamp(entries):
+    return max(int(entry.findtext(REPOMD + "timestamp", "")) for entry in entries)
+
+
 @dataclass(frozen=True)
 class Package:
     key: str
@@ -124,7 +144,7 @@ class Snapshot:
         self.by_hash = {}
         self.index_data = {}
         self.indexes = {}
-        self.rpm_dates = {}
+        self.rpm_timestamps = {}
 
     def get(self, key):
         if not PATH.fullmatch(key):
@@ -143,18 +163,12 @@ class Snapshot:
         if self.packages.setdefault(package.key, package) != package:
             raise ValueError(f"Conflicting package records for {package.key}")
 
-    def verify_signature(self, *files, clear=False):
-        options = ("gpgv", "--keyring", self.key)
-        if clear:
-            return subprocess.check_output([*options, "--output", "-", *files], stderr=subprocess.DEVNULL)
-        subprocess.run([*options, *files], check=True, stderr=subprocess.DEVNULL)
-
     def apt(self):
         prefix = f"apt/{self.channel}/"
         dist = prefix + "dists/any/"
         inrelease, release, signature = [self.get(dist + name) for name in ("InRelease", "Release", "Release.gpg")]
-        signed = self.verify_signature(inrelease, clear=True)
-        self.verify_signature(signature, release)
+        signed = verified_inrelease(self.key, inrelease)
+        verify_signature(self.key, signature, release)
         # OpenPGP cleartext signing removes trailing horizontal whitespace.
         if [line.rstrip(b" \t") for line in signed.splitlines()] != [
             line.rstrip(b" \t") for line in release.read_bytes().splitlines()
@@ -162,10 +176,7 @@ class Snapshot:
             raise ValueError("APT Release and InRelease describe different snapshots")
         if b"Acquire-By-Hash: yes\n" not in signed:
             raise ValueError("APT snapshot does not advertise by-hash")
-        date = next((line[6:] for line in signed.decode().splitlines() if line.startswith("Date: ")), "")
-        self.apt_date = parsedate_to_datetime(date)
-        if self.apt_date.utcoffset() is None:
-            raise ValueError("APT Release Date must include a time zone")
+        self.apt_date = inrelease_date(signed)
         section = signed.decode().split("\nSHA256:\n", 1)[1].splitlines()
         hashes = {}
         for line in section:
@@ -177,8 +188,14 @@ class Snapshot:
             hashes[name] = (checksum, int(size))
         for name, (checksum, size) in hashes.items():
             index = APT_INDEX.fullmatch(name)
-            if index and index[1] not in ARCHES:
-                self.foreign_indexes.append((index[1], index[2], dist + name, checksum, size))
+            if not index:
+                continue
+            arch, filename = index.groups()
+            if arch in ARCHES:
+                if filename not in APT_OPEN or name != f"main/binary-{arch}/{filename}":
+                    raise ValueError(f"Unsupported APT index for {arch}: {name}")
+            elif filename.startswith("Packages"):
+                self.foreign_indexes.append((arch, filename, dist + name, checksum, size))
         for arch in ARCHES:
             binary = f"main/binary-{arch}/"
             index = "Packages"
@@ -220,13 +237,11 @@ class Snapshot:
         prefix = f"yum/{self.channel}/{arch}/"
         root = self.get(prefix + "repodata/repomd.xml")
         signature = self.get(prefix + "repodata/repomd.xml.asc")
-        self.verify_signature(signature, root)
+        verify_signature(self.key, signature, root)
         primary = None
         metadata = ET.parse(root).getroot()
-        revision = metadata.findtext(REPOMD + "revision")
         entries = metadata.findall(REPOMD + "data")
-        timestamp = max(int(entry.findtext(REPOMD + "timestamp", "")) for entry in entries)
-        self.rpm_dates[arch] = (int(revision) if revision is not None else None, timestamp)
+        self.rpm_timestamps[arch] = repomd_timestamp(entries)
         for entry in entries:
             location = rpm_location(entry, REPOMD)
             if not location.startswith("repodata/") or location in ("repodata/repomd.xml", "repodata/repomd.xml.asc"):
@@ -358,6 +373,16 @@ class Bucket:
         listing = self.s3("list-objects-v2", "--prefix", key, "--max-keys", "1", "--no-paginate")
         return any(item["Key"] == key for item in listing.get("Contents", []))
 
+    def get(self, key, path, *, allow_missing=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A role with prefix-scoped listing can receive 403 rather than 404 for a missing key.
+        missing = ("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound") if allow_missing else ()
+        if self.s3("get-object", "--key", key, path, expected_errors=missing) is not None:
+            return path
+        if self.has_object(key):
+            raise S3Error(f"Could not read the existing package repository object {key}")
+        return None
+
     def put(self, key, path, immutable=False, attempts=1):
         cache = INDEX_CACHE
         if key.rsplit("/", 1)[-1] in SIGNED_ROOTS:
@@ -380,16 +405,25 @@ class Bucket:
         if not immutable:
             self.s3("put-object", *args)
             return
-        sha256 = base64.b64encode(bytes.fromhex(digest(path))).decode()
+        sha256 = digest(path)
+        encoded_sha256 = base64.b64encode(bytes.fromhex(sha256)).decode()
         head = ("head-object", "--key", key, "--checksum-mode", "ENABLED")
-        current = self.s3(*head, expected_errors=("403", "404", "Forbidden", "NotFound"))
+        current = self.s3(*head, expected_errors=("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound"))
         if current is None:
+            # Only a 412 establishes that the key exists. Let a 409 retry the conditional PUT.
             created = self.s3("put-object", *args, "--if-none-match", "*",
-                              expected_errors=("PreconditionFailed", "ConditionalRequestConflict"))
+                              expected_errors=("412", "PreconditionFailed"))
             if created is not None:
                 return
             current = self.s3(*head)
-        if current.get("ChecksumSHA256") != sha256:
+        stored_sha256 = current.get("ChecksumSHA256")
+        if not stored_sha256:
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                previous = self.get(key, Path(temp) / "existing")
+                identical = digest(previous) == sha256
+        else:
+            identical = stored_sha256 == encoded_sha256
+        if not identical:
             raise ValueError(f"Write-once checksum conflict for {key}")
 
 
@@ -401,33 +435,40 @@ def ready_snapshot(staging, channel, origin, key, tag, deadline):
     while True:
         try:
             snapshot = Snapshot(staging, channel, origin, key).load()
-        except FetchError as error:
+            if not tag or snapshot.release(tag):
+                return snapshot
+        except SNAPSHOT_ERRORS as error:
             if time.monotonic() >= deadline:
                 raise ValueError(f"Packagecloud snapshot was unavailable: {error}") from error
         else:
-            if not tag or snapshot.release(tag):
-                return snapshot
             if time.monotonic() >= deadline:
                 raise ValueError(f"Packagecloud indexing did not finish for {tag} on all four package targets")
         time.sleep(10)
 
 
 def check_rollback(snapshot, staging, keyring_path, bucket):
-    try:
-        live = Snapshot(staging, snapshot.channel, PUBLIC, keyring_path).load()
-    except FetchError as error:
-        roots = (key for key in snapshot.indexes if key.rsplit("/", 1)[-1] in SIGNED_ROOTS)
-        # CloudFront can return 403 for a missing object. Confirm absence with the authorized S3 role.
-        if error.status in ("403", "404") and not any(bucket.has_object(key) for key in roots):
-            return
-        raise
-    if snapshot.apt_date < live.apt_date:
-        raise ValueError("Refusing to roll back the live APT InRelease date")
-    for arch, (revision, timestamp) in snapshot.rpm_dates.items():
-        live_revision, live_timestamp = live.rpm_dates[arch]
-        if (timestamp < live_timestamp or
-                (live_revision is not None and (revision is None or revision < live_revision))):
-            raise ValueError(f"Refusing to roll back the live RPM metadata for {arch}")
+    apt_key = f"apt/{snapshot.channel}/dists/any/InRelease"
+    current_apt = bucket.get(apt_key, staging / apt_key, allow_missing=True)
+    if current_apt is not None:
+        if snapshot.apt_date < inrelease_date(verified_inrelease(keyring_path, current_apt)):
+            raise ValueError("Refusing to roll back the stored APT InRelease date")
+
+    for arch, timestamp in snapshot.rpm_timestamps.items():
+        rpm_key = f"yum/{snapshot.channel}/{arch}/repodata/repomd.xml"
+        current_rpm = bucket.get(rpm_key, staging / rpm_key, allow_missing=True)
+        if current_rpm is None:
+            continue
+        signature = bucket.get(rpm_key + ".asc", staging / (rpm_key + ".asc"), allow_missing=True)
+        if signature is not None:
+            try:
+                verify_signature(keyring_path, signature, current_rpm)
+            except subprocess.CalledProcessError:
+                signature = None
+        if signature is None:
+            print(f"Previous RPM publish was partial for {arch}. Using the stored repomd.xml timestamp.", flush=True)
+        entries = ET.parse(current_rpm).getroot().findall(REPOMD + "data")
+        if timestamp < repomd_timestamp(entries):
+            raise ValueError(f"Refusing to roll back the stored RPM metadata for {arch}")
 
 
 def read_back(snapshot, staging, keyring_path, tag, production):
@@ -470,8 +511,8 @@ def mirror():
         deadline = time.monotonic() + 30 * 60
         for attempt in range(2):
             with tempfile.TemporaryDirectory(dir=root) as staging:
+                snapshot = ready_snapshot(Path(staging), channel, source, binary, tag, deadline)
                 try:
-                    snapshot = ready_snapshot(Path(staging), channel, source, binary, tag, deadline)
                     snapshot.verify_foreign_indexes()
                     snapshot.fetch_pool()
                     if tag:
@@ -483,7 +524,7 @@ def mirror():
                 bucket = Bucket(bucket_name)
                 check_rollback(snapshot, root / "before-publish", binary, bucket)
                 for key in snapshot.packages:
-                    bucket.put(key, snapshot.staging / key, immutable=True)
+                    bucket.put(key, snapshot.staging / key, immutable=True, attempts=3)
                 for key, path in snapshot.by_hash.items():
                     bucket.put(key, path, immutable=True, attempts=3)
                 for key, path in snapshot.index_data.items():
