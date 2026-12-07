@@ -2,14 +2,19 @@ package migrate
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/internal/testutil"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,6 +185,34 @@ func TestRollbackPolicyCleanupFailureContinuesToRestart(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, scheduled)
 
+}
+
+func TestRollbackKeepsOriginalSudoPolicyBeforeConfigSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo policy is Unix-only")
+	}
+	dir := setupTempDataDir(t)
+	confPath := filepath.Join(dir, "alpamon.conf")
+	const workspace = "https://source.example.invalid"
+	writeFile(t, confPath, "[server]\nurl="+workspace+"/\nid=test-id\nkey=test-key\n[ssl]\nverify=true\n")
+	backup, err := BackupConf(confPath)
+	require.NoError(t, err)
+	path := filepath.Join(dir, sudopolicy.Filename)
+	require.NoError(t, sudopolicy.Store(path, workspace, os.Geteuid()))
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(target.Close)
+	require.NoError(t, WritePending(&PendingState{BackupConfPath: backup, OldURL: workspace + "/", NewURL: target.URL}))
+	state, err := LoadPending()
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.NoError(t, rollback(state, confPath, true, "", func(time.Duration) error { return nil }))
+	settings := config.LoadConfig([]string{confPath}, "", "")
+	assert.Equal(t, workspace, settings.ServerURL)
+	_, blocked, err := sudopolicy.OpenWriter(path, settings.ServerURL, confPath, sudopolicy.RetryPath(policyRunDir()))
+	require.NoError(t, err)
+	assert.True(t, blocked)
 }
 
 func TestRollback_TolerantOfMissingBackup(t *testing.T) {

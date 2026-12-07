@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -79,14 +80,29 @@ func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
 }
 
 func TestRetiredCommandGroupSelection(t *testing.T) {
-	const group = "/agent/alpamon-command-retired"
+	const service = "/system.slice/alpamon.service"
+	const group = service + "/alpamon-command-retired"
 	am := newTestAuthManager()
 	am.addPIDCommandMapping(42, "retired", "alice", group)
 	am.RemovePIDCommandMapping(42, "retired")
 	for _, manager := range []*AuthManager{am, newTestAuthManager()} {
-		manager.systemdService = true
-		for _, path := range []string{group, group + "/worker", "/user.slice"} {
-			resolve := func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{group: path, processUID: "1000"} }
+		manager.systemdGroup = service
+		for _, tc := range []struct {
+			path    string
+			blocked bool
+			want    bool
+		}{
+			{path: group},
+			{path: group + "/worker"},
+			{path: "/user.slice", want: true},
+			{path: "/system.slice/alpamon-command-backup.service", want: true},
+			{path: "/system.slice/alpamon-command-backup.service", blocked: true},
+			{path: service + "/other/alpamon-command-worker", want: true},
+		} {
+			manager.UpdateBlockLocalSudo(tc.blocked)
+			resolve := func(int, int, sudoPeerBinding) sudoIdentity {
+				return sudoIdentity{group: tc.path, processUID: "1000"}
+			}
 			client, agent := net.Pipe()
 			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
 			go manager.handleSudoRequestWithIdentity(agent, resolve)
@@ -95,8 +111,63 @@ func TestRetiredCommandGroupSelection(t *testing.T) {
 			var response SudoApprovalResponse
 			require.NoError(t, json.NewDecoder(client).Decode(&response))
 			require.NoError(t, client.Close())
-			assert.Equal(t, path == "/user.slice", response.Approved)
+			assert.Equal(t, tc.want, response.Approved, tc.path)
 		}
+	}
+}
+
+func TestLocalSudoPolicyRetriesAfterDirectoryLockFailure(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		name := "same registration"
+		if changed {
+			name = "replacement registration"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "data")
+			unavailable := filepath.Join(root, "unavailable")
+			path := filepath.Join(dir, sudopolicy.Filename)
+			credential := filepath.Join(root, "registration")
+			retry := filepath.Join(root, sudopolicy.RetryFilename)
+			const registration = "[server]\nurl=https://example.invalid\nid=test-id\nkey="
+			require.NoError(t, os.WriteFile(credential, []byte(registration+"original\n"), 0600))
+			require.NoError(t, os.Mkdir(dir, 0700))
+			require.NoError(t, sudopolicy.Store(path, "one", os.Geteuid()))
+			require.NoError(t, os.Rename(dir, unavailable))
+
+			am := newTestAuthManager()
+			am.policyUID = os.Geteuid()
+			am.loadLocalSudoPolicy(path, "one", credential, retry)
+			client, agent := net.Pipe()
+			defer func() { _ = client.Close() }()
+			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+			go am.handleSudoRequestWithIdentity(agent, func(int, int, sudoPeerBinding) sudoIdentity { return sudoIdentity{} })
+			req := SudoApprovalRequest{Type: "sudo_approval", PID: 900, PPID: 901, RequestID: "900"}
+			require.NoError(t, json.NewEncoder(client).Encode(req))
+			var response SudoApprovalResponse
+			require.NoError(t, json.NewDecoder(client).Decode(&response))
+			assert.False(t, response.Approved)
+			assert.Equal(t, "No Authority", response.Reason)
+
+			require.NoError(t, os.Rename(unavailable, dir))
+			if changed {
+				require.NoError(t, os.WriteFile(credential, []byte(registration+"replacement\n"), 0600))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]bool{"block_local_sudo": false})
+			}))
+			t.Cleanup(server.Close)
+			previous := SwapAuthManager(am)
+			defer SwapAuthManager(previous)
+			syncAccessPolicy(&scheduler.Session{BaseURL: server.URL, Client: server.Client()})
+			restarted := newTestAuthManager()
+			restarted.loadLocalSudoPolicy(path, "one", credential, retry)
+			assert.Equal(t, changed, restarted.blockLocalSudo)
+			if !changed {
+				_, err := os.Stat(path)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
 	}
 }
 
@@ -105,7 +176,9 @@ func TestRetiredCommandGroupDuringShutdown(t *testing.T) {
 		for _, kind := range []string{"check_user", "sudo_approval"} {
 			am := newTestAuthManager()
 			am.sudoStopped = true
-			am.systemdService = managed
+			if managed {
+				am.systemdGroup = "/alpamon.service"
+			}
 			client, agent := net.Pipe()
 			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
 			resolve := func(int, int, sudoPeerBinding) sudoIdentity {

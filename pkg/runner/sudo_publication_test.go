@@ -176,7 +176,7 @@ func TestPendingSudoEnforcementOnAuthSocket(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					server := &fakeAlpacon{approvalBody: "{}"}
 					am := newHoldTestManager(t, server)
-					am.systemdService = true
+					am.systemdGroup = "/agent"
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					am.ctx = ctx

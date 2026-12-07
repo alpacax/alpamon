@@ -54,6 +54,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -365,8 +366,8 @@ func rollback(state *PendingState, confPath string, sslVerify bool, caCertPath s
 		return fmt.Errorf("stat backup: %w", statErr)
 	}
 
-	if err := sudopolicy.Revoke(filepath.Join(dataDirFn(), sudopolicy.Filename), sudopolicy.RetryPath(policyRunDir())); err != nil {
-		log.Warn().Err(err).Msg("Rollback: could not clear previous workspace sudo policy.")
+	if err := sudopolicy.RevokeExcept(filepath.Join(dataDirFn(), sudopolicy.Filename), sudopolicy.RetryPath(policyRunDir()), config.NormalizeServerURL(state.OldURL)); err != nil {
+		log.Warn().Err(err).Msg("Rollback: could not retire local sudo policy writer.")
 	}
 
 	BestEffortUnregister(state.NewURL, state.NewServerID, state.NewServerKey, sslVerify, caCertPath)

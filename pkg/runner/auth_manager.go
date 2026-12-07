@@ -231,7 +231,7 @@ type AuthManager struct {
 	policyWrite       func(bool, int) error
 	policyMu          sync.Mutex
 	policyDirty       bool
-	systemdService    bool
+	systemdGroup      string
 	blockLocalSudo    bool
 	detectLocalAccess bool
 	// outbox holds non-Alpacon access events until the server has them. Set
@@ -289,7 +289,9 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			pidToSessionMap: make(map[int]*SessionInfo),
 			session:         session,
 			peerCreds:       peerCredentials,
-			systemdService:  utils.HasSystemd() && filepath.Base(commandgroup.Path(os.Getpid())) == "alpamon.service",
+		}
+		if group := commandgroup.Path(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
+			authManager.systemdGroup = group
 		}
 		if runtime.GOOS != "windows" {
 			workspace := ""
@@ -1215,7 +1217,7 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 }
 
 func (am *AuthManager) retiredCommandGroup(id sudoIdentity) bool {
-	return am.systemdService && id.processUID != "0" && commandgroup.ContainsCommandGroup(id.group)
+	return id.processUID != "0" && commandgroup.ContainsCommandGroup(am.systemdGroup, id.group)
 }
 
 func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
@@ -1241,11 +1243,16 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	if owner == nil && identity.processUID != "0" && !identity.invalid {
 		am.waitForSudoGroup(ctx, identity.group)
 	}
-	peerGone := identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone
+	peerState := sudoPeerLive
+	if identity.peerState != nil {
+		peerState = identity.peerState()
+	}
+	peerGone := identity.invalid || peerState == sudoPeerGone
+	unconfirmedGroup := am.systemdGroup != "" && (identity.group == "" || identity.releaseFallback || peerState == sudoPeerUnknown || peerGone)
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
 	if disconnected || peerGone {
-		return identity, nil, false, nil, true
+		return identity, nil, unconfirmedGroup, nil, true
 	}
 	if owner == nil {
 		// Only the release SID or direct parent may establish a route.
@@ -1265,7 +1272,8 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	recordConflict := record.owner != nil && record.owner != owner &&
 		(record.positive || am.sudoOwnerLiveLocked(record.owner))
 	if owner == nil {
-		return identity, nil, identity.processUID != "0" && (groupEvidence || recordConflict), nil, false
+		managed := unconfirmedGroup || identity.processUID != "0" && (groupEvidence || recordConflict)
+		return identity, nil, managed, nil, false
 	}
 	if groupOwner != nil && groupOwner != owner || recordConflict {
 		return identity, nil, true, nil, false

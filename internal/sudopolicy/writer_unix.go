@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"golang.org/x/sys/unix"
@@ -35,8 +36,48 @@ func locked(path string, fn func() error) error {
 	return fn()
 }
 
-func OpenWriter(path, workspace, credential, retryPath string) (write func(bool, int) error, blocked bool, err error) {
+func OpenWriter(path, workspace, credential, retryPath string) (func(bool, int) error, bool, error) {
+	registration, registrationErr := readRegistration(credential)
+	write, blocked, err := openWriter(path, workspace, credential, retryPath, nil)
+	if write != nil || err == nil {
+		return write, blocked, err
+	}
+	if registrationErr != nil {
+		return nil, blocked, errors.Join(err, registrationErr)
+	}
+
+	// Retry initialization only while the startup registration is still current.
+	var mu sync.Mutex
+	return func(value bool, owner int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if write == nil && registration != nil {
+			next, _, err := openWriter(path, workspace, credential, retryPath, registration)
+			if next == nil && err != nil {
+				return err
+			}
+			write = next
+			registration = nil
+		}
+		if write == nil {
+			return nil
+		}
+		return write(value, owner)
+	}, blocked, err
+}
+
+func openWriter(path, workspace, credential, retryPath string, expected *config.ServerConfig) (write func(bool, int) error, blocked bool, err error) {
+	blocked = true
 	err = locked(path, func() error {
+		if expected != nil {
+			current, err := readRegistration(credential)
+			if errors.Is(err, os.ErrNotExist) || err == nil && *current != *expected {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		state, loadErr := Load(path, workspace)
 		blocked = state
 		lease := filepath.Join(filepath.Dir(path), writerName)
@@ -145,12 +186,24 @@ func removeIfPresent(path string) error {
 }
 
 func Revoke(path, retryPath string) error {
+	return revoke(path, retryPath, func() error { return Clear(path) })
+}
+
+// RevokeExcept retires the writer and preserves the saved block for workspace.
+func RevokeExcept(path, retryPath, workspace string) error {
+	return revoke(path, retryPath, func() error {
+		_, err := Load(path, workspace)
+		return err
+	})
+}
+
+func revoke(path, retryPath string, cleanPolicy func() error) error {
 	err := locked(path, func() error {
 		retryErr := errors.Join(removeIfPresent(retryPath), removeIfPresent(filepath.Join(filepath.Dir(path), fallbackName)))
 		if err := os.Remove(filepath.Join(filepath.Dir(path), writerName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(retryErr, err)
 		}
-		return errors.Join(retryErr, Clear(path))
+		return errors.Join(retryErr, cleanPolicy())
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

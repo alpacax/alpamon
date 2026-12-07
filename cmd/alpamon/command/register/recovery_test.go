@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,6 +194,29 @@ func TestRunRegister_ForceRetiresOldRegistrationAfterNewSucceeds(t *testing.T) {
 	data, readErr := os.ReadFile(cfg)
 	require.NoError(t, readErr)
 	assert.Contains(t, string(data), "id = new-id", "config must be rewritten with the new identity")
+}
+
+func TestRunRegister_ForceKeepsSudoPolicyWithTrailingSlash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo policy is Unix-only")
+	}
+	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
+	writeConf(t, cfg, serverURL, "old-id", "old-key")
+	require.NoError(t, sudopolicy.Store(localSudoPolicyPath, serverURL, os.Geteuid()))
+	serverURL += "/"
+	force = true
+	var started bool
+	startServiceFn = func() error {
+		started = true
+		settings := config.LoadConfig([]string{cfg}, "", "")
+		_, blocked, err := sudopolicy.OpenWriter(localSudoPolicyPath, settings.ServerURL, cfg, policyRetryPath)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		return nil
+	}
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.True(t, started)
+	assert.FileExists(t, localSudoPolicyPath)
 }
 
 func TestRunRegister_ForceStopsServiceEvenWhenPriorConfigUnreadable(t *testing.T) {

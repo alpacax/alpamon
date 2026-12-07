@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -158,6 +159,38 @@ func TestSudoPIDFDAcquisitionFailureDoesNotUseUnknownGeneration(t *testing.T) {
 	am.mu.Unlock()
 	assert.Nil(t, route)
 	assert.False(t, owned)
+}
+
+func TestRetiredCommandGroupWithUnknownSudoPeer(t *testing.T) {
+	const service = "/system.slice/alpamon.service"
+	const group = service + "/alpamon-command-retired"
+	for _, stopped := range []bool{false, true} {
+		t.Run("stopped="+strconv.FormatBool(stopped), func(t *testing.T) {
+			am := newTestAuthManager()
+			am.systemdGroup = service
+			am.sudoStopped = stopped
+			am.addPIDCommandMapping(42, "retired", "alice", group)
+			am.RemovePIDCommandMapping(42, "retired")
+			resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+				return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerUnknown }}, sudoProcessView{
+					unified: true,
+					sid:     func(pid int) (int, bool) { return pid, true },
+					group:   func(int) string { return group },
+					uid:     func(int) string { return "1000" },
+				})
+			}
+			client, agent := net.Pipe()
+			defer func() { _ = client.Close() }()
+			require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+			go am.handleSudoRequestWithIdentity(agent, resolve)
+			req := SudoApprovalRequest{Type: "sudo_approval", PID: 900, PPID: 901, RequestID: "900"}
+			require.NoError(t, json.NewEncoder(client).Encode(req))
+			var response SudoApprovalResponse
+			require.NoError(t, json.NewDecoder(client).Decode(&response))
+			assert.False(t, response.Approved)
+			assert.Equal(t, "No Authority", response.Reason)
+		})
+	}
 }
 
 // releaseSnapshotOwner mirrors v2.9.3's lookup using the map at its release

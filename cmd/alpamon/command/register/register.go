@@ -257,7 +257,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
-	if priorReg != nil && priorReg.URL != serverURL {
+	if priorReg != nil && config.NormalizeServerURL(priorReg.URL) != config.NormalizeServerURL(serverURL) {
 		if err := clearLocalSudoPolicy(); err != nil {
 			return fmt.Errorf("clear previous workspace sudo policy: %w", err)
 		}
@@ -490,7 +490,7 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/servers/servers/register/", strings.TrimSuffix(serverURL, "/"))
+	url := fmt.Sprintf("%s/api/servers/servers/register/", config.NormalizeServerURL(serverURL))
 	httpReq, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)

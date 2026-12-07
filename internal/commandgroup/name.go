@@ -4,12 +4,9 @@ import "strings"
 
 const prefix = "alpamon-command-"
 
-// ContainsCommandGroup checks a kernel cgroup path including nested worker groups.
-func ContainsCommandGroup(path string) bool {
-	for part := range strings.SplitSeq(path, "/") {
-		if strings.HasPrefix(part, prefix) {
-			return true
-		}
-	}
-	return false
+// ContainsCommandGroup checks for a direct command group or one of its descendants.
+func ContainsCommandGroup(parent, path string) bool {
+	relative, ok := strings.CutPrefix(path, parent+"/")
+	child, _, _ := strings.Cut(relative, "/")
+	return parent != "" && ok && strings.HasPrefix(child, prefix)
 }

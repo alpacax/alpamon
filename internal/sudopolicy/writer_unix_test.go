@@ -23,6 +23,19 @@ func TestRevokeClearsRetryBeforeLease(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestRevokeExceptClearsTargetPolicyAndRetiresWriter(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, Filename)
+	retry := filepath.Join(dir, RetryFilename)
+	write, _, err := OpenWriter(path, "target", filepath.Join(dir, "registration"), retry)
+	require.NoError(t, err)
+	require.NoError(t, write(true, os.Geteuid()))
+	require.NoError(t, RevokeExcept(path, retry, "restored"))
+	require.NoError(t, write(true, os.Geteuid()))
+	_, err = os.Stat(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestWriterRejectsChangedRegistrationContent(t *testing.T) {
 	dir := t.TempDir()
 	lease := filepath.Join(dir, writerName)
