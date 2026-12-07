@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 )
@@ -19,8 +20,9 @@ func runWorkerWithProgress(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	defer func() { _ = reader.Close() }()
 	cmd.ExtraFiles = []*os.File{writer}
-	// This marker is the worker's entire environment.
-	cmd.Env = []string{transferio.WorkerProgressEnv}
+	// The run-as user can read the worker's environment through /proc.
+	// Pass only the progress marker so the agent's environment stays private.
+	cmd.Env = []string{transferio.WorkerProgressEnv + "=1"}
 
 	err = cmd.Start()
 	_ = writer.Close()
@@ -36,6 +38,10 @@ func runWorkerWithProgress(ctx context.Context, cmd *exec.Cmd) error {
 		_, _ = io.Copy(io.Discard, transferio.Reader(context.Background(), reader, progress))
 	}()
 	err = cmd.Wait()
+	// Let the reader drain queued heartbeats without waiting for a retained writer to close.
+	if deadlineErr := reader.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); deadlineErr != nil {
+		_ = reader.Close()
+	}
 	<-done
 	return err
 }

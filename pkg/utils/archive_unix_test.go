@@ -79,7 +79,7 @@ func TestCreateZip_ListedIrregularPathIsSkipped(t *testing.T) {
 	// The shape a multi-select produces, and the only one that reaches this
 	// branch: several paths listed at once, one of them irregular. A lone
 	// FIFO is streamed without an archive and never gets here.
-	skipped, err := CreateZip(dest, []string{file, fifo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{file, fifo}, true, nil)
 	require.NoError(t, err)
 
 	r, err := zip.OpenReader(dest)
@@ -115,7 +115,7 @@ func TestCreateZip_UnreadableEntriesAreSkipped(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
 
 	dest := filepath.Join(dir, "out.zip")
-	skipped, err := CreateZip(dest, []string{demo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{demo}, true, nil)
 	require.NoError(t, err)
 
 	r, err := zip.OpenReader(dest)
@@ -157,7 +157,7 @@ func TestCreateZip_NothingArchivedIsAnError(t *testing.T) {
 	dest := filepath.Join(dir, "out.zip")
 	// Skipping every path leaves an archive holding nothing, and the caller
 	// keys off the exit code, so success here would read as a finished download.
-	skipped, err := CreateZip(dest, []string{demo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{demo}, true, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, os.ErrPermission)
 	require.Len(t, skipped, 1)

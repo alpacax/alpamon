@@ -15,14 +15,16 @@ const fileIdleTimeout = time.Minute
 var errFileIdle = errors.New("file transfer idle timeout")
 
 type idleWatchdog struct {
-	context.Context
-	start time.Time
-	last  atomic.Int64
+	start   time.Time
+	last    atomic.Int64
+	stopped chan struct{}
 }
 
-func newIdleWatchdog(ctx context.Context, idle time.Duration) (*idleWatchdog, context.CancelFunc) {
+type idleWatchdogKey struct{}
+
+func newIdleWatchdog(ctx context.Context, idle time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	w := &idleWatchdog{Context: ctx, start: time.Now()}
+	w := &idleWatchdog{start: time.Now(), stopped: make(chan struct{})}
 	timer := time.NewTimer(idle)
 	go func() {
 		defer timer.Stop()
@@ -30,8 +32,13 @@ func newIdleWatchdog(ctx context.Context, idle time.Duration) (*idleWatchdog, co
 			select {
 			case <-ctx.Done():
 				return
+			case <-w.stopped:
+				return
 			case <-timer.C:
 				last := w.last.Load()
+				if last < 0 {
+					return
+				}
 				remaining := idle - (time.Since(w.start) - time.Duration(last))
 				// Claim expiration only if no I/O advanced last after the read.
 				if remaining <= 0 && w.last.CompareAndSwap(last, -1) {
@@ -42,7 +49,7 @@ func newIdleWatchdog(ctx context.Context, idle time.Duration) (*idleWatchdog, co
 			}
 		}
 	}()
-	return w, func() { cancel(nil) }
+	return context.WithValue(ctx, idleWatchdogKey{}, w), func() { cancel(nil) }
 }
 
 func (w *idleWatchdog) Touch() {
@@ -54,16 +61,20 @@ func (w *idleWatchdog) Touch() {
 	}
 }
 
+func (w *idleWatchdog) stop() {
+	if w.last.Swap(-1) >= 0 {
+		close(w.stopped)
+	}
+}
+
 func copyTransfer(ctx context.Context, dst io.Writer, src io.Reader) error {
 	progress := transferProgress(ctx)
 	_, err := io.Copy(transferio.Writer(ctx, dst, progress), transferio.Reader(ctx, src, progress))
 	return err
 }
 
-// File transfer stages receive the watchdog itself. Capture its progress callback
-// before deriving a context for an operation.
 func transferProgress(ctx context.Context) func(int) {
-	if w, ok := ctx.(*idleWatchdog); ok {
+	if w, ok := ctx.Value(idleWatchdogKey{}).(*idleWatchdog); ok {
 		return func(n int) {
 			if n > 0 {
 				w.Touch()

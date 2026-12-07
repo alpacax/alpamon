@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// The archive worker exists because CreateZip walks and opens the requested
+// The archive worker exists because in-process archiving walks and opens the requested
 // paths in-process. alpamon runs as root, so doing that in the agent applies
 // root's credentials to every open and the requesting user's filesystem
 // permissions never enter into it. Running the same work in a child process

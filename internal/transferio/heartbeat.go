@@ -7,7 +7,7 @@ import (
 
 const (
 	// WorkerProgressEnv marks an archive or extract child with a progress pipe on fd 3.
-	WorkerProgressEnv = "ALPAMON_WORKER_PROGRESS=1"
+	WorkerProgressEnv = "ALPAMON_WORKER_PROGRESS"
 
 	heartbeatBytes    = 1 << 20
 	heartbeatInterval = time.Second
@@ -17,7 +17,7 @@ const (
 // bytes promptly, then batches them by size or time. A zero count flushes
 // pending progress at an entry boundary. Standalone invocations have no pipe.
 func WorkerProgress() func(int) {
-	if os.Getenv("ALPAMON_WORKER_PROGRESS") != "1" {
+	if os.Getenv(WorkerProgressEnv) != "1" {
 		return nil
 	}
 	// The worker exits when its subcommand finishes, closing the descriptor.

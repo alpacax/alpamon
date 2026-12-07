@@ -122,7 +122,7 @@ func TestRunExtractWorker_StopsAfterCancellation(t *testing.T) {
 	require.NoError(t, os.WriteFile(firstSource, []byte(first), 0600))
 	require.NoError(t, os.WriteFile(secondSource, []byte("bbb"), 0600))
 	// The compressed entry fits in one input read, while writing it takes multiple chunks.
-	_, err := CreateZip(zipPath, []string{firstSource, secondSource}, false)
+	_, err := CreateZipWithProgress(t.Context(), zipPath, []string{firstSource, secondSource}, false, nil)
 	require.NoError(t, err)
 	dest := filepath.Join(dir, "out")
 	firstPath := filepath.Join(dest, "a.txt")

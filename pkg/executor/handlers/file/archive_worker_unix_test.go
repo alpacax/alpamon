@@ -132,7 +132,7 @@ func TestMakeArchive_ReportsWhatItCouldNotRead(t *testing.T) {
 		t.Skip("root reads a 0000 directory whatever its mode says")
 	}
 
-	// CreateZip resolves the listed root before walking, so the paths it
+	// The archive builder resolves the listed root before walking, so the paths it
 	// reports are resolved too. On darwin t.TempDir() sits under /var, which is
 	// a link to /private/var, and an unresolved expectation would never match.
 	dir, err := filepath.EvalSymlinks(t.TempDir())

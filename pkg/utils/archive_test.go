@@ -22,7 +22,7 @@ import (
 // goes missing.
 func requireZip(t *testing.T, dest string, paths []string, recursive bool) {
 	t.Helper()
-	skipped, err := CreateZip(dest, paths, recursive)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, paths, recursive, nil)
 	require.NoError(t, err)
 	require.Empty(t, skipped)
 }
@@ -791,7 +791,7 @@ func TestCreateZipAndUnzip_SelfReferentialLinkSurvives(t *testing.T) {
 		t.Skip("Unix-specific behavior")
 	}
 
-	// The host allows x -> x on disk, so CreateZip archives it and the round
+	// The host allows x -> x on disk, so the archive stores it and the round
 	// trip must not end in a rejection.
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")

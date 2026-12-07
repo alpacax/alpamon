@@ -16,7 +16,7 @@ func TestPut_ErrorNamesOnlyTheHost(t *testing.T) {
 	closedURL := closed.URL
 	closed.Close()
 
-	_, _, err := Put(t.Context(), closedURL+"/bucket/secret-path?X-Amz-Signature=secret-sig", strings.NewReader("x"), 1, 0)
+	_, _, err := Put(t.Context(), closedURL+"/bucket/secret-path?X-Amz-Signature=secret-sig", strings.NewReader("x"), 1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), strings.TrimPrefix(closedURL, "http://"))
 	assert.NotContains(t, err.Error(), "secret")

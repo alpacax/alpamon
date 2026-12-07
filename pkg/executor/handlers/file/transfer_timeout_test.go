@@ -5,14 +5,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,6 +65,27 @@ func (r *uploadBytes) Read(p []byte) (int, error) {
 func TestDownloadTimesOutOneMinuteAfterTheLastByte(t *testing.T) {
 	testTimedDownload(t, []time.Duration{5 * time.Second, 40 * time.Second}, true,
 		105*time.Second, "Command timed out after 1m0s")
+}
+
+func TestDownloadTimesOutWhenNoBytesArrive(t *testing.T) {
+	testTimedDownload(t, nil, true, time.Minute, "Command timed out after 1m0s")
+}
+
+func TestTransferProgressSurvivesContextWrapping(t *testing.T) {
+	type testKey struct{}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := newIdleWatchdog(t.Context(), time.Minute)
+		defer stop()
+		wrapped := context.WithValue(ctx, testKey{}, "test")
+		start := time.Now()
+
+		<-time.After(45 * time.Second)
+		require.NoError(t, copyTransfer(wrapped, io.Discard, strings.NewReader("progress")))
+		<-ctx.Done()
+
+		assert.ErrorIs(t, context.Cause(ctx), errFileIdle)
+		assert.Equal(t, 105*time.Second, time.Since(start))
+	})
 }
 
 func TestDownloadContinuesPastTenMinutesWhileBytesMove(t *testing.T) {
@@ -119,19 +143,73 @@ func TestIdleTimeoutCancelsPutWhenTheServerStopsReading(t *testing.T) {
 	assert.Less(t, source.read.Load(), int64(size), "the socket blocked before the upload body was consumed")
 }
 
+func TestMultipartResponseWaitUsesTheCommandDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		limit bool
+	}{
+		{name: "response after one minute", delay: 70 * time.Second},
+		{name: "no response before the ceiling", delay: 2 * time.Hour, limit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const payload = "upload contents"
+			path := filepath.Join(t.TempDir(), "source.txt")
+			require.NoError(t, os.WriteFile(path, []byte(payload), 0600))
+			synctest.Test(t, func(t *testing.T) {
+				transport := transferRoundTripper(func(req *http.Request) (*http.Response, error) {
+					defer func() { _ = req.Body.Close() }()
+					body, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					assert.Contains(t, string(body), payload)
+					// Report the same transport event as net/http after writing the body.
+					if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteRequest != nil {
+						trace.WroteRequest(httptrace.WroteRequestInfo{})
+					}
+					timer := time.NewTimer(tc.delay)
+					defer timer.Stop()
+					select {
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					case <-timer.C:
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					}
+				})
+				session := &scheduler.Session{BaseURL: "https://example.test", Client: &http.Client{Transport: transport}}
+				h := NewFileHandler(nil, session)
+				h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
+				start := time.Now()
+				code, message, err := h.Execute(t.Context(), common.Upload.String(), &common.CommandArgs{
+					Content: "/upload", Paths: []string{utils.ToWirePath(path)},
+				})
+				if tc.limit {
+					assert.ErrorIs(t, err, context.DeadlineExceeded)
+					assert.Equal(t, common.TimeoutExitCode, code)
+					assert.Equal(t, "Command timed out after 1h0m0s", message)
+					assert.Equal(t, time.Hour, time.Since(start))
+				} else {
+					require.NoError(t, err)
+					assert.Zero(t, code)
+					assert.Equal(t, tc.delay, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
 func testTimedDownload(t *testing.T, delays []time.Duration, stall bool, elapsed time.Duration, timeout string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "download")
 	synctest.Test(t, func(t *testing.T) {
 		h := NewFileHandler(nil, nil)
 		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
-		h.transport = transferRoundTripper(func(req *http.Request) (*http.Response, error) {
+		stubFileHTTPTransport(t, transferRoundTripper(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode:    http.StatusOK,
 				Body:          io.NopCloser(&timedTransferBody{ctx: req.Context(), delays: delays, stall: stall}),
 				ContentLength: -1,
 			}, nil
-		})
+		}))
 		start := time.Now()
 		code, message, err := h.Execute(t.Context(), common.Download.String(), &common.CommandArgs{
 			Type: "url", Content: "https://example.test/file", Path: utils.ToWirePath(path),
@@ -151,4 +229,13 @@ func testTimedDownload(t *testing.T, delays []time.Duration, stall bool, elapsed
 		}
 		assert.Equal(t, elapsed, time.Since(start))
 	})
+}
+
+func stubFileHTTPTransport(t *testing.T, transport http.RoundTripper) {
+	t.Helper()
+	original := fileHTTPClient
+	t.Cleanup(func() { fileHTTPClient = original })
+	fileHTTPClient = func() *http.Client {
+		return &http.Client{Transport: transport}
+	}
 }

@@ -78,7 +78,7 @@ type deferredEntry struct {
 	path string
 }
 
-// CreateZip creates a zip archive at destPath containing the specified paths.
+// CreateZipWithProgress creates a zip archive at destPath containing the specified paths.
 // If recursive is true and a path is a directory, its contents are included
 // recursively. A directory holding nothing gets an entry of its own, since it
 // has no contents to carry it across.
@@ -94,11 +94,8 @@ type deferredEntry struct {
 // does a read that fails once an entry is already being written. An archive that
 // holds nothing while something was skipped is an error too: an empty archive is
 // a failed request, not a partial one.
-func CreateZip(destPath string, paths []string, recursive bool) ([]SkippedEntry, error) {
-	return CreateZipWithProgress(context.Background(), destPath, paths, recursive, nil)
-}
-
-// CreateZipWithProgress reports archive writes and source reads in bytes.
+//
+// Progress reports archive writes and source reads in bytes.
 // A zero count marks a boundary where pending progress can be flushed.
 func CreateZipWithProgress(ctx context.Context, destPath string, paths []string, recursive bool, progress func(int)) (_ []SkippedEntry, err error) {
 	if err := ctx.Err(); err != nil {
@@ -117,15 +114,6 @@ func CreateZipWithProgress(ctx context.Context, destPath string, paths []string,
 	}()
 
 	return writeZip(ctx, f, paths, recursive, progress)
-}
-
-// WriteZip writes the archive CreateZip describes to dst instead of to a path,
-// so a caller that already holds the destination open can hand over the file
-// descriptor. The archive worker runs demoted and writes to the descriptor it
-// inherits, which is how the requesting user's credentials end up applied to
-// every open below.
-func WriteZip(dst io.Writer, paths []string, recursive bool) ([]SkippedEntry, error) {
-	return writeZip(context.Background(), dst, paths, recursive, nil)
 }
 
 func writeZip(ctx context.Context, dst io.Writer, paths []string, recursive bool, progress func(int)) (skipped []SkippedEntry, err error) {
@@ -414,7 +402,7 @@ func unzipFile(ctx context.Context, f *os.File, destDir string, progress func(in
 // Used when the caller has pre-validated the same handle to close TOCTOU windows.
 //
 // A link entry—the target path as the body with ModeSymlink set, the layout
-// CreateZip writes—comes back as a real symlink, dropped on a Windows host that
+// CreateZipWithProgress writes—comes back as a real symlink, dropped on a Windows host that
 // makes none rather than failing the whole extraction.
 //
 // Nothing may leave destDir: an escaping entry name, a link target that lands

@@ -287,11 +287,9 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 
 	if runErr != nil {
-		// erc.err alone does not prove tee opened path: a tee that cannot open a pre-existing
-		// file still drains stdin to EOF and exits nonzero, so a source read failure can arrive
-		// with the target untouched. Only remove it when this call created it, and--same as the
-		// rm -f in the script above--under the requester's own permissions, not root's.
-		if erc.err != nil && createdTarget {
+		// A canceled copy can stop in a pipe write or between reads without a source error.
+		// Only clean up a new destination, under the requester's permissions.
+		if (erc.err != nil || writeErr != nil || ctx.Err() != nil) && createdTarget {
 			if fi, statErr := os.Lstat(path); statErr == nil && !fi.IsDir() {
 				removeAsRequester(ctx, path, sysProcAttr)
 			}

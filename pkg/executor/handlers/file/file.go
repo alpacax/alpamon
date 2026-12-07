@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/user"
@@ -27,12 +28,13 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+var fileHTTPClient = utils.NewHTTPClient
+
 // FileHandler handles file transfer commands
 type FileHandler struct {
 	*common.BaseHandler
 	apiSession common.APISession
 	demote     func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error)
-	transport  http.RoundTripper
 }
 
 // base64Reader wraps a base64 decoder and re-tags decode errors for clearer diagnostics.
@@ -100,7 +102,7 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 	switch cmd {
 	case common.Upload.String():
 		code, message = h.handleUpload(ctx, args)
-		h.statFileTransfer(code, download, message, args)
+		h.statFileTransfer(ctx, code, download, message, args)
 	case common.Download.String():
 		code, message, err = h.handleDownload(ctx, args)
 	case common.Rm.String():
@@ -236,7 +238,7 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 			return 1, err.Error(), nil
 		}
 		code, message = h.fileDownload(ctx, args, sysProcAttr)
-		h.statFileTransfer(code, upload, message, args)
+		h.statFileTransfer(ctx, code, upload, message, args)
 	} else {
 		// Each file entry may target a different user/group, so demote
 		// per file to get the correct sysProcAttr and home directory
@@ -262,11 +264,11 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 				log.Error().Err(err).Str("username", cmdArgs.Username).Msg("Failed to demote user.")
 				code = 1
 				message = err.Error()
-				h.statFileTransfer(code, upload, message, cmdArgs)
+				h.statFileTransfer(ctx, code, upload, message, cmdArgs)
 				continue
 			}
 			code, message = h.fileDownload(ctx, cmdArgs, sysProcAttr)
-			h.statFileTransfer(code, upload, message, cmdArgs)
+			h.statFileTransfer(ctx, code, upload, message, cmdArgs)
 		}
 	}
 
@@ -529,6 +531,16 @@ func (h *FileHandler) makeArchive(ctx context.Context, paths []string, bulk, rec
 //     (it Close()s src and propagates non-nil errors via pw.CloseWithError).
 //   - Pre-handoff failures: closes src directly so it never leaks.
 func (h *FileHandler) fileUpload(ctx context.Context, args *common.CommandArgs, src io.ReadCloser, size int64, fileName string, recursive bool) (int, error) {
+	if w, ok := ctx.Value(idleWatchdogKey{}).(*idleWatchdog); ok {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			// Body reads can finish before the transport reports writing the request.
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					w.stop()
+				}
+			},
+		})
+	}
 	progress := transferProgress(ctx)
 	source := transferio.ReadCloser(ctx, src, progress)
 	if args.UseBlob {
@@ -537,7 +549,7 @@ func (h *FileHandler) fileUpload(ctx context.Context, args *common.CommandArgs, 
 		// surfaces via Close(), and *os.File on Windows is not double-closed
 		// (returns os.ErrClosed on the second Close, which would otherwise be
 		// reported as a failed upload even though the PUT succeeded).
-		_, code, err := utils.Put(ctx, args.Content, io.NopCloser(source), size, 0)
+		_, code, err := utils.Put(ctx, args.Content, io.NopCloser(source), size)
 		if cerr := src.Close(); err == nil && cerr != nil {
 			return code, cerr
 		}
@@ -600,10 +612,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	}
 
 	// lgtm[go/request-forgery]: Intentional - Admin-specified URL for file content
-	client := utils.NewHTTPClient()
-	if h.transport != nil {
-		client.Transport = h.transport
-	}
+	client := fileHTTPClient()
 	client.CheckRedirect = utils.ServerOnlyAuthorization(parsedServerURL)
 	resp, err := client.Do(req) // lgtm[go/request-forgery]
 	if err != nil {
@@ -634,12 +643,15 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 }
 
 // statFileTransfer reports the file transfer status
-func (h *FileHandler) statFileTransfer(code int, transferType transferType, message string, args *common.CommandArgs) {
+func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferType transferType, message string, args *common.CommandArgs) {
 	if scheduler.Rqueue == nil {
 		log.Warn().Msg("Request queue not initialized, skipping stat")
 		return
 	}
 
+	if cause := context.Cause(ctx); cause == errFileIdle {
+		code, message = common.TimeoutExitCode, cause.Error()
+	}
 	statURL := fmt.Sprint(args.URL + "stat/")
 	isSuccess := code == 0
 

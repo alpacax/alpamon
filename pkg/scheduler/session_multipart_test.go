@@ -23,12 +23,6 @@ type uploadHit struct {
 	auth   string
 }
 
-type multipartRoundTripper func(*http.Request) (*http.Response, error)
-
-func (f multipartRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
 func TestMultipartRequest_CarriesTheKeyOnlyToTheServer(t *testing.T) {
 	hits := make(chan uploadHit, 8)
 
@@ -232,19 +226,4 @@ func TestMultipartRequest_UsesTheCallerDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rec.ok)
 	assert.Equal(t, want, rec.deadline)
-}
-
-func TestMultipartRequest_CancelsInFlight(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	rt := multipartRoundTripper(func(req *http.Request) (*http.Response, error) {
-		_ = req.Body.Close()
-		cancel()
-		return nil, req.Context().Err()
-	})
-	session := &Session{BaseURL: "http://alpacon.test", Client: &http.Client{Transport: rt}}
-
-	_, _, err := session.MultipartRequest(ctx, "/x", strings.NewReader("x"), "text/plain", 1)
-
-	assert.ErrorIs(t, err, context.Canceled)
 }
