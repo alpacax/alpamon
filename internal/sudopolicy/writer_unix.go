@@ -18,6 +18,8 @@ import (
 const writerName = "local-sudo-writer"
 const fallbackName = "local-sudo-writer-pending"
 
+var errReadRegistration = errors.New("could not read server registration")
+
 type policyWriter struct {
 	mu           sync.Mutex
 	path         string
@@ -44,7 +46,7 @@ func OpenWriter(path, credential, retryPath string, registration config.ServerCo
 		generation:   rand.Text(),
 	}
 	allowed, err := writer.current()
-	if err != nil || !allowed {
+	if !allowed && !errors.Is(err, errReadRegistration) {
 		return nil, true, err
 	}
 
@@ -54,11 +56,19 @@ func OpenWriter(path, credential, retryPath string, registration config.ServerCo
 	if reserveErr == nil {
 		writer.active = retryPath
 	}
+	if err != nil {
+		if writer.active == "" {
+			return nil, true, errors.Join(err, reserveErr)
+		}
+		return writer.write, true, err
+	}
 	blocked := true
 	err = locked(path, func() error {
 		allowed, err := writer.current()
-		if err != nil || !allowed {
-			writer.active = ""
+		if !allowed {
+			if !errors.Is(err, errReadRegistration) {
+				writer.active = ""
+			}
 			return err
 		}
 		var loadErr error
@@ -138,10 +148,17 @@ func (w *policyWriter) promote() error {
 func (w *policyWriter) write(value bool, owner int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.active == "" {
+		return nil
+	}
 	return locked(w.path, func() error {
 		allowed, err := w.current()
-		if err != nil || !allowed {
+		if err != nil {
 			return err
+		}
+		if !allowed {
+			w.active = ""
+			return nil
 		}
 		if w.active != w.primary {
 			if err := w.promote(); err != nil {
@@ -217,7 +234,7 @@ func locked(path string, fn func() error) error {
 func readRegistration(path string) (*config.ServerConfig, error) {
 	registration, err := config.ReadServer(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("could not read server registration")
+		return nil, errReadRegistration
 	}
 	return registration, err
 }

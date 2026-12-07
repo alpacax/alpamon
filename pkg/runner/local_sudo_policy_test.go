@@ -90,6 +90,71 @@ func TestLocalSudoPolicyPersistenceFailure(t *testing.T) {
 
 }
 
+func TestLocalSudoPolicyRetriesAfterStartupRegistrationReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		key       string
+		revoke    bool
+		wantBlock bool
+	}{
+		{name: "same registration", key: "original", wantBlock: true},
+		{name: "different registration", key: "replacement"},
+		{name: "removed registration"},
+		{name: "revoked while reading failed", key: "original", revoke: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, sudopolicy.Filename)
+			credential := filepath.Join(dir, "registration")
+			retry := filepath.Join(dir, sudopolicy.RetryFilename)
+			const workspace = "https://example.invalid"
+			registration := writePolicyTestRegistration(t, credential, workspace, "original")
+			require.NoError(t, os.Remove(credential))
+			require.NoError(t, os.Mkdir(credential, 0700))
+			am := newTestAuthManager()
+			am.policyUID = os.Geteuid()
+			am.loadLocalSudoPolicy(path, credential, retry, registration)
+			assert.True(t, am.blockLocalSudo)
+			assert.FileExists(t, retry)
+
+			require.NoError(t, os.Remove(credential))
+			if tc.key != "" {
+				writePolicyTestRegistration(t, credential, workspace, tc.key)
+			}
+			if tc.revoke {
+				require.NoError(t, sudopolicy.Revoke(path, retry))
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]bool{"block_local_sudo": true})
+			}))
+			t.Cleanup(server.Close)
+			previous := SwapAuthManager(am)
+			defer SwapAuthManager(previous)
+			session := &scheduler.Session{BaseURL: server.URL, Client: server.Client()}
+			syncAccessPolicy(session)
+			if tc.key != "original" {
+				writePolicyTestRegistration(t, credential, workspace, "original")
+				am.UpdateBlockLocalSudo(false)
+				syncAccessPolicy(session)
+			}
+			if tc.revoke {
+				_, err := os.Stat(retry)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+			if !tc.wantBlock {
+				_, err := os.Stat(path)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+			restarted := newTestAuthManager()
+			restarted.loadLocalSudoPolicy(path, credential, retry, registration)
+			SwapAuthManager(restarted)
+			syncAccessPolicy(&scheduler.Session{BaseURL: workspace, Client: &http.Client{Transport: offlinePolicyTransport{}}})
+			assert.Equal(t, tc.wantBlock, restarted.blockLocalSudo)
+		})
+	}
+}
+
 func TestRetiredCommandGroupSelection(t *testing.T) {
 	const service = "/system.slice/alpamon.service"
 	const group = service + "/alpamon-command-retired"
