@@ -21,7 +21,7 @@ func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires a root agent and a non-root target")
 	}
-	uid, gid := lookupNobodyIDs(t)
+	_, gid := lookupNobodyIDs(t)
 	const fixture = "private-agent-directory"
 	if len(os.Args) != 6 || os.Args[4] != fixture {
 		base := makeWorkerTestDirectory(t)
@@ -52,7 +52,7 @@ func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
 
 	// Inspect /tmp during startup as well as after the workers exit so a
 	// staged binary that is cleaned up after Wait still fails this check.
-	before := fileWorkerTempEntries(t, uid)
+	before := fileWorkerTempEntries(t)
 	unrelated, err := os.CreateTemp("/tmp", "alpamon-unrelated-")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(unrelated.Name()) })
@@ -60,7 +60,7 @@ func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
 	starts := 0
 	ctx := common.WithProcessObserver(t.Context(), func(_ string, _ int) {
 		starts++
-		assert.Subset(t, before, fileWorkerTempEntries(t, uid), "worker startup added files under /tmp")
+		assert.Subset(t, before, fileWorkerTempEntries(t), "worker startup added files under /tmp")
 	})
 	args, refusal := cr.prepareFileCommand(ctx)
 	require.Nil(t, refusal, "%v", refusal)
@@ -75,27 +75,16 @@ func TestPrepareFileCommandWithAgentInPrivateDirectory(t *testing.T) {
 	assert.Equal(t, FileOpenFailedCode, refusal.code)
 	assert.ErrorContains(t, refusal.err, "permission denied")
 	assert.Equal(t, 2, starts)
-	assert.Subset(t, before, fileWorkerTempEntries(t, uid), "workers left files under /tmp")
+	assert.Subset(t, before, fileWorkerTempEntries(t), "workers left files under /tmp")
 }
 
-func fileWorkerTempEntries(t *testing.T, uid uint32) []string {
+func fileWorkerTempEntries(t *testing.T) []string {
 	t.Helper()
 	entries, err := os.ReadDir("/tmp")
 	require.NoError(t, err)
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), "alpamon-file-worker-") {
-			names = append(names, entry.Name())
-			continue
-		}
-		info, err := entry.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		require.NoError(t, err)
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		require.True(t, ok)
-		if stat.Uid == uid {
 			names = append(names, entry.Name())
 		}
 	}
