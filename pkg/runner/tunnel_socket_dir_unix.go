@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const tunnelSocketDirName = "tunnels"
+
 func ensureTunnelSocketDir(runDir string, daemon *syscall.Credential) (*os.File, error) {
 	if err := os.Mkdir(runDir, 0750); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("failed to create runtime directory: %w", err)
@@ -33,16 +35,15 @@ func ensureTunnelSocketDir(runDir string, daemon *syscall.Credential) (*os.File,
 		return nil, fmt.Errorf("runtime directory must be owned by the agent and writable only by its owner")
 	}
 
-	const name = "tunnels"
-	if err := unix.Mkdirat(parent, name, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+	if err := unix.Mkdirat(parent, tunnelSocketDirName, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return nil, fmt.Errorf("failed to create tunnel socket directory: %w", err)
 	}
 	allowed, owner := tunnelSocketDirPolicy(daemon, euid)
-	fd, err := openTunnelSocketDir(parent, name, owner, allowed...)
+	fd, err := openTunnelSocketDir(parent, tunnelSocketDirName, owner, allowed...)
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(runDir, name)), nil
+	return os.NewFile(uintptr(fd), filepath.Join(runDir, tunnelSocketDirName)), nil
 }
 
 // tunnelSocketDirPolicy returns the owners a pre-existing tunnel socket dir may have

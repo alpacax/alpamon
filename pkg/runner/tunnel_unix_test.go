@@ -156,10 +156,12 @@ func TestTunnelDaemonUsesInheritedDirectoryWhenRootOrNonRoot(t *testing.T) {
 		daemon = &syscall.Credential{Uid: uid, Gid: gid}
 		executable = copyWorkerTestExecutable(t, base, executable)
 	}
-	runDir := filepath.Join(base, "run")
-	dir, err := ensureTunnelSocketDir(runDir, daemon)
+	runDir := filepath.Join(base, strings.Repeat("d", 120))
+	dir, socketPath, tempDir, err := prepareTunnelSocket(runDir, socketName, daemon)
 	require.NoError(t, err)
+	t.Cleanup(func() { removeTunnelSocketTempDir(tempDir) })
 	t.Cleanup(func() { _ = dir.Close() })
+	assert.NotEmpty(t, tempDir)
 
 	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^"+t.Name()+"$", "--", socketName)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: daemon}
@@ -167,16 +169,23 @@ func TestTunnelDaemonUsesInheritedDirectoryWhenRootOrNonRoot(t *testing.T) {
 	cmd.Env = []string{}
 	cmd.Stderr = os.Stderr
 	require.NoError(t, cmd.Start())
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
 
-	tc := &TunnelClient{ctx: t.Context(), daemonSocket: filepath.Join(dir.Name(), socketName)}
+	tc := &TunnelClient{ctx: t.Context(), daemonCmd: cmd, daemonSocket: socketPath, daemonTempDir: tempDir}
+	t.Cleanup(tc.stopTunnelRelay)
 	require.NoError(t, tc.waitForDaemonReady())
-	info, err := os.Stat(runDir)
+	info, err := os.Stat(filepath.Dir(dir.Name()))
 	require.NoError(t, err)
 	assert.Zero(t, info.Mode().Perm()&0007)
+
+	tc.stopTunnelRelay()
+	_, err = os.Stat(tempDir)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestPrepareTunnelSocketRejectsAnOverlongSocketName(t *testing.T) {
+	dir, _, _, err := prepareTunnelSocket(t.TempDir(), strings.Repeat("s", 120), nil)
+	require.ErrorContains(t, err, "exceeding the Unix socket limit")
+	assert.Nil(t, dir)
 }
 
 func TestTunnelDaemonEnvironment(t *testing.T) {

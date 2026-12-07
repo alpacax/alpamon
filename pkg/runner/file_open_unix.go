@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +26,7 @@ const (
 	fileEntrypointMissing    = "no such file or directory"
 	fileEntrypointDenied     = "permission denied"
 	fileEntrypointNotRegular = "not a regular file"
+	fileEntrypointErrno      = "errno "
 )
 
 var errFileEntrypointNotRegular = errors.New(fileEntrypointNotRegular)
@@ -45,12 +48,20 @@ func (s *fileEntrypointStderr) reason() string {
 	if s.truncated || s.size == 0 || s.data[s.size-1] != '\n' {
 		return ""
 	}
-	switch reason := string(s.data[:s.size-1]); reason {
+	reason := string(s.data[:s.size-1])
+	switch reason {
 	case fileEntrypointMissing, fileEntrypointDenied, fileEntrypointNotRegular:
 		return reason
-	default:
+	}
+	code, ok := strings.CutPrefix(reason, fileEntrypointErrno)
+	if !ok {
 		return ""
 	}
+	errno, err := strconv.ParseUint(code, 10, 31)
+	if err != nil || errno == 0 {
+		return ""
+	}
+	return syscall.Errno(errno).Error()
 }
 
 // O_NONBLOCK lets the descriptor check reject a FIFO without waiting for a writer.
@@ -73,9 +84,10 @@ func copyFileEntrypoint(dst io.Writer, path string) error {
 	return err
 }
 
-// RunFileEntrypointWorker reports recognized file errors as fixed reasons on stderr.
+// RunFileEntrypointWorker reports file errors as fixed reasons or errno codes on stderr.
 func RunFileEntrypointWorker(dst, stderr io.Writer, path string) error {
 	err := copyFileEntrypoint(dst, path)
+	var errno syscall.Errno
 	var reason string
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -84,6 +96,8 @@ func RunFileEntrypointWorker(dst, stderr io.Writer, path string) error {
 		reason = fileEntrypointDenied
 	case errors.Is(err, errFileEntrypointNotRegular):
 		reason = fileEntrypointNotRegular
+	case errors.As(err, &errno):
+		reason = fileEntrypointErrno + strconv.FormatUint(uint64(errno), 10)
 	default:
 		return err
 	}
@@ -126,16 +140,37 @@ func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, gr
 func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, path, username string, attr *syscall.SysProcAttr) error {
 	ctx, cancel := common.WithHandlerTimeout(ctx, common.ShellTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
-	cmd.SysProcAttr = attr
-	cmd.SysProcAttr.Setsid = true
-	cmd.Env = []string{}
-	cmd.Stdout = dst
 	stderr := &fileEntrypointStderr{}
-	cmd.Stderr = stderr
-	cmd.WaitDelay = time.Second
+	newCommand := func(executable string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
+		cmd.SysProcAttr = attr
+		cmd.SysProcAttr.Setsid = true
+		cmd.Env = []string{}
+		cmd.Stdout = dst
+		cmd.Stderr = stderr
+		cmd.WaitDelay = time.Second
+		return cmd
+	}
+	cmd := newCommand(executable)
 	if err := startFileEntrypoint(ctx, cmd); err != nil {
-		return err
+		var startErr *os.PathError
+		if os.Geteuid() != 0 || attr.Credential == nil || !errors.Is(err, os.ErrPermission) ||
+			!errors.As(err, &startErr) || startErr.Op != "fork/exec" || startErr.Path != executable {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A demoted child may be unable to reach the installed binary.
+		worker, err := stageFileEntrypointWorker(executable, attr.Credential)
+		if err != nil {
+			return fmt.Errorf("failed to stage the file entrypoint worker: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(filepath.Dir(worker)) }()
+		cmd = newCommand(worker)
+		if err := startFileEntrypoint(ctx, cmd); err != nil {
+			return err
+		}
 	}
 	pid := cmd.Process.Pid
 	exitErr := commandcancel.WaitExited(pid)
@@ -159,6 +194,64 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 		return fmt.Errorf("could not read %q as %s: %w", path, username, waitErr)
 	}
 	return nil
+}
+
+func stageFileEntrypointWorker(executable string, credential *syscall.Credential) (string, error) {
+	_, gid, err := credentialIDs(credential)
+	if err != nil {
+		return "", err
+	}
+	source, err := os.OpenFile(executable, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = source.Close() }()
+	info, err := source.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("the Alpamon binary is not a regular file")
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "alpamon-file-worker-")
+	if err != nil {
+		return "", err
+	}
+	worker, err := writeFileEntrypointWorker(dir, source, gid)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return worker, nil
+}
+
+func writeFileEntrypointWorker(dir string, source io.Reader, gid int) (string, error) {
+	worker := filepath.Join(dir, "alpamon")
+	file, err := os.OpenFile(worker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(file, source)
+	closeErr := file.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return "", err
+	}
+	if err := os.Chown(worker, -1, gid); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(worker, 0510); err != nil {
+		return "", err
+	}
+	if err := os.Chown(dir, -1, gid); err != nil {
+		return "", err
+	}
+	// The target group can traverse the directory and execute the worker.
+	// Both remain owned by the agent, which alone can change them.
+	if err := os.Chmod(dir, 0710); err != nil {
+		return "", err
+	}
+	return worker, nil
 }
 
 func startFileEntrypoint(ctx context.Context, cmd *exec.Cmd) error {
