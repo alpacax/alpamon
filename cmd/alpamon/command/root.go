@@ -148,6 +148,8 @@ func runAgent(ready chan<- struct{}) {
 
 	// Session
 	session := scheduler.InitSession()
+	controlClient := runner.NewControlClient()
+	authManager := runner.GetAuthManager(controlClient, session)
 	commissioned := session.CheckSession(ctx)
 
 	// Reporter - pass context manager for centralized context management
@@ -165,9 +167,6 @@ func runAgent(ready chan<- struct{}) {
 
 	log.Info().Msgf("%s initialized and running.", name)
 
-	// Commit - pass context manager for coordinated lifecycle management
-	runner.CommitAsync(session, commissioned, ctxManager)
-
 	// Collector - pass context manager for centralized context management
 	metricCollector := collector.InitCollector(session, client, ctxManager)
 	if metricCollector != nil {
@@ -177,12 +176,10 @@ func runAgent(ready chan<- struct{}) {
 	// Websocket Client - pass context manager and worker pool for centralized management
 	wsClient := runner.NewWebsocketClient(session, ctxManager, workerPool)
 
-	// Control Client (Control - sudo approval) and the Auth Manager are built
-	// here, before the websocket hooks, so a reconnect can tell the Auth
-	// Manager the server is reachable again. Both start further down.
-	controlClient := runner.NewControlClient()
 	controlClient.SetWorkSessions(wsClient.WorkSessions())
-	authManager := runner.GetAuthManager(controlClient, session)
+	// Commit - pass context manager for coordinated lifecycle management
+	runner.CommitAsync(session, commissioned, ctxManager)
+
 	if client != nil { // a store on a nil client would pass the nil check and panic
 		authManager.UseAccessEventStore(db.NewAccessEventOutboxStore(client))
 	}

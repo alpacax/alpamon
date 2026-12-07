@@ -25,7 +25,9 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog"
@@ -225,6 +227,11 @@ type AuthManager struct {
 	// peerCreds reads the kernel's view of an auth.sock peer; nil drops every connection.
 	peerCreds         func(net.Conn) (peerCred, error)
 	session           *scheduler.Session
+	policyUID         int
+	policyWrite       func(bool, int) error
+	policyMu          sync.Mutex
+	policyDirty       bool
+	systemdGroup      string
 	blockLocalSudo    bool
 	detectLocalAccess bool
 	// outbox holds non-Alpacon access events until the server has them. Set
@@ -283,27 +290,29 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			session:         session,
 			peerCreds:       peerCredentials,
 		}
+		if group := commandgroup.Path(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
+			authManager.systemdGroup = group
+		}
+		if runtime.GOOS != "windows" {
+			settings := config.GlobalSettings
+			registration := config.ServerConfig{
+				URL: settings.ServerURL,
+				ID:  settings.ID,
+				Key: settings.Key,
+			}
+			authManager.loadLocalSudoPolicy(filepath.Join(utils.DataDir(), sudopolicy.Filename), settings.ConfigPath, sudopolicy.RetryPath(utils.RunDir()), registration)
+		}
 	})
 
 	if authManager.controlClient == nil {
 		authManager.controlClient = controlClient
 	}
 
-	if authManager.session == nil {
+	if authManager.session == nil && session != nil {
 		authManager.session = session
 	}
 
 	return authManager
-}
-
-func (am *AuthManager) UpdateBlockLocalSudo(value bool) {
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	if am.blockLocalSudo == value {
-		return
-	}
-	am.blockLocalSudo = value
-	log.Info().Bool("block_local_sudo", value).Msg("Updated block_local_sudo setting")
 }
 
 func (am *AuthManager) UpdateDetectLocalAccess(value bool) {
@@ -656,7 +665,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, managed && owner == nil)
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity, false)))
 			return
 		}
 		if abandoned {
@@ -744,7 +753,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case managed || blockLocal:
+		case managed || blockLocal || am.retiredCommandGroup(identity, false):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1209,6 +1218,13 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 	return am.selectSudoRequestFor(ctx, pid, parent, binding, resolve, releaseSID, false)
 }
 
+func (am *AuthManager) retiredCommandGroup(id sudoIdentity, hasLiveOwner bool) bool {
+	if am.systemdGroup == "" || id.processUID == "0" {
+		return false
+	}
+	return id.group == am.systemdGroup && !hasLiveOwner || commandgroup.ContainsCommandGroup(am.systemdGroup, id.group)
+}
+
 func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
 	var owner *SessionInfo
 	var identity sudoIdentity
@@ -1232,29 +1248,39 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 	if owner == nil && identity.processUID != "0" && !identity.invalid {
 		am.waitForSudoGroup(ctx, identity.group)
 	}
-	peerGone := identity.invalid || identity.peerState != nil && identity.peerState() == sudoPeerGone
+	peerState := sudoPeerLive
+	if identity.peerState != nil {
+		peerState = identity.peerState()
+	}
+	peerGone := identity.invalid || peerState == sudoPeerGone
+	confirmedRoot := identity.peerState != nil && peerState == sudoPeerLive && identity.processUID == "0"
+	unconfirmedGroup := am.systemdGroup != "" && (identity.group == "" && !confirmedRoot || identity.releaseFallback || peerState == sudoPeerUnknown || peerGone)
 	disconnected := ctx.Err() != nil && am.sudoRequestContext().Err() == nil
 	groupOwner, groupEvidence, record := am.lockValidatedSudoEvidence(pid, identity)
 	if disconnected || peerGone {
-		return identity, nil, false, nil, true
+		return identity, nil, unconfirmedGroup, nil, true
 	}
 	if owner == nil {
 		// Only the release SID or direct parent may establish a route.
 		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
-	// A check only reports whether the process is tracked. Ownership and
-	// lifecycle vetoes apply to the approval request.
+	liveOwner := owner != nil && am.pidToSessionMap[owner.PID] == owner
+	if groupOwner == nil && am.retiredCommandGroup(identity, liveOwner) {
+		return identity, nil, true, nil, false
+	}
+	// A tracked owner proceeds to approval for its lifecycle checks.
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}
-	if owner != nil && (am.pidToSessionMap[owner.PID] != owner || ctx.Err() != nil) {
+	if owner != nil && (!liveOwner || ctx.Err() != nil) {
 		return identity, nil, true, nil, false
 	}
 
 	recordConflict := record.owner != nil && record.owner != owner &&
 		(record.positive || am.sudoOwnerLiveLocked(record.owner))
 	if owner == nil {
-		return identity, nil, identity.processUID != "0" && (groupEvidence || recordConflict), nil, false
+		managed := unconfirmedGroup || identity.processUID != "0" && (groupEvidence || recordConflict)
+		return identity, nil, managed, nil, false
 	}
 	if groupOwner != nil && groupOwner != owner || recordConflict {
 		return identity, nil, true, nil, false
