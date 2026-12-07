@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
@@ -24,13 +25,14 @@ const (
 
 var darwinACL = sync.OnceValues(loadDarwinACL)
 
+// get and entry return the errno that purego's trampoline captured right after
+// the C call, before the runtime can run other libc calls on the thread.
 type darwinACLFunctions struct {
-	get   func(int32, int32) uintptr
+	get   func(fd int32, kind int32) (uintptr, syscall.Errno)
 	free  func(uintptr) int32
-	entry func(uintptr, int32, *uintptr) int32
+	entry func(acl uintptr, index int32, entry *uintptr) (int32, syscall.Errno)
 	tag   func(uintptr, *int32) int32
 	mask  func(uintptr, *uint64) int32
-	errno func() *int32
 }
 
 func loadDarwinACL() (darwinACLFunctions, error) {
@@ -39,24 +41,44 @@ func loadDarwinACL() (darwinACLFunctions, error) {
 	if err != nil {
 		return functions, err
 	}
+	var getAddr, entryAddr uintptr
 	for _, symbol := range []struct {
 		name   string
 		target any
 	}{
-		{"acl_get_fd_np", &functions.get},
+		{"acl_get_fd_np", &getAddr},
 		{"acl_free", &functions.free},
-		{"acl_get_entry", &functions.entry},
+		{"acl_get_entry", &entryAddr},
 		{"acl_get_tag_type", &functions.tag},
 		{"acl_get_permset_mask_np", &functions.mask},
-		{"__error", &functions.errno},
 	} {
 		addr, err := purego.Dlsym(lib, symbol.name)
 		if err != nil {
 			return darwinACLFunctions{}, errors.Join(err, purego.Dlclose(lib))
 		}
-		purego.RegisterFunc(symbol.target, addr)
+		if target, ok := symbol.target.(*uintptr); ok {
+			*target = addr
+		} else {
+			purego.RegisterFunc(symbol.target, addr)
+		}
+	}
+	functions.get = func(fd int32, kind int32) (uintptr, syscall.Errno) {
+		acl, _, errno := purego.SyscallN(getAddr, uintptr(fd), uintptr(kind))
+		return acl, cErrno(errno)
+	}
+	functions.entry = func(acl uintptr, index int32, entry *uintptr) (int32, syscall.Errno) {
+		var pinner runtime.Pinner
+		pinner.Pin(entry)
+		defer pinner.Unpin()
+		result, _, errno := purego.SyscallN(entryAddr, acl, uintptr(index), uintptr(unsafe.Pointer(entry)))
+		return int32(result), cErrno(errno)
 	}
 	return functions, nil
+}
+
+// cErrno keeps the 32 bits of C's int errno; the trampoline loads a full word.
+func cErrno(errno uintptr) syscall.Errno {
+	return syscall.Errno(uint32(errno))
 }
 
 func checkUnixACL(file *os.File) error {
@@ -72,22 +94,22 @@ func checkAncestorACL(path string) error {
 	return errors.Join(checkDarwinACL(file, aclMutation), file.Close())
 }
 
-func checkDarwinACL(file *os.File, forbidden uint64) (err error) {
+func checkDarwinACL(file *os.File, forbidden uint64) error {
 	f, err := darwinACL()
 	if err != nil {
 		return fmt.Errorf("load extended ACL functions: %w", err)
 	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	errno := f.errno()
-	*errno = 0
-	acl := f.get(int32(file.Fd()), aclTypeExtended)
+	return checkDarwinACLWith(f, file, forbidden)
+}
+
+func checkDarwinACLWith(f darwinACLFunctions, file *os.File, forbidden uint64) (err error) {
+	acl, errno := f.get(int32(file.Fd()), aclTypeExtended)
 	if acl == 0 {
 		// On a valid open descriptor, ENOENT denotes an absent extended ACL.
-		if syscall.Errno(*errno) == syscall.ENOENT {
+		if errno == syscall.ENOENT {
 			return nil
 		}
-		return fmt.Errorf("read extended ACL (errno %d)", *errno)
+		return fmt.Errorf("read extended ACL on %s: %s", file.Name(), errno)
 	}
 	defer func() {
 		if f.free(acl) != 0 {
@@ -96,12 +118,11 @@ func checkDarwinACL(file *os.File, forbidden uint64) (err error) {
 	}()
 	for index := int32(aclFirstEntry); ; index = aclNextEntry {
 		var entry uintptr
-		*errno = 0
-		if f.entry(acl, index, &entry) != 0 {
-			if syscall.Errno(*errno) == syscall.EINVAL {
+		if result, errno := f.entry(acl, index, &entry); result != 0 {
+			if errno == syscall.EINVAL {
 				return nil // A valid ACL returned by the kernel has no more entries.
 			}
-			return fmt.Errorf("read extended ACL entry (errno %d)", *errno)
+			return fmt.Errorf("read extended ACL entry on %s: %s", file.Name(), errno)
 		}
 		var tag int32
 		if f.tag(entry, &tag) != 0 {

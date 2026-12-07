@@ -6,12 +6,58 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDarwinACLCheckUsesCallErrno(t *testing.T) {
+	const acl = uintptr(1)
+	for _, tc := range []struct {
+		name      string
+		getACL    uintptr
+		getErrno  syscall.Errno
+		entryErr  syscall.Errno
+		wantError string
+	}{
+		{name: "no extended ACL", getErrno: syscall.ENOENT},
+		{name: "ACL read failure", getErrno: syscall.ETIMEDOUT, wantError: "operation timed out"},
+		{name: "no entries", getACL: acl, entryErr: syscall.EINVAL},
+		{name: "entry read failure", getACL: acl, entryErr: syscall.EIO, wantError: "input/output error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "acl-seam-")
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, file.Close()) })
+
+			freed := false
+			functions := darwinACLFunctions{
+				get: func(int32, int32) (uintptr, syscall.Errno) { return tc.getACL, tc.getErrno },
+				free: func(got uintptr) int32 {
+					assert.Equal(t, acl, got)
+					freed = true
+					return 0
+				},
+				entry: func(got uintptr, index int32, _ *uintptr) (int32, syscall.Errno) {
+					assert.Equal(t, acl, got)
+					assert.Equal(t, int32(aclFirstEntry), index)
+					return -1, tc.entryErr
+				},
+			}
+			err = checkDarwinACLWith(functions, file, ^uint64(0))
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, file.Name())
+				assert.ErrorContains(t, err, tc.wantError)
+			}
+			assert.Equal(t, tc.getACL != 0, freed)
+		})
+	}
+}
 
 func TestDarwinACLCheckUnderSchedulerChurn(t *testing.T) {
 	dir := t.TempDir()
