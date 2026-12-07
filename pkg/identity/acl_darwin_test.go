@@ -4,11 +4,52 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDarwinACLCheckUnderSchedulerChurn(t *testing.T) {
+	dir := t.TempDir()
+	file, err := os.CreateTemp(dir, "acl-check-")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, file.Close()) })
+
+	ctx := t.Context()
+	cmd := exec.CommandContext(ctx, "/bin/chmod", "-N", dir, file.Name())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	procs := runtime.GOMAXPROCS(0)
+	var churn sync.WaitGroup
+	for worker := range 2 * procs {
+		churn.Go(func() {
+			for iteration := 1; ctx.Err() == nil; iteration++ {
+				time.Sleep(time.Microsecond)
+				runtime.Gosched()
+				if worker == 0 && iteration%256 == 0 {
+					runtime.GC()
+				}
+			}
+		})
+	}
+	t.Cleanup(churn.Wait)
+
+	for range min(4, max(2, procs)) {
+		t.Run("check", func(t *testing.T) {
+			t.Parallel()
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				require.NoError(t, checkUnixACL(file), "file %s", file.Name())
+				require.NoError(t, checkAncestorACL(dir), "directory %s", dir)
+			}
+		})
+	}
+}
 
 func TestDarwinInstallationAncestorACL(t *testing.T) {
 	for _, tc := range []struct {
