@@ -1,0 +1,103 @@
+package identity
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+const materialDirName = "identity"
+
+var errProtectedOwnerMismatch = errors.New("identity directory or file is owned by a different account than the one running Alpamon")
+
+func openProtectedFiles(root string) (*os.Root, error) {
+	path := filepath.Join(root, materialDirName)
+	if err := createProtectedDir(path); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create protected identity directory: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() {
+		return nil, errCorruptStore
+	}
+	files, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, fmt.Errorf("open protected identity directory: %w", err)
+	}
+	dir, err := files.Open(".")
+	if err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	err = errors.Join(checkProtected(dir, info, true), dir.Close())
+	if err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	if err := syncDirectory(root); err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	return files, nil
+}
+
+func readProtected(root *os.Root, name string, limit int) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > int64(limit) {
+		return nil, errCorruptStore
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkProtected(file, info, false); err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if len(data) > limit {
+		err = errCorruptStore
+	}
+	return data, errors.Join(err, file.Close())
+}
+
+func writeProtected(root *os.Root, name string, data []byte) error {
+	return writeProtectedFile(root, name, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	})
+}
+
+func writeProtectedFile(root *os.Root, name string, write func(*os.File) error) (err error) {
+	temp := name + ".tmp"
+	file, err := createProtectedFile(root, temp)
+	if err != nil {
+		return fmt.Errorf("create temporary identity file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			removeErr := root.Remove(temp)
+			if !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+	info, err := file.Stat()
+	if err == nil {
+		err = checkProtected(file, info, false)
+	}
+	if err != nil {
+		return fmt.Errorf("check temporary identity file: %w", errors.Join(err, file.Close()))
+	}
+	err = write(file)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
+		return fmt.Errorf("write protected identity file: %w", err)
+	}
+	if err := commitProtectedFile(root, temp, name); err != nil {
+		return fmt.Errorf("commit protected identity file: %w", err)
+	}
+	return syncDirectory(root.Name())
+}
