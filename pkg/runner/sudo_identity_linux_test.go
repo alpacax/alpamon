@@ -193,6 +193,87 @@ func TestRetiredCommandGroupWithUnknownSudoPeer(t *testing.T) {
 	}
 }
 
+func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
+	const service = "/system.slice/alpamon.service"
+	for _, tc := range []struct {
+		name     string
+		group    string
+		uid      string
+		owner    string
+		retired  bool
+		path     string
+		ownerKey string
+		ownerID  string
+	}{
+		{name: "retired command", group: service, uid: "1000", owner: TrackerKindCommand, retired: true},
+		{name: "live command", group: service, uid: "1000", owner: TrackerKindCommand, path: "/api/sudo/approval/", ownerKey: "command_id", ownerID: "command"},
+		{name: "live Websh", group: service, uid: "1000", owner: TrackerKindWebsh, path: "/api/websh/sessions/" + holdTestSession + "/sudo-approval/", ownerKey: "session_id", ownerID: holdTestSession},
+		{name: "local user", group: "/user.slice", uid: "1000"},
+		{name: "root in the agent cgroup", group: service, uid: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &fakeAlpacon{approvalBody: `{"status":"mfa_required"}`}
+				am := newHoldTestManager(t, server)
+				am.systemdGroup = service
+				if tc.owner != TrackerKindWebsh {
+					am.RemovePIDSessionMapping(holdTestPPID)
+				}
+				if tc.owner == TrackerKindCommand {
+					am.AddPIDCommandMapping(holdTestPPID, "command", "alice")
+					if tc.retired {
+						am.RemovePIDCommandMapping(holdTestPPID, "command")
+					}
+				}
+				req := holdTestRequest("900", false)
+				sid := holdTestPPID
+				if tc.owner != TrackerKindWebsh {
+					req.PPID = 1
+				} else {
+					sid = req.PID
+				}
+				resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+						unified: true,
+						start:   func(int) (uint64, bool) { return 42, false },
+						sid:     func(int) (int, bool) { return sid, true },
+						parent:  func(candidate int) (int, bool) { return parent, candidate == pid },
+						group:   func(int) string { return tc.group },
+						uid:     func(int) string { return tc.uid },
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					request := req
+					request.Type = kind
+					require.NoError(t, json.NewEncoder(client).Encode(request))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				var check IsAlpconResponse
+				exchange("check_user", &check)
+				assert.Equal(t, tc.path != "", check.IsAlpconUser)
+				assert.Equal(t, tc.retired, check.UnmatchedSession)
+				var approval SudoApprovalResponse
+				exchange("sudo_approval", &approval)
+				posts := server.recorded()
+				if tc.path == "" {
+					assert.Empty(t, posts)
+					assert.Equal(t, !tc.retired, approval.Approved)
+					if tc.retired {
+						assert.Equal(t, "No Authority", approval.Reason)
+					}
+					return
+				}
+				require.Len(t, posts, 1)
+				assert.Equal(t, tc.path, posts[0].path)
+				assert.Equal(t, tc.ownerID, posts[0].body[tc.ownerKey])
+			})
+		})
+	}
+}
+
 // releaseSnapshotOwner mirrors v2.9.3's lookup using the map at its release
 // decision point, independently of the enhanced classifier.
 func releaseSnapshotOwner(owners map[int]*SessionInfo, sid int, sidOK bool, parent int) (*SessionInfo, bool) {

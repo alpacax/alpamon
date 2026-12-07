@@ -663,7 +663,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity)))
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity, false)))
 			return
 		}
 		if abandoned {
@@ -751,7 +751,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case managed || blockLocal || am.retiredCommandGroup(identity):
+		case managed || blockLocal || am.retiredCommandGroup(identity, false):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
@@ -1216,8 +1216,11 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 	return am.selectSudoRequestFor(ctx, pid, parent, binding, resolve, releaseSID, false)
 }
 
-func (am *AuthManager) retiredCommandGroup(id sudoIdentity) bool {
-	return id.processUID != "0" && commandgroup.ContainsCommandGroup(am.systemdGroup, id.group)
+func (am *AuthManager) retiredCommandGroup(id sudoIdentity, hasLiveOwner bool) bool {
+	if am.systemdGroup == "" || id.processUID == "0" {
+		return false
+	}
+	return id.group == am.systemdGroup && !hasLiveOwner || commandgroup.ContainsCommandGroup(am.systemdGroup, id.group)
 }
 
 func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int, binding sudoPeerBinding, resolve sudoIdentityResolver, releaseSID []func(int) (int, bool), checkOnly bool) (sudoIdentity, *SessionInfo, bool, context.Context, bool) {
@@ -1258,14 +1261,15 @@ func (am *AuthManager) selectSudoRequestFor(ctx context.Context, pid, parent int
 		// Only the release SID or direct parent may establish a route.
 		owner, _ = am.lookupSessionLocked(sid, sidOK, parent)
 	}
-	if groupOwner == nil && am.retiredCommandGroup(identity) {
+	liveOwner := owner != nil && am.pidToSessionMap[owner.PID] == owner
+	if groupOwner == nil && am.retiredCommandGroup(identity, liveOwner) {
 		return identity, nil, true, nil, false
 	}
 	// A tracked owner proceeds to approval for its lifecycle checks.
 	if checkOnly && owner != nil {
 		return identity, owner, true, nil, false
 	}
-	if owner != nil && (am.pidToSessionMap[owner.PID] != owner || ctx.Err() != nil) {
+	if owner != nil && (!liveOwner || ctx.Err() != nil) {
 		return identity, nil, true, nil, false
 	}
 
