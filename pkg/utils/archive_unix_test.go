@@ -9,12 +9,35 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
+
+func TestUnzipRejectsDanglingDestination(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "dangling")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), link))
+	for _, path := range []string{link, filepath.Join(link, "child")} {
+		assert.ErrorContains(t, UnzipReader(&zip.Reader{}, path), "destination is a dangling symlink")
+	}
+}
+
+func TestUnzipDirectoryModeNearPathLimit(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	for unix.PathMax-3-len(parent) > 200 {
+		parent = filepath.Join(parent, strings.Repeat("d", 100))
+		require.NoError(t, os.Mkdir(parent, 0700))
+	}
+	dest := filepath.Join(parent, strings.Repeat("x", unix.PathMax-3-len(parent)))
+	require.NoError(t, UnzipReader(&zip.Reader{}, dest))
+	assert.DirExists(t, dest)
+}
 
 func TestUnzipCancelPreservesUnprocessedLink(t *testing.T) {
 	dir := t.TempDir()

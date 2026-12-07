@@ -4,19 +4,15 @@ package file
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
-	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,131 +28,59 @@ func (f transferReaderFunc) Read(p []byte) (int, error) {
 	return f(p)
 }
 
-func TestCanceledTeeDownloadRemovesItsPartialFile(t *testing.T) {
+func TestDemotedWriteCancellationAndConflicts(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		blockedWrite bool
-		replace      bool
+		name                       string
+		cancel, replace, overwrite bool
 	}{
-		{name: "blocked stdin write", blockedWrite: true},
-		{name: "between source reads"},
-		{name: "replacement destination", replace: true},
+		{name: "cancel", cancel: true, overwrite: true},
+		{name: "cancel with replacement", cancel: true, replace: true, overwrite: true},
+		{name: "no-overwrite conflict", replace: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "output")
-			pipeReader, pipeWriter, err := os.Pipe()
-			require.NoError(t, err)
-			defer func() { _ = pipeReader.Close() }()
-			defer func() { _ = pipeWriter.Close() }()
-			deadline, stop := context.WithTimeout(t.Context(), 10*time.Second)
-			defer stop()
-			ctx, cancel := context.WithCancelCause(deadline)
-			defer cancel(nil)
-
-			original := fileHelperCommand
-			t.Cleanup(func() { fileHelperCommand = original })
-			fileHelperCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-				if name != "/bin/sh" || len(args) != 2 {
-					return original(ctx, name, args...)
+			dir := t.TempDir()
+			path := filepath.Join(dir, "output")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			body := io.MultiReader(strings.NewReader("partial"), transferReaderFunc(func([]byte) (int, error) {
+				names, err := filepath.Glob(filepath.Join(dir, ".output.alpamon-*"))
+				require.NoError(t, err)
+				require.Len(t, names, 1)
+				staged, err := os.Stat(names[0])
+				require.NoError(t, err)
+				assert.Zero(t, staged.Mode().Perm()&0077)
+				_, err = os.Stat(path)
+				require.ErrorIs(t, err, os.ErrNotExist)
+				if tc.replace {
+					require.NoError(t, os.WriteFile(path, []byte("replacement"), 0600))
 				}
-				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTeeStallHelper$", "--", path)
-				cmd.ExtraFiles = []*os.File{pipeWriter}
-				return cmd
-			}
-
-			ready := make(chan struct{})
-			go func() {
-				var signal [1]byte
-				if _, err := io.ReadFull(pipeReader, signal[:]); err != nil {
-					return
-				}
-				close(ready)
-				if tc.blockedWrite {
-					// The helper holds stdin open without draining it after the first byte.
-					timer := time.NewTimer(100 * time.Millisecond)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-						cancel(errFileIdle)
-					case <-ctx.Done():
-					}
-				}
-			}()
-
-			first := true
-			body := transferReaderFunc(func(p []byte) (int, error) {
-				if tc.blockedWrite {
-					return len(p), nil
-				}
-				if first {
-					first = false
-					p[0] = 'x'
-					return 1, nil
-				}
-				select {
-				case <-ready:
-					if tc.replace {
-						require.NoError(t, os.Rename(path, path+".original"))
-						require.NoError(t, os.WriteFile(path, []byte("replacement"), 0600))
-					}
-					cancel(errFileIdle)
+				if tc.cancel {
+					cancel()
 					return 0, nil
-				case <-ctx.Done():
-					return 0, ctx.Err()
 				}
-			})
-			h := NewFileHandler(nil, nil)
-			h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) {
-				return &utils.DemoteResult{SysProcAttr: &syscall.SysProcAttr{}, User: &user.User{}}, nil
-			}
-			stubFileHTTPTransport(t, transferRoundTripper(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), ContentLength: -1}, nil
+				return 0, io.EOF
 			}))
 
-			code, message, err := h.Execute(ctx, common.Download.String(), &common.CommandArgs{
-				Type: "url", Content: "https://example.test/file", Path: utils.ToWirePath(path), AllowOverwrite: true,
-			})
+			err := writeFileAs(ctx, path, body, &syscall.SysProcAttr{}, tc.overwrite)
 
-			require.ErrorIs(t, context.Cause(ctx), errFileIdle, "the helper must have written the first byte")
-			assert.ErrorIs(t, err, context.DeadlineExceeded)
-			assert.Equal(t, common.TimeoutExitCode, code)
-			assert.Equal(t, "Command timed out after 1m0s", message)
+			if tc.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, os.ErrExist)
+				assert.ErrorContains(t, err, "already exists")
+			}
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
 			if tc.replace {
+				require.Len(t, entries, 1)
 				got, err := os.ReadFile(path)
 				require.NoError(t, err)
 				assert.Equal(t, "replacement", string(got))
-				return
+			} else {
+				assert.Empty(t, entries)
 			}
-			_, err = os.Stat(path)
-			assert.ErrorIs(t, err, os.ErrNotExist)
 		})
 	}
-}
-
-func TestTeeStallHelper(t *testing.T) {
-	if len(os.Args) != 4 || os.Args[1] != "-test.run=^TestTeeStallHelper$" || os.Args[2] != "--" {
-		return
-	}
-	dst, err := os.Create(os.Args[3])
-	require.NoError(t, err)
-	info, err := dst.Stat()
-	require.NoError(t, err)
-	_, err = fmt.Fprintln(os.Stdout, testFileIdentity(info))
-	require.NoError(t, err)
-	_, err = io.CopyN(dst, os.Stdin, 1)
-	require.NoError(t, err)
-	require.NoError(t, dst.Close())
-	ready := os.NewFile(3, "ready")
-	_, err = ready.Write([]byte{1})
-	require.NoError(t, err)
-	require.NoError(t, ready.Close())
-	// Keep the input pipe open until CommandContext kills the helper.
-	time.Sleep(30 * time.Second)
-}
-
-func testFileIdentity(info os.FileInfo) string {
-	stat := info.Sys().(*syscall.Stat_t)
-	return fmt.Sprintf("%d:%d", stat.Dev, stat.Ino)
 }
 
 func (r *cleanupErrorReader) Read([]byte) (int, error) {
@@ -281,8 +205,8 @@ func TestRequesterCleanupCommandsHaveDetachedDeadline(t *testing.T) {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
 	}
 	attr := &syscall.SysProcAttr{}
-	removeAsRequester(ctx, filepath.Join(t.TempDir(), "output"), "1:2", attr)
+	removeTemporaryAsRequester(ctx, filepath.Join(t.TempDir(), ".output.alpamon-test"), attr)
 	root := filepath.Join(t.TempDir(), "new")
 	removeCreatedDirsAsRequester(ctx, root, root, attr)
-	assert.Equal(t, []string{"/bin/sh", "/bin/rmdir", "/bin/sh"}, commands)
+	assert.Equal(t, []string{"/bin/rm", "/bin/rmdir", "/bin/sh"}, commands)
 }

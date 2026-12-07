@@ -16,7 +16,7 @@ import (
 
 // platformCommands returns the subcommands that exist on Unix only.
 func platformCommands() []*cobra.Command {
-	return []*cobra.Command{tunnel.TunnelDaemonCmd, {
+	return []*cobra.Command{tunnel.TunnelDaemonCmd, fileWriteCmd, {
 		Use:          "file-entrypoint <path>",
 		Hidden:       true,
 		Args:         cobra.ExactArgs(1),

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -95,32 +96,62 @@ func (dirs extractionDirs) mkdir(path string) error {
 }
 
 func (dirs extractionDirs) ensureRoot(path string) (string, error) {
-	fi, err := os.Stat(path)
-	if err == nil {
-		if !fi.IsDir() {
-			return "", fmt.Errorf("%s is not a directory", path)
+	var missing []string
+	var resolved string
+	for {
+		fi, err := os.Lstat(path)
+		if err == nil {
+			resolved, err = resolveExtractionDir(path, fi)
+			if err != nil {
+				return "", err
+			}
+			break
 		}
-		return filepath.EvalSymlinks(path)
-	}
-	if !os.IsNotExist(err) {
-		return "", err
-	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return "", err
-	}
-	resolved, err := dirs.ensureRoot(parent)
-	if err != nil {
-		return "", err
-	}
-	path = filepath.Join(resolved, filepath.Base(path))
-	if err := dirs.mkdir(path); err != nil {
-		if os.IsExist(err) {
-			return dirs.ensureRoot(path)
+		parent := filepath.Dir(path)
+		if !os.IsNotExist(err) || parent == path {
+			return "", err
 		}
-		return "", err
+		missing = append(missing, filepath.Base(path))
+		path = parent
 	}
-	return path, nil
+
+	for _, name := range slices.Backward(missing) {
+		path = filepath.Join(resolved, name)
+		err := dirs.mkdir(path)
+		if err == nil {
+			resolved = path
+			continue
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		resolved, err = resolveExtractionDir(path, fi)
+		if err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
+}
+
+func resolveExtractionDir(path string, fi os.FileInfo) (string, error) {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		var err error
+		fi, err = os.Stat(path)
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("destination is a dangling symlink: %s", path)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", path)
+	}
+	return filepath.EvalSymlinks(path)
 }
 
 func (dirs extractionDirs) record(path string, entry *zip.File) {
@@ -577,11 +608,12 @@ func applyDirModes(ctx context.Context, dirs extractionDirs) (err error) {
 		return cmp.Compare(len(b), len(a))
 	})
 
+	defaultMode := sync.OnceValues(func() (os.FileMode, error) { return defaultExtractionMode(ctx) })
 	var changed []string
 	defer func() {
 		if err != nil {
 			for _, path := range slices.Backward(changed) {
-				err = errors.Join(err, chmodDir(path, 0700))
+				err = errors.Join(err, chmodDir(path, 0700, false))
 			}
 		}
 	}()
@@ -599,16 +631,17 @@ func applyDirModes(ctx context.Context, dirs extractionDirs) (err error) {
 			return fmt.Errorf("illegal entry in zip: %q is no longer a directory", dir.name)
 		}
 		mode := dir.mode
-		if mode == 0 && dir.created {
-			mode, err = defaultExtractionMode(path)
+		useDefault := mode == 0 && dir.created
+		if useDefault {
+			mode, err = defaultMode()
 			if err != nil {
 				return fmt.Errorf("failed to determine mode of %q: %w", dir.name, err)
 			}
 		}
-		if mode == 0 {
+		if mode == 0 && !useDefault {
 			continue
 		}
-		if err := chmodDir(path, mode); err != nil {
+		if err := chmodDir(path, mode, useDefault); err != nil {
 			return fmt.Errorf("failed to set mode of %q: %w", dir.name, err)
 		}
 		if dir.created {
@@ -617,26 +650,6 @@ func applyDirModes(ctx context.Context, dirs extractionDirs) (err error) {
 	}
 
 	return ctx.Err()
-}
-
-// defaultExtractionMode observes the filesystem's creation mode inside a
-// directory we already created. This preserves the umask and inherited mode.
-func defaultExtractionMode(dir string) (_ os.FileMode, err error) {
-	probe, err := os.MkdirTemp(dir, ".alpamon-mode-")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, os.Remove(probe)) }()
-	path := filepath.Join(probe, "mode")
-	if err := os.Mkdir(path, 0755); err != nil {
-		return 0, err
-	}
-	defer func() { err = errors.Join(err, os.Remove(path)) }()
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	return info.Mode().Perm(), nil
 }
 
 // recheckLinks walks every link the extraction wrote once the archive is fully

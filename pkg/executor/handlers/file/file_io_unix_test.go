@@ -5,6 +5,7 @@ package file
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -20,7 +21,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWriteFileAs_TeePath_CreatesParentDir(t *testing.T) {
+func TestDemotedWriteCreatesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "output")
+	reference := filepath.Join(t.TempDir(), "reference")
+	require.NoError(t, os.WriteFile(reference, nil, 0666))
+	expected, err := os.Stat(reference)
+	require.NoError(t, err)
+	var entries []os.DirEntry
+	body := io.MultiReader(strings.NewReader("first"), transferReaderFunc(func([]byte) (int, error) {
+		var err error
+		entries, err = os.ReadDir(dir)
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}))
+	require.NoError(t, writeFileAs(t.Context(), path, body, &syscall.SysProcAttr{}, false))
+	require.Len(t, entries, 1)
+	assert.True(t, strings.HasPrefix(entries[0].Name(), ".output.alpamon-"))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "first", string(got))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, expected.Mode().Perm(), info.Mode().Perm())
+}
+
+func TestWriteFileAs_Requester_CreatesParentDir(t *testing.T) {
 	for _, dir := range []string{"nested/deep", "space and 'quote'/$literal;name"} {
 		t.Run(strings.ReplaceAll(dir, "/", "_"), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), dir, "out 'file'.bin")
@@ -32,11 +60,15 @@ func TestWriteFileAs_TeePath_CreatesParentDir(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "payload", string(got))
 
+			require.NoError(t, os.Chmod(path, 0640))
 			err = writeFileAs(t.Context(), path, strings.NewReader("next"), &syscall.SysProcAttr{}, true)
 			require.NoError(t, err)
 			got, err = os.ReadFile(path)
 			require.NoError(t, err)
 			assert.Equal(t, "next", string(got))
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
 		})
 	}
 }
@@ -47,7 +79,7 @@ func TestWriteFileAs_RejectsNonAbsolutePath(t *testing.T) {
 	assert.ErrorContains(t, err, "absolute")
 }
 
-func TestWriteFileAs_TeePath_RejectsUnwritableParent(t *testing.T) {
+func TestWriteFileAs_Requester_RejectsUnwritableParent(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through directory mode restrictions")
 	}
@@ -62,21 +94,18 @@ func TestWriteFileAs_TeePath_RejectsUnwritableParent(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestWriteFileAs_TeePath_SurfacesTeeFailureAfterMkdirSucceeds(t *testing.T) {
+func TestWriteFileAs_Requester_RejectsDirectoryDestination(t *testing.T) {
 	dir := t.TempDir()
-	// mkdir -p is a no-op here since the parent already exists, so this exercises
-	// "mkdir succeeds, tee fails" rather than the mkdir-failure branch above.
 	path := filepath.Join(dir, "target")
 	require.NoError(t, os.Mkdir(path, 0755))
 
 	err := writeFileAs(t.Context(), path, strings.NewReader("payload"), &syscall.SysProcAttr{}, true)
 	require.Error(t, err)
-	// tee's "Is a directory" message is locale-dependent; the path it names is not.
 	assert.ErrorContains(t, err, path)
 	assert.DirExists(t, path)
 }
 
-func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnTeeFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsUnwritableTarget(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through file mode restrictions")
 	}
@@ -90,7 +119,7 @@ func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnTeeFailure(t *testing.T) {
 	assert.Equal(t, "ORIGINAL", string(got))
 }
 
-func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnSourceReadFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsUnwritableTargetOnSourceReadFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through file mode restrictions")
 	}
@@ -104,20 +133,18 @@ func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnSourceReadFailure(t *testing
 	assert.Equal(t, "ORIGINAL", string(got))
 }
 
-func TestWriteFileAs_TeePath_LeavesTruncatedPreexistingTargetOnSourceReadFailure(t *testing.T) {
+func TestWriteFileAs_Requester_PreservesExistingTargetOnSourceReadFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out.bin")
 	require.NoError(t, os.WriteFile(path, []byte("ORIGINAL"), 0644))
 
 	err := writeFileAs(t.Context(), path, iotest.ErrReader(errors.New("boom")), &syscall.SysProcAttr{}, true)
 	require.Error(t, err)
-	// tee opened and truncated it before the read failed, so the old content is gone either
-	// way; what matters is that createdTarget stays false and the file itself is not unlinked.
 	got, readErr := os.ReadFile(path)
 	require.NoError(t, readErr)
-	assert.Empty(t, string(got))
+	assert.Equal(t, "ORIGINAL", string(got))
 }
 
-func TestWriteFileAs_TeePath_RemovesFreshTargetOnSourceReadFailure(t *testing.T) {
+func TestWriteFileAs_Requester_RemovesFreshTargetOnSourceReadFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.bin")
 
@@ -168,7 +195,7 @@ func TestFirstMissingAncestor(t *testing.T) {
 	})
 }
 
-func TestWriteFileAs_TeePath_RemovesDirsItCreatedOnFailure(t *testing.T) {
+func TestWriteFileAs_Requester_RemovesDirsItCreatedOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "new", "nested", "out.bin")
 
@@ -179,7 +206,7 @@ func TestWriteFileAs_TeePath_RemovesDirsItCreatedOnFailure(t *testing.T) {
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
 
-func TestWriteFileAs_TeePath_KeepsPreexistingParentOnFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsPreexistingParentOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "sub")
 	require.NoError(t, os.Mkdir(sub, 0755))

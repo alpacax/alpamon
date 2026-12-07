@@ -3,8 +3,8 @@
 package file
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -107,34 +106,16 @@ func firstMissingAncestor(dir string) string {
 	}
 }
 
-func fileIdentityStatFlag() string {
-	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		return "-f"
-	}
-	return "-c"
-}
-
-// removeAsRequester checks the recorded identity and removes the matching
-// destination under the requester's credentials, even after cancellation.
-func removeAsRequester(ctx context.Context, path, identity string, sysProcAttr *syscall.SysProcAttr) {
-	if identity == "" {
-		return
-	}
+// removeTemporaryAsRequester retries cleanup when a worker could not run its deferred cleanup.
+func removeTemporaryAsRequester(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	cmd := fileHelperCommand(ctx, "/bin/sh", "-c", `cd "$1" || exit 0
-current=$(stat "$4" '%d:%i' -- "./$2") || exit 0
-test "$current" = "$3" || exit 0
-exec rm -f -- "./$2"`, "sh", filepath.Dir(path), filepath.Base(path), identity, fileIdentityStatFlag())
+	cmd := fileHelperCommand(ctx, "/bin/rm", "-f", "--", path)
 	cmd.SysProcAttr = sysProcAttr
-	env, err := fileHelperEnvironment(sysProcAttr)
-	if err != nil {
-		return
-	}
-	cmd.Env = env
+	cmd.Env = []string{}
 	_ = cmd.Run()
 	if ctx.Err() != nil {
-		log.Warn().Err(ctx.Err()).Msg("File removal timed out")
+		log.Warn().Err(ctx.Err()).Msg("Temporary file removal timed out")
 	}
 }
 
@@ -200,7 +181,7 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 	// No-op for the absolute path SanitizePath produces; it is the sanitizer shape CodeQL recognizes.
 	path = filepath.Clean("/" + path)
-	if os.Geteuid() == 0 && (sysProcAttr == nil || sysProcAttr.Credential == nil || sysProcAttr.Credential.Uid == 0) {
+	if os.Geteuid() == 0 && sysProcAttr == nil {
 		parent, err := os.Stat(filepath.Dir(path))
 		if err == nil && parent.Mode()&os.ModeSticky != 0 && parent.Mode().Perm()&0022 != 0 {
 			if err := ctx.Err(); err != nil {
@@ -252,103 +233,103 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 		}
 		return err
 	}
-	parentDir := filepath.Dir(path)
-	createdRoot := firstMissingAncestor(parentDir)
-	_, targetStatErr := os.Lstat(path)
-	createdTarget := os.IsNotExist(targetStatErr)
-	script := fmt.Sprintf("mkdir -p %s && tee %s > /dev/null", utils.Quote(parentDir), utils.Quote(path))
-	var identity bytes.Buffer
-	if createdTarget {
-		// Record the identity of the open file, even if its name has moved.
-		script = fmt.Sprintf(`mkdir -p %s || exit
-set -C
-exec 3>%s
-test -f /dev/fd/3 || exit 1
-stat -L %s '%%d:%%i' -- /dev/fd/3 || exit
-tee >&3`, utils.Quote(parentDir), utils.Quote(path), fileIdentityStatFlag())
+	return writeFileAsRequester(ctx, path, src, sysProcAttr, allowOverwrite)
+}
+
+func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr *syscall.SysProcAttr, overwrite bool) error {
+	parent := filepath.Dir(path)
+	createdRoot := firstMissingAncestor(parent)
+	executable, err := utils.SelfExecPath()
+	if err != nil {
+		return fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}
-	// Create parents as the requesting user to preserve filesystem permissions.
-	cmd := fileHelperCommand(context.WithoutCancel(ctx), "/bin/sh", "-c", script)
-	attr := *sysProcAttr
-	attr.Setpgid = !attr.Setsid
-	attr.Pgid = 0
-	cmd.SysProcAttr = &attr
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.Stdout = &identity
-	env, err := fileHelperEnvironment(sysProcAttr)
+	suffix := ".alpamon-" + rand.Text()
+	base := filepath.Base(path)
+	// Leave room for the prefix and suffix on filesystems with 255-byte names.
+	base = base[:min(len(base), 254-len(suffix))]
+	temporary := "." + base + suffix
+	reader, commit, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	cmd.Env = env
-	// Preserve source errors even if the pipe write or the helper also fails.
-	progress := transferProgress(ctx)
-	erc := &errCapReader{r: src}
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = commit.Close() }()
+
+	cmd := fileHelperCommand(ctx, executable, transferio.WriteWorkerCommand, path, temporary, strconv.FormatBool(overwrite))
+	cmd.SysProcAttr = attr
+	cmd.Env = []string{}
+	cmd.ExtraFiles = []*os.File{reader}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stdin.Close() }()
-	errW := &stderrCap{cap: stderrCapSize}
-	cmd.Stderr = errW
-	// A canceled shell can leave a helper holding stderr until it exits.
-	cmd.WaitDelay = time.Second
-	if err := ctx.Err(); err != nil {
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
 		return err
 	}
+	defer func() { _ = ready.Close() }()
+	stderr := &stderrCap{cap: stderrCapSize}
+	cmd.Stderr = stderr
+	cmd.Cancel = func() error {
+		_ = commit.Close()
+		_ = stdin.Close()
+		return nil
+	}
+	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	canceled := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(canceled)
-		_ = cmd.Cancel()
-		_ = stdin.Close()
-	})
-	// Pipe writes can complete only as tee drains the buffer, so writes
-	// to stdin track disk progress to within one pipe buffer.
-	_, writeErr := io.Copy(transferio.Writer(ctx, stdin, progress), transferio.Reader(ctx, erc, progress))
-	_ = stdin.Close()
-	// Join the cancellation callback before reaping the process group leader.
-	exitErr := commandcancel.WaitExited(cmd.Process.Pid)
-	if !stop() {
-		<-canceled
-	} else if exitErr != nil || ctx.Err() != nil {
-		_ = cmd.Cancel()
-	}
-	runErr := cmd.Wait()
-	if runErr == nil {
-		runErr = errors.Join(writeErr, exitErr)
-	}
+	_ = reader.Close()
 
-	if runErr != nil {
-		// A canceled copy can stop in a pipe write or between reads without a source error.
-		// Only clean up a new destination, under the requester's permissions.
-		if createdTarget {
-			removeAsRequester(ctx, path, strings.TrimSpace(identity.String()), sysProcAttr)
-		}
-		removeCreatedDirsAsRequester(ctx, parentDir, createdRoot, sysProcAttr)
-		var details []string
-		if msg := strings.TrimSpace(errW.buf.String()); msg != "" {
-			details = append(details, msg)
-		}
-		if erc.err != nil && erc.err != runErr {
-			details = append(details, erc.err.Error())
-		}
-		if len(details) > 0 {
-			return fmt.Errorf("%w: %s", runErr, strings.Join(details, "; "))
-		}
-		return runErr
+	var token [1]byte
+	_, readyErr := io.ReadFull(ready, token[:])
+	_ = ready.Close()
+	created := readyErr == nil && token[0] == transferio.WriteWorkerReady
+	source := &errCapReader{r: src}
+	var copyErr error
+	if created {
+		// Pipe writes track progress to within one pipe buffer.
+		copyErr = copyTransfer(ctx, stdin, source)
 	}
-	if erc.err != nil {
-		return fmt.Errorf("failed to read source: %w", erc.err)
+	_ = stdin.Close()
+	if created && copyErr == nil && ctx.Err() == nil {
+		_, copyErr = commit.Write(token[:])
 	}
-	return nil
+	_ = commit.Close()
+	runErr := cmd.Wait()
+
+	if runErr == nil && created && copyErr == nil {
+		return nil
+	}
+	// A normal exit runs worker cleanup. After a signal, also try removing
+	// the acknowledged temporary name under the requester's credentials.
+	if created && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+		removeTemporaryAsRequester(ctx, filepath.Join(parent, temporary), attr)
+	}
+	removeCreatedDirsAsRequester(ctx, parent, createdRoot, attr)
+	var exit *exec.ExitError
+	if errors.As(runErr, &exit) {
+		switch exit.ExitCode() {
+		case transferio.WriteWorkerExistsExitCode:
+			return os.ErrExist
+		case transferio.WriteWorkerDeniedExitCode:
+			runErr = os.ErrPermission
+		}
+	}
+	if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
+		runErr = fmt.Errorf("%w: %s", runErr, msg)
+	}
+	if !created && runErr == nil {
+		runErr = fmt.Errorf("file write worker did not report a destination")
+	}
+	if source.err != nil && source.err != copyErr {
+		copyErr = errors.Join(copyErr, source.err)
+	}
+	return errors.Join(copyErr, runErr)
 }
 
-// fileHelperEnvironment pins PATH to the system directories, so the mkdir, tee and rm
-// that file helper scripts call by name resolve only there.
+// fileHelperEnvironment resolves helper commands by name only in system directories.
 func fileHelperEnvironment(attr *syscall.SysProcAttr) ([]string, error) {
 	env, err := utils.ProcessChildEnvironment(attr)
 	for i, entry := range env {
