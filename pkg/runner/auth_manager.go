@@ -266,12 +266,8 @@ const (
 	// authSocketHandoverTimeout outlives one bounded write, which is all a taker
 	// needs before it signals. A longer silence means the signal is never coming.
 	authSocketHandoverTimeout = authSocketWriteTimeout + time.Second
-	// authSocketReadBufferSize bounds a single auth.sock request. The largest
-	// frame is a session_event carrying all four PAM items at alpamon-pam's
-	// PAM_ITEM_MAX_LEN of 256 bytes: ~1.1 KB of plain ASCII, but jansson
-	// escapes control bytes 6:1, so the encoded form can reach ~6.5 KB. The
-	// previous 1 KB truncated those into a JSON parse error, which closed the
-	// connection and lost the audit event.
+	// Four 256-byte PAM strings can reach about 6.5 KB with 6:1 JSON escaping.
+	// PAM checks this limit after JSON escaping so the login envelope still fits.
 	authSocketReadBufferSize = 8192
 	// sudoApprovalResponseTimeout is how long a request the server did not hold
 	// waits for its verdict after the post.

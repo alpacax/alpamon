@@ -16,9 +16,8 @@ const sessionEventRepeatWindow = 5 * time.Second
 // repeat costs a duplicate record, a dropped login costs audit evidence.
 const maxSessionEventRepeatEntries = 1024
 
-// sessionEventKey is every field of a session_event that identifies the PAM
-// transaction which sent it. Two genuinely distinct logins differ in at least
-// one of them, so each field the frame carries belongs here.
+// sessionEventKey identifies the PAM transaction. Login evidence belongs to
+// the recorded event and cannot change whether a second hook call is a repeat.
 type sessionEventKey struct {
 	eventType string
 	username  string

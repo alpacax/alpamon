@@ -92,6 +92,7 @@ type NonAlpaconAccessEvent struct {
 	// Omitted when zero, and set per send, never stored. Servers that predate
 	// the field ignore it as an unknown key.
 	HeldSeconds int64 `json:"held_seconds,omitempty"`
+	sessionLoginEvidence
 }
 
 // ancestorPIDs returns the chain of ancestors of pid, nearest first, stopping
@@ -254,11 +255,14 @@ func (am *AuthManager) handleSessionEvent(data []byte, unixConn net.Conn) {
 		return
 	}
 
+	evidence := decodeSessionLoginEvidence(req.Service, data)
+
 	// Resolve (and its suppression Debug log) runs before the flag check on
 	// purpose: it keeps the "why was this suppressed" trace available even
 	// while detect_local_access is off, at the cost of one Getsid syscall and
 	// a map lookup per session. Storing the event stays gated below.
 	event, emit := am.resolveSessionEvent(req)
+	event.sessionLoginEvidence = evidence
 
 	am.sendSessionEventResponse(unixConn, true)
 
