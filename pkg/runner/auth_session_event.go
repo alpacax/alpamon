@@ -54,6 +54,24 @@ type SessionEventRequest struct {
 	TTY      string `json:"tty,omitempty"`
 	PID      int    `json:"pid"`
 	PPID     int    `json:"ppid"`
+	sessionLoginEvidence
+}
+
+// UnmarshalJSON keeps bad optional evidence from invalidating the login.
+func (req *SessionEventRequest) UnmarshalJSON(data []byte) error {
+	type plainRequest SessionEventRequest
+	var plain plainRequest
+	wire := struct {
+		*plainRequest
+		Capture json.RawMessage `json:"capture"`
+		Factors json.RawMessage `json:"factors"`
+	}{plainRequest: &plain}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*req = SessionEventRequest(plain)
+	req.sessionLoginEvidence = decodeSessionLoginEvidence(req.Service, wire.Capture, wire.Factors)
+	return nil
 }
 
 // SessionEventResponse acks a session_event so the PAM module never sees
@@ -92,6 +110,7 @@ type NonAlpaconAccessEvent struct {
 	// Omitted when zero, and set per send, never stored. Servers that predate
 	// the field ignore it as an unknown key.
 	HeldSeconds int64 `json:"held_seconds,omitempty"`
+	sessionLoginEvidence
 }
 
 // ancestorPIDs returns the chain of ancestors of pid, nearest first, stopping
@@ -219,8 +238,9 @@ func (am *AuthManager) resolveSessionEvent(req SessionEventRequest) (NonAlpaconA
 		PID:      req.PID,
 		// The server's ppid column is a PositiveIntegerField, so a negative
 		// value from a malformed frame would 400 the whole event away.
-		PPID:      max(req.PPID, 0),
-		Timestamp: time.Now().UTC(),
+		PPID:                 max(req.PPID, 0),
+		Timestamp:            time.Now().UTC(),
+		sessionLoginEvidence: req.sessionLoginEvidence,
 	}, true
 }
 
