@@ -69,12 +69,12 @@ func (w fileWrite) destination(path, temporary string, overwrite bool, requested
 		temporary == name || filepath.Base(temporary) != temporary {
 		return errors.New("invalid file write path")
 	}
-	info, err := os.Lstat(path)
+	_, err := os.Lstat(path)
 	if err == nil {
 		if !overwrite {
 			return errDestinationExists
 		}
-		return w.overwrite(path, info, requested)
+		return w.overwrite(path, requested)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -101,9 +101,8 @@ func (w fileWrite) destination(path, temporary string, overwrite bool, requested
 	return w.stage(dir, path, name, temporary, requested, systemPublish)
 }
 
-func (w fileWrite) overwrite(path string, info os.FileInfo, requested os.FileMode) error {
-	flags := os.O_WRONLY | os.O_TRUNC
-	link := info.Mode()&os.ModeSymlink != 0
+func (w fileWrite) overwrite(path string, requested os.FileMode) error {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	var sharedRoot bool
 	if os.Geteuid() == 0 {
 		parent, err := os.Stat(filepath.Dir(path))
@@ -120,18 +119,6 @@ func (w fileWrite) overwrite(path string, info os.FileInfo, requested os.FileMod
 		}
 	}
 	file, err := os.OpenFile(path, flags, requested)
-	if errors.Is(err, os.ErrNotExist) && link && !sharedRoot {
-		// Preserve a dangling final link when creating its referent. An absent
-		// link here must not turn into an in-place create at the destination.
-		target, linkErr := os.Readlink(path)
-		if linkErr != nil {
-			return linkErr
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Dir(path) + string(os.PathSeparator) + target
-		}
-		file, err = os.OpenFile(target, flags|os.O_CREATE, requested)
-	}
 	if err != nil {
 		return err
 	}
@@ -264,7 +251,7 @@ func (ops publishOperations) publish(dir int, temporary, name string, copyIntoPl
 		return false, err
 	}
 	err = ops.link(dir, temporary, dir, name, 0)
-	if errors.Is(err, unix.EPERM) || operationUnsupported(err) || errors.Is(err, unix.EXDEV) {
+	if errors.Is(err, unix.EPERM) || operationUnsupported(err) || errors.Is(err, unix.EXDEV) || errors.Is(err, unix.ENOSYS) {
 		err = copyIntoPlace()
 	}
 	return err == nil, err

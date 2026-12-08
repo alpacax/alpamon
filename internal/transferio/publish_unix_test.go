@@ -138,6 +138,7 @@ func TestPublishByCopyOnlyOnUnsupportedOperations(t *testing.T) {
 		{name: "link missing source", renameErr: unix.ENOTSUP, linkErr: unix.ENOENT, wantLinked: true, wantErr: unix.ENOENT},
 		{name: "link crosses device", renameErr: unix.EOPNOTSUPP, linkErr: unix.EXDEV, wantLinked: true, wantCopied: true},
 		{name: "links unsupported", renameErr: unix.ENOSYS, linkErr: unix.EOPNOTSUPP, wantLinked: true, wantCopied: true},
+		{name: "link syscall unavailable", renameErr: unix.ENOTSUP, linkErr: unix.ENOSYS, wantLinked: true, wantCopied: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var linked, copied bool
