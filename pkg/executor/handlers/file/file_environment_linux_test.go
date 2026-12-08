@@ -41,7 +41,7 @@ func TestFileWriterDoesNotInheritAgentEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ALPAMON_HELPER_SENTINEL", "synthetic-value")
 	worker := filepath.Join(dir, "worker")
-	script := "#!/bin/sh\nprintf '%s' \"$ALPAMON_HELPER_SENTINEL\" > \"" + filepath.Join(dir, "observed") + "\"\nprintf '1'\n/bin/cat >/dev/null\nread -r marker <&3 || :"
+	script := "#!/bin/sh\nprintf '%s' \"$ALPAMON_HELPER_SENTINEL\" > \"" + filepath.Join(dir, "observed") + "\"\nprintf '1'\n/bin/cat >/dev/null\n/bin/dd bs=1 count=1 <&3 >/dev/null 2>/dev/null"
 	require.NoError(t, os.WriteFile(worker, []byte(script), 0700))
 	original := fileHelperCommand
 	t.Cleanup(func() { fileHelperCommand = original })

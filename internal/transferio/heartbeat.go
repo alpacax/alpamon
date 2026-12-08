@@ -1,6 +1,7 @@
 package transferio
 
 import (
+	"io"
 	"os"
 	"time"
 )
@@ -21,7 +22,10 @@ func WorkerProgress() func(int) {
 		return nil
 	}
 	// The worker exits when its subcommand finishes, closing the descriptor.
-	dst := os.NewFile(3, "transfer progress")
+	return workerProgress(os.NewFile(3, "transfer progress"))
+}
+
+func workerProgress(dst io.Writer) func(int) {
 	var pending int
 	var last time.Time
 	pulse := []byte{1}

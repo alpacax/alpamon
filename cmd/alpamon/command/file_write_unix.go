@@ -15,6 +15,9 @@ var fileWriteCmd = &cobra.Command{
 	Args:         cobra.ExactArgs(3),
 	SilenceUsage: true,
 	Run: func(_ *cobra.Command, args []string) {
+		if args[2] == transferio.WriteWorkerCleanup {
+			os.Exit(transferio.RunWriteCleanup(args[0], args[1], os.Stderr))
+		}
 		commit := os.NewFile(3, "commit")
 		os.Exit(transferio.RunWriteWorker(args[0], args[1], args[2] == "true", os.Stdin, commit, os.Stdout, os.Stderr))
 	},

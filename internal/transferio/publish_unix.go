@@ -24,6 +24,13 @@ const (
 
 var errDestinationExists = fmt.Errorf("destination already exists: %w", os.ErrExist)
 
+type publishOperations struct {
+	rename func(int, string, string) error
+	link   func(int, string, int, string, int) error
+}
+
+var systemPublish = publishOperations{rename: renameNoReplace, link: unix.Linkat}
+
 type fileWrite struct {
 	ctx           context.Context
 	src, commit   io.Reader
@@ -91,7 +98,7 @@ func (w fileWrite) destination(path, temporary string, overwrite bool, requested
 		}
 		requested = 0644
 	}
-	return w.stage(dir, path, name, temporary, requested)
+	return w.stage(dir, path, name, temporary, requested, systemPublish)
 }
 
 func (w fileWrite) overwrite(path string, info os.FileInfo, requested os.FileMode) error {
@@ -152,10 +159,11 @@ func (w fileWrite) writeExisting(file *os.File, sharedRoot bool) error {
 	if _, err := w.ready.Write([]byte{WriteWorkerInPlace}); err != nil {
 		return err
 	}
-	return w.copy(file)
+	_, err := w.copy(file)
+	return err
 }
 
-func (w fileWrite) stage(dir int, path, name, temporary string, requested os.FileMode) (err error) {
+func (w fileWrite) stage(dir int, path, name, temporary string, requested os.FileMode, ops publishOperations) (err error) {
 	createMode, finalMode := requested, requested
 	if w.commit != nil {
 		// The dedicated process can query its umask without changing the agent's.
@@ -168,7 +176,7 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 		createMode = 0600
 	}
 	tempPath := filepath.Join(filepath.Dir(path), temporary)
-	fd, err := unix.Openat(dir, temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, uint32(createMode))
+	fd, err := unix.Openat(dir, temporary, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, uint32(createMode))
 	if err != nil {
 		return &os.PathError{Op: "create", Path: tempPath, Err: err}
 	}
@@ -177,7 +185,7 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 		if published {
 			return
 		}
-		if removeErr := unlinkTemporary(dir, temporary, tempPath); removeErr != nil {
+		if removeErr := unlinkName(dir, temporary, tempPath); removeErr != nil {
 			err = errors.Join(err, removeErr)
 		}
 	}()
@@ -193,7 +201,8 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 	if _, err := w.ready.Write([]byte{WriteWorkerStaged}); err != nil {
 		return err
 	}
-	if err := w.copy(file); err != nil {
+	written, err := w.copy(file)
+	if err != nil {
 		return err
 	}
 	if w.commit != nil {
@@ -217,10 +226,19 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 	if uint64(original.Dev) != uint64(current.Dev) || original.Ino != current.Ino {
 		return fmt.Errorf("temporary file changed before publication: %s", tempPath)
 	}
+	// Retain the staged inode for the copy fallback while checking the writer's close.
+	readFD, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "dup", Path: tempPath, Err: err}
+	}
+	staged := os.NewFile(uintptr(readFD), tempPath)
+	defer func() { _ = staged.Close() }()
 	if err := file.Close(); err != nil {
 		return err
 	}
-	linked, err := publishDestination(dir, temporary, name)
+	temporaryRemains, err := ops.publish(dir, temporary, name, func() error {
+		return w.publishByCopy(dir, name, path, staged, written, requested)
+	})
 	if errors.Is(err, os.ErrExist) {
 		return errDestinationExists
 	}
@@ -228,30 +246,136 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 		return &os.PathError{Op: "publish", Path: path, Err: err}
 	}
 	published = true
-	if linked {
-		if err := unlinkTemporary(dir, temporary, tempPath); err != nil {
+	if temporaryRemains {
+		if err := unlinkName(dir, temporary, tempPath); err != nil {
 			_, _ = fmt.Fprintln(w.status, err)
 		}
 	}
 	return nil
 }
 
-func (w fileWrite) copy(file *os.File) error {
-	_, err := io.Copy(Writer(w.ctx, file, w.progress), Reader(w.ctx, w.src, w.progress))
-	return err
+func (w fileWrite) copy(file *os.File) (int64, error) {
+	return io.Copy(Writer(w.ctx, file, w.progress), Reader(w.ctx, w.src, w.progress))
 }
 
-func publishDestination(dir int, temporary, name string) (linked bool, err error) {
-	err = renameNoReplace(dir, temporary, name)
-	if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.ENOSYS) {
+func (ops publishOperations) publish(dir int, temporary, name string, copyIntoPlace func() error) (temporaryRemains bool, err error) {
+	err = ops.rename(dir, temporary, name)
+	if !errors.Is(err, unix.EINVAL) && !operationUnsupported(err) && !errors.Is(err, unix.ENOSYS) {
 		return false, err
 	}
-	err = unix.Linkat(dir, temporary, dir, name, 0)
+	err = ops.link(dir, temporary, dir, name, 0)
+	if errors.Is(err, unix.EPERM) || operationUnsupported(err) || errors.Is(err, unix.EXDEV) {
+		err = copyIntoPlace()
+	}
 	return err == nil, err
 }
 
-func unlinkTemporary(dir int, temporary, path string) error {
-	if err := unix.Unlinkat(dir, temporary, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+func operationUnsupported(err error) bool {
+	return errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP)
+}
+
+func (w fileWrite) publishByCopy(dir int, name, path string, staged *os.File, size int64, mode os.FileMode) (err error) {
+	ctx, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	progress := w.progress
+	if w.commit != nil {
+		progress = workerProgress(w.ready)
+		// The parent keeps the commit pipe open until the worker finishes.
+		go func() {
+			var token [1]byte
+			_, _ = io.ReadFull(w.commit, token[:])
+			cancel()
+		}()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var parent unix.Stat_t
+	if w.commit != nil {
+		if err := unix.Fstat(dir, &parent); err != nil {
+			return &os.PathError{Op: "stat", Path: filepath.Dir(path), Err: err}
+		}
+	}
+	fd, err := unix.Openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(mode))
+	if err != nil {
+		return &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	destination := os.NewFile(uintptr(fd), path)
+	defer func() { _ = destination.Close() }()
+	var created unix.Stat_t
+	if err := unix.Fstat(fd, &created); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	identity := statIdentity(created)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, unlinkCreatedDestination(dir, name, path, identity))
+		}
+	}()
+	if w.commit != nil {
+		if err := reportCopyIdentity(w.status, statIdentity(parent), identity); err != nil {
+			return err
+		}
+	}
+	if _, err := staged.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	n, err := io.Copy(Writer(ctx, destination, progress), Reader(ctx, staged, nil))
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("copied %d of %d staged bytes: %w", n, size, io.ErrUnexpectedEOF)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := destination.Sync(); err != nil {
+		return err
+	}
+	matches, err := sameDirectoryEntry(dir, name, identity)
+	if err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if !matches {
+		return fmt.Errorf("destination changed during publication: %s", path)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := destination.Close(); err != nil {
+		return err
+	}
+	if w.commit != nil {
+		_, _ = io.WriteString(w.status, copyPublished)
+	}
+	return nil
+}
+
+func unlinkCreatedDestination(dir int, name, path string, created fileIdentity) error {
+	matches, err := sameDirectoryEntry(dir, name, created)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if !matches {
+		return nil
+	}
+	return unlinkName(dir, name, path)
+}
+
+func sameDirectoryEntry(dir int, name string, expected fileIdentity) (bool, error) {
+	var current unix.Stat_t
+	if err := unix.Fstatat(dir, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false, err
+	}
+	return current.Mode&unix.S_IFMT == unix.S_IFREG && expected == statIdentity(current), nil
+}
+
+func unlinkName(dir int, name, path string) error {
+	if err := unix.Unlinkat(dir, name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return &os.PathError{Op: "unlink", Path: path, Err: err}
 	}
 	return nil

@@ -120,6 +120,19 @@ func removeTemporaryAsRequester(ctx context.Context, path string, sysProcAttr *s
 	}
 }
 
+func recoverCopyAsRequester(ctx context.Context, executable, path, identity string, attr *syscall.SysProcAttr) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	cmd := fileHelperCommand(ctx, executable, transferio.WriteWorkerCommand, path, identity, transferio.WriteWorkerCleanup)
+	cmd.SysProcAttr = attr
+	cmd.Env = []string{}
+	status := &stderrCap{cap: stderrCapSize}
+	cmd.Stderr = status
+	if err := cmd.Run(); err != nil {
+		log.Warn().Err(err).Str("detail", strings.TrimSpace(status.buf.String())).Msg("Failed to clean up canceled file publication")
+	}
+}
+
 // removeCreatedDirsAsRequester walks from parentDir up to createdRoot, running a
 // non-recursive rmdir for each directory with the requester's credentials. It can
 // therefore remove only empty directories the requester could remove itself; if
@@ -237,12 +250,16 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	defer func() { _ = ready.Close() }()
 	stderr := &stderrCap{cap: stderrCapSize}
 	cmd.Stderr = stderr
+	const cancelGrace = time.Second
 	cmd.Cancel = func() error {
 		_ = commit.Close()
 		_ = stdin.Close()
+		if pipe, ok := ready.(*os.File); ok {
+			_ = pipe.SetReadDeadline(time.Now().Add(cancelGrace))
+		}
 		return nil
 	}
-	cmd.WaitDelay = time.Second
+	cmd.WaitDelay = cancelGrace
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -250,7 +267,6 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 
 	var token [1]byte
 	_, readyErr := io.ReadFull(ready, token[:])
-	_ = ready.Close()
 	staged := readyErr == nil && token[0] == transferio.WriteWorkerStaged
 	prepared := staged || readyErr == nil && token[0] == transferio.WriteWorkerInPlace
 	source := &errCapReader{r: src}
@@ -260,13 +276,21 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 		copyErr = copyTransfer(ctx, stdin, source)
 	}
 	_ = stdin.Close()
+	committed := false
 	if staged && copyErr == nil && ctx.Err() == nil {
 		_, copyErr = commit.Write(token[:])
+		committed = copyErr == nil
 	}
-	_ = commit.Close()
+	if !committed {
+		_ = commit.Close()
+	}
+	// A copy-based publication can still make progress after the body closes.
+	_, _ = io.Copy(io.Discard, transferio.Reader(context.Background(), ready, transferProgress(ctx)))
+	_ = ready.Close()
 	runErr := cmd.Wait()
 
-	msg := strings.TrimSpace(stderr.buf.String())
+	identity, msg := transferio.WriteWorkerStatus(stderr.buf.String())
+	msg = strings.TrimSpace(msg)
 	if runErr == nil && msg != "" {
 		log.Warn().Str("detail", msg).Msg("File write worker reported a warning")
 	}
@@ -276,6 +300,9 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	// A normal exit runs worker cleanup. After a signal, also try removing
 	// the acknowledged temporary name under the requester's credentials.
 	if staged && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+		if identity != "" {
+			recoverCopyAsRequester(ctx, executable, path, identity, attr)
+		}
 		removeTemporaryAsRequester(ctx, filepath.Join(parent, temporary), attr)
 	}
 	removeCreatedDirsAsRequester(ctx, parent, createdRoot, attr)
