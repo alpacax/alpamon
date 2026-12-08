@@ -18,10 +18,10 @@ const (
 var (
 	loginSubmethodPattern     = regexp.MustCompile(`^[A-Za-z0-9@._-]{1,64}$`)
 	loginFingerprintPattern   = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)
-	loginCertificateIDPattern = regexp.MustCompile(`^[ -~]{0,256}$`)
+	loginCertificateIDPattern = regexp.MustCompile(`^[ -~]{1,256}$`)
 )
 
-// sessionLoginEvidence is shared by session_event, the outbox, and the HTTP payload.
+// sessionLoginEvidence holds only validated fields for storage and delivery.
 type sessionLoginEvidence struct {
 	Factors []sessionLoginFactor `json:"factors,omitempty"`
 	Capture *sessionLoginCapture `json:"capture,omitempty"`
@@ -33,12 +33,12 @@ type sessionLoginCapture struct {
 }
 
 type sessionLoginFactor struct {
-	Method                 string  `json:"method"`
-	Submethod              string  `json:"submethod,omitempty"`
-	Fingerprint            string  `json:"fingerprint,omitempty"`
-	CertificateFingerprint string  `json:"certificate_fingerprint,omitempty"`
-	CertificateID          *string `json:"certificate_id,omitempty"`
-	CAFingerprint          string  `json:"ca_fingerprint,omitempty"`
+	Method                 string `json:"method"`
+	Submethod              string `json:"submethod,omitempty"`
+	Fingerprint            string `json:"fingerprint,omitempty"`
+	CertificateFingerprint string `json:"certificate_fingerprint,omitempty"`
+	CertificateID          string `json:"certificate_id,omitempty"`
+	CAFingerprint          string `json:"ca_fingerprint,omitempty"`
 }
 
 func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawMessage) sessionLoginEvidence {
@@ -47,13 +47,13 @@ func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawM
 	}
 	status := loginCaptureStatus(service, rawCapture)
 	evidence := sessionLoginEvidence{Capture: &sessionLoginCapture{Version: loginCaptureVersion, Status: status}}
-	if (status != loginComplete && status != loginPartial) || len(rawFactors) == 0 {
+	if status != loginComplete && status != loginPartial {
 		return evidence
 	}
 
 	var rawSteps []json.RawMessage
-	if err := json.Unmarshal(rawFactors, &rawSteps); err != nil || rawSteps == nil {
-		evidence.Capture.Status = loginPartial
+	if err := json.Unmarshal(rawFactors, &rawSteps); err != nil {
+		evidence.Capture.Status = loginMalformed
 		return evidence
 	}
 
@@ -69,6 +69,9 @@ func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawM
 		if factor.Method != "" {
 			evidence.Factors = append(evidence.Factors, factor)
 		}
+	}
+	if len(evidence.Factors) == 0 {
+		evidence.Capture.Status = loginMalformed
 	}
 	return evidence
 }
@@ -101,35 +104,56 @@ func loginCaptureStatus(service string, raw json.RawMessage) string {
 }
 
 func sanitizeSessionLoginFactor(raw json.RawMessage) (sessionLoginFactor, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return sessionLoginFactor{}, false
+	}
 	var factor sessionLoginFactor
-	entry := struct {
-		*sessionLoginFactor
-		CertificateID json.RawMessage `json:"certificate_id"`
-	}{sessionLoginFactor: &factor}
-	err := json.Unmarshal(raw, &entry)
-
+	if err := json.Unmarshal(fields["method"], &factor.Method); err != nil {
+		return sessionLoginFactor{}, false
+	}
+	read := func(name string, value *string, pattern *regexp.Regexp) bool {
+		raw := fields[name]
+		delete(fields, name)
+		return json.Unmarshal(raw, value) == nil && pattern.MatchString(*value)
+	}
+	intact := true
 	switch factor.Method {
-	case "hostbased":
-		methodOnly := sessionLoginFactor{Method: factor.Method}
-		return methodOnly, err == nil && factor == methodOnly && len(entry.CertificateID) == 0
-	case "publickey", "certificate", "password", "keyboard-interactive", "other":
+	case "publickey":
+		if !read("submethod", &factor.Submethod, loginSubmethodPattern) ||
+			!read("fingerprint", &factor.Fingerprint, loginFingerprintPattern) {
+			return sessionLoginFactor{}, false
+		}
+	case "certificate":
+		if !read("submethod", &factor.Submethod, loginSubmethodPattern) ||
+			!read("certificate_fingerprint", &factor.CertificateFingerprint, loginFingerprintPattern) ||
+			!read("ca_fingerprint", &factor.CAFingerprint, loginFingerprintPattern) {
+			return sessionLoginFactor{}, false
+		}
+		if rawID, ok := fields["certificate_id"]; ok {
+			delete(fields, "certificate_id")
+			var id *string
+			if err := json.Unmarshal(rawID, &id); err != nil || id == nil {
+				intact = false
+			} else if *id != "" {
+				intact = loginCertificateIDPattern.MatchString(*id)
+				if intact {
+					factor.CertificateID = *id
+				}
+			}
+		}
+	case "password", "keyboard-interactive":
+		if _, ok := fields["submethod"]; ok && !read("submethod", &factor.Submethod, loginSubmethodPattern) {
+			return sessionLoginFactor{}, false
+		}
+	case "hostbased", "other":
 	default:
 		return sessionLoginFactor{}, false
 	}
-	if err != nil || factor.Submethod != "" && !loginSubmethodPattern.MatchString(factor.Submethod) {
-		return sessionLoginFactor{}, false
-	}
-	for _, fingerprint := range []string{factor.Fingerprint, factor.CertificateFingerprint, factor.CAFingerprint} {
-		if fingerprint != "" && !loginFingerprintPattern.MatchString(fingerprint) {
-			return sessionLoginFactor{}, false
-		}
-	}
-	if len(entry.CertificateID) != 0 {
-		var id *string
-		if err := json.Unmarshal(entry.CertificateID, &id); err != nil || id == nil || !loginCertificateIDPattern.MatchString(*id) {
+	for _, name := range [...]string{"submethod", "fingerprint", "certificate_fingerprint", "ca_fingerprint", "certificate_id"} {
+		if _, ok := fields[name]; ok {
 			return factor, false
 		}
-		factor.CertificateID = id
 	}
-	return factor, true
+	return factor, intact
 }

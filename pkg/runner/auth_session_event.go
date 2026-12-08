@@ -47,31 +47,15 @@ const maxSessionAncestorDepth = 8
 // login shell does not exist yet at pam_sm_open_session time. For su it
 // is the su process itself.
 type SessionEventRequest struct {
-	Type     string `json:"type"`
-	Username string `json:"username"`
-	Service  string `json:"service"`
-	RHost    string `json:"rhost,omitempty"`
-	TTY      string `json:"tty,omitempty"`
-	PID      int    `json:"pid"`
-	PPID     int    `json:"ppid"`
-	sessionLoginEvidence
-}
-
-// UnmarshalJSON keeps bad optional evidence from invalidating the login.
-func (req *SessionEventRequest) UnmarshalJSON(data []byte) error {
-	type plainRequest SessionEventRequest
-	var plain plainRequest
-	wire := struct {
-		*plainRequest
-		Capture json.RawMessage `json:"capture"`
-		Factors json.RawMessage `json:"factors"`
-	}{plainRequest: &plain}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	*req = SessionEventRequest(plain)
-	req.sessionLoginEvidence = decodeSessionLoginEvidence(req.Service, wire.Capture, wire.Factors)
-	return nil
+	Type     string          `json:"type"`
+	Username string          `json:"username"`
+	Service  string          `json:"service"`
+	RHost    string          `json:"rhost,omitempty"`
+	TTY      string          `json:"tty,omitempty"`
+	PID      int             `json:"pid"`
+	PPID     int             `json:"ppid"`
+	Capture  json.RawMessage `json:"capture,omitempty"`
+	Factors  json.RawMessage `json:"factors,omitempty"`
 }
 
 // SessionEventResponse acks a session_event so the PAM module never sees
@@ -179,6 +163,7 @@ func truncateRunes(s string, limit int) (string, bool) {
 // ancestor chain. That is the safe direction (a false alarm, never a
 // missed detection) and it is the documented limit of Phase 1 detection.
 func (am *AuthManager) resolveSessionEvent(req SessionEventRequest) (NonAlpaconAccessEvent, bool) {
+	evidence := decodeSessionLoginEvidence(req.Service, req.Capture, req.Factors)
 	sid, sidOK := sessionID(req.PID)
 	am.mu.RLock()
 	session, exists := am.lookupSessionLocked(sid, sidOK, req.PPID)
@@ -240,7 +225,7 @@ func (am *AuthManager) resolveSessionEvent(req SessionEventRequest) (NonAlpaconA
 		// value from a malformed frame would 400 the whole event away.
 		PPID:                 max(req.PPID, 0),
 		Timestamp:            time.Now().UTC(),
-		sessionLoginEvidence: req.sessionLoginEvidence,
+		sessionLoginEvidence: evidence,
 	}, true
 }
 
