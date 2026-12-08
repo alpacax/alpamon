@@ -64,7 +64,11 @@ func testLoginEvidenceMatrix(t *testing.T) {
 	const certificateWithoutID = `{` + certificateFields + `}`
 	const certificate = `{"method":"certificate","submethod":"ssh-ed25519-cert-v01@openssh.com","certificate_fingerprint":"` + testFingerprint + `","certificate_id":"test identifier","ca_fingerprint":"` + testFingerprint + `"}`
 	const complete = `,"capture":{"v":1,"status":"complete"}`
+	const missing = `,"capture":{"v":1,"status":"missing"}`
 	const validPrefix = password + "," + keyboard + "," + publicKey + "," + certificate + "," + publicKey
+	longSubmethod := strings.Repeat("x", 65)
+	passwordWithInvalidSubmethod := `{"method":"password","submethod":"` + longSubmethod + `"}`
+	keyboardWithInvalidSubmethod := `{"method":"keyboard-interactive","submethod":"` + longSubmethod + `"}`
 	tests := []struct {
 		name    string
 		service string
@@ -73,7 +77,7 @@ func testLoginEvidenceMatrix(t *testing.T) {
 		factors string
 	}{
 		{name: "ordered steps", extra: complete + `,"factors":[` + validPrefix + `,{"method":"hostbased"}]`, status: "complete", factors: `[` + validPrefix + `,{"method":"hostbased"}]`},
-		{name: "verdict unavailable", extra: `,"capture":{"v":1,"status":"missing"}`, status: "missing"},
+		{name: "verdict unavailable", extra: missing, status: "missing"},
 		{name: "empty certificate ID omitted", extra: complete + `,"factors":[{` + certificateFields + `,"certificate_id":""}]`, status: "complete", factors: `[` + certificateWithoutID + `]`},
 		{name: "malformed", extra: `,"capture":{"v":1,"status":"malformed"}`, status: "malformed"},
 		{name: "malformed envelope", extra: `,"capture":{"v":1,"status":17},"factors":[` + password + `]`, status: "malformed"},
@@ -82,6 +86,10 @@ func testLoginEvidenceMatrix(t *testing.T) {
 		{name: "decimal capture version", extra: `,"capture":{"v":1.0,"status":"complete"},"factors":[` + password + `]`, status: "malformed"},
 		{name: "duplicate capture version", extra: `,"capture":{"v":2,"v":1,"status":"complete"},"factors":[` + password + `]`, status: "malformed"},
 		{name: "duplicate capture status", extra: `,"capture":{"v":1,"status":"missing","status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "duplicate top-level capture with complete last", extra: missing + complete + `,"factors":[` + password + `]`, status: "malformed"},
+		{name: "duplicate top-level capture with missing last", extra: complete + missing + `,"factors":[` + password + `]`, status: "malformed"},
+		{name: "duplicate top-level factors", extra: complete + `,"factors":[` + password + `],"factors":[` + keyboard + `]`, status: "malformed"},
+		{name: "duplicate top-level factors without capture", extra: `,"factors":[],"factors":[` + password + `]`, status: "malformed"},
 		{name: "wrong case capture object keys", extra: `,"capture":{"V":1,"STATUS":"complete"},"factors":[` + password + `]`, status: "malformed"},
 		{name: "wrong case status key", extra: `,"capture":{"v":1,"STATUS":"complete"},"factors":[` + password + `]`, status: "malformed"},
 		{name: "wrong case top-level capture key", extra: `,"Capture":{"v":1,"status":"complete"},"factors":[` + password + `]`},
@@ -94,6 +102,10 @@ func testLoginEvidenceMatrix(t *testing.T) {
 		{name: "unsupported service capture", extra: `,"capture":{"v":1,"status":"unsupported"},"factors":[` + password + `]`, status: "unsupported"},
 		{name: "non-SSH service", service: "login", extra: complete + `,"factors":[` + password + `]`, status: "unsupported"},
 		{name: "excess factors", extra: complete + `,"factors":[` + strings.Repeat(password+",", 8) + keyboard + `]`, status: "partial", factors: `[` + strings.Repeat(password+",", 7) + password + `]`},
+		{name: "invalid submethod on the only step", extra: complete + `,"factors":[` + passwordWithInvalidSubmethod + `]`,
+			status: "partial", factors: `[{"method":"password"}]`},
+		{name: "invalid submethods preserve step order", extra: complete + `,"factors":[` + passwordWithInvalidSubmethod + `,` + keyboardWithInvalidSubmethod + `]`,
+			status: "partial", factors: `[{"method":"password"},{"method":"keyboard-interactive"}]`},
 		{name: "method-specific fields", extra: complete + `,"factors":[` +
 			`{"method":"password","submethod":"pam","fingerprint":"` + testFingerprint + `"},` +
 			`{"method":"other","submethod":"gssapi-with-mic","fingerprint":"` + testFingerprint + `"},` +
@@ -102,14 +114,14 @@ func testLoginEvidenceMatrix(t *testing.T) {
 		{name: "unknown casing", extra: complete + `,"factors":[{"method":"password","Submethod":"test-invalid-value"}]`, status: "complete", factors: `[{"method":"password"}]`},
 		{name: "invalid fields and unknown keys", extra: complete + `,"factors":[` +
 			`{"method":"publickey","submethod":"ssh-ed25519","fingerprint":"test-invalid-value"},` +
-			`{"method":"password","submethod":"` + strings.Repeat("x", 65) + `"},` +
+			passwordWithInvalidSubmethod + `,` +
 			`{"method":"password","submethod":"test-invalid-value/"},` +
 			`{` + certificateFields + `,"certificate_id":"test-invalid-value\t"},` +
 			`{` + certificateFields + `,"certificate_id":"` + strings.Repeat("x", 257) + `"},` +
 			`{"method":"hostbased","submethod":"test-host","hostname":"test-invalid-value"},` +
 			`{"method":"unknown","unexpected":"test-invalid-value"},null,` +
 			`{"method":"other","raw":"test-invalid-value"}],"brokers":[{"reported_identity":"test-invalid-value"}],"credential_provenance":"host-reported"`,
-			status: "partial", factors: `[` + certificateWithoutID + `,` + certificateWithoutID + `,{"method":"hostbased"},{"method":"other"}]`},
+			status: "partial", factors: `[{"method":"password"},{"method":"password"},` + certificateWithoutID + `,` + certificateWithoutID + `,{"method":"hostbased"},{"method":"other"}]`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 )
 
@@ -47,9 +48,9 @@ type sessionLoginFactor struct {
 }
 
 func decodeSessionLoginEvidence(service string, frame []byte) sessionLoginEvidence {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(frame, &fields); err != nil {
-		return sessionLoginEvidence{}
+	fields := loginObjectFields(frame, "capture", "factors")
+	if fields == nil {
+		return sessionLoginEvidence{Capture: &sessionLoginCapture{Version: loginCaptureVersion, Status: loginMalformed}}
 	}
 	rawCapture := fields["capture"]
 	if len(rawCapture) == 0 {
@@ -87,7 +88,7 @@ func decodeSessionLoginEvidence(service string, frame []byte) sessionLoginEviden
 }
 
 func loginCaptureStatus(service string, raw json.RawMessage) string {
-	fields := loginCaptureFields(raw)
+	fields := loginObjectFields(raw)
 	version := fields["v"]
 	if !loginIntegerPattern.Match(version) {
 		return loginMalformed
@@ -110,8 +111,8 @@ func loginCaptureStatus(service string, raw json.RawMessage) string {
 	}
 }
 
-// loginCaptureFields rejects duplicate keys before they can overwrite a value.
-func loginCaptureFields(raw json.RawMessage) map[string]json.RawMessage {
+// loginObjectFields rejects duplicates of the listed keys, or of any key when none are listed.
+func loginObjectFields(raw []byte, uniqueKeys ...string) map[string]json.RawMessage {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	start, err := decoder.Token()
 	if err != nil || start != json.Delim('{') {
@@ -124,7 +125,7 @@ func loginCaptureFields(raw json.RawMessage) map[string]json.RawMessage {
 		if err != nil || !ok {
 			return nil
 		}
-		if _, duplicate := fields[name]; duplicate {
+		if _, duplicate := fields[name]; duplicate && (len(uniqueKeys) == 0 || slices.Contains(uniqueKeys, name)) {
 			return nil
 		}
 		var value json.RawMessage
@@ -180,7 +181,8 @@ func sanitizeSessionLoginFactor(raw json.RawMessage) (sessionLoginFactor, bool) 
 		}
 	case "password", "keyboard-interactive":
 		if _, ok := fields["submethod"]; ok && !read("submethod", &factor.Submethod, loginSubmethodPattern) {
-			return sessionLoginFactor{}, false
+			factor.Submethod = ""
+			intact = false
 		}
 	case "hostbased", "other":
 	default:
