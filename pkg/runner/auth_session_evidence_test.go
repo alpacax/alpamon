@@ -77,6 +77,15 @@ func testLoginEvidenceMatrix(t *testing.T) {
 		{name: "empty certificate ID omitted", extra: complete + `,"factors":[{` + certificateFields + `,"certificate_id":""}]`, status: "complete", factors: `[` + certificateWithoutID + `]`},
 		{name: "malformed", extra: `,"capture":{"v":1,"status":"malformed"}`, status: "malformed"},
 		{name: "malformed envelope", extra: `,"capture":{"v":1,"status":17},"factors":[` + password + `]`, status: "malformed"},
+		{name: "null capture version", extra: `,"capture":{"v":null,"status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "string capture version", extra: `,"capture":{"v":"1","status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "decimal capture version", extra: `,"capture":{"v":1.0,"status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "duplicate capture version", extra: `,"capture":{"v":2,"v":1,"status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "duplicate capture status", extra: `,"capture":{"v":1,"status":"missing","status":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "wrong case capture object keys", extra: `,"capture":{"V":1,"STATUS":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "wrong case status key", extra: `,"capture":{"v":1,"STATUS":"complete"},"factors":[` + password + `]`, status: "malformed"},
+		{name: "wrong case top-level capture key", extra: `,"Capture":{"v":1,"status":"complete"},"factors":[` + password + `]`},
+		{name: "wrong case top-level factors key", extra: complete + `,"FACTORS":[` + password + `]`, status: "malformed"},
 		{name: "malformed list", extra: complete + `,"factors":{"method":"password"}`, status: "malformed"},
 		{name: "complete without factors", extra: complete, status: "malformed"},
 		{name: "partial without factors", extra: `,"capture":{"v":1,"status":"partial"},"factors":[]`, status: "malformed"},
@@ -165,7 +174,11 @@ func assertLoginEvidenceBody(t *testing.T, payload []byte, status, factors strin
 	assert.NotContains(t, body, "brokers")
 	assert.NotContains(t, body, "credential_provenance")
 	assert.NotContains(t, body, "method_gap")
-	assert.JSONEq(t, `{"v":1,"status":"`+status+`"}`, string(body["capture"]))
+	if status == "" {
+		assert.NotContains(t, body, "capture")
+	} else {
+		assert.JSONEq(t, `{"v":1,"status":"`+status+`"}`, string(body["capture"]))
+	}
 	if factors != "" {
 		assert.JSONEq(t, factors, string(body["factors"]))
 	} else {

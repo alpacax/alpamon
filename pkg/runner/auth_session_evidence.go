@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
+	"strconv"
 )
 
 const (
@@ -16,6 +18,7 @@ const (
 )
 
 var (
+	loginIntegerPattern       = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 	loginSubmethodPattern     = regexp.MustCompile(`^[A-Za-z0-9@._-]{1,64}$`)
 	loginFingerprintPattern   = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`)
 	loginCertificateIDPattern = regexp.MustCompile(`^[ -~]{1,256}$`)
@@ -28,6 +31,8 @@ type sessionLoginEvidence struct {
 }
 
 type sessionLoginCapture struct {
+	// Version is Alpamon's record version. A newer PAM version is stored as
+	// version 1 with status unsupported.
 	Version int    `json:"v"`
 	Status  string `json:"status"`
 }
@@ -41,7 +46,12 @@ type sessionLoginFactor struct {
 	CAFingerprint          string `json:"ca_fingerprint,omitempty"`
 }
 
-func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawMessage) sessionLoginEvidence {
+func decodeSessionLoginEvidence(service string, frame []byte) sessionLoginEvidence {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(frame, &fields); err != nil {
+		return sessionLoginEvidence{}
+	}
+	rawCapture := fields["capture"]
 	if len(rawCapture) == 0 {
 		return sessionLoginEvidence{}
 	}
@@ -52,7 +62,7 @@ func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawM
 	}
 
 	var rawSteps []json.RawMessage
-	if err := json.Unmarshal(rawFactors, &rawSteps); err != nil {
+	if err := json.Unmarshal(fields["factors"], &rawSteps); err != nil {
 		evidence.Capture.Status = loginMalformed
 		return evidence
 	}
@@ -77,30 +87,56 @@ func decodeSessionLoginEvidence(service string, rawCapture, rawFactors json.RawM
 }
 
 func loginCaptureStatus(service string, raw json.RawMessage) string {
-	if service != "sshd" {
-		return loginUnsupported
-	}
-	var capture struct {
-		Version json.RawMessage `json:"v"`
-		Status  json.RawMessage `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &capture); err != nil || len(capture.Version) == 0 {
+	fields := loginCaptureFields(raw)
+	version := fields["v"]
+	if !loginIntegerPattern.Match(version) {
 		return loginMalformed
 	}
-	var version int
-	if err := json.Unmarshal(capture.Version, &version); err != nil || version != loginCaptureVersion {
+	if string(version) != strconv.Itoa(loginCaptureVersion) {
 		return loginUnsupported
 	}
 	var status string
-	if err := json.Unmarshal(capture.Status, &status); err != nil {
+	if err := json.Unmarshal(fields["status"], &status); err != nil {
 		return loginMalformed
 	}
 	switch status {
 	case loginComplete, loginMissing, loginMalformed, loginUnsupported, loginPartial:
+		if service != "sshd" {
+			return loginUnsupported
+		}
 		return status
 	default:
 		return loginMalformed
 	}
+}
+
+// loginCaptureFields rejects duplicate keys before they can overwrite a value.
+func loginCaptureFields(raw json.RawMessage) map[string]json.RawMessage {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		if _, duplicate := fields[name]; duplicate {
+			return nil
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil
+		}
+		fields[name] = value
+	}
+	if end, err := decoder.Token(); err != nil || end != json.Delim('}') {
+		return nil
+	}
+	return fields
 }
 
 func sanitizeSessionLoginFactor(raw json.RawMessage) (sessionLoginFactor, bool) {

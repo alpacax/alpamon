@@ -266,6 +266,7 @@ const (
 	// authSocketHandoverTimeout outlives one bounded write, which is all a taker
 	// needs before it signals. A longer silence means the signal is never coming.
 	authSocketHandoverTimeout = authSocketWriteTimeout + time.Second
+	// Four 256-byte PAM strings can reach about 6.5 KB with 6:1 JSON escaping.
 	// PAM checks this limit after JSON escaping so the login envelope still fits.
 	authSocketReadBufferSize = 8192
 	// sudoApprovalResponseTimeout is how long a request the server did not hold
