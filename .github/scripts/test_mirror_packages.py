@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -9,53 +10,88 @@ from unittest.mock import Mock, patch
 import mirror_packages as mirror
 
 
+SIGNED_PAIRS = (
+    ("apt/dev/dists/any/Release", ".gpg"),
+    ("yum/dev/x86_64/repodata/repomd.xml", ".asc"),
+)
+INRELEASE = "apt/dev/dists/any/InRelease"
+
+
 class MirrorPackagesTest(unittest.TestCase):
     def test_signature_upload_failure_rolls_back_root(self):
-        for root, suffix in (("apt/dev/dists/any/Release", ".gpg"),
-                             ("yum/dev/x86_64/repodata/repomd.xml", ".asc")):
-            for previous in (b"previous index", None):
-                with self.subTest(root=root, previous=previous), tempfile.TemporaryDirectory() as temp:
-                    staging = Path(temp)
-                    signature = root + suffix
-                    indexes = {}
-                    for key in (root, signature, "apt/dev/dists/any/InRelease"):
-                        path = staging / Path(key).name
-                        path.write_bytes(b"new index or signature")
-                        indexes[key] = path
-                    snapshot = SimpleNamespace(packages={}, by_hash={}, index_data={}, indexes=indexes,
-                                               verify_foreign_indexes=Mock(), fetch_pool=Mock())
-                    stored = {root: previous, signature: b"previous signature"} if previous else {}
-                    signature_writes = []
+        for root, suffix in SIGNED_PAIRS:
+            signature = root + suffix
+            stored = {root: b"previous index", signature: b"previous signature"}
+            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored, fail_key=signature) as writes:
+                with self.assertRaisesRegex(mirror.S3Error, "index upload failed"):
+                    mirror.mirror()
+                self.assertEqual([root, signature, signature, signature, root], writes)
+                self.assertEqual(b"previous index", stored[root])
+                self.assertEqual(b"previous signature", stored[signature])
 
-                    def s3(operation, *args, **kwargs):
-                        key = args[args.index("--key") + 1] if "--key" in args else args[1]
-                        if operation == "get-object":
-                            if key not in stored:
-                                return None
-                            args[-1].write_bytes(stored[key])
-                        elif operation == "list-objects-v2":
-                            return {"Contents": [{"Key": key}]} if key in stored else {}
-                        elif operation == "put-object":
-                            if key == signature:
-                                signature_writes.append(stored[root])
-                                raise mirror.S3Error("signature upload failed")
-                            stored[key] = args[args.index("--body") + 1].read_bytes()
-                        elif operation == "delete-object":
-                            del stored[key]
-                        else:
-                            self.fail(f"Unexpected S3 operation: {operation}")
-                        return {}
+    def test_first_publish_root_failure_leaves_signature(self):
+        for root, suffix in SIGNED_PAIRS:
+            signature = root + suffix
+            stored = {}
+            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored, fail_key=root) as writes:
+                with self.assertRaisesRegex(mirror.S3Error, "index upload failed"):
+                    mirror.mirror()
+                self.assertEqual([signature, root, root, root], writes)
+                self.assertEqual(b"new signature", stored[signature])
+                self.assertNotIn(root, stored)
+                self.assertNotIn(INRELEASE, stored)
 
-                    env = {"CHANNEL": "dev", "MIRROR_TAG": "", "GITHUB_REF": "refs/heads/dev",
-                           "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test", "RUNNER_TEMP": temp}
-                    with (patch.dict(os.environ, env), patch.object(mirror, "ready_snapshot", return_value=snapshot),
-                          patch.object(mirror, "keyring", return_value=(indexes[root], indexes[root])),
-                          patch.object(mirror, "check_rollback"), patch.object(mirror.Bucket, "s3", side_effect=s3)):
-                        with self.assertRaisesRegex(mirror.S3Error, "signature upload failed"):
-                            mirror.mirror()
-                    self.assertEqual([b"new index or signature"] * 3, signature_writes)
-                    self.assertEqual(previous, stored.get(root))
-                    self.assertEqual(b"previous signature" if previous else None, stored.get(signature))
+    def test_first_publish_uploads_signature_before_root(self):
+        for root, suffix in SIGNED_PAIRS:
+            signature = root + suffix
+            stored = {}
+            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored) as writes:
+                mirror.mirror()
+                self.assertEqual([signature, root, INRELEASE], writes)
+                self.assertEqual(b"new signature", stored[signature])
+                self.assertEqual(b"new index", stored[root])
+                self.assertEqual(b"new InRelease", stored[INRELEASE])
+
+    @contextmanager
+    def signed_pair_publish(self, root, signature, stored, *, fail_key=None):
+        with tempfile.TemporaryDirectory() as temp:
+            indexes = {}
+            for key, content in ((root, b"new index"), (signature, b"new signature"), (INRELEASE, b"new InRelease")):
+                path = Path(temp) / Path(key).name
+                path.write_bytes(content)
+                indexes[key] = path
+            snapshot = SimpleNamespace(packages={}, by_hash={}, index_data={}, indexes=indexes,
+                                       verify_foreign_indexes=Mock(), fetch_pool=Mock())
+            writes = []
+
+            def s3(operation, *args, **kwargs):
+                if operation == "get-object":
+                    key = args[args.index("--key") + 1]
+                    if key not in stored:
+                        return None
+                    args[-1].write_bytes(stored[key])
+                elif operation == "list-objects-v2":
+                    key = args[args.index("--prefix") + 1]
+                    return {"Contents": [{"Key": key}]} if key in stored else {}
+                elif operation == "put-object":
+                    key = args[args.index("--key") + 1]
+                    if key in indexes:
+                        writes.append(key)
+                    if key == fail_key:
+                        raise mirror.S3Error("index upload failed")
+                    stored[key] = args[args.index("--body") + 1].read_bytes()
+                else:
+                    self.fail(f"Unexpected S3 operation: {operation}")
+                return {}
+
+            env = {"CHANNEL": "dev", "MIRROR_TAG": "", "GITHUB_REF": "refs/heads/dev",
+                   "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test", "RUNNER_TEMP": temp}
+            with (patch.dict(os.environ, env), patch.object(mirror, "ready_snapshot", return_value=snapshot),
+                  patch.object(mirror, "keyring", return_value=(indexes[root], indexes[root])),
+                  patch.object(mirror, "check_rollback"), patch.object(mirror.Bucket, "s3", side_effect=s3),
+                  patch.object(mirror.subprocess, "run"), patch.object(mirror, "read_back"),
+                  patch.object(mirror, "report")):
+                yield writes
 
     def test_read_back_waits_for_each_signed_root_even_when_records_match(self):
         for root in sorted(mirror.SIGNED_ROOTS):

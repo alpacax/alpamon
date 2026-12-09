@@ -413,15 +413,17 @@ class Bucket:
 
     def put_signed_pair(self, key, path, signature_key, signature_path, backup):
         previous = self.get(key, backup, allow_missing=True)
+        if previous is None:
+            # Keep the index absent until its detached signature is available.
+            self.put(signature_key, signature_path, attempts=3)
+            self.put(key, path, attempts=3)
+            return
         self.put(key, path, attempts=3)
         try:
             self.put(signature_key, signature_path, attempts=3)
         except S3Error as upload_error:
             try:
-                if previous is None:
-                    self.s3("delete-object", "--key", key)
-                else:
-                    self.put(key, previous, attempts=3)
+                self.put(key, previous, attempts=3)
             except S3Error as rollback_error:
                 raise S3Error(f"{upload_error}. Could not roll back {key}: {rollback_error}") from rollback_error
             raise
