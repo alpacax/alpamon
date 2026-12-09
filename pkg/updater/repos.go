@@ -2,51 +2,69 @@ package updater
 
 import (
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 )
 
 const alpamonMirrorHost = "packages.alpacax.com"
 
-var alpamonRepoURLs = []string{
+// Packagecloud always adds a path segment after the repo name. The trailing
+// slash keeps similarly named repositories from matching.
+var packagecloudRepos = []string{
 	"packagecloud.io/alpacax/alpamon/",
 	"packagecloud.io/alpacax/alpamon-latest/",
 	"packagecloud.io/alpacax/alpamon-dev/",
-	alpamonMirrorHost + "/apt/stable/",
-	alpamonMirrorHost + "/apt/latest/",
-	alpamonMirrorHost + "/apt/dev/",
-	alpamonMirrorHost + "/yum/stable/",
-	alpamonMirrorHost + "/yum/latest/",
-	alpamonMirrorHost + "/yum/dev/",
 }
 
-// ContainsAlpamonRepo reports whether s names an Alpamon channel repository.
+var mirrorChannelPaths = []string{
+	"/apt/stable/",
+	"/apt/latest/",
+	"/apt/dev/",
+	"/yum/stable/",
+	"/yum/latest/",
+	"/yum/dev/",
+}
+
+// ContainsAlpamonRepo reports whether a repository URI list names an Alpamon channel.
 func ContainsAlpamonRepo(s string) bool {
-	if slices.ContainsFunc(alpamonRepoURLs, func(repo string) bool {
-		return !strings.HasPrefix(repo, alpamonMirrorHost) && strings.Contains(s, repo)
-	}) {
-		return true
-	}
-	if !strings.Contains(s, "//"+alpamonMirrorHost+"/") {
-		return false
-	}
+	return ContainsPackagecloudRepo(s) || containsMirrorRepo(s)
+}
+
+// ContainsPackagecloudRepo reports whether s contains a Packagecloud channel URL.
+func ContainsPackagecloudRepo(s string) bool {
+	return slices.ContainsFunc(packagecloudRepos, func(repo string) bool { return strings.Contains(s, repo) })
+}
+
+// ContainsMirrorRPMRepo reports whether an RPM source field lists a mirror channel.
+func ContainsMirrorRPMRepo(key, value string) bool {
+	return (key == "baseurl" || key == "mirrorlist") && containsMirrorRepo(strings.ReplaceAll(value, ",", " "))
+}
+
+func containsMirrorRepo(s string) bool {
 	for field := range strings.FieldsSeq(s) {
-		if key, value, ok := strings.Cut(field, "="); ok && !strings.ContainsAny(key, ":/") {
-			field = value
-		}
-		if key, value, ok := strings.Cut(field, ":"); ok && strings.EqualFold(key, "URIs") {
-			field = value
-		}
-		if len(field) >= 2 && field[0] == '"' && field[len(field)-1] == '"' {
+		if len(field) >= 2 && (field[0] == '"' || field[0] == '\'') && field[0] == field[len(field)-1] {
 			field = field[1 : len(field)-1]
 		}
 		source, err := url.Parse(field)
-		if err != nil || source.Host != alpamonMirrorHost || source.User != nil {
+		if err != nil || !strings.EqualFold(source.Hostname(), alpamonMirrorHost) || source.User != nil {
 			continue
 		}
-		base := source.Host + source.EscapedPath()
-		if slices.ContainsFunc(alpamonRepoURLs, func(repo string) bool {
-			return strings.HasPrefix(base, repo) || base == strings.TrimSuffix(repo, "/")
+		var defaultPort string
+		switch source.Scheme {
+		case "https":
+			defaultPort = "443"
+		case "http":
+			defaultPort = "80"
+		default:
+			continue
+		}
+		if source.Host != source.Hostname() && source.Port() != defaultPort {
+			continue
+		}
+		cleanPath := path.Clean(source.Path)
+		if slices.ContainsFunc(mirrorChannelPaths, func(channel string) bool {
+			return strings.HasPrefix(cleanPath, channel) || cleanPath == strings.TrimSuffix(channel, "/")
 		}) {
 			return true
 		}

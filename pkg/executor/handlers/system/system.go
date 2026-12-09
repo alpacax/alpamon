@@ -368,8 +368,12 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 			enabled, matched = true, false
 		case strings.HasPrefix(line, "enabled="):
 			enabled = strings.TrimPrefix(line, "enabled=") == "1"
-		case updater.ContainsAlpamonRepo(line):
+		case updater.ContainsPackagecloudRepo(line):
 			matched = true
+		default:
+			if key, value, ok := strings.Cut(line, "="); ok && updater.ContainsMirrorRPMRepo(strings.ToLower(strings.TrimSpace(key)), value) {
+				matched = true
+			}
 		}
 	}
 	flush()
@@ -735,15 +739,32 @@ func resolveAptAlpamonSources() []string {
 func hasActiveAlpamonLine(data string) bool {
 	for line := range strings.SplitSeq(data, "\n") {
 		line, _, _ = strings.Cut(line, "#") // one-line format: apt reads everything after # as a comment
-		if updater.ContainsAlpamonRepo(line) {
+		if updater.ContainsPackagecloudRepo(line) || updater.ContainsAlpamonRepo(aptSourceURI(line)) {
 			return true
 		}
 	}
 	return false
 }
 
+func aptSourceURI(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) < 2 || (fields[0] != "deb" && fields[0] != "deb-src") {
+		return ""
+	}
+	if !strings.HasPrefix(fields[1], "[") {
+		return fields[1]
+	}
+	for i := 1; i+1 < len(fields); i++ {
+		if strings.HasSuffix(fields[i], "]") {
+			return fields[i+1]
+		}
+	}
+	return ""
+}
+
 func hasEnabledAlpamonStanza(data string) bool {
 	enabled, matched := true, false
+	inURIs := false
 	resolved := func() bool { return matched && enabled }
 
 	for line := range strings.SplitSeq(data, "\n") {
@@ -754,13 +775,20 @@ func hasEnabledAlpamonStanza(data string) bool {
 				return true
 			}
 			enabled, matched = true, false
+			inURIs = false
 		case strings.HasPrefix(trimmed, "#"):
 			continue
 		default:
-			if key, value, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
+			key, value, ok := strings.Cut(trimmed, ":")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
 				enabled = !deb822FalseValues[strings.ToLower(strings.TrimSpace(value))]
 			}
-			if updater.ContainsAlpamonRepo(trimmed) {
+			if line[0] == ' ' || line[0] == '\t' {
+				value = trimmed
+			} else {
+				inURIs = ok && strings.EqualFold(strings.TrimSpace(key), "URIs")
+			}
+			if updater.ContainsPackagecloudRepo(trimmed) || (inURIs && updater.ContainsAlpamonRepo(value)) {
 				matched = true
 			}
 		}

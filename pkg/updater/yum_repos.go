@@ -209,7 +209,7 @@ func parseYumRepos(data string) []yumRepo {
 			} else {
 				value = line
 			}
-			if yumLocationKeys[key] && ContainsAlpamonRepo(value) {
+			if (yumLocationKeys[key] && ContainsPackagecloudRepo(value)) || ContainsMirrorRPMRepo(key, value) {
 				r.alpamon = true
 			}
 		}

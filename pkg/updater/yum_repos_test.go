@@ -146,12 +146,15 @@ func TestYumSkipUnavailableSetopts_MatchesAlpamonOnAContinuedBaseurlLine(t *test
 func TestYumSkipUnavailableSetopts_KeepsMirrorReposStrict(t *testing.T) {
 	writeYumRepos(t, map[string]string{
 		"alpamon-mirror.repo": "[alpamon-mirror]\nbaseurl=https://packages.alpacax.com/yum/dev/$basearch\n",
+		"comma.repo":          "[comma]\nbaseurl=https://other.example/x,https://packages.alpacax.com/yum/stable/$basearch\n",
 		"docker-ce.repo":      yumThirdPartyRepoFile,
+		"keys.repo":           "[keys]\nbaseurl=https://other.example/x\ngpgkey=https://packages.alpacax.com/yum/stable/\n",
 	})
 
 	assert.Equal(t, []string{
 		"--setopt=*.skip_if_unavailable=True",
 		"--setopt=alpamon-mirror.skip_if_unavailable=False",
+		"--setopt=comma.skip_if_unavailable=False",
 	}, yumSkipUnavailableSetopts(scanYumRepos()))
 }
 
