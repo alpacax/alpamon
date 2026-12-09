@@ -474,6 +474,7 @@ jobs:
 
   probe-mirror:
     needs: mirror-packages
+    if: ${{ !cancelled() && needs.mirror-packages.result == 'success' }}
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
     permissions:
       contents: read
