@@ -1239,6 +1239,36 @@ func TestResolveAptAlpamonSources_DisabledDeb822StanzaIsIgnored(t *testing.T) {
 	assert.Empty(t, resolveAptAlpamonSources())
 }
 
+func TestResolveAptAlpamonSources_FoldedDeb822EnabledValue(t *testing.T) {
+	const mirror = "https://packages.alpacax.com/apt/stable/"
+	const packagecloud = "https://packagecloud.io/alpacax/alpamon/ubuntu/"
+	tests := []struct {
+		name  string
+		uri   string
+		value string
+		want  bool
+	}{
+		{"disabled mirror", mirror, "no", false},
+		{"disabled Packagecloud", packagecloud, "no", false},
+		{"enabled mirror", mirror, "yes", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "alpamon.sources")
+			content := "Types: deb\nURIs: " + tt.uri + "\nSuites: any\nComponents: main\nEnabled:\n " + tt.value + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			setAptSourcesDir(t, dir)
+
+			if tt.want {
+				assert.Equal(t, []string{path}, resolveAptAlpamonSources())
+			} else {
+				assert.Empty(t, resolveAptAlpamonSources())
+			}
+		})
+	}
+}
+
 func TestResolveAptAlpamonSources_EnabledStanzaAfterDisabledOneInSameFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alpacax_alpamon.sources")

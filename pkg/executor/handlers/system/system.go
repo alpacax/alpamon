@@ -776,9 +776,11 @@ func aptSourceURI(line string) string {
 }
 
 func hasEnabledAlpamonStanza(data string) bool {
-	enabled, matched := true, false
-	inURIs := false
-	resolved := func() bool { return matched && enabled }
+	var enabledValue strings.Builder
+	matched, inURIs, inEnabled := false, false, false
+	resolved := func() bool {
+		return matched && !deb822FalseValues[strings.ToLower(strings.TrimSpace(enabledValue.String()))]
+	}
 
 	for line := range strings.SplitSeq(data, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -787,19 +789,27 @@ func hasEnabledAlpamonStanza(data string) bool {
 			if resolved() {
 				return true
 			}
-			enabled, matched = true, false
-			inURIs = false
+			enabledValue.Reset()
+			matched, inURIs, inEnabled = false, false, false
 		case strings.HasPrefix(trimmed, "#"):
 			continue
 		default:
 			key, value, ok := strings.Cut(trimmed, ":")
-			if ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
-				enabled = !deb822FalseValues[strings.ToLower(strings.TrimSpace(value))]
-			}
 			if line[0] == ' ' || line[0] == '\t' {
 				value = trimmed
 			} else {
-				inURIs = ok && strings.EqualFold(strings.TrimSpace(key), "URIs")
+				key = strings.TrimSpace(key)
+				inURIs = ok && strings.EqualFold(key, "URIs")
+				inEnabled = ok && strings.EqualFold(key, "Enabled")
+				if inEnabled {
+					enabledValue.Reset()
+				}
+			}
+			if inEnabled {
+				if enabledValue.Len() > 0 {
+					enabledValue.WriteByte(' ')
+				}
+				enabledValue.WriteString(value)
 			}
 			if updater.ContainsPackagecloudRepo(trimmed) || (inURIs && updater.ContainsAlpamonRepo(value)) {
 				matched = true
