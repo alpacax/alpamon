@@ -76,6 +76,15 @@ def verify_digest(path, expected, kind):
         raise ValueError(f"{kind} mismatch for {path.name}")
 
 
+def verify_write_once(key, sha256, stored_checksum, read_digest):
+    if stored_checksum:
+        identical = stored_checksum == base64.b64encode(bytes.fromhex(sha256)).decode()
+    else:
+        identical = read_digest() == sha256
+    if not identical:
+        raise ValueError(f"Write-once checksum conflict for {key}")
+
+
 def apt_by_hash(key, checksum):
     return key.rsplit("/", 1)[0] + "/by-hash/SHA256/" + checksum
 
@@ -452,7 +461,6 @@ class Bucket:
             self.s3("put-object", *args)
             return
         sha256 = digest(path)
-        encoded_sha256 = base64.b64encode(bytes.fromhex(sha256)).decode()
         head = ("head-object", "--key", key, "--checksum-mode", "ENABLED")
         current = self.s3(*head, expected_errors=("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound"))
         if current is None:
@@ -462,15 +470,13 @@ class Bucket:
             if created is not None:
                 return
             current = self.s3(*head)
-        stored_sha256 = current.get("ChecksumSHA256")
-        if not stored_sha256:
+
+        def read_digest():
             with tempfile.TemporaryDirectory(dir=path.parent) as temp:
                 previous = self.get(key, Path(temp) / "existing")
-                identical = digest(previous) == sha256
-        else:
-            identical = stored_sha256 == encoded_sha256
-        if not identical:
-            raise ValueError(f"Write-once checksum conflict for {key}")
+                return digest(previous)
+
+        verify_write_once(key, sha256, current.get("ChecksumSHA256"), read_digest)
 
 
 SNAPSHOT_ERRORS = (ValueError, OSError, EOFError, KeyError, AttributeError, IndexError,
