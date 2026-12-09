@@ -48,7 +48,9 @@ class FetchError(ValueError):
 
 
 class S3Error(ValueError):
-    pass
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class SnapshotMismatch(ValueError):
@@ -74,15 +76,6 @@ def fetch(url, target):
 def verify_digest(path, expected, kind):
     if digest(path, kind) != expected:
         raise ValueError(f"{kind} mismatch for {path.name}")
-
-
-def verify_write_once(key, sha256, stored_checksum, read_digest):
-    if stored_checksum:
-        identical = stored_checksum == base64.b64encode(bytes.fromhex(sha256)).decode()
-    else:
-        identical = read_digest() == sha256
-    if not identical:
-        raise ValueError(f"Write-once checksum conflict for {key}")
 
 
 def apt_by_hash(key, checksum):
@@ -394,7 +387,8 @@ class Bucket:
         if result.returncode:
             if any(f"({code})" in result.stderr for code in expected_errors):
                 return None
-            raise S3Error(f"S3 {operation} failed for the package repository")
+            code = re.search(r"\(([A-Za-z0-9]+)\) when calling", result.stderr)
+            raise S3Error(f"S3 {operation} failed for the package repository", code=code[1] if code else None)
         return json.loads(result.stdout or "{}")
 
     def has_object(self, key):
@@ -461,6 +455,7 @@ class Bucket:
             self.s3("put-object", *args)
             return
         sha256 = digest(path)
+        encoded_sha256 = base64.b64encode(bytes.fromhex(sha256)).decode()
         head = ("head-object", "--key", key, "--checksum-mode", "ENABLED")
         current = self.s3(*head, expected_errors=("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound"))
         if current is None:
@@ -471,12 +466,15 @@ class Bucket:
                 return
             current = self.s3(*head)
 
-        def read_digest():
+        stored_sha256 = current.get("ChecksumSHA256")
+        if not stored_sha256:
             with tempfile.TemporaryDirectory(dir=path.parent) as temp:
                 previous = self.get(key, Path(temp) / "existing")
-                return digest(previous)
-
-        verify_write_once(key, sha256, current.get("ChecksumSHA256"), read_digest)
+                identical = digest(previous) == sha256
+        else:
+            identical = stored_sha256 == encoded_sha256
+        if not identical:
+            raise ValueError(f"Write-once checksum conflict for {key}")
 
 
 SNAPSHOT_ERRORS = (ValueError, OSError, EOFError, KeyError, AttributeError, IndexError,

@@ -11,8 +11,7 @@ import sys
 import tempfile
 import time
 
-from mirror_packages import PUBLIC, S3Error, digest, fetch, verify_digest
-from release_storage import MAX_POINTER_BYTES, MAX_PUT_BYTES, ReleaseBucket
+from mirror_packages import INDEX_CACHE, PUBLIC, Bucket, S3Error, digest, fetch, verify_digest
 
 
 GA = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
@@ -21,6 +20,8 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]+)")
 ALIASES = ("alpamon-windows-amd64.zip", "alpamon-checksums.sha256")
 SOURCE = Path("scripts/install.ps1")
+MAX_POINTER_BYTES = 4096
+MAX_PUT_BYTES = 5 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -133,46 +134,73 @@ def version_order(tag):
     return tuple(map(int, match.groups())) if match else None
 
 
-def parse_pointer(body):
+def parse_pointer(body, *, rehearsal=False):
     if len(body) > MAX_POINTER_BYTES:
         raise ValueError("Release pointer is too large")
     pointer = json.loads(body)
+    tag_pattern = TAG if rehearsal else GA
     if (not isinstance(pointer, dict) or set(pointer) != {"tag_name", "checksums_sha256"}
-            or not isinstance(pointer["tag_name"], str) or version_order(pointer["tag_name"]) is None
+            or not isinstance(pointer["tag_name"], str) or not tag_pattern.fullmatch(pointer["tag_name"])
             or not isinstance(pointer["checksums_sha256"], str) or not SHA256.fullmatch(pointer["checksums_sha256"])):
-        raise ValueError("Invalid stable release pointer")
+        raise ValueError("Invalid release pointer")
     pointer["checksums_sha256"] = pointer["checksums_sha256"].lower()
     return pointer
 
 
-def advance_pointer(bucket, key, tag, sha256, prerelease):
-    if prerelease or version_order(tag) is None:
-        current = bucket.get_pointer(key, allow_missing=True)
+def get_pointer(bucket, key, *, allow_missing=False):
+    # Prefix-scoped listing can make S3 respond with 403 for an absent key.
+    missing = ("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound") if allow_missing else ()
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pointer.json"
+        metadata = bucket.s3("get-object", "--key", key, "--range", f"bytes=0-{MAX_POINTER_BYTES}", path,
+                             expected_errors=missing)
+        if metadata is None:
+            return None
+        etag = metadata.get("ETag")
+        if not etag:
+            raise S3Error(f"S3 did not return an ETag for {key}")
+        return path.read_bytes(), etag
+
+
+def advance_pointer(bucket, key, tag, sha256, prerelease, *, rehearsal=False):
+    if not rehearsal and (prerelease or version_order(tag) is None):
+        current = get_pointer(bucket, key, allow_missing=True)
         return parse_pointer(current[0]) if current else None
 
     desired = {"tag_name": tag, "checksums_sha256": sha256}
-    body = (json.dumps(desired, separators=(",", ":")) + "\n").encode()
-    etag = None
-    for _ in range(10):
-        status = bucket.put_pointer(key, body, etag)
-        if status == 409:
-            etag = None
-            continue
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "pointer.json"
+        path.write_text(json.dumps(desired, separators=(",", ":")) + "\n", encoding="ascii")
+        etag = None
+        for _ in range(10):
+            condition = ("--if-none-match", "*") if etag is None else ("--if-match", etag)
+            try:
+                result = bucket.s3("put-object", "--key", key, "--body", path,
+                                   "--content-type", "application/json", "--cache-control", INDEX_CACHE,
+                                   "--checksum-algorithm", "SHA256", *condition,
+                                   expected_errors=("412", "PreconditionFailed"))
+            except S3Error as error:
+                if error.code not in ("409", "ConditionalRequestConflict"):
+                    raise
+                etag = None
+                continue
 
-        current_body, etag = bucket.get_pointer(key)
-        current = parse_pointer(current_body)
-        if current["tag_name"] == tag:
-            if current != desired:
-                raise ValueError(f"Stable release pointer has a different checksum for {tag}")
-            return current
-        if version_order(current["tag_name"]) >= version_order(tag):
-            return current
-        if status == 200:
-            raise ValueError(f"S3 returned an older stable release pointer after writing {tag}")
-    raise S3Error("Stable release pointer kept changing during publication")
+            current_body, etag = get_pointer(bucket, key)
+            if rehearsal and result is None:
+                continue
+            current = parse_pointer(current_body, rehearsal=rehearsal)
+            if current["tag_name"] == tag:
+                if current != desired:
+                    raise ValueError(f"Release pointer has a different checksum for {tag}")
+                return current
+            if not rehearsal and version_order(current["tag_name"]) >= version_order(tag):
+                return current
+            if result is not None:
+                raise ValueError(f"S3 returned an unexpected release pointer after writing {tag}")
+    raise S3Error("Release pointer kept changing during publication")
 
 
-def verify_public_pointer(bucket, key, pointer):
+def verify_public_pointer(bucket, key, pointer, *, rehearsal=False):
     deadline = time.monotonic() + 120
     public_host = PUBLIC.removeprefix("https://")
     while True:
@@ -183,35 +211,36 @@ def verify_public_pointer(bucket, key, pointer):
                 if 300 <= response.status < 400:
                     raise ValueError(f"Unexpected redirect from {PUBLIC}/{key}")
                 if response.status == 200:
-                    current = parse_pointer(response.read(MAX_POINTER_BYTES + 1))
+                    current = parse_pointer(response.read(MAX_POINTER_BYTES + 1), rehearsal=rehearsal)
                     if current == pointer:
                         return
-                    if version_order(current["tag_name"]) > version_order(pointer["tag_name"]):
-                        s3_body, _ = bucket.get_pointer(key)
+                    if not rehearsal and version_order(current["tag_name"]) > version_order(pointer["tag_name"]):
+                        s3_body, _ = get_pointer(bucket, key)
                         if current == parse_pointer(s3_body):
                             return
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
         finally:
             connection.close()
         if time.monotonic() >= deadline:
-            raise ValueError("CloudFront did not serve the current stable release pointer before the deadline")
+            raise ValueError(f"CloudFront did not serve the current {key} before the deadline")
         time.sleep(5)
 
 
 def publish(bucket, prefix, release, bundle, readback, github_release):
     hashes = validate(release, bundle, SOURCE)
-    prerelease = prefix != "alpamon" or github_prerelease(release, hashes, github_release)
+    rehearsal = prefix == "alpamon-rehearsal"
+    prerelease = rehearsal or github_prerelease(release, hashes, github_release)
     location = f"{prefix}/releases/{release.tag}"
 
     def put(name):
-        bucket.put_immutable(f"{location}/{name}", bundle / name, hashes[name])
+        bucket.put(f"{location}/{name}", bundle / name, immutable=True, attempts=3)
 
     def verify(name):
         downloaded = fetch(f"{PUBLIC}/{location}/{name}", readback / name)
         verify_digest(downloaded, hashes[name], "sha256")
 
-    assets = sorted(release.files - {release.manifest})
+    assets = sorted(release.assets - set(ALIASES)) + list(ALIASES)
     for name in assets:
         put(name)
     for name in assets:
@@ -219,13 +248,11 @@ def publish(bucket, prefix, release, bundle, readback, github_release):
     # The server treats this manifest as the release's completion marker.
     put(release.manifest)
     verify(release.manifest)
-    if prefix == "alpamon":
-        key = f"{prefix}/latest.json"
-        pointer = advance_pointer(bucket, key, release.tag, hashes[release.manifest], prerelease)
-        if pointer:
-            verify_public_pointer(bucket, key, pointer)
-        return pointer is not None
-    return False
+    key = f"{prefix}/latest.json"
+    pointer = advance_pointer(bucket, key, release.tag, hashes[release.manifest], prerelease, rehearsal=rehearsal)
+    if pointer:
+        verify_public_pointer(bucket, key, pointer, rehearsal=rehearsal)
+    return pointer is not None
 
 
 def main():
@@ -242,7 +269,7 @@ def main():
     if not rehearsal and os.environ["GITHUB_REF"] != f"refs/tags/{release.tag}":
         raise ValueError("Release bundle does not match the protected tag")
     prefix = "alpamon-rehearsal" if rehearsal else "alpamon"
-    bucket = ReleaseBucket(os.environ["PACKAGE_BUCKET"])
+    bucket = Bucket(os.environ["PACKAGE_BUCKET"])
     with tempfile.TemporaryDirectory(dir=runner_temp) as temp:
         latest = publish(bucket, prefix, release, bundle, Path(temp), runner_temp / "github-release.json")
     output(prefix=prefix, tag=release.tag, **{"latest-available": str(latest).lower()})

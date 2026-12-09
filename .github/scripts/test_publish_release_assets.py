@@ -1,14 +1,14 @@
 import base64
-from contextlib import contextmanager
+from contextlib import nullcontext
+import http.client
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from mirror_packages import digest
-from publish_release_assets import ALIASES, Release, advance_pointer, publish, validate
-from release_storage import MAX_PUT_BYTES, ReleaseBucket
+from mirror_packages import Bucket, S3Error, digest
+from publish_release_assets import ALIASES, MAX_PUT_BYTES, Release, advance_pointer, main, publish, validate, verify_public_pointer
 
 
 SHA256 = "a" * 64
@@ -53,6 +53,15 @@ class BundleTests(unittest.TestCase):
                 publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
+    def test_oversized_object_prevents_any_write(self):
+        path = self.bundle / "alpamon-2.11.0-darwin-arm64.tar.gz"
+        with path.open("ab") as stream:
+            stream.truncate(MAX_PUT_BYTES + 1)
+        bucket = Mock()
+        with self.assertRaisesRegex(ValueError, "exceeds the 5 GiB single PUT limit"):
+            publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+        self.assertEqual(bucket.mock_calls, [])
+
     def test_extra_file(self):
         (self.bundle / "unexpected.zip").touch()
         with self.assertRaisesRegex(ValueError, "unexpected unexpected.zip"):
@@ -87,8 +96,9 @@ class BundleTests(unittest.TestCase):
         events = []
         bucket = Mock()
 
-        def put(key, path, sha256):
-            self.assertEqual(digest(path), sha256)
+        def put(key, path, *, immutable, **_options):
+            self.assertTrue(immutable)
+            self.assertEqual(path, self.bundle / key.rsplit("/", 1)[1])
             events.append(("put", key.rsplit("/", 1)[1]))
 
         def fetch(url, path):
@@ -96,10 +106,10 @@ class BundleTests(unittest.TestCase):
             path.write_bytes((self.bundle / path.name).read_bytes())
             return path
 
-        def pointer(*_args):
+        def pointer(*_args, **_kwargs):
             events.append(("pointer", self.release.tag))
 
-        bucket.put_immutable.side_effect = put
+        bucket.put.side_effect = put
         readback = self.bundle.parent / "readback"
         readback.mkdir()
         with (patch("publish_release_assets.SOURCE", self.source),
@@ -107,56 +117,64 @@ class BundleTests(unittest.TestCase):
               patch("publish_release_assets.advance_pointer", side_effect=pointer)):
             publish(bucket, "alpamon", self.release, self.bundle, readback, self.github_release)
 
-        assets = sorted(self.release.files - {self.release.manifest})
-        self.assertEqual(events, [("put", name) for name in assets] + [("read", name) for name in assets] + [
+        versioned = self.release.assets - set(ALIASES)
+        assets = self.release.files - {self.release.manifest}
+        self.assertCountEqual(events[:len(versioned)], [("put", name) for name in versioned])
+        self.assertCountEqual(events[len(versioned):len(assets)], [("put", name) for name in ALIASES])
+        self.assertCountEqual(events[len(assets):2 * len(assets)], [("read", name) for name in assets])
+        self.assertEqual(events[2 * len(assets):], [
             ("put", self.release.manifest), ("read", self.release.manifest), ("pointer", self.release.tag),
         ])
 
 
 class WriteOnceTests(unittest.TestCase):
     def setUp(self):
-        env = dict(AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
-                   AWS_SESSION_TOKEN="test")
-        with patch.dict("os.environ", env):
-            self.bucket = ReleaseBucket("release-fixture")
+        self.bucket = Bucket("release-fixture")
         root = Path(self.enterContext(TemporaryDirectory()))
         self.path = root / "asset"
         self.path.write_bytes(b"release asset")
         self.key = "alpamon/releases/v2.11.0/asset"
         self.requests = []
 
-    def try_existing(self, stored_sha256):
-        @contextmanager
-        def request(method, key, **options):
-            self.requests.append(method)
-            self.assertEqual(key, self.key)
-            if method == "PUT":
-                self.assertEqual(options["if-none-match"], "*")
-                self.assertEqual(options["body"].read(), self.path.read_bytes())
-                yield Mock(status=412)
-            elif method == "HEAD":
-                self.assertEqual(options["x-amz-checksum-mode"], "ENABLED")
-                yield Mock(getheader=Mock(return_value=stored_sha256))
+    def try_existing(self, stored_sha256, stored_bytes=b"release asset"):
+        def s3(operation, *args, expected_errors=()):
+            self.requests.append(operation)
+            self.assertEqual(args[:2], ("--key", self.key))
+            if operation == "head-object":
+                self.assertEqual(args[2:], ("--checksum-mode", "ENABLED"))
+                if len(self.requests) == 1:
+                    return None
+                return {"ChecksumSHA256": stored_sha256} if stored_sha256 else {}
+            if operation == "put-object":
+                self.assertEqual(args[-2:], ("--if-none-match", "*"))
+                self.assertIn("PreconditionFailed", expected_errors)
+                return None
+            if operation == "get-object":
+                args[-1].write_bytes(stored_bytes)
+                return {}
             else:
-                self.fail(f"Unexpected request: {method}")
+                self.fail(f"Unexpected request: {operation}")
 
-        with patch.object(self.bucket, "request", side_effect=request):
-            self.bucket.put_immutable(self.key, self.path, digest(self.path))
+        with patch.object(self.bucket, "s3", side_effect=s3):
+            self.bucket.put(self.key, self.path, immutable=True)
 
     def test_retry_with_identical_content(self):
         self.try_existing(base64.b64encode(bytes.fromhex(digest(self.path))).decode())
-        self.assertEqual(self.requests, ["PUT", "HEAD"])
+        self.assertEqual(self.requests, ["head-object", "put-object", "head-object"])
 
     def test_retry_with_conflicting_content(self):
         with self.assertRaisesRegex(ValueError, "Write-once checksum conflict"):
             self.try_existing(base64.b64encode(bytes.fromhex(OTHER_SHA256)).decode())
-        self.assertEqual(self.requests, ["PUT", "HEAD"])
+        self.assertEqual(self.requests, ["head-object", "put-object", "head-object"])
 
-    def test_oversized_object_does_not_open_a_connection(self):
-        with patch.object(self.bucket, "request") as request:
-            with self.assertRaisesRegex(ValueError, "exceeds the 5 GiB single PUT limit"):
-                self.bucket.put(self.key, b"", MAX_PUT_BYTES + 1, SHA256, ("if-none-match", "*"))
-            request.assert_not_called()
+    def test_retry_reads_existing_bytes_when_head_omits_checksum(self):
+        self.try_existing(None)
+        self.assertEqual(self.requests, ["head-object", "put-object", "head-object", "get-object"])
+
+    def test_retry_without_stored_checksum_rejects_conflicting_bytes(self):
+        with self.assertRaisesRegex(ValueError, "Write-once checksum conflict"):
+            self.try_existing(None, b"different bytes")
+        self.assertEqual(self.requests, ["head-object", "put-object", "head-object", "get-object"])
 
 
 class PointerTests(unittest.TestCase):
@@ -164,51 +182,140 @@ class PointerTests(unittest.TestCase):
     def pointer(tag, sha256=SHA256):
         return {"tag_name": tag, "checksums_sha256": sha256}
 
-    def response(self, tag, etag, sha256=SHA256):
-        return json.dumps(self.pointer(tag, sha256)).encode(), etag
+    def bucket(self, key, reads, writes=()):
+        reads, writes = iter(reads), iter(writes)
+        bucket = Mock()
+
+        def s3(operation, key_flag, actual_key, *args, expected_errors):
+            self.assertEqual((key_flag, actual_key), ("--key", key))
+            if operation == "get-object":
+                etag, tag = next(reads)
+                args[-1].write_text(json.dumps(self.pointer(tag)), encoding="ascii")
+                return {"ETag": etag}
+            self.assertEqual(operation, "put-object")
+            condition, response = next(writes)
+            self.assertEqual(args[-2:], condition)
+            self.assertIn("PreconditionFailed", expected_errors)
+            self.assertIn("max-age=60", args[args.index("--cache-control") + 1])
+            self.assertIn("tag_name", json.loads(args[args.index("--body") + 1].read_text(encoding="ascii")))
+            if isinstance(response, S3Error):
+                raise response
+            return response
+
+        bucket.s3.side_effect = s3
+        return bucket
+
+    def operations(self, bucket):
+        return [invocation.args[0] for invocation in bucket.s3.call_args_list]
 
     def test_prereleases_never_write(self):
         for tag, prerelease in [("v2.11.1-rc.1", False), ("v2.11.1", True)]:
             with self.subTest(tag=tag):
-                bucket = Mock()
-                bucket.get_pointer.return_value = self.response("v2.11.0", '"stable"')
+                bucket = self.bucket(KEY, [('"stable"', "v2.11.0")])
                 self.assertEqual(advance_pointer(bucket, KEY, tag, SHA256, prerelease), self.pointer("v2.11.0"))
-                bucket.put_pointer.assert_not_called()
+                self.assertEqual(self.operations(bucket), ["get-object"])
 
     def test_absent_pointer_is_created_without_a_preflight_read(self):
-        bucket = Mock()
-        bucket.put_pointer.return_value = 200
-        bucket.get_pointer.return_value = self.response("v2.11.0", '"new"')
+        bucket = self.bucket(KEY, [('"new"', "v2.11.0")], [(('--if-none-match', '*'), {})])
         self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
-        self.assertEqual([call[0] for call in bucket.mock_calls], ["put_pointer", "get_pointer"])
-        self.assertIsNone(bucket.put_pointer.call_args.args[2])
+        self.assertEqual(self.operations(bucket), ["put-object", "get-object"])
 
     def test_older_ga_only_attempts_create(self):
-        bucket = Mock()
-        bucket.put_pointer.return_value = 412
-        bucket.get_pointer.return_value = self.response("v2.11.0", '"stable"')
+        bucket = self.bucket(KEY, [('"stable"', "v2.11.0")], [(('--if-none-match', '*'), None)])
         self.assertEqual(advance_pointer(bucket, KEY, "v2.9.9", SHA256, False), self.pointer("v2.11.0"))
-        bucket.put_pointer.assert_called_once()
-        self.assertIsNone(bucket.put_pointer.call_args.args[2])
+        self.assertEqual(self.operations(bucket), ["put-object", "get-object"])
 
     def test_newer_ga_updates_with_observed_etag(self):
-        bucket = Mock()
-        bucket.put_pointer.side_effect = [412, 200]
-        bucket.get_pointer.side_effect = [self.response("v2.9.9", '"old"'), self.response("v2.11.0", '"new"')]
+        bucket = self.bucket(KEY, [('"old"', "v2.9.9"), ('"new"', "v2.11.0")],
+                             [(('--if-none-match', '*'), None), (('--if-match', '"old"'), {})])
         self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
-        self.assertEqual([call.args[2] for call in bucket.put_pointer.call_args_list], [None, '"old"'])
+        self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
 
     def test_pointer_race_rereads_and_preserves_winner(self):
-        bucket = Mock()
-        bucket.put_pointer.side_effect = [412, 412]
-        bucket.get_pointer.side_effect = [self.response("v2.9.9", '"old"'), self.response("v2.12.0", '"winner"')]
+        bucket = self.bucket(KEY, [('"old"', "v2.9.9"), ('"winner"', "v2.12.0")],
+                             [(('--if-none-match', '*'), None), (('--if-match', '"old"'), None)])
         self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.12.0"))
-        self.assertEqual([call[0] for call in bucket.mock_calls], ["put_pointer", "get_pointer"] * 2)
+        self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
 
     def test_same_tag_checks_digest(self):
-        bucket = Mock()
-        bucket.put_pointer.return_value = 412
-        bucket.get_pointer.return_value = self.response("v2.11.0", '"stable"')
+        bucket = self.bucket(KEY, [('"stable"', "v2.11.0")] * 2, [(('--if-none-match', '*'), None)] * 2)
         self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
         with self.assertRaisesRegex(ValueError, "different checksum for v2.11.0"):
             advance_pointer(bucket, KEY, "v2.11.0", OTHER_SHA256, False)
+
+    def test_rehearsal_updates_to_snapshot_after_412_even_if_older(self):
+        key = "alpamon-rehearsal/latest.json"
+        tag = "v2.10.0-SNAPSHOT-abcd123.1.1"
+        bucket = self.bucket(key, [('"old"', "v2.12.0-SNAPSHOT-abcd123.2.1"), ('"new"', tag)],
+                             [(('--if-none-match', '*'), None), (('--if-match', '"old"'), {})])
+        self.assertEqual(advance_pointer(bucket, key, tag, SHA256, True, rehearsal=True), self.pointer(tag))
+        self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
+
+    def test_409_retries_conditional_create(self):
+        writes = [(('--if-none-match', '*'), S3Error("conflict", code="ConditionalRequestConflict")),
+                  (('--if-none-match', '*'), {})]
+        bucket = self.bucket(KEY, [('"new"', "v2.11.0")], writes)
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(self.operations(bucket), ["put-object", "put-object", "get-object"])
+
+
+class PublicPointerTests(unittest.TestCase):
+    def setUp(self):
+        self.bucket = Mock()
+        self.connect = self.enterContext(patch("publish_release_assets.http.client.HTTPSConnection"))
+        self.clock = self.enterContext(patch("publish_release_assets.time.monotonic", return_value=0))
+        self.sleep = self.enterContext(patch("publish_release_assets.time.sleep"))
+        self.pointer = PointerTests.pointer("v2.11.0")
+
+    def response(self, status, pointer=None):
+        return nullcontext(Mock(status=status, read=Mock(return_value=json.dumps(pointer).encode())))
+
+    def test_redirect_is_refused(self):
+        self.connect.return_value.getresponse.return_value = self.response(302)
+        with self.assertRaisesRegex(ValueError, "Unexpected redirect"):
+            verify_public_pointer(self.bucket, KEY, self.pointer)
+        self.sleep.assert_not_called()
+
+    def test_deadline_is_enforced(self):
+        self.connect.return_value.getresponse.return_value = self.response(403)
+        self.clock.side_effect = [0, 121]
+        with self.assertRaisesRegex(ValueError, "before the deadline"):
+            verify_public_pointer(self.bucket, KEY, self.pointer)
+
+    def test_newer_public_pointer_must_match_s3(self):
+        newer = PointerTests.pointer("v2.12.0")
+        self.connect.return_value.getresponse.side_effect = [self.response(200, newer), self.response(200, newer)]
+        s3_reads = [(json.dumps(self.pointer).encode(), '"old"'), (json.dumps(newer).encode(), '"new"')]
+        with patch("publish_release_assets.get_pointer", side_effect=s3_reads) as get_pointer:
+            verify_public_pointer(self.bucket, KEY, self.pointer)
+        self.assertEqual(get_pointer.call_count, 2)
+        self.sleep.assert_called_once_with(5)
+
+    def test_http_exception_retries(self):
+        self.connect.return_value.getresponse.side_effect = [http.client.IncompleteRead(b""), self.response(200, self.pointer)]
+        verify_public_pointer(self.bucket, KEY, self.pointer)
+        self.sleep.assert_called_once_with(5)
+
+
+class MainTests(unittest.TestCase):
+    def test_dev_and_tag_refs_select_their_own_prefixes(self):
+        for ref, tag, prefix in [
+            ("refs/heads/dev", "v2.10.0-SNAPSHOT-abcd123.1.1", "alpamon-rehearsal"),
+            ("refs/tags/v2.11.0", "v2.11.0", "alpamon"),
+        ]:
+            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+                env = {"GITHUB_REF": ref, "RELEASE_TAG": tag, "PACKAGE_BUCKET": "fixture", "RUNNER_TEMP": temp,
+                       "GITHUB_OUTPUT": str(Path(temp) / "output")}
+                with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
+                      patch("publish_release_assets.publish", return_value=True) as publish, patch("builtins.print")):
+                    main()
+                self.assertEqual(publish.call_args.args[1:3], (prefix, Release(tag)))
+                self.assertIn(f"prefix={prefix}\n", (Path(temp) / "output").read_text(encoding="utf-8"))
+
+    def test_non_release_ref_is_rejected_before_publishing(self):
+        env = {"GITHUB_REF": "refs/heads/main", "RELEASE_TAG": "v2.11.0", "RUNNER_TEMP": "/unused"}
+        with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
+              patch("publish_release_assets.publish") as publish):
+            with self.assertRaisesRegex(ValueError, "does not match the protected tag"):
+                main()
+        publish.assert_not_called()

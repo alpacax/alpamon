@@ -8,8 +8,19 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 $hostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $githubHosts = 'github.com', 'api.github.com', 'raw.githubusercontent.com',
     'release-assets.githubusercontent.com', 'objects.githubusercontent.com'
-Add-Content -LiteralPath $hostsFile -Value (@('') + @($githubHosts | ForEach-Object { "0.0.0.0 $_" }))
-Clear-DnsClientCache
+Add-Content -LiteralPath $hostsFile -Value (@('') + @($githubHosts | ForEach-Object { "0.0.0.0 $_"; ":: $_" }))
+& ipconfig.exe /flushdns
+if ($LASTEXITCODE -ne 0) { throw 'Could not flush the DNS cache.' }
+foreach ($githubHost in $githubHosts[0..2]) {
+    $reachable = $true
+    try {
+        Invoke-WebRequest -Uri "https://$githubHost" -Method Head -TimeoutSec 5 -UseBasicParsing -MaximumRedirection 0 | Out-Null
+    }
+    catch {
+        $reachable = $null -ne $_.Exception.Response
+    }
+    if ($reachable) { throw "GitHub is still reachable at https://$githubHost." }
+}
 
 function Assert-ProtectedDirectory($Path) {
     $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
@@ -34,16 +45,18 @@ function Assert-ProtectedDirectory($Path) {
     }
 }
 
-function Invoke-InstallerProbe($Installer, $Tag, [switch]$Tamper) {
-    # Intercept the real downloads to inspect the work directory before any
-    # bytes are written. The tamper case changes only the downloaded archive.
-    $state = @{ WorkDir = $null; Tampered = $false }
+function Invoke-InstallerProbe($Installer, $Tag, [ValidateSet('Archive', 'Manifest', 'LegacyVersion')][string]$FailureMode) {
+    # Inspect the protected work directory before anything is downloaded.
+    $state = @{ WorkDir = $null; Tampered = $false; ArchiveRequested = $false }
     function Invoke-WebRequest([uri]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$MaximumRedirection) {
+        $isArchive = $Uri.AbsolutePath.EndsWith('.tar.gz')
+        if ($isArchive) { $state.ArchiveRequested = $true }
         $state.WorkDir = Split-Path -Parent $OutFile
         Assert-ProtectedDirectory $state.WorkDir
         Microsoft.PowerShell.Utility\Invoke-WebRequest @PSBoundParameters
-        if ($Tamper -and $Uri.AbsolutePath.EndsWith('.tar.gz')) {
-            [IO.File]::AppendAllText($OutFile, 'altered archive bytes')
+        if (($FailureMode -eq 'Archive' -and $isArchive) -or
+            ($FailureMode -eq 'Manifest' -and $Uri.AbsolutePath.EndsWith('-checksums.sha256'))) {
+            [IO.File]::AppendAllText($OutFile, 'altered download bytes')
             $state.Tampered = $true
         }
     }
@@ -57,10 +70,24 @@ function Invoke-InstallerProbe($Installer, $Tag, [switch]$Tamper) {
     catch {
         $failure = $_.Exception.Message
     }
+    if ($FailureMode -eq 'LegacyVersion') {
+        if ($state.WorkDir -or $failure -notlike 'packages.alpacax.com serves v2.11.0 and later.*GitHub.') {
+            throw "Expected an older version to be rejected before downloads. Got: $failure"
+        }
+        Write-Host 'Older version rejected before downloads.'
+        return
+    }
     if (-not $state.WorkDir -or (Test-Path -LiteralPath $state.WorkDir)) {
         throw 'The installer did not use and remove a protected work directory.'
     }
-    if ($Tamper) {
+    if ($FailureMode -eq 'Manifest') {
+        if (-not $state.Tampered -or $state.ArchiveRequested -or
+            $failure -notlike 'SHA-256 mismatch for *-checksums.sha256.') {
+            throw "Expected the tampered manifest to fail before downloading the archive. Got: $failure"
+        }
+        Write-Host 'Tampered latest manifest rejected before downloading the archive.'
+    }
+    elseif ($FailureMode -eq 'Archive') {
         if (-not $state.Tampered -or $output -contains 'Extracting...' -or
             $failure -notlike 'SHA-256 mismatch for *-windows-amd64.tar.gz:*') {
             throw "Expected the tampered archive to fail before extraction. Got: $failure"
@@ -90,19 +117,22 @@ $installer = Join-Path $env:RUNNER_TEMP 'alpamon-probe-install.ps1'
 Invoke-WebRequest -Uri "$releaseUrl/alpamon-$version-checksums.sha256" -OutFile $manifest -UseBasicParsing -MaximumRedirection 0
 Invoke-WebRequest -Uri "$releaseUrl/install.ps1" -OutFile $installer -UseBasicParsing -MaximumRedirection 0
 
-$matches = @(Get-Content -LiteralPath $manifest | Where-Object { $_ -cmatch '\A[0-9a-fA-F]{64} [ *]install\.ps1\z' })
-if ($matches.Count -ne 1 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash -ne $matches[0].Substring(0, 64)) {
+$installerLines = @(Get-Content -LiteralPath $manifest | Where-Object { $_ -cmatch '\A[0-9a-fA-F]{64} [ *]install\.ps1\z' })
+if ($installerLines.Count -ne 1 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash -ne $installerLines[0].Substring(0, 64)) {
     throw 'Could not verify the mirrored install.ps1.'
 }
+Invoke-InstallerProbe $installer 'v2.10.0' -FailureMode LegacyVersion
+Invoke-InstallerProbe $installer 'v2.11.0-rc.1' -FailureMode LegacyVersion
 if ($baseUrl -ne $production) {
     $content = [IO.File]::ReadAllText($installer)
     if (-not $content.Contains("'$production'")) { throw 'Installer package URL was not found.' }
     [IO.File]::WriteAllText($installer, $content.Replace("'$production'", "'$baseUrl'"), [Text.UTF8Encoding]::new($true))
 }
 
-Invoke-InstallerProbe $installer $env:RELEASE_TAG -Tamper
+Invoke-InstallerProbe $installer $env:RELEASE_TAG -FailureMode Archive
 Invoke-InstallerProbe $installer $env:RELEASE_TAG
 if ($env:LATEST_AVAILABLE -eq 'true') {
+    Invoke-InstallerProbe $installer -FailureMode Manifest
     Invoke-InstallerProbe $installer
 }
 # GitHub Actions propagates the last native exit code, which here is the expected failed registration.
