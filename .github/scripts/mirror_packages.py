@@ -412,20 +412,30 @@ class Bucket:
                     raise
 
     def put_signed_pair(self, key, path, signature_key, signature_path, backup):
-        previous = self.get(key, backup, allow_missing=True)
-        if previous is None:
-            # Keep the index absent until its detached signature is available.
+        previous_root = self.get(key, backup / key, allow_missing=True)
+        previous_signature = None
+        if previous_root is not None:
+            previous_signature = self.get(signature_key, backup / signature_key, allow_missing=True)
+        if previous_signature is None:
+            # Publish the signature first when there is no complete pair to restore.
             self.put(signature_key, signature_path, attempts=3)
             self.put(key, path, attempts=3)
             return
-        self.put(key, path, attempts=3)
         try:
+            self.put(key, path, attempts=3)
             self.put(signature_key, signature_path, attempts=3)
-        except S3Error as upload_error:
-            try:
-                self.put(key, previous, attempts=3)
-            except S3Error as rollback_error:
-                raise S3Error(f"{upload_error}. Could not roll back {key}: {rollback_error}") from rollback_error
+        except (OSError, ValueError) as upload_error:
+            # S3 may have stored a PUT even when the client reports failure.
+            restore_errors = []
+            for restore_key, previous in ((signature_key, previous_signature), (key, previous_root)):
+                try:
+                    self.put(restore_key, previous, attempts=3)
+                except (OSError, ValueError) as restore_error:
+                    restore_errors.append(f"{restore_key}: {restore_error}")
+            if restore_errors:
+                detail = ", ".join(restore_errors)
+                raise S3Error(f"{upload_error}. Restore failed ({detail}). {key} and {signature_key} "
+                              "may be inconsistent. Rerun the workflow to repair them.") from upload_error
             raise
 
     def put_once(self, key, path, args, immutable):
@@ -582,7 +592,7 @@ def mirror():
                     name = key.rsplit("/", 1)[-1]
                     if name in DETACHED_SIGNATURES:
                         signature = key + DETACHED_SIGNATURES[name]
-                        bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup / key)
+                        bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup)
                     elif name not in SIGNED_ROOTS:
                         bucket.put(key, path, attempts=3)
                 bucket.put(inrelease, snapshot.indexes[inrelease], attempts=3)

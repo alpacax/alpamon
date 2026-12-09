@@ -18,22 +18,46 @@ INRELEASE = "apt/dev/dists/any/InRelease"
 
 
 class MirrorPackagesTest(unittest.TestCase):
-    def test_signature_upload_failure_rolls_back_root(self):
+    def test_lost_upload_response_restores_both_objects(self):
         for root, suffix in SIGNED_PAIRS:
             signature = root + suffix
-            stored = {root: b"previous index", signature: b"previous signature"}
-            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored, fail_key=signature) as writes:
-                with self.assertRaisesRegex(mirror.S3Error, "index upload failed"):
-                    mirror.mirror()
-                self.assertEqual([root, signature, signature, signature, root], writes)
-                self.assertEqual(b"previous index", stored[root])
-                self.assertEqual(b"previous signature", stored[signature])
+            previous = {root: b"previous index", signature: b"previous signature"}
+            for key, body, uploads in ((root, b"new index", [root] * 3),
+                                       (signature, b"new signature", [root] + [signature] * 3)):
+                stored = previous.copy()
+                with (self.subTest(root=root, lost_response=key),
+                      self.signed_pair_publish(root, signature, stored, lost_responses={(key, body)}) as writes):
+                    with self.assertRaisesRegex(mirror.S3Error, "index upload response lost"):
+                        mirror.mirror()
+                    self.assertEqual(previous[root], stored[root])
+                    self.assertEqual(previous[signature], stored[signature])
+                    self.assertEqual(uploads + [signature, root], writes)
+                    self.assertNotIn(INRELEASE, stored)
+
+    def test_failed_restore_names_both_objects_and_the_repair(self):
+        for root, suffix in SIGNED_PAIRS:
+            signature = root + suffix
+            previous = {root: b"previous index", signature: b"previous signature"}
+            for key, restores in ((signature, [signature] * 3 + [root]), (root, [signature] + [root] * 3)):
+                stored = previous.copy()
+                with (self.subTest(root=root, failed_restore=key),
+                      self.signed_pair_publish(root, signature, stored,
+                                               lost_responses={(signature, b"new signature")},
+                                               rejected_puts={(key, previous[key])}) as writes):
+                    with self.assertRaises(mirror.S3Error) as error:
+                        mirror.mirror()
+                    message = str(error.exception)
+                    self.assertIn(root + " and " + signature + " may be inconsistent", message)
+                    self.assertIn("Rerun the workflow to repair them", message)
+                    self.assertEqual([root] + [signature] * 3 + restores, writes)
+                    self.assertNotIn(INRELEASE, stored)
 
     def test_first_publish_root_failure_leaves_signature(self):
         for root, suffix in SIGNED_PAIRS:
             signature = root + suffix
             stored = {}
-            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored, fail_key=root) as writes:
+            with (self.subTest(root=root),
+                  self.signed_pair_publish(root, signature, stored, rejected_puts={(root, b"new index")}) as writes):
                 with self.assertRaisesRegex(mirror.S3Error, "index upload failed"):
                     mirror.mirror()
                 self.assertEqual([signature, root, root, root], writes)
@@ -52,8 +76,18 @@ class MirrorPackagesTest(unittest.TestCase):
                 self.assertEqual(b"new index", stored[root])
                 self.assertEqual(b"new InRelease", stored[INRELEASE])
 
+    def test_publish_repairs_an_existing_root_with_no_signature(self):
+        for root, suffix in SIGNED_PAIRS:
+            signature = root + suffix
+            stored = {root: b"previous index"}
+            with self.subTest(root=root), self.signed_pair_publish(root, signature, stored) as writes:
+                mirror.mirror()
+                self.assertEqual([signature, root, INRELEASE], writes)
+                self.assertEqual(b"new signature", stored[signature])
+                self.assertEqual(b"new index", stored[root])
+
     @contextmanager
-    def signed_pair_publish(self, root, signature, stored, *, fail_key=None):
+    def signed_pair_publish(self, root, signature, stored, *, lost_responses=(), rejected_puts=()):
         with tempfile.TemporaryDirectory() as temp:
             indexes = {}
             for key, content in ((root, b"new index"), (signature, b"new signature"), (INRELEASE, b"new InRelease")):
@@ -77,9 +111,12 @@ class MirrorPackagesTest(unittest.TestCase):
                     key = args[args.index("--key") + 1]
                     if key in indexes:
                         writes.append(key)
-                    if key == fail_key:
+                    body = args[args.index("--body") + 1].read_bytes()
+                    if (key, body) in rejected_puts:
                         raise mirror.S3Error("index upload failed")
-                    stored[key] = args[args.index("--body") + 1].read_bytes()
+                    stored[key] = body
+                    if (key, body) in lost_responses:
+                        raise mirror.S3Error("index upload response lost")
                 else:
                     self.fail(f"Unexpected S3 operation: {operation}")
                 return {}
