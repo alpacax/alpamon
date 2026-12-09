@@ -1057,8 +1057,18 @@ func TestSystemHandler_Upgrade_ScopesZypperToAlpamonRepo(t *testing.T) {
 			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
 		},
 		{
+			name:        "mirror on a continued baseurl line",
+			repoExport:  "[m]\nenabled=1\nbaseurl=https://other.example/x\n        https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh m",
+		},
+		{
 			name:        "mirror in metadata is ignored",
 			repoExport:  deadSection + "name=https://packages.alpacax.com/yum/stable/\ngpgkey=https://packages.alpacax.com/yum/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
+			name:        "mirror on a continued metadata line is ignored",
+			repoExport:  deadSection + "gpgkey=https://other.example/key\n        https://packages.alpacax.com/yum/stable/\n",
 			wantRefresh: "zypper --non-interactive refresh",
 		},
 		{
@@ -1320,13 +1330,13 @@ func TestResolveAptAlpamonSources_ReturnsEveryEnabledChannelSource(t *testing.T)
 			"multiple.sources":  "Types: deb\nURIs:https://other.example/x https://packages.alpacax.com/apt/dev\nSuites: any\nComponents: main\n",
 		}, []string{"continued.sources", "multiple.sources"}},
 		{"mirror URLs in metadata are ignored", map[string]string{
-			"comma.list":                  "deb https://other.example/x,https://packages.alpacax.com/apt/stable/ any main\n",
-			"options.list":                "deb [arch=amd64 signed-by=https://packages.alpacax.com/apt/stable/ lang=//packages.alpacax.com/apt/stable/] https://other.example/x any main\n",
-			"signed.sources":              "Types: deb\nURIs: https://other.example/x\nSuites: any\nComponents: main\nSigned-By: https://packages.alpacax.com/apt/stable/\n",
-			"signed-continuation.sources": "Types: deb\nURIs: https://other.example/x\nSigned-By:\n https://packages.alpacax.com/apt/stable/\nSuites: any\nComponents: main\n",
-			"valid-double.list":           `deb [signed-by=/usr/share/keyrings/alpamon.gpg] "https://packages.alpacax.com/apt/latest/" any main` + "\n",
-			"valid-single.list":           "deb [arch=amd64 signed-by=/usr/share/keyrings/alpamon.gpg] 'https://packages.alpacax.com/apt/stable' any main\n",
-		}, []string{"valid-double.list", "valid-single.list"}},
+			"comma.list":                   "deb https://other.example/x,https://packages.alpacax.com/apt/stable/ any main\n",
+			"options.list":                 "deb [arch=amd64 signed-by=https://packages.alpacax.com/apt/stable/ lang=//packages.alpacax.com/apt/stable/] https://other.example/x any main\n",
+			"signed.sources":               "Types: deb\nURIs: https://other.example/x\nSuites: any\nComponents: main\nSigned-By: https://packages.alpacax.com/apt/stable/\n",
+			"signed-continuation.sources":  "Types: deb\nURIs: https://other.example/x\nSigned-By:\n https://packages.alpacax.com/apt/stable/\nSuites: any\nComponents: main\n",
+			"valid-double.list":            `deb [signed-by=/usr/share/keyrings/alpamon.gpg] "https://packages.alpacax.com/apt/latest/" any main` + "\n",
+			"single-quoted-tolerated.list": "deb [arch=amd64 signed-by=/usr/share/keyrings/alpamon.gpg] 'https://packages.alpacax.com/apt/stable' any main\n",
+		}, []string{"single-quoted-tolerated.list", "valid-double.list"}},
 	}
 
 	for _, tt := range tests {

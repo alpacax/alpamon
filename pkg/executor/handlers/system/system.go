@@ -351,7 +351,7 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 	}
 
 	var aliases []string
-	var alias string
+	var alias, key string
 	enabled, matched := true, false
 	flush := func() {
 		if matched && enabled {
@@ -359,19 +359,32 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 		}
 	}
 
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
+	for raw := range strings.SplitSeq(output, "\n") {
+		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
 			flush()
 			alias = strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")
 			enabled, matched = true, false
+			key = ""
 		case strings.HasPrefix(line, "enabled="):
 			enabled = strings.TrimPrefix(line, "enabled=") == "1"
+			key = ""
 		case updater.ContainsPackagecloudRepo(line):
 			matched = true
+		case line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";"):
+			continue
 		default:
-			if key, value, ok := strings.Cut(line, "="); ok && updater.ContainsMirrorRPMRepo(strings.ToLower(strings.TrimSpace(key)), value) {
+			field, value, ok := strings.Cut(line, "=")
+			if ok && !strings.ContainsAny(field, ":/") {
+				key = strings.ToLower(strings.TrimSpace(field))
+			} else if raw[0] == ' ' || raw[0] == '\t' {
+				value = line
+			} else {
+				key = ""
+				continue
+			}
+			if updater.ContainsMirrorRPMRepo(key, value) {
 				matched = true
 			}
 		}
