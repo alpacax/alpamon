@@ -32,6 +32,10 @@ const (
 	outcomeReconnect
 )
 
+type commandSubmitter interface {
+	Submit(context.Context, func() error) error
+}
+
 type WebsocketClient struct {
 	// mu guards Conn, keepalive and readLimit: Connect writes Conn from the
 	// read loop; Close reads it on shutdown.
@@ -62,7 +66,7 @@ type WebsocketClient struct {
 	RestartChan          chan struct{}
 	ShutDownChan         chan struct{}
 	CollectorRestartChan chan struct{}
-	pool                 *pool.Pool
+	pool                 commandSubmitter
 	ctxManager           *agent.ContextManager
 	dispatcher           CommandDispatcher
 	keyManager           *signing.KeyManager

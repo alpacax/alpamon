@@ -8,12 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -22,6 +22,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type inlineCommandSubmitter func(func() error)
+
+func (submit inlineCommandSubmitter) Submit(_ context.Context, run func() error) error {
+	submit(run)
+	return nil
+}
 
 type signingCallback struct {
 	method string
@@ -105,36 +112,33 @@ func TestCommandRequestHandler_ReportsSignatureVerification(t *testing.T) {
 					Client:  client,
 				}, cm)
 				defer func() { require.NoError(t, reporters.Shutdown(time.Second)) }()
-				p := pool.NewPool(1, 1)
-				defer func() { require.NoError(t, p.Shutdown(time.Second)) }()
-				blockWorker, releaseWorker := context.WithCancel(context.Background())
-				defer releaseWorker()
-				require.NoError(t, p.Submit(blockWorker, func() error {
-					<-blockWorker.Done()
-					return nil
-				}))
-				synctest.Wait()
 
+				var callbacksAtSubmission []signingCallback
+				submitter := inlineCommandSubmitter(func(run func() error) {
+					// Let the reporter drain before an available worker starts the job.
+					synctest.Wait()
+					callbacksAtSubmission = slices.Clone(recorder.callbacks)
+					assert.NoError(t, run())
+				})
 				dispatcher := &cancelTestDispatcher{}
 				wc := &WebsocketClient{
-					ctxManager: cm, pool: p, dispatcher: dispatcher,
+					ctxManager: cm, pool: submitter, dispatcher: dispatcher,
 					signingMode: tc.mode, serverID: testServerID,
 					keyManager: signing.NewKeyManager(baseURL, 3600, "", client),
 				}
 				assert.Equal(t, outcomeContinue, wc.commandRequestHandler(frame))
 				synctest.Wait()
-				require.Len(t, recorder.callbacks, 1)
-				callback := recorder.callbacks[0]
+				callbacks := recorder.callbacks
+				if tc.runs {
+					callbacks = callbacksAtSubmission
+				}
+				require.Len(t, callbacks, 1, "the callback must precede any command submission")
+				callback := callbacks[0]
 				assert.Equal(t, http.MethodPost, callback.method)
 				assert.Equal(t, "/api/events/commands/cmd-1/"+tc.callback+"/", callback.path)
 				assert.JSONEq(t, tc.body, callback.body)
-				assert.Zero(t, dispatcher.calls.Load())
-
-				releaseWorker()
-				synctest.Wait()
 				if !tc.runs {
 					assert.Zero(t, dispatcher.calls.Load())
-					assert.Len(t, recorder.callbacks, 1)
 					return
 				}
 				assert.EqualValues(t, 1, dispatcher.calls.Load())
