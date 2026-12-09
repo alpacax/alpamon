@@ -4,10 +4,9 @@
     Install the Alpamon agent on Windows.
 
 .DESCRIPTION
-    Downloads the latest Alpamon release, verifies its SHA-256
-    checksum against the checksums file published alongside the
-    release (transport is HTTPS; signature verification is not yet
-    implemented), extracts alpamon.exe, and runs `alpamon register`.
+    Downloads Alpamon from the package host and verifies its SHA-256
+    against the release manifest before extracting and running alpamon.exe.
+    For the latest release, the release pointer supplies the manifest hash.
     The register command copies the binary to %ProgramFiles%\alpamon\
     and creates a Windows Service. Intended for cloud-init, Packer,
     EC2 UserData, and Azure Custom Script Extension.
@@ -33,29 +32,6 @@
     # Interactive install.
     .\install.ps1 -Url https://alpacon.example.com -Token <TOKEN>
 
-.EXAMPLE
-    # cloud-init / UserData. Preferred form: download and run the
-    # script from a file rather than piping into Invoke-Expression.
-    # This keeps the installer auditable on the target machine and
-    # avoids running arbitrary remote content under Administrator
-    # if the delivery URL is ever tampered with.
-    $env:ALPAMON_URL   = "https://alpacon.example.com"
-    $env:ALPAMON_TOKEN = "<TOKEN>"
-    $installer = Join-Path $env:TEMP 'alpamon-install.ps1'
-    Invoke-WebRequest -UseBasicParsing `
-        -Uri 'https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1' `
-        -OutFile $installer
-    & powershell -ExecutionPolicy Bypass -File $installer
-
-.EXAMPLE
-    # Terse form, trades auditability for brevity. The script still
-    # verifies the downloaded release archive against the checksums
-    # file published alongside the release.
-    $env:ALPAMON_URL   = "https://alpacon.example.com"
-    $env:ALPAMON_TOKEN = "<TOKEN>"
-    Invoke-WebRequest -UseBasicParsing `
-        https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1 `
-        | Invoke-Expression
 #>
 [CmdletBinding()]
 param(
@@ -66,12 +42,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-# Suppress Invoke-WebRequest progress bar; on PS 5.1 the default
-# rendering slows downloads by one to two orders of magnitude, which
-# is painful in cloud-init / UserData runs. Save the caller's value
-# so a `iwr ... | iex` invocation doesn't inherit the suppression
-# after the installer exits (script-scope assignment would normally
-# shield the caller, but iex runs in the caller's scope).
+# Avoid the cost of rendering download progress on Windows PowerShell 5.1.
 $previousProgressPreference = $ProgressPreference
 $ProgressPreference = "SilentlyContinue"
 
@@ -79,26 +50,10 @@ $ProgressPreference = "SilentlyContinue"
 # if a throw happens before the assignment points below.
 $serviceWasRunning = $false
 $tempDir = $null
-# SecurityProtocol is a process-wide setting, not script-scoped, so it
-# would persist in a caller that invoked the installer via `iwr | iex`.
-# Capture the prior value and restore it in the finally block for the
-# same reason $ProgressPreference is saved and restored above.
-#
-# Only meaningful on Windows PowerShell (the `Desktop` edition,
-# built on .NET Framework), which routes Invoke-WebRequest /
-# Invoke-RestMethod through ServicePointManager. PowerShell Core
-# editions (6.x and 7.x) reimplement those cmdlets on HttpClient
-# and ignore ServicePointManager.SecurityProtocol entirely, so
-# there is nothing to save or restore there. Pre-initialize to
-# $null so the finally block always has a defined read target
-# even under Set-StrictMode -Version Latest.
+$baseUrl = 'https://packages.alpacax.com/alpamon'
 $previousSecurityProtocol = $null
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
-    Write-Verbose "PowerShell $($PSVersionTable.PSVersion); saving previous SecurityProtocol for restore."
     $previousSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
-}
-else {
-    Write-Verbose "PowerShell $($PSVersionTable.PSVersion); skipping SecurityProtocol save (HttpClient ignores it)."
 }
 
 try {
@@ -112,22 +67,7 @@ try {
         throw "install.ps1 must be run from an elevated (Administrator) PowerShell."
     }
 
-    # Force TLS 1.2+ before any Invoke-WebRequest / Invoke-RestMethod.
-    # Older Server 2019 base images default to SSL3/TLS1.0, which fails
-    # the GitHub API handshake. TLS 1.3 only exists on .NET Framework 4.8+,
-    # so probe for the enum value rather than referencing the literal.
-    #
-    # PowerShell Core editions (6.x and 7.x) reimplement
-    # Invoke-WebRequest / Invoke-RestMethod on top of HttpClient;
-    # ServicePointManager.SecurityProtocol still exists for source
-    # compatibility but has no effect on TLS negotiation there.
-    # Skip the assignment on those editions and rely on the
-    # HttpClient/OS defaults (TLS 1.2, plus TLS 1.3 when the
-    # runtime and OS support it — on Windows that requires
-    # Server 2022 / Windows 11 SChannel or newer; older Windows
-    # gets TLS 1.2 only). If OS-level TLS is degraded below 1.2
-    # on such a host, fix it at the OS level; the installer is
-    # not the right place to paper over that.
+    # Windows PowerShell uses ServicePointManager. PowerShell 7 uses OS TLS defaults.
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         $tls = [Net.SecurityProtocolType]::Tls12
         if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
@@ -136,15 +76,96 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = $tls
         Write-Verbose "Forced ServicePointManager.SecurityProtocol = $tls (Windows PowerShell 5.x path)."
     }
+    $manifestHash = $null
+    if (-not $Version) {
+        Write-Host "Resolving latest Alpamon release..."
+        $latest = Invoke-RestMethod -Uri "$baseUrl/latest.json" -UseBasicParsing -MaximumRedirection 0
+        if ($latest.tag_name -isnot [string] -or $latest.tag_name -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z' -or
+            $latest.checksums_sha256 -isnot [string] -or $latest.checksums_sha256 -notmatch '\A[a-f0-9]{64}\z') {
+            throw "Invalid latest Alpamon release pointer."
+        }
+        $Version = $latest.tag_name
+        $manifestHash = $latest.checksums_sha256
+    }
+    if ($Version -cnotmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') {
+        throw "Invalid Alpamon release version."
+    }
+    $versionBare = $Version.TrimStart('v')
+    $releaseUrl = "$baseUrl/releases/v$versionBare"
+    $archiveName = "alpamon-$versionBare-windows-amd64.tar.gz"
+    $checksumsName = "alpamon-$versionBare-checksums.sha256"
+
+    # Apply the ACL at creation so downloads and extracted files are protected
+    # throughout verification and execution, including when running as SYSTEM.
+    $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    $workPath = Join-Path $programFiles ("alpamon-install-" + [Guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $workPath) {
+        throw "Install work directory already exists: $workPath"
+    }
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $tempDir = [IO.Directory]::CreateDirectory($workPath, $security).FullName
+    }
     else {
-        Write-Verbose "Skipping ServicePointManager.SecurityProtocol assignment on PowerShell $($PSVersionTable.PSVersion); HttpClient ignores it."
+        $tempDir = [IO.FileSystemAclExtensions]::CreateDirectory($security, $workPath).FullName
     }
 
-    # If an alpamon service already exists, stop it so `alpamon register`
-    # can replace %ProgramFiles%\alpamon\alpamon.exe without hitting
-    # ERROR_SHARING_VIOLATION. Track whether it was running so a failure
-    # anywhere below can put it back, matching Linux/macOS where a failed
-    # register leaves the existing service untouched.
+    $archivePath   = Join-Path $tempDir "alpamon.tar.gz"
+    $checksumsPath = Join-Path $tempDir $checksumsName
+
+    Write-Host "Downloading $releaseUrl/$checksumsName ..."
+    Invoke-WebRequest -Uri "$releaseUrl/$checksumsName" -OutFile $checksumsPath -UseBasicParsing -MaximumRedirection 0
+    if ($manifestHash -and (Get-FileHash -Algorithm SHA256 -LiteralPath $checksumsPath).Hash -ne $manifestHash) {
+        throw "SHA-256 mismatch for $checksumsName."
+    }
+
+    $expectedHash = $null
+    foreach ($line in Get-Content -LiteralPath $checksumsPath) {
+        if ($line -cnotmatch '\A([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]+)\z') {
+            throw "Invalid checksum line in $checksumsName."
+        }
+        if ($Matches[2] -ceq $archiveName) {
+            if ($expectedHash) {
+                throw "Duplicate checksum for $archiveName in $checksumsName."
+            }
+            $expectedHash = $Matches[1]
+        }
+    }
+    if (-not $expectedHash) {
+        throw "Checksum for $archiveName not found in $checksumsName."
+    }
+
+    Write-Host "Downloading $releaseUrl/$archiveName ..."
+    Invoke-WebRequest -Uri "$releaseUrl/$archiveName" -OutFile $archivePath -UseBasicParsing -MaximumRedirection 0
+    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 mismatch for ${archiveName}: expected $expectedHash, got $actualHash."
+    }
+    Write-Host "Checksum verified."
+
+    Write-Host "Extracting..."
+    # Use the Windows-supplied extractor so PATH cannot redirect an elevated install.
+    $systemDir = [Environment]::SystemDirectory
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $systemDir = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) 'Sysnative'
+    }
+    $tarExe = Join-Path $systemDir 'tar.exe'
+    if (-not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+        throw "Windows tar.exe not found. Windows 10 1803 / Server 2019 or newer is required."
+    }
+    & $tarExe -xzf $archivePath -C $tempDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "tar extraction failed (exit code $LASTEXITCODE). Windows 10 1803 / Server 2019 or newer required."
+    }
+
+    $exePath = Join-Path $tempDir "alpamon.exe"
+    if (-not (Test-Path $exePath)) {
+        throw "alpamon.exe not found in the extracted archive."
+    }
+
+    # Stop the existing service to release its executable for replacement.
+    # Keep track of whether to restart it if registration fails.
     $existingService = Get-Service -Name alpamon -ErrorAction SilentlyContinue
     if ($existingService) {
         if ($existingService.Status -eq 'Running') { $serviceWasRunning = $true }
@@ -153,83 +174,12 @@ try {
         }
         else {
             Write-Host "Existing alpamon service detected (status: $($existingService.Status)). Stopping..."
-            # Skip Stop-Service if the SCM is already tearing the service
-            # down; the subsequent WaitForStatus will still block until the
-            # transition completes.
             if ($existingService.Status -ne 'StopPending') {
                 Stop-Service -Name alpamon -Force -ErrorAction Stop
             }
-            # Stop-Service returns before the SCM fully releases the binary
-            # handle; without the wait, the subsequent copy can still race.
-            # WaitForStatus refreshes the ServiceController's state internally,
-            # so reusing $existingService is safe.
+            # Stop-Service can return before SCM releases the executable.
             $existingService.WaitForStatus('Stopped', '00:00:30')
         }
-    }
-
-    if (-not $Version) {
-        Write-Host "Resolving latest Alpamon release..."
-        $latest  = Invoke-RestMethod -UseBasicParsing `
-            "https://api.github.com/repos/alpacax/alpamon/releases/latest"
-        $Version = $latest.tag_name
-    }
-    # Accept both "v1.2.3" and "1.2.3"; GitHub release tags use the "v"
-    # prefix so we need it on the download URL path.
-    if (-not $Version.StartsWith("v")) {
-        $Version = "v$Version"
-    }
-    $versionBare = $Version.TrimStart("v")
-
-    $arch = "amd64"
-    $archiveName   = "alpamon-$versionBare-windows-$arch.tar.gz"
-    $checksumsName = "alpamon-$versionBare-checksums.sha256"
-    $archiveUrl    = "https://github.com/alpacax/alpamon/releases/download/$Version/$archiveName"
-    $checksumsUrl  = "https://github.com/alpacax/alpamon/releases/download/$Version/$checksumsName"
-
-    $tempDir = Join-Path $env:TEMP ("alpamon-install-" + [System.Guid]::NewGuid().ToString().Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-
-    $archivePath   = Join-Path $tempDir "alpamon.tar.gz"
-    $checksumsPath = Join-Path $tempDir $checksumsName
-
-    Write-Host "Downloading $archiveUrl ..."
-    Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
-
-    Write-Host "Downloading $checksumsUrl ..."
-    Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath -UseBasicParsing
-
-    # Verify the archive against the checksums file published with
-    # the release, before we extract and execute anything from it.
-    # Transport is HTTPS; signature verification of the checksums
-    # file itself is not yet implemented (see updater.go TODO). This
-    # mirrors the agent's built-in self-updater.
-    $expectedLine = Get-Content $checksumsPath | Where-Object {
-        $parts = $_ -split '\s+', 2
-        $parts.Length -eq 2 -and $parts[1].Trim() -eq $archiveName
-    } | Select-Object -First 1
-    if (-not $expectedLine) {
-        throw "Checksum for $archiveName not found in $checksumsName."
-    }
-    $expectedHash = ($expectedLine -split '\s+', 2)[0].Trim()
-    $actualHash   = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash
-    if ($actualHash.ToLower() -ne $expectedHash.ToLower()) {
-        throw "SHA-256 mismatch for ${archiveName}: expected $expectedHash, got $actualHash."
-    }
-    Write-Host "Checksum verified."
-
-    Write-Host "Extracting..."
-    # tar.exe has shipped with Windows since 10 1803 / Server 2019.
-    if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
-        throw "tar.exe not found on PATH. Windows 10 1803 / Server 2019 or newer is required."
-    }
-    & tar.exe -xzf $archivePath -C $tempDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "tar extraction failed (exit code $LASTEXITCODE). Windows 10 1803 / Server 2019 or newer required."
-    }
-
-    $exePath = Join-Path $tempDir "alpamon.exe"
-    if (-not (Test-Path $exePath)) {
-        throw "alpamon.exe not found in the extracted archive."
     }
 
     $registerArgs = @("register", "--url", $Url, "--token", $Token)
@@ -245,12 +195,6 @@ try {
     Write-Host "Alpamon installed and registered."
 }
 catch {
-    # Any throw after the service was stopped leaves a previously-running
-    # alpamon down; best-effort restart to match Linux/macOS semantics
-    # where a failed `alpamon register` does not touch the existing
-    # service. Covers failures anywhere after service stop: WaitForStatus
-    # timeout, tag resolution, tempDir creation, download, extract,
-    # register.
     if ($serviceWasRunning) {
         Write-Warning "Install failed; attempting to restart previously-running alpamon service."
         Start-Service -Name alpamon -ErrorAction SilentlyContinue
@@ -258,14 +202,9 @@ catch {
     throw
 }
 finally {
-    if ($tempDir -and (Test-Path $tempDir)) {
-        Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+    if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    # Symmetric with the save/set guards above: only restore on the
-    # PowerShell edition that actually changed the value. On Core
-    # editions the value was never saved ($previousSecurityProtocol
-    # is $null) and writing $null into a [Net.SecurityProtocolType]
-    # property is confusing at best.
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         [Net.ServicePointManager]::SecurityProtocol = $previousSecurityProtocol
         Write-Verbose "Restored ServicePointManager.SecurityProtocol = $previousSecurityProtocol."
