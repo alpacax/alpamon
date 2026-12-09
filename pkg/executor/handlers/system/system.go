@@ -351,7 +351,7 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 	}
 
 	var aliases []string
-	var alias string
+	var alias, key string
 	enabled, matched := true, false
 	flush := func() {
 		if matched && enabled {
@@ -359,17 +359,34 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 		}
 	}
 
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
+	for raw := range strings.SplitSeq(output, "\n") {
+		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
 			flush()
 			alias = strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")
 			enabled, matched = true, false
+			key = ""
 		case strings.HasPrefix(line, "enabled="):
 			enabled = strings.TrimPrefix(line, "enabled=") == "1"
-		case updater.ContainsAlpamonRepo(line):
+			key = ""
+		case updater.ContainsPackagecloudRepo(line):
 			matched = true
+		case line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";"):
+			continue
+		default:
+			field, value, ok := strings.Cut(line, "=")
+			if ok && !strings.ContainsAny(field, ":/") {
+				key = strings.ToLower(strings.TrimSpace(field))
+			} else if raw[0] == ' ' || raw[0] == '\t' {
+				value = line
+			} else {
+				key = ""
+				continue
+			}
+			if updater.ContainsMirrorRPMRepo(key, value) {
+				matched = true
+			}
 		}
 	}
 	flush()
@@ -735,16 +752,35 @@ func resolveAptAlpamonSources() []string {
 func hasActiveAlpamonLine(data string) bool {
 	for line := range strings.SplitSeq(data, "\n") {
 		line, _, _ = strings.Cut(line, "#") // one-line format: apt reads everything after # as a comment
-		if updater.ContainsAlpamonRepo(line) {
+		if updater.ContainsPackagecloudRepo(line) || updater.ContainsAlpamonRepo(aptSourceURI(line)) {
 			return true
 		}
 	}
 	return false
 }
 
+func aptSourceURI(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) < 2 || (fields[0] != "deb" && fields[0] != "deb-src") {
+		return ""
+	}
+	if !strings.HasPrefix(fields[1], "[") {
+		return fields[1]
+	}
+	for i := 1; i+1 < len(fields); i++ {
+		if strings.HasSuffix(fields[i], "]") {
+			return fields[i+1]
+		}
+	}
+	return ""
+}
+
 func hasEnabledAlpamonStanza(data string) bool {
-	enabled, matched := true, false
-	resolved := func() bool { return matched && enabled }
+	var enabledValue strings.Builder
+	matched, inURIs, inEnabled := false, false, false
+	resolved := func() bool {
+		return matched && !deb822FalseValues[strings.ToLower(strings.TrimSpace(enabledValue.String()))]
+	}
 
 	for line := range strings.SplitSeq(data, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -753,14 +789,29 @@ func hasEnabledAlpamonStanza(data string) bool {
 			if resolved() {
 				return true
 			}
-			enabled, matched = true, false
+			enabledValue.Reset()
+			matched, inURIs, inEnabled = false, false, false
 		case strings.HasPrefix(trimmed, "#"):
 			continue
 		default:
-			if key, value, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
-				enabled = !deb822FalseValues[strings.ToLower(strings.TrimSpace(value))]
+			key, value, ok := strings.Cut(trimmed, ":")
+			if line[0] == ' ' || line[0] == '\t' {
+				value = trimmed
+			} else {
+				key = strings.TrimSpace(key)
+				inURIs = ok && strings.EqualFold(key, "URIs")
+				inEnabled = ok && strings.EqualFold(key, "Enabled")
+				if inEnabled {
+					enabledValue.Reset()
+				}
 			}
-			if updater.ContainsAlpamonRepo(trimmed) {
+			if inEnabled {
+				if enabledValue.Len() > 0 {
+					enabledValue.WriteByte(' ')
+				}
+				enabledValue.WriteString(value)
+			}
+			if updater.ContainsPackagecloudRepo(trimmed) || (inURIs && updater.ContainsAlpamonRepo(value)) {
 				matched = true
 			}
 		}
