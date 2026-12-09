@@ -19,6 +19,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/mod/semver"
 )
 
 // unregisterURL is the alpacon-server endpoint that removes the server record for this agent;
@@ -204,9 +205,15 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	if stalePointer {
 		log.Info().Str("latest", latestVersion).Str("running", version.Version).
 			Msg("Ignoring a release pointer older than the running Alpamon version.")
+		switch utils.PackageManager {
+		case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+			latestVersion = ""
+		default:
+			return 0, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion), nil
+		}
 	}
 
-	needAlpamon := !stalePointer && (latestVersion == "" || !sameVersion(version.Version, latestVersion))
+	needAlpamon := latestVersion == "" || !sameVersion(version.Version, latestVersion)
 
 	// alpamon-pam versions independently of alpamon, so alpamon's tag says nothing about whether pam
 	// is current. The package manager alone decides: pam joins the transaction whenever installed.
@@ -216,9 +223,6 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	// Reached only when alpamon-pam is absent, since an installed one always
 	// goes to the package manager.
 	if !needAlpamon && !needPam {
-		if stalePointer {
-			return 0, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion), nil
-		}
 		return 0, fmt.Sprintf("Already up-to-date (alpamon: %s, pam: not installed)", version.Version), nil
 	}
 
@@ -234,7 +238,7 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	// refuse while a pinned attempt is still pending. Self updates take the latch themselves.
 	switch utils.PackageManager {
 	case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
-		if latestVersion == "" {
+		if latestVersion == "" && !stalePointer {
 			log.Warn().Msg("Could not read the Alpamon release pointer. Proceeding with the package manager.")
 		}
 		if !updater.AcquireUpgradeLatch() {
@@ -672,23 +676,10 @@ func sameVersion(a, b string) bool {
 
 func olderStableRelease(tag, running string) bool {
 	runningTag := "v" + strings.TrimPrefix(running, "v")
-	if !utils.IsStableReleaseTag(tag) || !utils.IsStableReleaseTag(runningTag) {
-		return false
-	}
-
-	runningParts := strings.Split(runningTag[1:], ".")
-	for i, part := range strings.Split(tag[1:], ".") {
-		// Compare digit counts first so no component can overflow an integer.
-		target := strings.TrimLeft(part, "0")
-		current := strings.TrimLeft(runningParts[i], "0")
-		if len(target) != len(current) {
-			return len(target) < len(current)
-		}
-		if target != current {
-			return target < current
-		}
-	}
-	return false
+	// Require all three version components. semver also accepts shorthand tags.
+	withoutBuild, _, _ := strings.Cut(runningTag, "+")
+	return utils.IsStableReleaseTag(tag) && semver.Canonical(runningTag) == withoutBuild &&
+		semver.Compare(tag, runningTag) < 0
 }
 
 // sanitizePackageProxy validates the payload proxy URL once; an invalid value counts as absent for both the

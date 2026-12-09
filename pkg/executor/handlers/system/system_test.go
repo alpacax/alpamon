@@ -874,13 +874,16 @@ func TestSystemHandler_UnregisterFromConsole_DeleteError(t *testing.T) {
 // zero-value PackageManager would hit the unsupported branch, not pass here.
 func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 	for _, tc := range []struct {
+		name           string
 		platformLike   string
 		packageManager string
+		runningVersion string
 	}{
-		{"darwin", utils.PkgBrew},
-		{"windows", utils.PkgNone},
+		{"darwin", "darwin", utils.PkgBrew, "dev"},
+		{"windows", "windows", utils.PkgNone, "dev"},
+		{"newer stable pointer", "darwin", utils.PkgBrew, "2.10.0"},
 	} {
-		t.Run(tc.platformLike, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mockExec := common.NewMockCommandExecutor(t)
 				mockWS := &MockWSClient{}
@@ -891,8 +894,9 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 					assert.True(t, mockWS.RestartCalled, "the restart scheduled after a self-update never fired")
 				})()
 
+				setVersion(t, tc.runningVersion)
 				mockVersions := &MockVersionResolver{
-					LatestVersion:   "v9.9.9",
+					LatestVersion:   "v2.11.0",
 					ChecksumsSHA256: strings.Repeat("ab", 32),
 				}
 				handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, mockVersions, nil)
@@ -917,7 +921,7 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 
 				require.NoError(t, err)
 				assert.True(t, called, "selfUpdateFn must be called on %s", tc.platformLike)
-				assert.Equal(t, "v9.9.9", gotVersion)
+				assert.Equal(t, "v2.11.0", gotVersion)
 				assert.Equal(t, proxy, mockVersions.GotProxy)
 				assert.Equal(t, proxy, gotOptions.PackageProxy)
 				assert.Equal(t, mockVersions.ChecksumsSHA256, gotOptions.ChecksumsSHA256)
@@ -2063,16 +2067,22 @@ func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 }
 
 func TestSystemHandler_Upgrade_IgnoresStaleReleasePointer(t *testing.T) {
-	for _, packageManager := range []string{utils.PkgApt, utils.PkgBrew, utils.PkgNone} {
-		t.Run(packageManager, func(t *testing.T) {
+	for _, tc := range []struct {
+		packageManager string
+		running        string
+	}{
+		{utils.PkgBrew, "2.10.0"},
+		{utils.PkgNone, "2.10.0-rc.1"},
+	} {
+		t.Run(tc.packageManager, func(t *testing.T) {
 			mockExec := common.NewMockCommandExecutor(t)
 			mockWS := &MockWSClient{}
 			ctxManager := agent.NewContextManager()
 			workerPool := pool.NewPool(2, 10)
 			t.Cleanup(ctxManager.Shutdown)
 			t.Cleanup(func() { require.NoError(t, workerPool.Shutdown(time.Second)) })
-			setVersion(t, "2.10.0")
-			setPackageManagerAndID(t, packageManager, "")
+			setVersion(t, tc.running)
+			setPackageManagerAndID(t, tc.packageManager, "")
 			handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool,
 				&MockVersionResolver{LatestVersion: "v2.9.99"}, nil)
 			var selfUpdateCalled bool
@@ -2088,6 +2098,66 @@ func TestSystemHandler_Upgrade_IgnoresStaleReleasePointer(t *testing.T) {
 			assert.Empty(t, mockExec.GetExecutedCommands())
 			assert.False(t, selfUpdateCalled)
 			assert.False(t, mockWS.RestartCalled)
+		})
+	}
+}
+
+func TestSystemHandler_Upgrade_StaleReleasePointerUsesPackageManager(t *testing.T) {
+	for _, tc := range []struct {
+		packageManager string
+		command        string
+		action         string
+	}{
+		{utils.PkgApt, "apt-get", "install"},
+		{utils.PkgYum, "yum", "update"},
+		{utils.PkgZypper, "zypper", "update"},
+	} {
+		t.Run(tc.packageManager, func(t *testing.T) {
+			mockExec := common.NewMockCommandExecutor(t)
+			ctxManager := agent.NewContextManager()
+			workerPool := pool.NewPool(2, 10)
+			t.Cleanup(ctxManager.Shutdown)
+			t.Cleanup(func() { require.NoError(t, workerPool.Shutdown(time.Second)) })
+			setVersion(t, "2.10.0")
+			setPackageManagerAndID(t, tc.packageManager, "")
+			handler := NewSystemHandler(mockExec, &MockWSClient{}, ctxManager, workerPool,
+				&MockVersionResolver{LatestVersion: "v2.9.99"}, nil)
+
+			exitCode, _, err := handler.Execute(t.Context(), common.Upgrade.String(), &common.CommandArgs{})
+			require.NoError(t, err)
+			assert.Zero(t, exitCode)
+			install := findLastExecuted(mockExec, tc.command)
+			require.NotNil(t, install, "a stale pointer must still reach the package manager")
+			assert.Contains(t, install.Args, tc.action)
+			assert.Contains(t, install.Args, "alpamon")
+		})
+	}
+}
+
+func TestOlderStableRelease(t *testing.T) {
+	tests := []struct {
+		name    string
+		tag     string
+		running string
+		stale   bool
+	}{
+		{"newer minor", "v2.11.0", "2.10.0", false},
+		{"newer patch", "v2.10.1", "2.10.0", false},
+		{"newer major", "v3.0.0", "2.99.99", false},
+		{"same release", "v2.10.0", "2.10.0", false},
+		{"older minor", "v2.9.99", "2.10.0", true},
+		{"older than prerelease", "v2.11.0", "2.12.0-rc.1", true},
+		{"stable after prerelease", "v2.12.0", "2.12.0-rc.1", false},
+		{"older than build with metadata", "v2.11.0", "v2.12.0+build.1", true},
+		{"leading zero in tag", "v02.10.0", "2.11.0", false},
+		{"malformed tag", "v2.10", "2.11.0", false},
+		{"development build", "v2.10.0", "dev", false},
+		{"empty running version", "v2.10.0", "", false},
+		{"incomplete running version", "v2.10.0", "2.11", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.stale, olderStableRelease(tt.tag, tt.running))
 		})
 	}
 }

@@ -55,7 +55,7 @@ type Options struct {
 	BaseURL string // Override release base URL (for testing)
 
 	// PackageProxy and ChecksumsSHA256 apply to the ordinary self-update.
-	// ChecksumsSHA256 comes from latest.json and is empty for an explicit tag.
+	// ChecksumsSHA256 is required and comes from latest.json.
 	PackageProxy    string
 	ChecksumsSHA256 string
 
@@ -173,6 +173,11 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 }
 
 func downloadRelease(ctx context.Context, tag string, opts Options, tempDir string) (string, error) {
+	if !sha256HexRe.MatchString(opts.ChecksumsSHA256) {
+		return "", errors.New("invalid release pointer digest: expected 64 lowercase hexadecimal characters")
+	}
+
+	// TODO(security): Add own-key signatures. Ordinary updates trust TLS to packages.alpacax.com and the pointer, manifest, and archive digests.
 	baseURL := opts.BaseURL
 	if baseURL == "" {
 		baseURL = packageReleaseBaseURL
@@ -186,11 +191,9 @@ func downloadRelease(ctx context.Context, tag string, opts Options, tempDir stri
 	if err != nil {
 		return "", fmt.Errorf("failed to download checksums: %w", err)
 	}
-	if opts.ChecksumsSHA256 != "" {
-		digest := sha256.Sum256(checksums)
-		if hex.EncodeToString(digest[:]) != opts.ChecksumsSHA256 {
-			return "", errors.New("checksums digest does not match the release pointer")
-		}
+	digest := sha256.Sum256(checksums)
+	if hex.EncodeToString(digest[:]) != opts.ChecksumsSHA256 {
+		return "", errors.New("checksums digest does not match the release pointer")
 	}
 
 	archiveName := archiveFilename(tag)

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -155,26 +156,35 @@ func TestDownloadReleaseVerification(t *testing.T) {
 	const archive = "archive content"
 	name := archiveFilename(tag)
 	line := fmt.Sprintf("%s  %s\n", sha256Hex([]byte(archive)), name)
+	pointerDigest := sha256Hex([]byte(line))
+	changedArchive := fmt.Sprintf("%s  %s\n", sha256Hex([]byte("other bytes")), name)
+	differentFilename := fmt.Sprintf("%s  other-%s\n", sha256Hex([]byte(archive)), name)
+	malformedEntry := "abcd  " + name + "\n"
 
 	tests := []struct {
-		name          string
-		manifest      string
-		pointerDigest string
-		wantErr       string
-		wantArchive   bool
+		name           string
+		manifest       string
+		pointerDigest  string
+		wantErr        string
+		wantNoRequests bool
+		wantArchive    bool
 	}{
-		{name: "pointer", manifest: line, pointerDigest: sha256Hex([]byte(line)), wantArchive: true},
-		{name: "explicit tag", manifest: line, wantArchive: true},
-		{name: "changed manifest", manifest: line + "\n", pointerDigest: sha256Hex([]byte(line)), wantErr: "checksums digest does not match the release pointer"},
-		{name: "changed archive", manifest: fmt.Sprintf("%s  %s\n", sha256Hex([]byte("other bytes")), name), wantErr: "archive checksum mismatch", wantArchive: true},
-		{name: "duplicate entry", manifest: line + line, wantErr: "more than once"},
-		{name: "different filename", manifest: fmt.Sprintf("%s  other-%s\n", sha256Hex([]byte(archive)), name), wantErr: "no entry"},
-		{name: "malformed digest", manifest: "abcd  " + name + "\n", wantErr: "not a SHA-256 digest"},
+		{name: "pointer", manifest: line, pointerDigest: pointerDigest, wantArchive: true},
+		{name: "missing pointer digest", manifest: line, wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "short pointer digest", manifest: line, pointerDigest: pointerDigest[:62], wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "uppercase pointer digest", manifest: line, pointerDigest: strings.ToUpper(pointerDigest), wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "non-hex pointer digest", manifest: line, pointerDigest: strings.Repeat("g", 64), wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "changed manifest", manifest: line + "\n", pointerDigest: pointerDigest, wantErr: "checksums digest does not match the release pointer"},
+		{name: "changed archive", manifest: changedArchive, pointerDigest: sha256Hex([]byte(changedArchive)), wantErr: "archive checksum mismatch", wantArchive: true},
+		{name: "duplicate entry", manifest: line + line, pointerDigest: sha256Hex([]byte(line + line)), wantErr: "more than once"},
+		{name: "different filename", manifest: differentFilename, pointerDigest: sha256Hex([]byte(differentFilename)), wantErr: "no entry"},
+		{name: "malformed digest", manifest: malformedEntry, pointerDigest: sha256Hex([]byte(malformedEntry)), wantErr: "not a SHA-256 digest"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var archiveRequested atomic.Bool
+			var requested, archiveRequested atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requested.Store(true)
 				switch r.URL.Path {
 				case "/v1.0.0/alpamon-1.0.0-checksums.sha256":
 					_, _ = io.WriteString(w, tt.manifest)
@@ -189,6 +199,8 @@ func TestDownloadReleaseVerification(t *testing.T) {
 
 			opts := Options{BaseURL: server.URL, ChecksumsSHA256: tt.pointerDigest}
 			path, err := downloadRelease(t.Context(), tag, opts, t.TempDir())
+			assert.Equal(t, !tt.wantNoRequests, requested.Load(), "unexpected download request state")
+			assert.Equal(t, tt.wantArchive, archiveRequested.Load())
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				got, err := os.ReadFile(path)
@@ -198,7 +210,6 @@ func TestDownloadReleaseVerification(t *testing.T) {
 				require.ErrorContains(t, err, tt.wantErr)
 				assert.Empty(t, path)
 			}
-			assert.Equal(t, tt.wantArchive, archiveRequested.Load())
 		})
 	}
 }

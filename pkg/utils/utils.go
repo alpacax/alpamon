@@ -27,7 +27,7 @@ const (
 
 var (
 	pattern          = regexp.MustCompile(`[^\w@%+=:,./-]`)
-	stableReleaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+	stableReleaseTag = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 )
 
 func JoinPath(base string, paths ...string) string {
@@ -111,7 +111,7 @@ func GetLatestVersion(proxyURL string) (tag, checksumsSHA256 string) {
 	}
 	req.Header.Set("User-Agent", GetUserAgent("alpamon"))
 
-	client := NewVersionLookupClient(proxyURL)
+	client := NewPackageClient(proxyURL, 10*time.Second)
 	if client.Transport != nil {
 		defer client.CloseIdleConnections()
 	}
@@ -149,11 +149,6 @@ func parseReleasePointer(body io.Reader) (tag, checksumsSHA256 string) {
 // IsStableReleaseTag reports whether tag has the package host's stable tag format.
 func IsStableReleaseTag(tag string) bool {
 	return stableReleaseTag.MatchString(tag)
-}
-
-// NewVersionLookupClient builds the HTTP client for the release pointer.
-func NewVersionLookupClient(proxyURL string) *http.Client {
-	return NewPackageClient(proxyURL, 10*time.Second)
 }
 
 // NewPackageClient scopes an explicit proxy to package requests. With an empty
