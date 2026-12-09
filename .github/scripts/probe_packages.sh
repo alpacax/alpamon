@@ -7,7 +7,11 @@ if [[ ${1:-} != container ]]; then
   case "$CHANNEL" in stable|latest|dev) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
   APT_SHA256=$(awk -v file="$CHANNEL.gpg" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
   RPM_SHA256=$(awk -v file="$CHANNEL.asc" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
-  [[ "$APT_SHA256" =~ ^[a-f0-9]{64}$ && "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]
+  if [[ ! "$APT_SHA256" =~ ^[a-f0-9]{64}$ || ! "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+    printf 'Expected 64 lowercase hex digits for each %s key SHA-256, got APT=%q and RPM=%q\n' \
+      "$CHANNEL" "$APT_SHA256" "$RPM_SHA256" >&2
+    exit 1
+  fi
   APT_KEY=$(base64 -w0 "$key_dir/$CHANNEL.gpg")
   RPM_KEY=$(base64 -w0 "$key_dir/$CHANNEL.asc")
   export APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
@@ -86,7 +90,10 @@ apt_install() {
     exit 1
   fi
   candidate=${native%%$'\n'*}
-  [[ -n "$candidate" ]]
+  if [[ -z "$candidate" ]]; then
+    printf 'Expected a non-empty APT candidate for %s, got %q\n' "$PACKAGE" "$candidate" >&2
+    exit 1
+  fi
   if [[ "$mode" == by-name ]]; then
     apt-get install -y "$PACKAGE"
   else
@@ -95,7 +102,10 @@ apt_install() {
   fi
   # shellcheck disable=SC2016
   installed=$(dpkg-query -W -f='${Version}' "$PACKAGE")
-  [[ "$installed" == "$candidate" ]]
+  if [[ "$installed" != "$candidate" ]]; then
+    printf 'Expected APT to install %s version %q, got %q\n' "$PACKAGE" "$candidate" "$installed" >&2
+    exit 1
+  fi
   assert_binary "$installed"
   if [[ "$mode" == by-name ]]; then
     if [[ -n $(apt_versions alpamon-pam) ]]; then
@@ -157,7 +167,10 @@ rpm_install() {
     echo "$PACKAGE $RPM_VERSION missing from RPM-MD index"
     exit 1
   fi
-  [[ -n "$candidate" ]]
+  if [[ -z "$candidate" ]]; then
+    printf 'Expected a non-empty RPM candidate for %s, got %q\n' "$PACKAGE" "$candidate" >&2
+    exit 1
+  fi
   if [[ "$mode" == by-name ]]; then
     install_rpm "$PACKAGE"
   else
@@ -165,7 +178,10 @@ rpm_install() {
     install_rpm "$PACKAGE-$candidate"
   fi
   installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$PACKAGE")
-  [[ "$installed" == "$candidate" ]]
+  if [[ "$installed" != "$candidate" ]]; then
+    printf 'Expected the RPM client to install %s version %q, got %q\n' "$PACKAGE" "$candidate" "$installed" >&2
+    exit 1
+  fi
   assert_binary "${installed%-1}"
   if [[ "$mode" == by-name ]]; then
     if [[ "$FAMILY" == suse ]]; then
@@ -209,11 +225,14 @@ assert_binary() {
   if [[ "$mode" == pinned && -n "$RELEASE_VERSION" ]]; then
     expected=$RELEASE_VERSION
   else
-    expected=${expected/~/-}
+    expected=${expected//\~/-}
     expected=${expected//_/-}
   fi
   actual=$(alpamon --version)
-  [[ "$actual" == "$expected" || "$actual" == "v$expected" ]]
+  if [[ "$actual" != "$expected" && "$actual" != "v$expected" ]]; then
+    printf 'Expected %s --version to report %q or %q, got %q\n' "$PACKAGE" "$expected" "v$expected" "$actual" >&2
+    exit 1
+  fi
   record "Installed $PACKAGE $expected"
 }
 
@@ -229,8 +248,11 @@ tamper_apt() {
   echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] file:$mirror any main" > /tmp/apt-test.list
   local options=(-o Dir::Etc::sourcelist=/tmp/apt-test.list -o Dir::Etc::sourceparts=-)
   apt-get "${options[@]}" -o Dir::State::lists=/tmp/apt-before update
-  offset=$(LC_ALL=C grep -abo 'Origin: packagecloud.io' "$base/InRelease" | cut -d: -f1)
-  [[ "$offset" =~ ^[0-9]+$ ]]
+  if ! offset=$(LC_ALL=C grep -abo 'Origin: packagecloud.io' "$base/InRelease" | cut -d: -f1) ||
+    [[ ! "$offset" =~ ^[0-9]+$ ]]; then
+    printf 'Expected a numeric InRelease offset for %q, got %q\n' 'Origin: packagecloud.io' "$offset" >&2
+    exit 1
+  fi
   printf 'X' | dd of="$base/InRelease" bs=1 seek="$((offset + 8))" conv=notrunc status=none
   if apt-get "${options[@]}" -o Dir::State::lists=/tmp/apt-after update > /tmp/tamper.log 2>&1; then
     echo 'APT accepted modified InRelease'
@@ -249,7 +271,10 @@ tamper_rpm() {
   curl -fsS "$repo/repodata/repomd.xml" -o /tmp/rpm-test/repodata/repomd.xml
   curl -fsS "$repo/repodata/repomd.xml.asc" -o /tmp/rpm-test/repodata/repomd.xml.asc
   while IFS= read -r file; do
-    [[ "$file" =~ ^repodata/[A-Za-z0-9._-]+$ ]]
+    if [[ ! "$file" =~ ^repodata/[A-Za-z0-9._-]+$ ]]; then
+      printf 'Expected a repomd.xml path matching %s, got %q\n' '^repodata/[A-Za-z0-9._-]+$' "$file" >&2
+      exit 1
+    fi
     curl -fsS "$repo/$file" -o "/tmp/rpm-test/$file"
   done < <(sed -n 's|.*<location href="\([^"]*\)".*|\1|p' /tmp/rpm-test/repodata/repomd.xml)
   sed 's|^baseurl=.*|baseurl=file:///tmp/rpm-test/|; s/^\[alpamon\]/[alpamon-tamper]/' \
@@ -265,11 +290,17 @@ tamper_rpm() {
     after=("${options[@]}" --setopt=cachedir=/tmp/rpm-after makecache)
   fi
   "${before[@]}"
-  offset=$(LC_ALL=C grep -abo '<timestamp>' /tmp/rpm-test/repodata/repomd.xml | awk -F: 'NR == 1 {print $1}')
-  [[ "$offset" =~ ^[0-9]+$ ]]
+  if ! offset=$(LC_ALL=C grep -abo '<timestamp>' /tmp/rpm-test/repodata/repomd.xml | awk -F: 'NR == 1 {print $1}') ||
+    [[ ! "$offset" =~ ^[0-9]+$ ]]; then
+    printf 'Expected a numeric repomd.xml offset for %q, got %q\n' '<timestamp>' "$offset" >&2
+    exit 1
+  fi
   offset=$((offset + 11))
   current=$(dd if=/tmp/rpm-test/repodata/repomd.xml bs=1 skip="$offset" count=1 status=none)
-  [[ "$current" =~ ^[0-9]$ ]]
+  if [[ ! "$current" =~ ^[0-9]$ ]]; then
+    printf 'Expected a timestamp digit in repomd.xml at byte %s, got %q\n' "$offset" "$current" >&2
+    exit 1
+  fi
   if [[ "$current" == "$replacement" ]]; then
     replacement=1
   fi
