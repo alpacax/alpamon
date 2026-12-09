@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -29,10 +30,14 @@ type signingCallback struct {
 }
 
 type signingCallbackRecorder struct {
-	callbacks []signingCallback
+	keyResponse string
+	callbacks   []signingCallback
 }
 
 func (r *signingCallbackRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet && req.URL.Path == "/api/commands/public-key/" {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(r.keyResponse))}, nil
+	}
 	if strings.HasPrefix(req.URL.Path, "/api/events/commands/") {
 		var body []byte
 		if req.Body != nil {
@@ -52,33 +57,36 @@ func (r *signingCallbackRecorder) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func TestCommandRequestHandler_ReportsSignatureVerification(t *testing.T) {
+	const keyID = "test-key"
+	const baseURL = "http://example.test"
 	pub, priv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
-	keyServer := newTestKeyServer(t, pub, "test-key")
-	defer keyServer.Close()
-	keyManager := signing.NewKeyManager(keyServer.URL, 3600, "", nil)
-	_, err = keyManager.GetPublicKeyForKID("test-key")
+	_, otherPriv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
+	keyResponse := httptest.NewRecorder()
+	writeTestSigningKey(t, keyResponse, pub, keyID)
 
 	for _, tc := range []struct {
-		name     string
-		shell    string
-		mode     string
-		signed   bool
-		callback string
-		body     string
-		runs     bool
+		name       string
+		shell      string
+		mode       string
+		signingKey ed25519.PrivateKey
+		callback   string
+		body       string
+		runs       bool
 	}{
-		{"monitor failure", "system", "monitor", false, "ack", `{"verification_outcome":"unsigned"}`, true},
-		{"file failure", "file", "monitor", false, "reject", `{"reason":"unsigned_command","verification_outcome":"unsigned"}`, false},
-		{"internal bypass", "internal", "enforce", false, "ack", `{"verification_outcome":"skipped"}`, true},
-		{"verified", "system", "enforce", true, "ack", `{"verification_outcome":"verified"}`, true},
+		{"unsigned monitor command", "system", "monitor", nil, "ack", `{"verification_outcome":"unsigned"}`, true},
+		{"file failure", "file", "monitor", nil, "reject", `{"reason":"unsigned_command","verification_outcome":"unsigned"}`, false},
+		{"internal bypass", "internal", "enforce", nil, "ack", `{"verification_outcome":"skipped"}`, true},
+		{"verified", "system", "enforce", priv, "ack", `{"verification_outcome":"verified"}`, true},
+		{"system mismatch in enforce mode", "system", "enforce", otherPriv, "reject", `{"reason":"signature_mismatch","verification_outcome":"signature_mismatch"}`, false},
+		{"system mismatch in monitor mode", "system", "monitor", otherPriv, "ack", `{"verification_outcome":"signature_mismatch"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := &protocol.Command{ID: "cmd-1", Shell: tc.shell, Line: "ping"}
-			if tc.signed {
-				cmd.KeyID = "test-key"
-				signCommand(t, cmd, testServerID, priv)
+			if tc.signingKey != nil {
+				cmd.KeyID = keyID
+				signCommand(t, cmd, testServerID, tc.signingKey)
 			}
 			frame, err := json.Marshal(protocol.Message{Query: protocol.MessageTypeCommand, Command: cmd})
 			require.NoError(t, err)
@@ -89,11 +97,12 @@ func TestCommandRequestHandler_ReportsSignatureVerification(t *testing.T) {
 					config.GlobalSettings, scheduler.Rqueue = previousSettings, previousQueue
 				})
 				config.GlobalSettings = config.Settings{HTTPThreads: 1}
-				recorder := &signingCallbackRecorder{}
+				recorder := &signingCallbackRecorder{keyResponse: keyResponse.Body.String()}
+				client := &http.Client{Transport: recorder}
 				cm := agent.NewContextManager()
 				reporters := scheduler.StartReporters(&scheduler.Session{
-					BaseURL: "http://example.test",
-					Client:  &http.Client{Transport: recorder},
+					BaseURL: baseURL,
+					Client:  client,
 				}, cm)
 				defer func() { require.NoError(t, reporters.Shutdown(time.Second)) }()
 				p := pool.NewPool(1, 1)
@@ -109,7 +118,8 @@ func TestCommandRequestHandler_ReportsSignatureVerification(t *testing.T) {
 				dispatcher := &cancelTestDispatcher{}
 				wc := &WebsocketClient{
 					ctxManager: cm, pool: p, dispatcher: dispatcher,
-					signingMode: tc.mode, serverID: testServerID, keyManager: keyManager,
+					signingMode: tc.mode, serverID: testServerID,
+					keyManager: signing.NewKeyManager(baseURL, 3600, "", client),
 				}
 				assert.Equal(t, outcomeContinue, wc.commandRequestHandler(frame))
 				synctest.Wait()

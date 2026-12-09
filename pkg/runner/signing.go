@@ -51,7 +51,8 @@ func newRejection(reason string, err error) *rejectionError {
 }
 
 // enforcesSignature reports whether a verification failure requires rejection.
-// File commands always require verification of their structured payload.
+// A file command's line only renders its structured payload, so the payload
+// requires signature verification in every signing mode.
 func (wc *WebsocketClient) enforcesSignature(cmd *protocol.Command) bool {
 	return wc.signingMode == "enforce" || cmd.Shell == "file"
 }
