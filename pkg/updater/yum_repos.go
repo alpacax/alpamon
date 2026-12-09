@@ -28,9 +28,6 @@ var (
 	yumUnreachableRepoRe = regexp.MustCompile(`Cannot find a valid baseurl for repo: ([^/\s]+)`)
 
 	yumFalseValues = map[string]bool{"0": true, "no": true, "false": true, "off": true}
-
-	// yumLocationKeys name where packages come from; name or gpgkey may mention the alpamon URL on any repo.
-	yumLocationKeys = map[string]bool{"baseurl": true, "mirrorlist": true, "metalink": true}
 )
 
 type yumRepo struct {
@@ -209,7 +206,7 @@ func parseYumRepos(data string) []yumRepo {
 			} else {
 				value = line
 			}
-			if (yumLocationKeys[key] && ContainsPackagecloudRepo(value)) || ContainsMirrorRPMRepo(key, value) {
+			if (rpmRepoLocationKeys[key] && ContainsPackagecloudRepo(value)) || ContainsMirrorRPMRepo(key, value) {
 				r.alpamon = true
 			}
 		}

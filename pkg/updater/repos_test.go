@@ -9,24 +9,26 @@ import (
 
 func TestContainsAlpamonRepo_MirrorChannels(t *testing.T) {
 	const mirror = "https://packages.alpacax.com/"
+	rpmBaseURL := func(s string) bool { return ContainsMirrorRPMRepo("baseurl", s) }
 	tests := []struct {
 		name   string
 		format string
+		match  func(string) bool
 	}{
-		{"apt with slash", mirror + "apt/%s/"},
-		{"apt without slash", mirror + "apt/%s"},
-		{"apt quoted URI", `"` + mirror + `apt/%s/"`},
-		{"rpm basearch without slash", mirror + "yum/%s/$basearch"},
-		{"rpm basearch with slash", mirror + "yum/%s/$basearch/"},
-		{"rpm x86_64 with slash", mirror + "yum/%s/x86_64/"},
-		{"rpm x86_64 without slash", mirror + "yum/%s/x86_64"},
-		{"rpm aarch64 with slash", mirror + "yum/%s/aarch64/"},
-		{"rpm aarch64 without slash", mirror + "yum/%s/aarch64"},
+		{"apt with slash", mirror + "apt/%s/", ContainsAlpamonRepo},
+		{"apt without slash", mirror + "apt/%s", ContainsAlpamonRepo},
+		{"apt quoted URI", `"` + mirror + `apt/%s/"`, ContainsAlpamonRepo},
+		{"rpm basearch without slash", mirror + "yum/%s/$basearch", rpmBaseURL},
+		{"rpm basearch with slash", mirror + "yum/%s/$basearch/", rpmBaseURL},
+		{"rpm x86_64 with slash", mirror + "yum/%s/x86_64/", rpmBaseURL},
+		{"rpm x86_64 without slash", mirror + "yum/%s/x86_64", rpmBaseURL},
+		{"rpm aarch64 with slash", mirror + "yum/%s/aarch64/", rpmBaseURL},
+		{"rpm aarch64 without slash", mirror + "yum/%s/aarch64", rpmBaseURL},
 	}
 	for _, channel := range []string{"stable", "latest", "dev"} {
 		for _, tt := range tests {
 			t.Run(channel+"/"+tt.name, func(t *testing.T) {
-				assert.True(t, ContainsAlpamonRepo(fmt.Sprintf(tt.format, channel)))
+				assert.True(t, tt.match(fmt.Sprintf(tt.format, channel)))
 			})
 		}
 	}
@@ -40,10 +42,10 @@ func TestContainsAlpamonRepo_MirrorBoundaries(t *testing.T) {
 	}{
 		{"longer channel name", "https://packages.alpacax.com/apt/stable-foo/", false},
 		{"host suffix", "https://packages.alpacax.com.evil.example/apt/stable/", false},
-		{"host prefix", "https://evilpackages.alpacax.com/yum/stable/$basearch", false},
+		{"host prefix", "https://evilpackages.alpacax.com/apt/stable/", false},
 		{"unrelated path", "https://packages.alpacax.com/kubectl/", false},
 		{"nested in a path", "https://example.org//packages.alpacax.com/apt/stable/", false},
-		{"URL in query", "https://example.org/?url=https://packages.alpacax.com/yum/stable/$basearch", false},
+		{"URL in query", "https://example.org/?url=https://packages.alpacax.com/apt/stable/", false},
 		{"URL with no scheme", "//packages.alpacax.com/apt/stable/", false},
 		{"non-HTTP scheme", "ftp://packages.alpacax.com/apt/stable/", false},
 		{"mixed-case host", "https://Packages.AlpacaX.COM/apt/stable/", true},

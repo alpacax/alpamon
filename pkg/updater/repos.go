@@ -17,18 +17,23 @@ var packagecloudRepos = []string{
 	"packagecloud.io/alpacax/alpamon-dev/",
 }
 
-var mirrorChannelPaths = []string{
+var aptMirrorChannelPaths = []string{
 	"/apt/stable/",
 	"/apt/latest/",
 	"/apt/dev/",
+}
+
+var rpmMirrorChannelPaths = []string{
 	"/yum/stable/",
 	"/yum/latest/",
 	"/yum/dev/",
 }
 
-// ContainsAlpamonRepo reports whether a repository URI list names an Alpamon channel.
+var rpmRepoLocationKeys = map[string]bool{"baseurl": true, "mirrorlist": true, "metalink": true}
+
+// ContainsAlpamonRepo reports whether an APT URI list names an Alpamon channel.
 func ContainsAlpamonRepo(s string) bool {
-	return ContainsPackagecloudRepo(s) || containsMirrorRepo(s)
+	return ContainsPackagecloudRepo(s) || containsMirrorRepo(s, aptMirrorChannelPaths)
 }
 
 // ContainsPackagecloudRepo reports whether s contains a Packagecloud channel URL.
@@ -38,10 +43,10 @@ func ContainsPackagecloudRepo(s string) bool {
 
 // ContainsMirrorRPMRepo reports whether an RPM source field lists a mirror channel.
 func ContainsMirrorRPMRepo(key, value string) bool {
-	return (key == "baseurl" || key == "mirrorlist") && containsMirrorRepo(strings.ReplaceAll(value, ",", " "))
+	return rpmRepoLocationKeys[key] && containsMirrorRepo(strings.ReplaceAll(value, ",", " "), rpmMirrorChannelPaths)
 }
 
-func containsMirrorRepo(s string) bool {
+func containsMirrorRepo(s string, channelPaths []string) bool {
 	for field := range strings.FieldsSeq(s) {
 		if len(field) >= 2 && (field[0] == '"' || field[0] == '\'') && field[0] == field[len(field)-1] {
 			field = field[1 : len(field)-1]
@@ -63,7 +68,7 @@ func containsMirrorRepo(s string) bool {
 			continue
 		}
 		cleanPath := path.Clean(source.Path)
-		if slices.ContainsFunc(mirrorChannelPaths, func(channel string) bool {
+		if slices.ContainsFunc(channelPaths, func(channel string) bool {
 			return strings.HasPrefix(cleanPath, channel) || cleanPath == strings.TrimSuffix(channel, "/")
 		}) {
 			return true

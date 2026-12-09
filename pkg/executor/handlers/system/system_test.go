@@ -1077,6 +1077,16 @@ func TestSystemHandler_Upgrade_ScopesZypperToAlpamonRepo(t *testing.T) {
 			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
 		},
 		{
+			name:        "metalink field supplies the mirror URL",
+			repoExport:  "[alpamon-mirror]\nenabled=1\nmetalink=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "APT mirror path is ignored",
+			repoExport:  "[apt-path]\nenabled=1\nbaseurl=https://packages.alpacax.com/apt/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
 			name:        "no alpamon repo falls back to an unscoped refresh",
 			repoExport:  deadSection,
 			wantRefresh: "zypper --non-interactive refresh",
@@ -1354,6 +1364,8 @@ func TestResolveAptAlpamonSources_ReturnsEveryEnabledChannelSource(t *testing.T)
 			"stable.list":    "deb https://packages.alpacax.com/apt/stable any main\n",
 			"latest.sources": "Types: deb\nURIs: https://packages.alpacax.com/apt/latest/\nSuites: any\nComponents: main\n",
 			"kubectl.list":   "deb https://packages.alpacax.com/kubectl/ any main\n",
+			"rpm.list":       "deb https://packages.alpacax.com/yum/stable/ any main\n",
+			"rpm.sources":    "Types: deb\nURIs: https://packages.alpacax.com/yum/stable/\nSuites: any\nComponents: main\n",
 		}, []string{"latest.sources", "stable.list"}},
 		{"mirror URIs can share or continue a field", map[string]string{
 			"continued.sources": "Types: deb\nURIs: https://other.example/x\n https://packages.alpacax.com/apt/latest\nSuites: any\nComponents: main\n",
