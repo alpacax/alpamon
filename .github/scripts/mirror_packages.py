@@ -29,6 +29,7 @@ PUBLIC = "https://packages.alpacax.com"
 POOL_CACHE = "public, max-age=31536000, immutable"
 INDEX_CACHE = "public, max-age=60"
 SIGNED_ROOTS = {"InRelease", "Release", "Release.gpg", "repomd.xml", "repomd.xml.asc"}
+DETACHED_SIGNATURES = {"Release": ".gpg", "repomd.xml": ".asc"}
 KEYS = Path(__file__).resolve().parents[1] / "package-keys"
 PATH = re.compile(r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*")
 TAG = re.compile(r"v?(\d+\.\d+\.\d+)(?:-([A-Za-z0-9.-]+))?")
@@ -107,12 +108,17 @@ def rpm_location(entry, namespace):
     return location.attrib["href"]
 
 
+def gpgv(key, *args):
+    return subprocess.run(["gpgv", "--keyring", key, "--status-fd", "2", *args],
+                          check=True, capture_output=True).stdout
+
+
 def verify_signature(key, *files):
-    subprocess.run(["gpgv", "--keyring", key, *files], check=True, stderr=subprocess.DEVNULL)
+    gpgv(key, *files)
 
 
 def verified_inrelease(key, path):
-    return subprocess.check_output(["gpgv", "--keyring", key, "--output", "-", path], stderr=subprocess.DEVNULL)
+    return gpgv(key, "--output", "-", path)
 
 
 def inrelease_date(signed):
@@ -405,6 +411,21 @@ class Bucket:
                 if attempt + 1 == attempts:
                     raise
 
+    def put_signed_pair(self, key, path, signature_key, signature_path, backup):
+        previous = self.get(key, backup, allow_missing=True)
+        self.put(key, path, attempts=3)
+        try:
+            self.put(signature_key, signature_path, attempts=3)
+        except S3Error as upload_error:
+            try:
+                if previous is None:
+                    self.s3("delete-object", "--key", key)
+                else:
+                    self.put(key, previous, attempts=3)
+            except S3Error as rollback_error:
+                raise S3Error(f"{upload_error}. Could not roll back {key}: {rollback_error}") from rollback_error
+            raise
+
     def put_once(self, key, path, args, immutable):
         if not immutable:
             self.s3("put-object", *args)
@@ -441,9 +462,19 @@ def ready_snapshot(staging, channel, origin, key, tag, deadline):
             snapshot = Snapshot(staging, channel, origin, key).load()
             if not tag or snapshot.release(tag):
                 return snapshot
-        except (FetchError, SnapshotMismatch) as error:
+        except (FetchError, SnapshotMismatch, subprocess.CalledProcessError) as error:
+            detail = str(error)
+            if isinstance(error, subprocess.CalledProcessError):
+                status_prefix = "[GNUPG:] "
+                output = error.stderr.decode(errors="replace").splitlines()
+                statuses = {line.removeprefix(status_prefix).split(maxsplit=1)[0]
+                            for line in output if line.startswith(status_prefix)}
+                detail = "\n".join(line for line in output if not line.startswith(status_prefix)).strip() or detail
+                permanent = {"ERRSIG", "NO_PUBKEY", "ERROR", "NODATA", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"}
+                if "BADSIG" not in statuses or statuses & permanent:
+                    raise ValueError(f"Packagecloud signature verification failed: {detail}") from error
             if time.monotonic() >= deadline:
-                raise ValueError(f"Packagecloud snapshot was unavailable: {error}") from error
+                raise ValueError(f"Packagecloud snapshot was unavailable: {detail}") from error
         else:
             if time.monotonic() >= deadline:
                 raise ValueError(f"Packagecloud indexing did not finish for {tag} on all four package targets")
@@ -482,10 +513,13 @@ def check_rollback(snapshot, staging, keyring_path, bucket):
 
 def read_back(snapshot, staging, keyring_path, tag, production):
     deadline = time.monotonic() + 5 * 60
+    published = {key: digest(path) for key, path in snapshot.indexes.items() if key.rsplit("/", 1)[-1] in SIGNED_ROOTS}
     while True:
         try:
             live = Snapshot(staging, snapshot.channel, PUBLIC, keyring_path).load()
             live.release(tag, required=True)
+            for key, sha256 in published.items():
+                verify_digest(live.indexes[key], sha256, "sha256")
             if all(live.packages.get(key) == record for key, record in snapshot.packages.items()):
                 return
         except SNAPSHOT_ERRORS:
@@ -493,7 +527,7 @@ def read_back(snapshot, staging, keyring_path, tag, production):
         if time.monotonic() >= deadline:
             tag_arg = f" -f tag={tag}" if tag else ""
             ref = os.environ["GITHUB_REF_NAME"] if production else "dev"
-            raise ValueError(f"Live signed indexes do not include the verified snapshot. "
+            raise ValueError(f"Live indexes do not match the published signed roots and package records. "
                              f"Rerun: gh workflow run release.yml --ref {ref} -f channel={snapshot.channel}{tag_arg}")
         time.sleep(10)
 
@@ -531,7 +565,8 @@ def mirror():
                         raise
                     continue
                 bucket = Bucket(bucket_name)
-                check_rollback(snapshot, root / "before-publish", binary, bucket)
+                backup = root / "before-publish"
+                check_rollback(snapshot, backup, binary, bucket)
                 for key in snapshot.packages:
                     bucket.put(key, snapshot.staging / key, immutable=True, attempts=3)
                 for key, path in snapshot.by_hash.items():
@@ -541,10 +576,14 @@ def mirror():
                 bucket.put(f"apt/{channel}/alpacax-archive-keyring.gpg", binary)
                 bucket.put(f"yum/{channel}/RPM-GPG-KEY-alpacax", armored)
                 inrelease = f"apt/{channel}/dists/any/InRelease"
-                last = snapshot.indexes.pop(inrelease)
                 for key, path in snapshot.indexes.items():
-                    bucket.put(key, path, attempts=3)
-                bucket.put(inrelease, last, attempts=3)
+                    name = key.rsplit("/", 1)[-1]
+                    if name in DETACHED_SIGNATURES:
+                        signature = key + DETACHED_SIGNATURES[name]
+                        bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup / key)
+                    elif name not in SIGNED_ROOTS:
+                        bucket.put(key, path, attempts=3)
+                bucket.put(inrelease, snapshot.indexes[inrelease], attempts=3)
                 subprocess.run(["aws", "cloudfront", "create-invalidation", "--distribution-id", distribution,
                                 "--paths", f"/apt/{channel}/dists/*",
                                 *(f"/yum/{channel}/{arch}/repodata/*" for arch in ARCHES.values())],
