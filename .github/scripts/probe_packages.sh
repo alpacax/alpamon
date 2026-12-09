@@ -75,6 +75,11 @@ apt_versions() {
 apt_install() {
   local native candidate installed
   export DEBIAN_FRONTEND=noninteractive
+  # Debian 11's security suite left deb.debian.org when LTS ended.
+  # Use the Debian archive over HTTP to bootstrap the CA certificates.
+  if grep -qx 'VERSION_CODENAME=bullseye' /etc/os-release; then
+    sed -i 's|^deb http://deb\.debian\.org/debian-security bullseye-security |deb http://archive.debian.org/debian-security bullseye-security |' /etc/apt/sources.list
+  fi
   apt-get update
   apt-get install -y ca-certificates curl systemd
   assert_packagecloud_blocked
