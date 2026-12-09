@@ -12,14 +12,28 @@ import (
 )
 
 // Rejection reasons sent to the server via the reject endpoint.
-// These are fixed strings to avoid leaking internal details (AI server URLs,
-// status codes, key IDs) into server-side records visible to console users.
 const (
 	rejectReasonUnsigned          = "unsigned_command"
 	rejectReasonKeyUnavailable    = "key_unavailable"
 	rejectReasonInvalidSignature  = "invalid_signature"
 	rejectReasonSignatureMismatch = "signature_mismatch"
 )
+
+const (
+	verificationVerified          verificationOutcome = "verified"
+	verificationUnsigned          verificationOutcome = "unsigned"
+	verificationKeyUnavailable    verificationOutcome = "key_unavailable"
+	verificationInvalidSignature  verificationOutcome = "invalid_signature"
+	verificationSignatureMismatch verificationOutcome = "signature_mismatch"
+	verificationSkipped           verificationOutcome = "skipped"
+)
+
+type verificationOutcome string
+
+type commandVerificationReport struct {
+	Outcome verificationOutcome `json:"verification_outcome"`
+	Reason  string              `json:"reason,omitempty"`
+}
 
 // rejectionError pairs a user-facing reason (sent to server) with an internal
 // error (logged locally). This avoids leaking implementation details into the
@@ -36,42 +50,30 @@ func newRejection(reason string, err error) *rejectionError {
 	return &rejectionError{reason: reason, err: err}
 }
 
-// enforcesSignature reports whether a command that fails verification must be
-// refused rather than warned about and run.
-//
-// The fleet mode decides for every lane but one. A "file" command always
-// enforces, because there the command line is a rendering and the structured
-// payload decides what runs (ADR 0053): the signature is the only thing between
-// a rewritten instruction and a digest that then verifies against the file the
-// rewriter named. Verifying the entrypoint against an instruction nothing
-// vouches for proves the requester's own claim back to them.
-//
-// The reason the general lane runs unenforced does not reach here. That reason
-// is skew—older agents that cannot verify—and the server admits this lane only
-// for an agent version that can, so there is no such agent to break.
+// enforcesSignature reports whether a verification failure requires rejection.
+// A file command's line only renders its structured payload, so the payload
+// requires signature verification in every signing mode.
 func (wc *WebsocketClient) enforcesSignature(cmd *protocol.Command) bool {
 	return wc.signingMode == "enforce" || cmd.Shell == "file"
 }
 
-// verifyCommandSignature checks the Ed25519 signature on a command.
-// Internal commands bypass verification. In monitor mode, unsigned or
-// invalid signatures log a warning but allow execution. In enforce mode—and on
-// the file lane whatever the mode is, see enforcesSignature—they return an
-// error which prevents ACK and execution.
-func (wc *WebsocketClient) verifyCommandSignature(cmd *protocol.Command) error {
+// verifyCommandSignature returns the Ed25519 verification outcome and an error
+// when signature policy requires rejection. Internal commands skip verification.
+// Monitor-mode failures that allow execution log a local warning.
+func (wc *WebsocketClient) verifyCommandSignature(cmd *protocol.Command) (verificationOutcome, error) {
 	// Internal commands bypass verification (no signature expected)
 	if cmd.Shell == "internal" {
-		return nil
+		return verificationSkipped, nil
 	}
 
 	// No signature: unsigned command
 	if cmd.Signature == "" {
 		if wc.enforcesSignature(cmd) {
-			return newRejection(rejectReasonUnsigned,
+			return verificationUnsigned, newRejection(rejectReasonUnsigned,
 				errors.New("missing signature on a command that requires one"))
 		}
 		log.Warn().Str("command_id", cmd.ID).Msg("Command has no signature (unsigned).")
-		return nil
+		return verificationUnsigned, nil
 	}
 
 	// Resolve public key using key_id from the command
@@ -86,55 +88,53 @@ func (wc *WebsocketClient) verifyCommandSignature(cmd *protocol.Command) error {
 
 	if err != nil {
 		if wc.enforcesSignature(cmd) {
-			return newRejection(rejectReasonKeyUnavailable,
+			return verificationKeyUnavailable, newRejection(rejectReasonKeyUnavailable,
 				fmt.Errorf("public key unavailable: %w", err))
 		}
 		log.Warn().Err(err).Str("command_id", cmd.ID).
 			Msg("Public key unavailable, executing without verification.")
-		return nil
+		return verificationKeyUnavailable, nil
 	}
 
 	// Verify signature
 	err = signing.VerifyCommand(cmd, wc.serverID, pubKey)
 	if err == nil {
 		log.Debug().Str("command_id", cmd.ID).Msg("Command signature verified.")
-		return nil
+		return verificationVerified, nil
 	}
 
+	mismatch := errors.Is(err, signing.ErrSignatureMismatch)
 	// Commands without key_id use TTL-based cache via GetPublicKey(). During
 	// key rotation the cached key may be stale but not yet expired, causing a
 	// mismatch. Retry once with an unconditional refresh (env-scoped, no
 	// relay-provided key_id) to pick up the rotated key immediately.
-	if cmd.KeyID == "" && errors.Is(err, signing.ErrSignatureMismatch) {
+	if cmd.KeyID == "" && mismatch {
 		if refreshedKey, refreshErr := wc.keyManager.RefreshAndGet(); refreshErr == nil {
 			if signing.VerifyCommand(cmd, wc.serverID, refreshedKey) == nil {
 				log.Debug().Str("command_id", cmd.ID).
 					Msg("Command signature verified after key refresh.")
-				return nil
+				return verificationVerified, nil
 			}
 		}
 	}
 
+	outcome, reason := verificationInvalidSignature, rejectReasonInvalidSignature
+	if mismatch {
+		outcome, reason = verificationSignatureMismatch, rejectReasonSignatureMismatch
+	}
 	if wc.enforcesSignature(cmd) {
-		reason := rejectReasonInvalidSignature
-		if errors.Is(err, signing.ErrSignatureMismatch) {
-			reason = rejectReasonSignatureMismatch
-		}
-		return newRejection(reason, err)
+		return outcome, newRejection(reason, err)
 	}
 	log.Warn().Err(err).Str("command_id", cmd.ID).
 		Msg("Signature verification failed, executing in monitor mode.")
-	return nil
+	return outcome, nil
 }
 
-// rejectCommand reports a rejected command to alpacon-server.
-func (wc *WebsocketClient) rejectCommand(commandID string, reason string) {
-	payload := map[string]string{
-		"reason": reason,
-	}
+// rejectCommand reports a command refused by signature policy.
+func (wc *WebsocketClient) rejectCommand(commandID string, reason string, outcome verificationOutcome) {
 	scheduler.Rqueue.Post(
 		fmt.Sprintf(eventCommandRejectURL, commandID),
-		payload,
+		commandVerificationReport{Outcome: outcome, Reason: reason},
 		10,
 		time.Time{},
 	)
