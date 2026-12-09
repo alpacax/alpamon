@@ -1,6 +1,7 @@
 # Dev rehearsal: gh workflow run release.yml --ref dev -f channel=dev
-# To resync after another package in the same Packagecloud repository is uploaded,
-# run release.yml on a protected publisher tag with -f channel=<channel> and omit tag.
+# After any other package is uploaded to the same Packagecloud repository (for example, a PAM package release),
+# dispatch `release.yml` with `--ref <latest Alpamon release tag on that channel>` and the matching `channel`.
+# The publisher Environment then asks for approval.
 # To wait for a specific Alpamon release, add -f tag=<release-tag>.
 # A third queued run cancels the pending second run in its channel. Rerun the skipped tag for its probes and manifest check.
 # The later run mirrors the skipped release from Packagecloud without running its tag-specific checks.
@@ -441,6 +442,21 @@ jobs:
       deb-version: ${{ steps.mirror.outputs.deb-version }}
       rpm-version: ${{ steps.mirror.outputs.rpm-version }}
     steps:
+      - name: Require a protected release tag
+        if: github.ref != 'refs/heads/dev'
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          REF_NAME: ${{ github.ref_name }}
+          LC_ALL: C
+        run: |
+          release_tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [[ "${REF_TYPE:-}" != tag || "${REF_PROTECTED:-}" != true || ! "${REF_NAME:-}" =~ $release_tag_pattern ]]; then
+            printf '::error::Package publishing requires a protected tag matching %s\n' "$release_tag_pattern"
+            exit 1
+          fi
+
       - name: Validate the mirror request
         id: request
         run: |
