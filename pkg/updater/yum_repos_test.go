@@ -143,6 +143,18 @@ func TestYumSkipUnavailableSetopts_MatchesAlpamonOnAContinuedBaseurlLine(t *test
 	}, yumSkipUnavailableSetopts(scanYumRepos()))
 }
 
+func TestYumSkipUnavailableSetopts_KeepsMirrorReposStrict(t *testing.T) {
+	writeYumRepos(t, map[string]string{
+		"alpamon-mirror.repo": "[alpamon-mirror]\nbaseurl=https://packages.alpacax.com/yum/dev/$basearch\n",
+		"docker-ce.repo":      yumThirdPartyRepoFile,
+	})
+
+	assert.Equal(t, []string{
+		"--setopt=*.skip_if_unavailable=True",
+		"--setopt=alpamon-mirror.skip_if_unavailable=False",
+	}, yumSkipUnavailableSetopts(scanYumRepos()))
+}
+
 func TestYumSkipUnavailableSetopts_ReadsEveryReposDir(t *testing.T) {
 	etc, distro := t.TempDir(), t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(etc, "fedora.repo"), []byte("[fedora]\nmetalink=https://mirrors.fedoraproject.org/metalink\n"), 0o644))

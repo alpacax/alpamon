@@ -1052,6 +1052,11 @@ func TestSystemHandler_Upgrade_ScopesZypperToAlpamonRepo(t *testing.T) {
 			wantRefresh: "zypper --non-interactive refresh alpacax-alpamon",
 		},
 		{
+			name:        "mirror uses the same scoped refresh",
+			repoExport:  deadSection + "\n[alpamon-mirror]\nenabled=1\nbaseurl=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
 			name:        "no alpamon repo falls back to an unscoped refresh",
 			repoExport:  deadSection,
 			wantRefresh: "zypper --non-interactive refresh",
@@ -1295,6 +1300,11 @@ func TestResolveAptAlpamonSources_ReturnsEveryEnabledChannelSource(t *testing.T)
 			"mirror.list":          "deb https://mirror.example.com/ubuntu/ jammy main # was packagecloud.io/alpacax/alpamon-dev/\n",
 			"alpacax_alpamon.list": listLine("alpamon"),
 		}, []string{"alpacax_alpamon.list"}},
+		{"mirror sources are scoped in both formats", map[string]string{
+			"stable.list":    "deb https://packages.alpacax.com/apt/stable any main\n",
+			"latest.sources": "Types: deb\nURIs: https://packages.alpacax.com/apt/latest/\nSuites: any\nComponents: main\n",
+			"kubectl.list":   "deb https://packages.alpacax.com/kubectl/ any main\n",
+		}, []string{"latest.sources", "stable.list"}},
 	}
 
 	for _, tt := range tests {
