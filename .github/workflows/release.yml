@@ -10,8 +10,8 @@
 # RPM package checksums in Packagecloud's signed primary metadata are SHA-1, the same check dnf applies.
 # If Packagecloud republishes a pool filename with different bytes, the write-once policy refuses the upload and the job fails.
 # Remove the stale object with break-glass credentials.
-# Create a CloudFront invalidation for that exact object path.
-# Then rerun this workflow for the channel with the write-once policy still in place.
+# Rerun this workflow for the channel with the write-once policy still in place.
+# After the rerun has uploaded the replacement, create a CloudFront invalidation for that exact object path.
 name: Release
 
 on:
