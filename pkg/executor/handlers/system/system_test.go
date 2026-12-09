@@ -79,6 +79,7 @@ func (m *MockWSClient) RestartCollector() {
 
 type MockVersionResolver struct {
 	LatestVersion       string
+	ChecksumsSHA256     string
 	PamVersion          string
 	InvalidatePamCalled bool
 	GotProxy            string
@@ -89,10 +90,10 @@ func newMockVersionResolver() *MockVersionResolver {
 	return &MockVersionResolver{LatestVersion: "v0.0.0-test", PamVersion: ""}
 }
 
-func (m *MockVersionResolver) GetLatestVersion(proxyURL string) string {
+func (m *MockVersionResolver) GetLatestVersion(proxyURL string) (string, string) {
 	m.LatestCalls++
 	m.GotProxy = proxyURL
-	return m.LatestVersion
+	return m.LatestVersion, m.ChecksumsSHA256
 }
 
 func (m *MockVersionResolver) GetPamVersion() string {
@@ -678,9 +679,6 @@ func TestSystemHandler_Upgrade_InvalidPackageProxy(t *testing.T) {
 	}
 }
 
-// TestSystemHandler_Upgrade_VersionLookupFailureProceeds verifies that a failed
-// GitHub version lookup (e.g. closed-network deployments) is no longer fatal on
-// linux: the upgrade proceeds and "latest" is delegated to the package manager.
 func TestSystemHandler_Upgrade_VersionLookupFailureProceeds(t *testing.T) {
 	mockExec := common.NewMockCommandExecutor(t)
 	mockWS := &MockWSClient{}
@@ -731,10 +729,10 @@ func TestSystemHandler_Upgrade_VersionLookupFailureSelfUpdate(t *testing.T) {
 	setPackageManagerAndID(t, utils.PkgBrew, "")
 
 	exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{})
-	require.ErrorContains(t, err, "failed to retrieve the latest Alpamon version from GitHub")
+	require.ErrorContains(t, err, "failed to retrieve the latest Alpamon version from the package host")
 	assert.Equal(t, 1, exitCode)
 	assert.False(t, called, "self-update must not run without a target version")
-	assert.Contains(t, output, "Failed to retrieve the latest Alpamon version from GitHub.")
+	assert.Contains(t, output, "Failed to retrieve the latest Alpamon version from the package host.")
 }
 
 func TestSystemHandler_Update(t *testing.T) {
@@ -894,16 +892,18 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 				})()
 
 				mockVersions := &MockVersionResolver{
-					LatestVersion: "v9.9.9", // differs from version.Version ("dev") -> needAlpamon
-					PamVersion:    "",       // non-linux -> needPam always false anyway
+					LatestVersion:   "v9.9.9",
+					ChecksumsSHA256: strings.Repeat("ab", 32),
 				}
 				handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, mockVersions, nil)
 
 				var called bool
 				var gotVersion string
-				handler.selfUpdateFn = func(_ context.Context, v string, _ updater.Options) error {
+				var gotOptions updater.Options
+				handler.selfUpdateFn = func(_ context.Context, v string, opts updater.Options) error {
 					called = true
 					gotVersion = v
+					gotOptions = opts
 					return nil
 				}
 
@@ -912,11 +912,15 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 				t.Cleanup(func() { utils.SetPlatformLike(originalPlatformLike) })
 				setPackageManagerAndID(t, tc.packageManager, "")
 
-				exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{})
+				const proxy = "http://proxy.example:3128"
+				exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{PackageProxy: proxy})
 
 				require.NoError(t, err)
 				assert.True(t, called, "selfUpdateFn must be called on %s", tc.platformLike)
 				assert.Equal(t, "v9.9.9", gotVersion)
+				assert.Equal(t, proxy, mockVersions.GotProxy)
+				assert.Equal(t, proxy, gotOptions.PackageProxy)
+				assert.Equal(t, mockVersions.ChecksumsSHA256, gotOptions.ChecksumsSHA256)
 				assert.Equal(t, 0, exitCode)
 				assert.NotContains(t, output, "not supported", "%s must route to self-update", tc.platformLike)
 			})
@@ -938,7 +942,7 @@ func TestSystemHandler_SelfUpdate_AlreadyInProgress(t *testing.T) {
 		return updater.ErrSelfUpdateInProgress
 	}
 
-	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9")
+	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9", updater.Options{})
 
 	require.NoError(t, err, "in-progress must not surface as an error")
 	assert.Equal(t, 0, exitCode)
@@ -963,7 +967,7 @@ func TestSystemHandler_SelfUpdate_RestartScheduleFails(t *testing.T) {
 		return nil // update succeeded
 	}
 
-	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9")
+	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9", updater.Options{})
 
 	require.Error(t, err)
 	assert.Equal(t, 1, exitCode)
@@ -2021,12 +2025,7 @@ func setVersion(t *testing.T, v string) {
 	t.Cleanup(func() { version.Version = original })
 }
 
-// TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade pins the normalization of
-// the two version sources. goreleaser injects version.Version without the
-// leading "v" while the GitHub release tag keeps it, so a released agent that
-// is already current must still recognize itself as up-to-date. Without the
-// normalization every released build looks outdated, and on darwin/windows
-// that re-downloads and reinstalls an identical binary and restarts the agent.
+// GoReleaser strips the leading "v" that the release pointer keeps.
 func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	mockExec := common.NewMockCommandExecutor(t)
 	mockWS := &MockWSClient{}
@@ -2035,10 +2034,10 @@ func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	defer func() { _ = workerPool.Shutdown(1 * time.Second) }()
 	defer ctxManager.Shutdown()
 
-	setVersion(t, "2.5.0") // as injected by goreleaser's {{.Version}}
+	setVersion(t, "2.5.0")
 
 	mockVersions := &MockVersionResolver{
-		LatestVersion: "v2.5.0", // as returned by the GitHub releases API
+		LatestVersion: "v2.5.0",
 		PamVersion:    "",
 	}
 	handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, mockVersions, nil)
@@ -2061,6 +2060,36 @@ func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	assert.Contains(t, output, "up-to-date")
 	assert.False(t, selfUpdateCalled, "an already-current agent must not reinstall itself")
 	assert.False(t, mockWS.RestartCalled, "an already-current agent must not restart")
+}
+
+func TestSystemHandler_Upgrade_IgnoresStaleReleasePointer(t *testing.T) {
+	for _, packageManager := range []string{utils.PkgApt, utils.PkgBrew, utils.PkgNone} {
+		t.Run(packageManager, func(t *testing.T) {
+			mockExec := common.NewMockCommandExecutor(t)
+			mockWS := &MockWSClient{}
+			ctxManager := agent.NewContextManager()
+			workerPool := pool.NewPool(2, 10)
+			t.Cleanup(ctxManager.Shutdown)
+			t.Cleanup(func() { require.NoError(t, workerPool.Shutdown(time.Second)) })
+			setVersion(t, "2.10.0")
+			setPackageManagerAndID(t, packageManager, "")
+			handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool,
+				&MockVersionResolver{LatestVersion: "v2.9.99"}, nil)
+			var selfUpdateCalled bool
+			handler.selfUpdateFn = func(context.Context, string, updater.Options) error {
+				selfUpdateCalled = true
+				return errors.New("unexpected self-update")
+			}
+
+			exitCode, output, err := handler.Execute(t.Context(), common.Upgrade.String(), &common.CommandArgs{})
+			require.NoError(t, err)
+			assert.Zero(t, exitCode)
+			assert.Contains(t, output, "older release (v2.9.99)")
+			assert.Empty(t, mockExec.GetExecutedCommands())
+			assert.False(t, selfUpdateCalled)
+			assert.False(t, mockWS.RestartCalled)
+		})
+	}
 }
 
 // TestSystemHandler_Upgrade_PamIsNotComparedToAlpamonRelease pins that the
