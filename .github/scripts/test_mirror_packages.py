@@ -1,4 +1,7 @@
 from contextlib import contextmanager
+import bz2
+import gzip
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +21,100 @@ INRELEASE = "apt/dev/dists/any/InRelease"
 
 
 class MirrorPackagesTest(unittest.TestCase):
+    def test_publishes_every_apt_index_at_plain_and_write_once_paths(self):
+        indexes = {
+            "main/binary-i386/Packages": b"",
+            "main/binary-i386/Packages.gz": gzip.compress(b"", mtime=0),
+            "main/binary-i386/Packages.bz2": bz2.compress(b""),
+            "Contents-i386.gz": gzip.compress(b"", mtime=0),
+            "main/source/Sources": b"",
+        }
+        with self.apt_snapshot(indexes) as snapshot:
+            snapshot.apt()
+            env = {"CHANNEL": "dev", "MIRROR_TAG": "", "GITHUB_REF": "refs/heads/dev",
+                   "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test", "RUNNER_TEMP": str(snapshot.staging)}
+            uploads = {}
+
+            def s3(operation, *args, **kwargs):
+                if operation in ("get-object", "head-object"):
+                    return None
+                if operation == "list-objects-v2":
+                    return {}
+                self.assertEqual("put-object", operation)
+                key = args[args.index("--key") + 1]
+                uploads[key] = (args[args.index("--body") + 1].read_bytes(), args)
+                return {}
+
+            with (patch.dict(os.environ, env), patch.object(mirror, "ready_snapshot", return_value=snapshot),
+                  patch.object(mirror, "keyring", return_value=(snapshot.key, snapshot.key)),
+                  patch.object(snapshot, "fetch_pool"), patch.object(mirror.Bucket, "s3", side_effect=s3),
+                  patch.object(mirror.subprocess, "run"), patch.object(mirror, "read_back"),
+                  patch.object(mirror, "report")):
+                mirror.mirror()
+
+        for name, body in indexes.items():
+            with self.subTest(index=name):
+                alias = f"apt/dev/dists/any/{name}"
+                by_hash = f"{alias.rsplit('/', 1)[0]}/by-hash/SHA256/{hashlib.sha256(body).hexdigest()}"
+                self.assertIn(alias, uploads.keys())
+                self.assertIn(by_hash, uploads.keys())
+                self.assertEqual(body, uploads[alias][0])
+                self.assertEqual(body, uploads[by_hash][0])
+                self.assertNotIn("--if-none-match", uploads[alias][1])
+                self.assertEqual(("--if-none-match", "*"), uploads[by_hash][1][-2:])
+                publish_order = list(uploads)
+                self.assertLess(publish_order.index(by_hash), publish_order.index(alias))
+                self.assertLess(publish_order.index(alias), publish_order.index("apt/dev/dists/any/Release"))
+
+    def test_rejects_unknown_apt_release_entry(self):
+        name = "main/unknown/Unexpected.gz"
+        with self.apt_snapshot({name: b"unknown index"}) as snapshot:
+            with self.assertRaisesRegex(ValueError, name):
+                snapshot.apt()
+
+    def test_rejects_nonempty_foreign_apt_index(self):
+        name = "main/binary-i386/Packages.gz"
+        with self.apt_snapshot({name: gzip.compress(b"Package: alpamon\n")}) as snapshot:
+            snapshot.apt()
+            with self.assertRaisesRegex(ValueError, f"{name}.*APT architecture i386 needs mirroring"):
+                snapshot.verify_additional_apt_indexes()
+
+    @contextmanager
+    def apt_snapshot(self, extra_indexes):
+        dist = "apt/dev/dists/any/"
+        release = "Acquire-By-Hash: yes\nDate: Wed, 09 Dec 2026 00:00:00 +0000\nSHA256:\n"
+        remote = {}
+        indexes = dict(extra_indexes)
+        for arch in mirror.ARCHES:
+            for filename, body in (("Packages", b""), ("Packages.gz", gzip.compress(b"")),
+                                   ("Packages.bz2", bz2.compress(b""))):
+                name = f"main/binary-{arch}/{filename}"
+                indexes[name] = body
+                checksum = hashlib.sha256(body).hexdigest()
+                remote[f"{dist}main/binary-{arch}/by-hash/SHA256/{checksum}"] = body
+        for name, body in indexes.items():
+            release += f" {hashlib.sha256(body).hexdigest()} {len(body)} {name}\n"
+            remote[dist + name] = body
+        remote[dist + "InRelease"] = remote[dist + "Release"] = release.encode()
+        remote[dist + "Release.gpg"] = b"signature"
+
+        with tempfile.TemporaryDirectory() as temp:
+            staging = Path(temp)
+            keyring = staging / "keyring"
+            keyring.write_bytes(b"keyring")
+            snapshot = mirror.Snapshot(staging, "dev", "https://example.org", keyring)
+
+            def get(key):
+                path = staging / key
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(remote[key])
+                return path
+
+            with (patch.object(snapshot, "get", side_effect=get),
+                  patch.object(mirror, "verified_inrelease", return_value=release.encode()),
+                  patch.object(mirror, "verify_signature")):
+                yield snapshot
+
     def test_lost_upload_response_restores_both_objects(self):
         for root, suffix in SIGNED_PAIRS:
             signature = root + suffix
@@ -95,7 +192,7 @@ class MirrorPackagesTest(unittest.TestCase):
                 path.write_bytes(content)
                 indexes[key] = path
             snapshot = SimpleNamespace(packages={}, by_hash={}, index_data={}, indexes=indexes,
-                                       verify_foreign_indexes=Mock(), fetch_pool=Mock())
+                                       verify_additional_apt_indexes=Mock(), fetch_pool=Mock())
             writes = []
 
             def s3(operation, *args, **kwargs):
@@ -139,12 +236,33 @@ class MirrorPackagesTest(unittest.TestCase):
                 stale.write_bytes(b"stale signed root")
                 key = f"index/{root}"
                 snapshot = SimpleNamespace(channel="dev", packages={"package": "record"}, indexes={key: published},
-                                           release=Mock())
+                                           additional_apt_indexes={}, release=Mock())
                 stale_snapshot = SimpleNamespace(packages=snapshot.packages, indexes={key: stale}, release=Mock())
                 with (patch.object(mirror.Snapshot, "load", side_effect=[stale_snapshot, snapshot]) as load,
                       patch.object(mirror.time, "sleep")):
                     mirror.read_back(snapshot, Path(temp), Path("keyring"), "", False)
                 self.assertEqual(2, load.call_count)
+
+    def test_read_back_rejects_stale_foreign_index_at_either_path(self):
+        key = "apt/dev/dists/any/main/binary-i386/Packages"
+        checksum = hashlib.sha256(b"").hexdigest()
+        by_hash = f"apt/dev/dists/any/main/binary-i386/by-hash/SHA256/{checksum}"
+        for stale_key in (key, by_hash):
+            with self.subTest(stale=stale_key), tempfile.TemporaryDirectory() as temp:
+                verified = Path(temp) / "verified"
+                stale = Path(temp) / "stale"
+                verified.write_bytes(b"")
+                stale.write_bytes(b"stale index")
+                snapshot = SimpleNamespace(channel="dev", packages={}, indexes={},
+                                           additional_apt_indexes={key: ("i386", checksum, 0)})
+                corrupt = {key: verified, by_hash: verified, stale_key: stale}
+                first = SimpleNamespace(packages={}, indexes={}, release=Mock(), get=Mock(side_effect=corrupt.get))
+                second = SimpleNamespace(packages={}, indexes={}, release=Mock(), get=Mock(return_value=verified))
+                with (patch.object(mirror.Snapshot, "load", side_effect=[first, second]) as load,
+                      patch.object(mirror.time, "sleep")):
+                    mirror.read_back(snapshot, Path(temp), Path("keyring"), "", False)
+                self.assertEqual(2, load.call_count)
+                self.assertEqual([key, by_hash], [call.args[0] for call in second.get.call_args_list])
 
     def test_ready_snapshot_refetches_pair_after_bad_signature(self):
         for outcome in ("good", "deadline", "wrong key"):

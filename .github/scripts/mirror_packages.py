@@ -33,7 +33,8 @@ DETACHED_SIGNATURES = {"Release": ".gpg", "repomd.xml": ".asc"}
 KEYS = Path(__file__).resolve().parents[1] / "package-keys"
 PATH = re.compile(r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*")
 TAG = re.compile(r"v?(\d+\.\d+\.\d+)(?:-([A-Za-z0-9.-]+))?")
-APT_INDEX = re.compile(r"(?:[^/]+/)*?binary-([^/]+)/(.*)")
+APT_INDEX = re.compile(r"main/binary-([A-Za-z0-9-]+)/([^/]+)")
+APT_OTHER_INDEX = re.compile(r"(?:Contents-[A-Za-z0-9-]+|main/source/Sources)(?:\.gz|\.bz2)?")
 APT_OPEN = {"Packages": open, "Packages.gz": gzip.open, "Packages.bz2": bz2.open}
 REPOMD = "{http://linux.duke.edu/metadata/repo}"
 PRIMARY = "{http://linux.duke.edu/metadata/common}"
@@ -73,6 +74,10 @@ def fetch(url, target):
 def verify_digest(path, expected, kind):
     if digest(path, kind) != expected:
         raise ValueError(f"{kind} mismatch for {path.name}")
+
+
+def apt_by_hash(key, checksum):
+    return key.rsplit("/", 1)[0] + "/by-hash/SHA256/" + checksum
 
 
 def keyring(source, channel, pinned, staging):
@@ -150,7 +155,7 @@ class Snapshot:
         self.origin = origin
         self.key = key
         self.packages = {}
-        self.foreign_indexes = []
+        self.additional_apt_indexes = {}
         self.by_hash = {}
         self.index_data = {}
         self.indexes = {}
@@ -198,27 +203,29 @@ class Snapshot:
             hashes[name] = (checksum, int(size))
         for name, (checksum, size) in hashes.items():
             index = APT_INDEX.fullmatch(name)
-            if not index:
-                continue
-            arch, filename = index.groups()
-            if arch in ARCHES:
-                if filename not in APT_OPEN or name != f"main/binary-{arch}/{filename}":
-                    raise ValueError(f"Unsupported APT index for {arch}: {name}")
-            elif filename.startswith("Packages"):
-                self.foreign_indexes.append((arch, filename, dist + name, checksum, size))
+            if index and index[2] in APT_OPEN:
+                arch = index[1]
+            elif APT_OTHER_INDEX.fullmatch(name):
+                arch = None
+            else:
+                raise ValueError(f"Unsupported APT Release entry: {name}")
+            if not re.fullmatch(r"[a-f0-9]{64}", checksum) or size < 0:
+                raise ValueError(f"Invalid APT index checksum or size for {name}")
+            if arch not in ARCHES:
+                self.additional_apt_indexes[dist + name] = (arch, checksum, size)
         for arch in ARCHES:
             binary = f"main/binary-{arch}/"
             index = "Packages"
             canonical = None
             for suffix, decompress in (("", bytes), (".gz", gzip.decompress), (".bz2", bz2.decompress)):
                 name = index + suffix
-                expected, _ = hashes[binary + name]
-                if not re.fullmatch(r"[a-f0-9]{64}", expected):
-                    raise ValueError(f"Invalid APT index digest for {arch} {name}")
+                expected, size = hashes[binary + name]
                 alias = dist + binary + name
-                immutable = dist + binary + "by-hash/SHA256/" + expected
+                immutable = apt_by_hash(alias, expected)
                 path = self.get(immutable)
                 verify_digest(path, expected, "sha256")
+                if path.stat().st_size != size:
+                    raise ValueError(f"Wrong APT archive size for {alias}")
                 if self.origin == PUBLIC:
                     verify_digest(self.get(alias), expected, "sha256")
                 self.by_hash[immutable] = path
@@ -297,25 +304,27 @@ class Snapshot:
             self.yum(arch)
         return self
 
-    def verify_foreign_indexes(self):
-        def verify(index):
-            arch, name, key, checksum, size = index
+    def verify_additional_apt_indexes(self):
+        def verify(entry):
+            key, (arch, checksum, size) = entry
             try:
-                reader = APT_OPEN[name]
-                # Packagecloud does not serve by-hash URLs for some empty indexes.
+                # Packagecloud does not serve by-hash URLs for every listed index.
                 path = self.get(key)
                 verify_digest(path, checksum, "sha256")
                 if path.stat().st_size != size:
                     raise ValueError("Wrong archive size")
-                with reader(path, "rb") as stream:
-                    if stream.read(1):
-                        raise ValueError("The index contains packages")
+                if arch is not None:
+                    with APT_OPEN[path.name](path, "rb") as stream:
+                        if stream.read(1):
+                            raise ValueError(f"APT architecture {arch} needs mirroring")
             except SNAPSHOT_ERRORS as error:
-                raise ValueError(f"APT architecture {arch} needs mirroring: {key} did not verify as empty") from error
+                raise ValueError(f"APT index {key} did not verify: {error}") from error
+            return key, checksum, path
 
         with ThreadPoolExecutor(max_workers=6) as workers:
-            for _ in workers.map(verify, self.foreign_indexes):
-                pass
+            for key, checksum, path in workers.map(verify, self.additional_apt_indexes.items()):
+                self.indexes[key] = path
+                self.by_hash[apt_by_hash(key, checksum)] = path
 
     def release(self, tag, required=False):
         if not tag:
@@ -526,12 +535,18 @@ def check_rollback(snapshot, staging, keyring_path, bucket):
 def read_back(snapshot, staging, keyring_path, tag, production):
     deadline = time.monotonic() + 5 * 60
     published = {key: digest(path) for key, path in snapshot.indexes.items() if key.rsplit("/", 1)[-1] in SIGNED_ROOTS}
+    foreign_index = next(((key, checksum) for key, (arch, checksum, _) in snapshot.additional_apt_indexes.items()
+                          if arch is not None), None)
     while True:
         try:
             live = Snapshot(staging, snapshot.channel, PUBLIC, keyring_path).load()
             live.release(tag, required=True)
             for key, sha256 in published.items():
                 verify_digest(live.indexes[key], sha256, "sha256")
+            if foreign_index is not None:
+                key, sha256 = foreign_index
+                verify_digest(live.get(key), sha256, "sha256")
+                verify_digest(live.get(apt_by_hash(key, sha256)), sha256, "sha256")
             if all(live.packages.get(key) == record for key, record in snapshot.packages.items()):
                 return
         except SNAPSHOT_ERRORS:
@@ -568,7 +583,7 @@ def mirror():
             with tempfile.TemporaryDirectory(dir=root) as staging:
                 snapshot = ready_snapshot(Path(staging), channel, source, binary, tag, deadline)
                 try:
-                    snapshot.verify_foreign_indexes()
+                    snapshot.verify_additional_apt_indexes()
                     snapshot.fetch_pool()
                     if tag:
                         snapshot.verify_release_manifest(tag)
@@ -589,12 +604,13 @@ def mirror():
                 bucket.put(f"yum/{channel}/RPM-GPG-KEY-alpacax", armored)
                 inrelease = f"apt/{channel}/dists/any/InRelease"
                 for key, path in snapshot.indexes.items():
+                    if key.rsplit("/", 1)[-1] not in SIGNED_ROOTS:
+                        bucket.put(key, path, attempts=3)
+                for key, path in snapshot.indexes.items():
                     name = key.rsplit("/", 1)[-1]
                     if name in DETACHED_SIGNATURES:
                         signature = key + DETACHED_SIGNATURES[name]
                         bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup)
-                    elif name not in SIGNED_ROOTS:
-                        bucket.put(key, path, attempts=3)
                 bucket.put(inrelease, snapshot.indexes[inrelease], attempts=3)
                 subprocess.run(["aws", "cloudfront", "create-invalidation", "--distribution-id", distribution,
                                 "--paths", f"/apt/{channel}/dists/*",

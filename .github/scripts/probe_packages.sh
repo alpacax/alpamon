@@ -24,7 +24,7 @@ if [[ ${1:-} != container ]]; then
     local mode=$1 status=0 log
     log=$(mktemp)
     docker run --rm --entrypoint /bin/bash "${args[@]}" \
-      -e FAMILY -e CHANNEL -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
+      -e IMAGE -e FAMILY -e CHANNEL -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
       -e RELEASE_VERSION -e DEB_VERSION -e RPM_VERSION \
       -v "$script:/probe.sh:ro" "$IMAGE" /probe.sh container "$mode" | tee "$log" || status=$?
     {
@@ -34,6 +34,10 @@ if [[ ${1:-} != container ]]; then
     rm -f -- "$log"
     return "$status"
   }
+  if [[ ${1:-} == by-name ]]; then
+    run_probe by-name
+    exit
+  fi
   status=0
   run_probe by-name || status=1
   run_probe pinned || status=1
@@ -119,6 +123,19 @@ apt_install() {
       fi
     else
       record 'PAM not yet published'
+    fi
+    if [[ ${IMAGE%%@*} == ubuntu:24.04 && $(dpkg --print-architecture) == amd64 ]]; then
+      local i386_index="$origin/apt/$CHANNEL/dists/any/main/binary-i386/Packages"
+      # APT can skip downloads for indexes whose signed size is zero.
+      if dpkg --add-architecture i386 &&
+        apt-get --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/alpamon.list \
+          -o Dir::Etc::sourceparts=- update &&
+        /usr/lib/apt/apt-helper download-file "$i386_index" /tmp/alpamon-i386-Packages; then
+        record 'APT update and index download with i386 enabled succeeded'
+      else
+        record 'APT update or index download with i386 enabled failed'
+        return 1
+      fi
     fi
   fi
 }
