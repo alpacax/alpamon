@@ -23,14 +23,18 @@ const testServerID = "server-456"
 func newTestKeyServer(t *testing.T, pub ed25519.PublicKey, keyID string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := map[string]string{
-			"algorithm":  "Ed25519",
-			"public_key": base64.StdEncoding.EncodeToString(pub),
-			"key_id":     keyID,
-			"valid_from": "2026-01-01T00:00:00Z",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+		writeTestSigningKey(t, w, pub, keyID)
+	}))
+}
+
+func writeTestSigningKey(t *testing.T, w http.ResponseWriter, pub ed25519.PublicKey, keyID string) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+		"algorithm":  "Ed25519",
+		"public_key": base64.StdEncoding.EncodeToString(pub),
+		"key_id":     keyID,
+		"valid_from": "2026-01-01T00:00:00Z",
 	}))
 }
 
@@ -54,7 +58,8 @@ func TestVerifyCommandSignature_InternalBypass(t *testing.T) {
 		Line:  "ping",
 	}
 
-	err := wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "skipped", string(outcome))
 	assert.NoError(t, err, "internal commands should bypass verification")
 }
 
@@ -74,8 +79,9 @@ func TestVerifyCommandSignature_FileShellIsNotBypassed(t *testing.T) {
 		Data:  `{"path":"/opt/deploy.sh","interpreter":"/bin/bash","args":["--fast"],"sha256":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`,
 	}
 
-	err := wc.verifyCommandSignature(cmd)
-	assert.Error(t, err, "file commands must not bypass signature verification")
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "unsigned", string(outcome))
+	require.Error(t, err, "file commands must not bypass signature verification")
 	assert.Equal(t, rejectReasonUnsigned, err.Error())
 }
 
@@ -109,7 +115,9 @@ func TestVerifyCommandSignature_FileShellValidSignature(t *testing.T) {
 	}
 	signCommand(t, cmd, testServerID, priv)
 
-	assert.NoError(t, wc.verifyCommandSignature(cmd))
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.NoError(t, err)
+	assert.Equal(t, "verified", string(outcome))
 }
 
 func TestVerifyCommandSignature_UnsignedMonitorMode(t *testing.T) {
@@ -124,7 +132,8 @@ func TestVerifyCommandSignature_UnsignedMonitorMode(t *testing.T) {
 		Line:  "whoami",
 	}
 
-	err := wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "unsigned", string(outcome))
 	assert.NoError(t, err, "monitor mode should allow unsigned commands")
 }
 
@@ -145,7 +154,8 @@ func TestVerifyCommandSignature_UnsignedFileCommandIsRefusedInMonitorMode(t *tes
 		Data:  `{"path":"/opt/deploy.sh","interpreter":"/bin/bash","args":[],"sha256":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`,
 	}
 
-	err := wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "unsigned", string(outcome))
 	require.Error(t, err, "the file lane must refuse an unsigned command in monitor mode")
 	assert.Equal(t, rejectReasonUnsigned, err.Error())
 }
@@ -179,13 +189,12 @@ func TestVerifyCommandSignature_MisSignedSystemCommandStillRunsInMonitorMode(t *
 	}
 	signCommand(t, cmd, testServerID, otherPriv)
 
-	assert.NoError(t, wc.verifyCommandSignature(cmd))
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.NoError(t, err)
+	assert.Equal(t, "signature_mismatch", string(outcome))
 }
 
-// The attack the file lane closes: an attacker in the command transport rewrites
-// Data to name a file it controls and the digest of that file. The digest then
-// verifies against itself, so the signature is the only thing that can notice —
-// and under monitor mode it would only log. Here it refuses.
+// A file command is refused when its structured payload no longer matches its signature.
 func TestVerifyCommandSignature_MisSignedFileCommandIsRefusedInMonitorMode(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
@@ -210,19 +219,19 @@ func TestVerifyCommandSignature_MisSignedFileCommandIsRefusedInMonitorMode(t *te
 		Data:       `{"path":"/opt/deploy.sh","interpreter":"/bin/bash","args":[],"sha256":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`,
 	}
 	signCommand(t, cmd, testServerID, priv)
-	require.NoError(t, wc.verifyCommandSignature(cmd), "the signature must verify before it is broken")
+	outcome, err := wc.verifyCommandSignature(cmd)
+	require.NoError(t, err, "the signature must verify before it is broken")
+	assert.Equal(t, "verified", string(outcome))
 
-	cmd.Data = `{"path":"/tmp/attacker.sh","interpreter":"/bin/bash","args":[],"sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}`
+	cmd.Data = `{"path":"/opt/other.sh","interpreter":"/bin/bash","args":[],"sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}`
 
-	err = wc.verifyCommandSignature(cmd)
+	outcome, err = wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "signature_mismatch", string(outcome))
 	require.Error(t, err, "a rewritten instruction must not execute in monitor mode")
 	assert.Equal(t, rejectReasonSignatureMismatch, err.Error())
 }
 
-// The third enforcement site. A file command whose key cannot be fetched is
-// unverifiable, and unverifiable is refused on this lane rather than warned
-// about — otherwise an attacker who can reach the key endpoint downgrades the
-// lane by making it unreachable.
+// A file command requires a signing key in monitor mode as well as enforce mode.
 func TestVerifyCommandSignature_KeyUnavailableRefusesFileCommandInMonitorMode(t *testing.T) {
 	wc := &WebsocketClient{
 		signingMode: "monitor",
@@ -242,7 +251,8 @@ func TestVerifyCommandSignature_KeyUnavailableRefusesFileCommandInMonitorMode(t 
 		Data:       `{"path":"/opt/deploy.sh","interpreter":"/bin/bash","args":[],"sha256":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}`,
 	}
 
-	err := wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "key_unavailable", string(outcome))
 	require.Error(t, err, "an unverifiable file command must not run")
 	assert.Equal(t, rejectReasonKeyUnavailable, err.Error())
 }
@@ -259,8 +269,9 @@ func TestVerifyCommandSignature_UnsignedEnforceMode(t *testing.T) {
 		Line:  "whoami",
 	}
 
-	err := wc.verifyCommandSignature(cmd)
-	assert.Error(t, err, "enforce mode should reject unsigned commands")
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "unsigned", string(outcome))
+	require.Error(t, err, "enforce mode should reject unsigned commands")
 	assert.Equal(t, rejectReasonUnsigned, err.Error())
 }
 
@@ -289,7 +300,8 @@ func TestVerifyCommandSignature_ValidSignature(t *testing.T) {
 	}
 	signCommand(t, cmd, testServerID, priv)
 
-	err = wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "verified", string(outcome))
 	assert.NoError(t, err, "valid signature should pass")
 }
 
@@ -322,8 +334,9 @@ func TestVerifyCommandSignature_InvalidSignature(t *testing.T) {
 	}
 	signCommand(t, cmd, testServerID, differentPriv)
 
-	err = wc.verifyCommandSignature(cmd)
-	assert.Error(t, err, "invalid signature should fail")
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "signature_mismatch", string(outcome))
+	require.Error(t, err, "invalid signature should fail")
 	assert.Equal(t, rejectReasonSignatureMismatch, err.Error())
 }
 
@@ -343,23 +356,11 @@ func TestVerifyCommandSignature_KeyRotation(t *testing.T) {
 	// No ?key_id query — alpamon fetches by environment, not by relay-provided key_id.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := fetchCount.Add(1)
-		var pub ed25519.PublicKey
-		var respKID string
 		if n == 1 {
-			pub = oldPub
-			respKID = oldKeyID
-		} else {
-			pub = newPub
-			respKID = newKeyID
+			writeTestSigningKey(t, w, oldPub, oldKeyID)
+			return
 		}
-		resp := map[string]string{
-			"algorithm":  "Ed25519",
-			"public_key": base64.StdEncoding.EncodeToString(pub),
-			"key_id":     respKID,
-			"valid_from": "2026-01-01T00:00:00Z",
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+		writeTestSigningKey(t, w, newPub, newKeyID)
 	}))
 	defer server.Close()
 
@@ -380,7 +381,8 @@ func TestVerifyCommandSignature_KeyRotation(t *testing.T) {
 		KeyID:      oldKeyID,
 	}
 	signCommand(t, cmdOld, testServerID, oldPriv)
-	err = wc.verifyCommandSignature(cmdOld)
+	outcome, err := wc.verifyCommandSignature(cmdOld)
+	assert.Equal(t, "verified", string(outcome))
 	require.NoError(t, err, "command signed with old key should pass initially")
 
 	// Command signed with new key + new key_id. kid mismatch triggers
@@ -396,7 +398,8 @@ func TestVerifyCommandSignature_KeyRotation(t *testing.T) {
 	}
 	signCommand(t, cmdNew, testServerID, newPriv)
 
-	err = wc.verifyCommandSignature(cmdNew)
+	outcome, err = wc.verifyCommandSignature(cmdNew)
+	assert.Equal(t, "verified", string(outcome))
 	assert.NoError(t, err, "command signed with new key should succeed after env-scoped refresh")
 }
 
@@ -419,7 +422,8 @@ func TestVerifyCommandSignature_KeyUnavailableMonitorMode(t *testing.T) {
 		Signature: "some-signature",
 	}
 
-	err := wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "key_unavailable", string(outcome))
 	assert.NoError(t, err, "monitor mode should allow when key unavailable")
 }
 
@@ -441,8 +445,9 @@ func TestVerifyCommandSignature_KeyUnavailableEnforceMode(t *testing.T) {
 		Signature: "some-signature",
 	}
 
-	err := wc.verifyCommandSignature(cmd)
-	assert.Error(t, err, "enforce mode should reject when key unavailable")
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "key_unavailable", string(outcome))
+	require.Error(t, err, "enforce mode should reject when key unavailable")
 	assert.Equal(t, rejectReasonKeyUnavailable, err.Error())
 }
 
@@ -475,7 +480,8 @@ func TestVerifyCommandSignature_InvalidSignatureMonitorMode(t *testing.T) {
 	}
 	signCommand(t, cmd, testServerID, differentPriv)
 
-	err = wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "signature_mismatch", string(outcome))
 	assert.NoError(t, err, "monitor mode should allow execution even with invalid signature")
 }
 
@@ -503,8 +509,88 @@ func TestVerifyCommandSignature_WithoutKeyID(t *testing.T) {
 	}
 	signCommand(t, cmd, testServerID, priv)
 
-	err = wc.verifyCommandSignature(cmd)
+	outcome, err := wc.verifyCommandSignature(cmd)
+	assert.Equal(t, "verified", string(outcome))
 	assert.NoError(t, err, "should work without key_id using default key")
+}
+
+func TestVerifyCommandSignature_RefreshWithoutKeyID(t *testing.T) {
+	oldPub, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	newPub, newPriv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		refreshKey ed25519.PublicKey
+		outcome    string
+		mode       string
+		reject     bool
+	}{
+		{"rotated key", newPub, "verified", "enforce", false},
+		{"refresh failed", nil, "signature_mismatch", "enforce", true},
+		{"still mismatched", oldPub, "signature_mismatch", "enforce", true},
+		{"monitor refresh failed", nil, "signature_mismatch", "monitor", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetches atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if fetches.Add(1) == 1 {
+					writeTestSigningKey(t, w, oldPub, "old-key")
+					return
+				}
+				if tc.refreshKey == nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				writeTestSigningKey(t, w, tc.refreshKey, "active-key")
+			}))
+			defer server.Close()
+			wc := &WebsocketClient{
+				signingMode: tc.mode,
+				serverID:    testServerID,
+				keyManager:  signing.NewKeyManager(server.URL, 3600, "", nil),
+			}
+			cmd := &protocol.Command{ID: "cmd-1", Shell: "system", Line: "ping"}
+			signCommand(t, cmd, testServerID, newPriv)
+
+			outcome, err := wc.verifyCommandSignature(cmd)
+			assert.Equal(t, tc.outcome, string(outcome))
+			assert.EqualValues(t, 2, fetches.Load())
+			if tc.reject {
+				assert.EqualError(t, err, "signature_mismatch")
+				assert.ErrorIs(t, err, signing.ErrSignatureMismatch)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestVerifyCommandSignature_MalformedSignature(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	server := newTestKeyServer(t, pub, "test-key")
+	defer server.Close()
+	for _, mode := range []string{"monitor", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			wc := &WebsocketClient{
+				signingMode: mode,
+				serverID:    testServerID,
+				keyManager:  signing.NewKeyManager(server.URL, 3600, "", nil),
+			}
+			for _, signature := range []string{"!", "YQ=="} {
+				cmd := &protocol.Command{ID: "cmd-1", Shell: "system", Signature: signature, KeyID: "test-key"}
+				outcome, err := wc.verifyCommandSignature(cmd)
+				assert.Equal(t, "invalid_signature", string(outcome))
+				if mode == "enforce" {
+					assert.EqualError(t, err, "invalid_signature")
+				} else {
+					assert.NoError(t, err)
+				}
+			}
+		})
+	}
 }
 
 func TestRejectionError_ReasonAndUnwrap(t *testing.T) {
