@@ -19,10 +19,13 @@ KEY = "alpamon/latest.json"
 
 class BundleTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
-        self.source = root / "install.ps1"
-        self.release = Release("v2.11.0")
-        self.bundle = root / "bundle"
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.source = self.root / "install.ps1"
+        self.build_bundle("v2.11.0")
+
+    def build_bundle(self, tag, *, prerelease=False):
+        self.release = Release(tag)
+        self.bundle = self.root / tag
         self.bundle.mkdir()
         for name in self.release.assets:
             (self.bundle / name).write_text(name, encoding="ascii")
@@ -30,10 +33,10 @@ class BundleTests(unittest.TestCase):
         self.manifest = self.bundle / self.release.manifest
         self.alias = self.bundle / ALIASES[1]
         self.write_manifest(self.release.assets)
-        self.github_release = root / "github-release.json"
+        self.github_release = self.root / "github-release.json"
         self.metadata = {
             "isDraft": False,
-            "isPrerelease": False,
+            "isPrerelease": prerelease,
             "tagName": self.release.tag,
             "assets": [{"name": name, "digest": f"sha256:{digest(self.bundle / name)}"}
                        for name in sorted(self.release.files)],
@@ -160,6 +163,48 @@ class BundleTests(unittest.TestCase):
                 publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
+    def test_prerelease_with_unreadable_pointer_never_uploads(self):
+        self.build_bundle("v2.12.0-rc.1", prerelease=True)
+        stderr = "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied"
+        process = subprocess.CompletedProcess([], 254, stdout="", stderr=stderr)
+        bucket = Bucket("release-fixture")
+        with (patch("publish_release_assets.SOURCE", self.source),
+              patch("publish_release_assets.fetch", side_effect=AssertionError("Unexpected public read-back")),
+              patch("mirror_packages.subprocess.run", return_value=process) as run,
+              patch.object(bucket, "put") as put):
+            with self.assertRaises(S3Error) as error:
+                publish(bucket, "alpamon", self.release, self.bundle, self.root, self.github_release)
+        self.assertEqual(error.exception.code, "AccessDenied")
+        self.assertEqual(run.call_args.args[0][2], "get-object")
+        run.assert_called_once()
+        put.assert_not_called()
+
+    def test_prerelease_publishes_after_reading_stable_pointer(self):
+        self.build_bundle("v2.12.0-rc.1")
+        stable = {"tag_name": "v2.11.0", "checksums_sha256": SHA256}
+        bucket = Mock()
+
+        def s3(operation, key_flag, key, *args, **_options):
+            self.assertEqual((operation, key_flag, key), ("get-object", "--key", KEY))
+            args[-1].write_text(json.dumps(stable), encoding="ascii")
+            return {"ETag": '"stable"'}
+
+        def fetch(_url, path):
+            path.write_bytes((self.bundle / path.name).read_bytes())
+            return path
+
+        bucket.s3.side_effect = s3
+        with (patch("publish_release_assets.SOURCE", self.source),
+              patch("publish_release_assets.fetch", side_effect=fetch),
+              patch("publish_release_assets.verify_public_pointer") as verify_pointer):
+            publish(bucket, "alpamon", self.release, self.bundle, self.root, self.github_release)
+        self.assertEqual(bucket.mock_calls[0][0], "s3")
+        bucket.s3.assert_called_once()
+        self.assertCountEqual([call.args[0] for call in bucket.put.call_args_list], [
+            f"alpamon/releases/v2.12.0-rc.1/{name}" for name in self.release.files
+        ])
+        verify_pointer.assert_called_once_with(bucket, KEY, stable, rehearsal=False)
+
 
 class WriteOnceTests(unittest.TestCase):
     def setUp(self):
@@ -268,64 +313,47 @@ class PointerTests(unittest.TestCase):
     def operations(self, bucket):
         return [invocation.args[0] for invocation in bucket.s3.call_args_list]
 
-    def test_prereleases_never_write(self):
-        for tag, prerelease in [("v2.11.1-rc.1", False), ("v2.11.1", True)]:
-            with self.subTest(tag=tag):
-                bucket = self.bucket(KEY, [('"stable"', "v2.11.0")])
-                self.assertEqual(advance_pointer(bucket, KEY, tag, SHA256, prerelease), self.pointer("v2.11.0"))
-                self.assertEqual(self.operations(bucket), ["get-object"])
-
-    def test_prerelease_fails_when_pointer_read_is_denied(self):
-        stderr = "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied"
-        process = subprocess.CompletedProcess([], 254, stdout="", stderr=stderr)
-        with patch("mirror_packages.subprocess.run", return_value=process) as run:
-            with self.assertRaises(S3Error) as error:
-                advance_pointer(Bucket("release-fixture"), KEY, "v2.12.0-rc.1", SHA256, True)
-        self.assertEqual(error.exception.code, "AccessDenied")
-        self.assertEqual(run.call_args.args[0][2], "get-object")
-        run.assert_called_once()
-
     def test_absent_pointer_is_created_without_a_preflight_read(self):
         bucket = self.bucket(KEY, [('"new"', "v2.11.0")], [(('--if-none-match', '*'), {})])
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256), self.pointer("v2.11.0"))
         self.assertEqual(self.operations(bucket), ["put-object", "get-object"])
 
     def test_older_ga_only_attempts_create(self):
         bucket = self.bucket(KEY, [('"stable"', "v2.11.0")], [(('--if-none-match', '*'), None)])
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.9.9", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.9.9", SHA256), self.pointer("v2.11.0"))
         self.assertEqual(self.operations(bucket), ["put-object", "get-object"])
 
     def test_newer_ga_updates_with_observed_etag(self):
         bucket = self.bucket(KEY, [('"old"', "v2.9.9"), ('"new"', "v2.11.0")],
                              [(('--if-none-match', '*'), None), (('--if-match', '"old"'), {})])
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256), self.pointer("v2.11.0"))
         self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
 
     def test_pointer_race_rereads_and_preserves_winner(self):
         bucket = self.bucket(KEY, [('"old"', "v2.9.9"), ('"winner"', "v2.12.0")],
                              [(('--if-none-match', '*'), None), (('--if-match', '"old"'), None)])
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.12.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256), self.pointer("v2.12.0"))
         self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
 
     def test_same_tag_checks_digest(self):
         bucket = self.bucket(KEY, [('"stable"', "v2.11.0")] * 2, [(('--if-none-match', '*'), None)] * 2)
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256), self.pointer("v2.11.0"))
         with self.assertRaisesRegex(ValueError, "different checksum for v2.11.0"):
-            advance_pointer(bucket, KEY, "v2.11.0", OTHER_SHA256, False)
+            advance_pointer(bucket, KEY, "v2.11.0", OTHER_SHA256)
 
     def test_rehearsal_updates_to_snapshot_after_412_even_if_older(self):
         key = "alpamon-rehearsal/latest.json"
         tag = "v2.10.0-SNAPSHOT-abcd123.1.1"
         bucket = self.bucket(key, [('"old"', "v2.12.0-SNAPSHOT-abcd123.2.1"), ('"new"', tag)],
                              [(('--if-none-match', '*'), None), (('--if-match', '"old"'), {})])
-        self.assertEqual(advance_pointer(bucket, key, tag, SHA256, True, rehearsal=True), self.pointer(tag))
+        self.assertEqual(advance_pointer(bucket, key, tag, SHA256, rehearsal=True), self.pointer(tag))
         self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
 
     def test_409_retries_conditional_create(self):
         writes = [(('--if-none-match', '*'), S3Error("conflict", code="ConditionalRequestConflict")),
                   (('--if-none-match', '*'), {})]
         bucket = self.bucket(KEY, [('"new"', "v2.11.0")], writes)
-        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256, False), self.pointer("v2.11.0"))
+        self.assertEqual(advance_pointer(bucket, KEY, "v2.11.0", SHA256), self.pointer("v2.11.0"))
         self.assertEqual(self.operations(bucket), ["put-object", "put-object", "get-object"])
 
 

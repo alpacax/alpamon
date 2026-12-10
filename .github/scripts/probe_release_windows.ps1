@@ -82,7 +82,7 @@ function Invoke-InstallerProbe($Installer, $Tag, [ValidateSet('Archive', 'Manife
         $failure = $_.Exception.Message
     }
     if ($FailureMode -eq 'LegacyVersion') {
-        $legacyUrl = "https://github.com/alpacax/alpamon/releases/tag/v$($Tag.TrimStart('v'))"
+        $legacyUrl = "https://raw.githubusercontent.com/alpacax/alpamon/v$($Tag.TrimStart('v'))/scripts/install.ps1"
         if ($state.WorkDir -or $failure -notlike "packages.alpacax.com serves v2.11.0 and later.*$legacyUrl") {
             throw "Expected an older version to be rejected before downloads. Got: $failure"
         }

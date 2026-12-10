@@ -5,7 +5,7 @@ project_name: alpamon
 release:
   prerelease: auto
   extra_files:
-    - glob: scripts/install.ps1
+    - glob: scripts/mirror/install.ps1
 
 snapshot:
   # A new rehearsal build on the same commit can produce different package bytes.
@@ -63,7 +63,7 @@ builds:
 checksum:
   name_template: '{{ .ProjectName }}-{{ trimprefix .Version "v" }}-checksums.sha256'
   extra_files:
-    - glob: scripts/install.ps1
+    - glob: scripts/mirror/install.ps1
 
 archives:
   - id: alpamon

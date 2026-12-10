@@ -465,7 +465,6 @@ class Bucket:
             if created is not None:
                 return
             current = self.s3(*head)
-
         stored_sha256 = current.get("ChecksumSHA256")
         if not stored_sha256:
             with tempfile.TemporaryDirectory(dir=path.parent) as temp:

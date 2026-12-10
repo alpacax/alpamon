@@ -19,7 +19,7 @@ TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
 SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_LINE = re.compile(r"([0-9a-fA-F]{64}) [ *]([A-Za-z0-9._-]+)")
 ALIASES = ("alpamon-windows-amd64.zip", "alpamon-checksums.sha256")
-SOURCE = Path("scripts/install.ps1")
+SOURCE = Path("scripts/mirror/install.ps1")
 MAX_POINTER_BYTES = 4096
 MAX_PUT_BYTES = 5 * 1024**3
 FIRST_PRODUCTION_RELEASE = (2, 11, 0)
@@ -158,11 +158,7 @@ def get_pointer(bucket, key):
         return path.read_bytes(), etag
 
 
-def advance_pointer(bucket, key, tag, sha256, prerelease, *, rehearsal=False):
-    if not rehearsal and (prerelease or version_order(tag) is None):
-        current, _ = get_pointer(bucket, key)
-        return parse_pointer(current)
-
+def advance_pointer(bucket, key, tag, sha256, *, rehearsal=False):
     desired = {"tag_name": tag, "checksums_sha256": sha256}
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "pointer.json"
@@ -232,9 +228,15 @@ def publish(bucket, prefix, release, bundle, readback, github_release):
             raise ValueError(f"{release.tag} predates the first supported production release v2.11.0")
 
     hashes = validate(release, bundle, SOURCE)
-    prerelease = rehearsal or github_prerelease(release, hashes, github_release)
-    if not rehearsal and version == FIRST_PRODUCTION_RELEASE and prerelease:
+    prerelease = not rehearsal and github_prerelease(release, hashes, github_release)
+    if prerelease and version == FIRST_PRODUCTION_RELEASE:
         raise ValueError("v2.11.0 must be published as a GA release before publishing prereleases")
+    key = f"{prefix}/latest.json"
+    pointer = None
+    if not rehearsal and (prerelease or version_order(release.tag) is None):
+        current, _ = get_pointer(bucket, key)
+        pointer = parse_pointer(current)
+
     location = f"{prefix}/releases/{release.tag}"
 
     def put(name):
@@ -252,8 +254,8 @@ def publish(bucket, prefix, release, bundle, readback, github_release):
     # The server treats this manifest as the release's completion marker.
     put(release.manifest)
     verify(release.manifest)
-    key = f"{prefix}/latest.json"
-    pointer = advance_pointer(bucket, key, release.tag, hashes[release.manifest], prerelease, rehearsal=rehearsal)
+    if pointer is None:
+        pointer = advance_pointer(bucket, key, release.tag, hashes[release.manifest], rehearsal=rehearsal)
     verify_public_pointer(bucket, key, pointer, rehearsal=rehearsal)
 
 
