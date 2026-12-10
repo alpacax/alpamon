@@ -123,6 +123,7 @@ func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agen
 			default:
 			}
 			log.Info().Msg("Committing essential system information (lightweight).")
+			syncAccessPolicy(session)
 			if essentialData := collectEssentialData(); essentialData != nil {
 				commitAndNotify(essentialData)
 				committed = true
@@ -372,7 +373,9 @@ func syncAccessPolicy(session *scheduler.Session) {
 	}
 
 	if authManager != nil {
-		authManager.UpdateBlockLocalSudo(accessPolicy.BlockLocalSudo)
+		if accessPolicy.BlockLocalSudo != nil {
+			authManager.UpdateBlockLocalSudo(*accessPolicy.BlockLocalSudo)
+		}
 		authManager.UpdateDetectLocalAccess(accessPolicy.DetectLocalAccess)
 	}
 }

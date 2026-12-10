@@ -31,7 +31,7 @@ func createArchiveAs(ctx context.Context, destPath string, paths []string, recur
 		return utils.SkippedReport{Entries: skipped, Total: len(skipped)}, err
 	}
 
-	executable, err := os.Executable()
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return utils.SkippedReport{}, fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}

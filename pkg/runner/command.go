@@ -197,6 +197,9 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		// it for humans. Nothing runs until the file's digest matches.
 		fileArgs, refusal := cr.prepareFileCommand(ctx)
 		if refusal != nil {
+			if errors.Is(refusal.err, context.Canceled) {
+				commandcancel.FromContext(ctx).Observe()
+			}
 			event := log.Warn().
 				Str("command_id", cr.command.ID).
 				Str("code", refusal.code).

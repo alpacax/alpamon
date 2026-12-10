@@ -1052,6 +1052,41 @@ func TestSystemHandler_Upgrade_ScopesZypperToAlpamonRepo(t *testing.T) {
 			wantRefresh: "zypper --non-interactive refresh alpacax-alpamon",
 		},
 		{
+			name:        "mirror uses the same scoped refresh",
+			repoExport:  deadSection + "\n[alpamon-mirror]\nenabled=1\nbaseurl=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "mirror on a continued baseurl line",
+			repoExport:  "[m]\nenabled=1\nbaseurl=https://other.example/x\n        https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh m",
+		},
+		{
+			name:        "mirror in metadata is ignored",
+			repoExport:  deadSection + "name=https://packages.alpacax.com/yum/stable/\ngpgkey=https://packages.alpacax.com/yum/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
+			name:        "mirror on a continued metadata line is ignored",
+			repoExport:  deadSection + "gpgkey=https://other.example/key\n        https://packages.alpacax.com/yum/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
+			name:        "mirrorlist field supplies the mirror URL",
+			repoExport:  "[alpamon-mirror]\nenabled=1\nmirrorlist=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "metalink field supplies the mirror URL",
+			repoExport:  "[alpamon-mirror]\nenabled=1\nmetalink=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "APT mirror path is ignored",
+			repoExport:  "[apt-path]\nenabled=1\nbaseurl=https://packages.alpacax.com/apt/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
 			name:        "no alpamon repo falls back to an unscoped refresh",
 			repoExport:  deadSection,
 			wantRefresh: "zypper --non-interactive refresh",
@@ -1214,6 +1249,36 @@ func TestResolveAptAlpamonSources_DisabledDeb822StanzaIsIgnored(t *testing.T) {
 	assert.Empty(t, resolveAptAlpamonSources())
 }
 
+func TestResolveAptAlpamonSources_FoldedDeb822EnabledValue(t *testing.T) {
+	const mirror = "https://packages.alpacax.com/apt/stable/"
+	const packagecloud = "https://packagecloud.io/alpacax/alpamon/ubuntu/"
+	tests := []struct {
+		name  string
+		uri   string
+		value string
+		want  bool
+	}{
+		{"disabled mirror", mirror, "no", false},
+		{"disabled Packagecloud", packagecloud, "no", false},
+		{"enabled mirror", mirror, "yes", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "alpamon.sources")
+			content := "Types: deb\nURIs: " + tt.uri + "\nSuites: any\nComponents: main\nEnabled:\n " + tt.value + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			setAptSourcesDir(t, dir)
+
+			if tt.want {
+				assert.Equal(t, []string{path}, resolveAptAlpamonSources())
+			} else {
+				assert.Empty(t, resolveAptAlpamonSources())
+			}
+		})
+	}
+}
+
 func TestResolveAptAlpamonSources_EnabledStanzaAfterDisabledOneInSameFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alpacax_alpamon.sources")
@@ -1295,6 +1360,25 @@ func TestResolveAptAlpamonSources_ReturnsEveryEnabledChannelSource(t *testing.T)
 			"mirror.list":          "deb https://mirror.example.com/ubuntu/ jammy main # was packagecloud.io/alpacax/alpamon-dev/\n",
 			"alpacax_alpamon.list": listLine("alpamon"),
 		}, []string{"alpacax_alpamon.list"}},
+		{"mirror sources are scoped in both formats", map[string]string{
+			"stable.list":    "deb https://packages.alpacax.com/apt/stable any main\n",
+			"latest.sources": "Types: deb\nURIs: https://packages.alpacax.com/apt/latest/\nSuites: any\nComponents: main\n",
+			"kubectl.list":   "deb https://packages.alpacax.com/kubectl/ any main\n",
+			"rpm.list":       "deb https://packages.alpacax.com/yum/stable/ any main\n",
+			"rpm.sources":    "Types: deb\nURIs: https://packages.alpacax.com/yum/stable/\nSuites: any\nComponents: main\n",
+		}, []string{"latest.sources", "stable.list"}},
+		{"mirror URIs can share or continue a field", map[string]string{
+			"continued.sources": "Types: deb\nURIs: https://other.example/x\n https://packages.alpacax.com/apt/latest\nSuites: any\nComponents: main\n",
+			"multiple.sources":  "Types: deb\nURIs:https://other.example/x https://packages.alpacax.com/apt/dev\nSuites: any\nComponents: main\n",
+		}, []string{"continued.sources", "multiple.sources"}},
+		{"mirror URLs in metadata are ignored", map[string]string{
+			"comma.list":                   "deb https://other.example/x,https://packages.alpacax.com/apt/stable/ any main\n",
+			"options.list":                 "deb [arch=amd64 signed-by=https://packages.alpacax.com/apt/stable/ lang=//packages.alpacax.com/apt/stable/] https://other.example/x any main\n",
+			"signed.sources":               "Types: deb\nURIs: https://other.example/x\nSuites: any\nComponents: main\nSigned-By: https://packages.alpacax.com/apt/stable/\n",
+			"signed-continuation.sources":  "Types: deb\nURIs: https://other.example/x\nSigned-By:\n https://packages.alpacax.com/apt/stable/\nSuites: any\nComponents: main\n",
+			"valid-double.list":            `deb [signed-by=/usr/share/keyrings/alpamon.gpg] "https://packages.alpacax.com/apt/latest/" any main` + "\n",
+			"single-quoted-tolerated.list": "deb [arch=amd64 signed-by=/usr/share/keyrings/alpamon.gpg] 'https://packages.alpacax.com/apt/stable' any main\n",
+		}, []string{"single-quoted-tolerated.list", "valid-double.list"}},
 	}
 
 	for _, tt := range tests {

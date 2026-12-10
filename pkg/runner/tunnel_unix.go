@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"syscall"
 
@@ -50,29 +51,14 @@ func parseUserCredentials(uidStr, gidStr string) (uint32, uint32, error) {
 	return uint32(uid), uint32(gid), nil
 }
 
-// ensureTunnelSocketDir returns the 0700 tunnel socket dir, refusing a symlinked or foreign-owned one;
-// with a daemon credential it is chowned to that user so the daemon can create sockets.
-func ensureTunnelSocketDir(daemon *syscall.Credential) (string, error) {
-	dir := "/tmp/alpamon-tunnels"
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("failed to create tunnel socket directory: %w", err)
-	}
-
-	allowed, owner := tunnelSocketDirPolicy(daemon, uint32(os.Geteuid()))
-	if err := secureTunnelSocketDir(dir, owner, allowed...); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
 // spawnTunnelDaemon starts tunnelDaemonCommand for the running Alpamon binary.
-func spawnTunnelDaemon(socketPath string, daemon *syscall.Credential) (*exec.Cmd, error) {
-	executable, err := os.Executable()
+func spawnTunnelDaemon(socketPath string, socketDir *os.File, daemon *syscall.Credential) (*exec.Cmd, error) {
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get executable path: %w", err)
 	}
 
-	cmd, err := tunnelDaemonCommand(executable, socketPath, daemon)
+	cmd, err := tunnelDaemonCommand(executable, filepath.Base(socketPath), socketDir, daemon)
 	if err != nil {
 		return nil, err
 	}
@@ -89,11 +75,10 @@ func spawnTunnelDaemon(socketPath string, daemon *syscall.Credential) (*exec.Cmd
 	return cmd, nil
 }
 
-// tunnelDaemonCommand runs the tunnel daemon on socketPath in its own process group,
-// as daemon when it is non-nil and as the current user otherwise.
-func tunnelDaemonCommand(executable, socketPath string, daemon *syscall.Credential) (*exec.Cmd, error) {
-	cmd := exec.Command(executable, "tunnel-daemon", socketPath)
+func tunnelDaemonCommand(executable, socketName string, socketDir *os.File, daemon *syscall.Credential) (*exec.Cmd, error) {
+	cmd := exec.Command(executable, "tunnel-daemon", "--socket-dir-fd", "--", socketName)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: daemon}
+	cmd.ExtraFiles = []*os.File{socketDir}
 	env, err := utils.ProcessChildEnvironment(cmd.SysProcAttr)
 	if err != nil {
 		return nil, err
@@ -101,4 +86,23 @@ func tunnelDaemonCommand(executable, socketPath string, daemon *syscall.Credenti
 	cmd.Env = env
 	cmd.Stderr = os.Stderr
 	return cmd, nil
+}
+
+// RunTunnelDaemonAt uses the inherited socket directory without traversing
+// the agent's runtime parent under the daemon's credentials.
+func RunTunnelDaemonAt(socketName string) error {
+	if socketName == "" || socketName == "." || socketName == ".." || filepath.Base(socketName) != socketName {
+		return fmt.Errorf("invalid tunnel socket name")
+	}
+	dir := os.NewFile(3, "tunnel socket directory")
+	err := dir.Chdir()
+	closeErr := dir.Close()
+	if err != nil {
+		return fmt.Errorf("failed to enter tunnel socket directory: %w", err)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	RunTunnelDaemon(socketName)
+	return nil
 }

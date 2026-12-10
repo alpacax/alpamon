@@ -53,6 +53,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -322,6 +324,8 @@ func ScheduleSelfRestart(delay time.Duration) error {
 	return nil
 }
 
+var policyRunDir = utils.RunDir
+
 // Rollback executes the recovery sequence: restore the backup config,
 // best-effort unregister the orphan record on the target workspace,
 // schedule a self-restart, and only then drop the marker + backup files.
@@ -337,6 +341,10 @@ func ScheduleSelfRestart(delay time.Duration) error {
 // The function is idempotent: a missing backup file is treated as
 // "already restored on a previous attempt".
 func Rollback(state *PendingState, confPath string, sslVerify bool, caCertPath string) error {
+	return rollback(state, confPath, sslVerify, caCertPath, ScheduleSelfRestart)
+}
+
+func rollback(state *PendingState, confPath string, sslVerify bool, caCertPath string, restart func(time.Duration) error) error {
 	if state == nil {
 		return errors.New("nil state")
 	}
@@ -358,9 +366,13 @@ func Rollback(state *PendingState, confPath string, sslVerify bool, caCertPath s
 		return fmt.Errorf("stat backup: %w", statErr)
 	}
 
+	if err := sudopolicy.RevokeExcept(filepath.Join(dataDirFn(), sudopolicy.Filename), sudopolicy.RetryPath(policyRunDir()), config.NormalizeServerURL(state.OldURL)); err != nil {
+		log.Warn().Err(err).Msg("Rollback: could not retire local sudo policy writer.")
+	}
+
 	BestEffortUnregister(state.NewURL, state.NewServerID, state.NewServerKey, sslVerify, caCertPath)
 
-	if err := ScheduleSelfRestart(2 * time.Second); err != nil {
+	if err := restart(2 * time.Second); err != nil {
 		// Marker is intentionally still on disk so the next startup's
 		// watchdog tries again. Don't touch backup either — we may need
 		// it for the retry.

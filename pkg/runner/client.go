@@ -32,6 +32,10 @@ const (
 	outcomeReconnect
 )
 
+type commandSubmitter interface {
+	Submit(context.Context, func() error) error
+}
+
 type WebsocketClient struct {
 	// mu guards Conn, keepalive and readLimit: Connect writes Conn from the
 	// read loop; Close reads it on shutdown.
@@ -62,7 +66,7 @@ type WebsocketClient struct {
 	RestartChan          chan struct{}
 	ShutDownChan         chan struct{}
 	CollectorRestartChan chan struct{}
-	pool                 *pool.Pool
+	pool                 commandSubmitter
 	ctxManager           *agent.ContextManager
 	dispatcher           CommandDispatcher
 	keyManager           *signing.KeyManager
@@ -639,7 +643,8 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		}
 
 		// Verify signature before ACK
-		if err := wc.verifyCommandSignature(msg.Command); err != nil {
+		verification, err := wc.verifyCommandSignature(msg.Command)
+		if err != nil {
 			// Log the full error chain locally; err.Error() returns only
 			// the fixed rejection reason, Unwrap() has the detailed cause.
 			var rejection *rejectionError
@@ -652,12 +657,12 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 				log.Error().Err(err).Str("command_id", msg.Command.ID).
 					Msg("Command signature verification failed.")
 			}
-			wc.rejectCommand(msg.Command.ID, err.Error())
+			wc.rejectCommand(msg.Command.ID, err.Error(), verification)
 			return outcomeContinue
 		}
 
 		scheduler.Rqueue.Post(fmt.Sprintf(eventCommandAckURL, msg.Command.ID),
-			nil,
+			commandVerificationReport{Outcome: verification},
 			10,
 			time.Time{},
 		)
