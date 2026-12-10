@@ -923,7 +923,6 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 				assert.True(t, called, "selfUpdateFn must be called on %s", tc.platformLike)
 				assert.Equal(t, "v2.11.0", gotVersion)
 				assert.Equal(t, proxy, mockVersions.GotProxy)
-				assert.Equal(t, proxy, gotOptions.PackageProxy)
 				assert.Equal(t, mockVersions.ChecksumsSHA256, gotOptions.ChecksumsSHA256)
 				assert.Equal(t, 0, exitCode)
 				assert.NotContains(t, output, "not supported", "%s must route to self-update", tc.platformLike)

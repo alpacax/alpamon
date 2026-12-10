@@ -54,9 +54,7 @@ type SelfUpdateFunc func(ctx context.Context, latestVersion string, opts Options
 type Options struct {
 	BaseURL string // Override release base URL (for testing)
 
-	// PackageProxy and ChecksumsSHA256 apply to the ordinary self-update.
-	// ChecksumsSHA256 is required and comes from latest.json.
-	PackageProxy    string
+	// ChecksumsSHA256 is required for the ordinary self-update.
 	ChecksumsSHA256 string
 
 	// Keyring overrides the compiled-in release keyring for the pinned path.
@@ -67,10 +65,8 @@ type Options struct {
 	// DefaultServiceManager(). The legacy path ignores it.
 	ServiceManager ServiceManager
 
-	// Test seams for the pinned path: allowHTTP admits the plain-HTTP URLs an
-	// httptest server hands out, binaryPath replaces os.Executable.
-	allowHTTP  bool
-	binaryPath string
+	allowHTTP  bool   // Allow plain HTTP in pinned-update tests.
+	binaryPath string // Override the installed binary path in tests.
 }
 
 func (o Options) baseURL() string {
@@ -133,13 +129,9 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 
 	log.Info().Str("version", latestVersion).Msg("Starting self-update.")
 
-	currentPath, err := os.Executable()
+	currentPath, err := currentBinaryPath(opts)
 	if err != nil {
-		return fmt.Errorf("failed to determine current binary path: %w", err)
-	}
-	currentPath, err = filepath.EvalSymlinks(currentPath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve binary symlink: %w", err)
+		return err
 	}
 
 	tempDir, err := os.MkdirTemp("", "alpamon-update-")
@@ -183,10 +175,8 @@ func downloadRelease(ctx context.Context, tag string, opts Options, tempDir stri
 		baseURL = packageReleaseBaseURL
 	}
 
-	client := utils.NewPackageClient(opts.PackageProxy, 30*time.Second)
-	if client.Transport != nil {
-		defer client.CloseIdleConnections()
-	}
+	// Use the process proxy settings for release files. The package proxy applies only to the pointer.
+	client := utils.NewPackageClient("", 30*time.Second)
 	checksums, err := downloadBytes(ctx, client, checksumURL(baseURL, tag), maxChecksumFileSize)
 	if err != nil {
 		return "", fmt.Errorf("failed to download checksums: %w", err)

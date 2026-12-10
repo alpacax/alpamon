@@ -7,13 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -214,7 +212,7 @@ func TestDownloadReleaseVerification(t *testing.T) {
 	}
 }
 
-func TestReleaseDownloadsUsePackageProxy(t *testing.T) {
+func TestReleaseDownloadsScopePackageProxy(t *testing.T) {
 	const tag = "v2.11.0"
 	const archive = "archive content"
 	const pointerPath = "/alpamon/latest.json"
@@ -222,15 +220,27 @@ func TestReleaseDownloadsUsePackageProxy(t *testing.T) {
 	archivePath := "/alpamon/releases/" + tag + "/" + archiveFilename(tag)
 	manifest := fmt.Sprintf("%s  %s\n", sha256Hex([]byte(archive)), archiveFilename(tag))
 	digest := sha256Hex([]byte(manifest))
+	pointerDigest := digest
 	var mu sync.Mutex
-	var paths []string
+	var proxiedPaths, directPaths []string
+	pointer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxiedPaths = append(proxiedPaths, r.URL.Path)
+		digest := pointerDigest
+		mu.Unlock()
+		if r.URL.Path != pointerPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"tag_name":%q,"checksums_sha256":%q}`, tag, digest)
+	}))
+	defer pointer.Close()
+
 	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		paths = append(paths, r.URL.Path)
+		directPaths = append(directPaths, r.URL.Path)
 		mu.Unlock()
 		switch r.URL.Path {
-		case pointerPath:
-			_, _ = fmt.Fprintf(w, `{"tag_name":%q,"checksums_sha256":%q}`, tag, digest)
 		case manifestPath:
 			_, _ = io.WriteString(w, manifest)
 		case archivePath:
@@ -246,7 +256,7 @@ func TestReleaseDownloadsUsePackageProxy(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		remote, err := (&net.Dialer{Timeout: time.Second}).DialContext(r.Context(), "tcp", source.Listener.Addr().String())
+		remote, err := (&net.Dialer{Timeout: time.Second}).DialContext(r.Context(), "tcp", pointer.Listener.Addr().String())
 		if err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -274,20 +284,65 @@ func TestReleaseDownloadsUsePackageProxy(t *testing.T) {
 	originalTransport := http.DefaultTransport
 	transport := source.Client().Transport.(*http.Transport).Clone()
 	transport.TLSClientConfig.ServerName = "example.com"
-	transport.Proxy = func(*http.Request) (*url.URL, error) {
-		return nil, errors.New("the package proxy must be set")
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case "packages.alpacax.com:443":
+			addr = source.Listener.Addr().String()
+		case proxy.Listener.Addr().String():
+		default:
+			return nil, fmt.Errorf("unexpected release test address %s", addr)
+		}
+		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, addr)
 	}
 	http.DefaultTransport = transport
-	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		http.DefaultTransport = originalTransport
+	})
 
-	gotTag, gotDigest := utils.GetLatestVersion(proxy.URL)
-	require.Equal(t, tag, gotTag)
-	require.Equal(t, digest, gotDigest)
-	_, err := downloadRelease(t.Context(), gotTag, Options{PackageProxy: proxy.URL, ChecksumsSHA256: gotDigest}, t.TempDir())
-	require.NoError(t, err)
-	mu.Lock()
-	assert.Equal(t, []string{pointerPath, manifestPath, archivePath}, paths)
-	mu.Unlock()
+	t.Run("matching pointer", func(t *testing.T) {
+		gotTag, gotDigest := utils.GetLatestVersion(proxy.URL)
+		require.Equal(t, tag, gotTag)
+		require.Equal(t, digest, gotDigest)
+		_, err := downloadRelease(t.Context(), gotTag, Options{ChecksumsSHA256: gotDigest}, t.TempDir())
+		mu.Lock()
+		assert.Equal(t, []string{pointerPath}, proxiedPaths)
+		assert.Equal(t, []string{manifestPath, archivePath}, directPaths)
+		mu.Unlock()
+		require.NoError(t, err)
+	})
+
+	t.Run("mismatched pointer", func(t *testing.T) {
+		otherDigest := sha256Hex([]byte(manifest + "\n"))
+		mu.Lock()
+		pointerDigest, proxiedPaths, directPaths = otherDigest, nil, nil
+		mu.Unlock()
+
+		dir := t.TempDir()
+		currentPath := filepath.Join(dir, "current-alpamon")
+		const installed = "existing Alpamon binary"
+		require.NoError(t, os.WriteFile(currentPath, []byte(installed), 0600))
+		lockPath := UpgradeLockPath
+		UpgradeLockPath = filepath.Join(dir, "upgrade.lock")
+		t.Cleanup(func() {
+			ReleaseSelfUpdateLatch()
+			UpgradeLockPath = lockPath
+		})
+
+		gotTag, gotDigest := utils.GetLatestVersion(proxy.URL)
+		require.Equal(t, tag, gotTag)
+		require.Equal(t, otherDigest, gotDigest)
+		err := SelfUpdate(t.Context(), gotTag, Options{ChecksumsSHA256: gotDigest, binaryPath: currentPath})
+		mu.Lock()
+		assert.Equal(t, []string{pointerPath}, proxiedPaths)
+		assert.Equal(t, []string{manifestPath}, directPaths)
+		mu.Unlock()
+		require.ErrorContains(t, err, "checksums digest does not match the release pointer")
+		current, err := os.ReadFile(currentPath)
+		require.NoError(t, err)
+		assert.Equal(t, installed, string(current))
+	})
 }
 
 func TestExtractBinary(t *testing.T) {

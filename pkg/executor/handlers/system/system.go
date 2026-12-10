@@ -313,7 +313,6 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 				errors.New("failed to retrieve the latest Alpamon version from the package host")
 		}
 		return h.selfUpdate(ctx, latestVersion, updater.Options{
-			PackageProxy:    packageProxy,
 			ChecksumsSHA256: checksumsSHA256,
 		})
 	default:
