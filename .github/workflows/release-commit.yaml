@@ -1,7 +1,9 @@
 name: Release commit
 
-# A tag ruleset requires this check, so a release tag can only be created on a
-# commit that was pushed to main.
+# The tag ruleset requires the `release-commit` status from the
+# alpacax-release-check App, so a release tag can only be created on a commit
+# that was pushed to main. Only this job can mint that App's token: the key is
+# in the `release-status` environment, which only main accepts.
 on:
   push:
     branches: [main]
@@ -10,8 +12,24 @@ permissions: {}
 
 jobs:
   release-commit:
-    name: Release commit
+    name: Mark the release commit
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: release-status
     steps:
-      - run: echo "Pushed to main."
+      - id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_STATUS_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_STATUS_APP_KEY }}
+          permission-statuses: write
+      - name: Set the release-commit status
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -d '{"state":"success","context":"release-commit","description":"Pushed to main"}' \
+            -o /dev/null
