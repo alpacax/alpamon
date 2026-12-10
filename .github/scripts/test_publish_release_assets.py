@@ -179,8 +179,13 @@ class BundleTests(unittest.TestCase):
         run.assert_called_once()
         put.assert_not_called()
 
-    def test_prerelease_publishes_after_reading_stable_pointer(self):
-        self.build_bundle("v2.12.0-rc.1")
+    def test_prereleases_publish_without_moving_the_stable_pointer(self):
+        for tag, prerelease in [("v2.12.0-rc.1", False), ("v2.12.0", True)]:
+            with self.subTest(tag=tag):
+                self.build_bundle(tag, prerelease=prerelease)
+                self.check_prerelease_publish()
+
+    def check_prerelease_publish(self):
         stable = {"tag_name": "v2.11.0", "checksums_sha256": SHA256}
         bucket = Mock()
 
@@ -201,7 +206,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(bucket.mock_calls[0][0], "s3")
         bucket.s3.assert_called_once()
         self.assertCountEqual([call.args[0] for call in bucket.put.call_args_list], [
-            f"alpamon/releases/v2.12.0-rc.1/{name}" for name in self.release.files
+            f"alpamon/releases/{self.release.tag}/{name}" for name in self.release.files
         ])
         verify_pointer.assert_called_once_with(bucket, KEY, stable, rehearsal=False)
 

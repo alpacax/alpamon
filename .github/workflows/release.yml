@@ -14,13 +14,11 @@
 # After the rerun has uploaded the replacement, create a CloudFront invalidation for that exact object path.
 # Release assets publish after the Linux mirror and its probes pass. The versioned manifest marks the completed release.
 # Rerun the failed publisher job to reuse the original same-run artifact. If it has expired, recover from the exact
-# tag's GitHub release assets and verify them against the retained manifest digest before writing. Rebuilding can
-# change bytes and conflict with the write-once release keys.
-# If GoReleaser finished uploading to GitHub but the bundle upload failed, a normal build rerun fails on duplicate
-# release assets (HTTP 422). That run has made no package-host writes. A release engineer can recover the original
-# bundle from the exact GitHub release in an authorized publisher context after the Linux mirror and probes pass.
-# If the checksum alias is missing, attach a byte-for-byte copy of the verified versioned manifest under that alias
-# to the GitHub release and include it in the bundle. Cut a new tag if the original assets cannot be recovered.
+# tag's GitHub release assets and verify them against the manifest SHA-256 in the build log before writing. Rebuilding
+# can change bytes and conflict with the write-once release keys.
+# If the build job fails after GoReleaser uploaded to GitHub, a rerun fails on duplicate release assets (HTTP 422).
+# The smoke tests, Packagecloud upload and package-host publication have not run for that tag. Do not publish it by
+# hand: mark its GitHub release as a prerelease and cut a new tag.
 name: Release
 
 on:

@@ -70,7 +70,7 @@ try {
             $firstMirrored = [version]'2.11.0'
             if ($requested -lt $firstMirrored -or ($requested -eq $firstMirrored -and $Version.Contains('-'))) {
                 $legacyTag = "v$($Version.TrimStart('v'))"
-                throw "packages.alpacax.com serves v2.11.0 and later. Use that release's installer at https://raw.githubusercontent.com/alpacax/alpamon/$legacyTag/scripts/install.ps1"
+                throw "packages.alpacax.com serves v2.11.0 and later. Pass -Version $legacyTag to the installer at https://raw.githubusercontent.com/alpacax/alpamon/$legacyTag/scripts/install.ps1"
             }
         }
     }

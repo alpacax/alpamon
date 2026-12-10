@@ -110,6 +110,7 @@ def stage(root, bundle, rehearsal):
             shutil.copyfile(path, bundle / path.name)
     if rehearsal:
         shutil.copyfile(bundle / release.manifest, bundle / ALIASES[1])
+    print(f"{release.manifest} SHA-256: {digest(bundle / release.manifest)}")
     output(tag=release.tag)
 
 
