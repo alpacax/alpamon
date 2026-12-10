@@ -24,10 +24,6 @@ For Linux/macOS installation paths, see the [project README](../README.md).
   - `packages.alpacax.com` for installation and ordinary self-update
 - **150 MB free disk**, **128 MB RAM** minimum.
 
-Pinned upgrades that use GitHub Releases also require outbound HTTPS to
-`github.com` and `release-assets.githubusercontent.com`. The agent uses
-GitHub when a pinned request omits the artifact or checksums URL.
-
 ## Install
 
 The package host serves Alpamon v2.11.0 and later over HTTPS. The
@@ -80,8 +76,8 @@ Re-running on an **already-registered** host still fails at the
 `%ProgramData%\alpamon\alpamon.conf` already exists—this matches the
 Linux and macOS behavior and prevents a silent re-registration. To
 upgrade an already-registered host, send an upgrade command from the
-Alpacon console or use the
-[Manual fallback](#manual-fallback) recipe below. To recover a host left
+Alpacon console or run `alpacon agent upgrade <server>`. For a manual
+upgrade, use the [fallback recipe](#manual-fallback). To recover a host left
 half-registered by a failed attempt, or to deliberately register it
 again, see [Unregister and re-register](#unregister-and-re-register).
 
@@ -154,7 +150,8 @@ Register the extracted binary.
 `%ProgramData%\alpamon\alpamon.conf` exists it exits non-zero rather
 than silently re-provisioning. This matches the Linux and macOS
 behavior. To upgrade an already-registered host, send an upgrade command
-from the Alpacon console or use the [manual fallback](#manual-fallback).
+from the Alpacon console or run `alpacon agent upgrade <server>`. For a
+manual upgrade, use the [fallback recipe](#manual-fallback).
 To re-register from scratch, first [uninstall](#uninstall) and then run
 Option A or Option B.
 
