@@ -613,7 +613,6 @@ jobs:
     outputs:
       prefix: ${{ steps.publish.outputs.prefix }}
       tag: ${{ steps.publish.outputs.tag }}
-      latest-available: ${{ steps.publish.outputs.latest-available }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -669,7 +668,6 @@ jobs:
     env:
       RELEASE_PREFIX: ${{ needs.publish-release-assets.outputs.prefix }}
       RELEASE_TAG: ${{ needs.publish-release-assets.outputs.tag }}
-      LATEST_AVAILABLE: ${{ needs.publish-release-assets.outputs.latest-available }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -708,6 +706,5 @@ jobs:
         env:
           RELEASE_PREFIX: ${{ needs.publish-release-assets.outputs.prefix }}
           RELEASE_TAG: ${{ needs.publish-release-assets.outputs.tag }}
-          LATEST_AVAILABLE: ${{ needs.publish-release-assets.outputs.latest-available }}
           ALPAMON_ARCH: ${{ matrix.arch }}
         run: bash .github/scripts/probe_release_macos.sh

@@ -16,13 +16,21 @@ foreach ($githubHost in $githubHosts) {
         $addresses = [Net.Dns]::GetHostAddresses($githubHost)
     }
     catch [Net.Sockets.SocketException] {
-        continue
+        $addresses = @()
     }
     foreach ($address in $addresses) {
         if ($address.IPAddressToString -notin @('0.0.0.0', '::')) {
             throw "GitHub hostname $githubHost resolves to $address despite the hosts file block."
         }
     }
+    $reachable = $true
+    try {
+        Invoke-WebRequest -Uri "https://$githubHost" -Method Head -TimeoutSec 5 -UseBasicParsing -MaximumRedirection 0 | Out-Null
+    }
+    catch {
+        $reachable = $null -ne $_.Exception.Response
+    }
+    if ($reachable) { throw "GitHub is still reachable at https://$githubHost." }
 }
 
 function Assert-ProtectedDirectory($Path) {
@@ -135,9 +143,7 @@ if ($baseUrl -ne $production) {
 
 Invoke-InstallerProbe $installer $env:RELEASE_TAG -FailureMode Archive
 Invoke-InstallerProbe $installer $env:RELEASE_TAG
-if ($env:LATEST_AVAILABLE -eq 'true') {
-    Invoke-InstallerProbe $installer -FailureMode Manifest
-    Invoke-InstallerProbe $installer
-}
+Invoke-InstallerProbe $installer -FailureMode Manifest
+Invoke-InstallerProbe $installer
 # GitHub Actions propagates the last native exit code, which here is the expected failed registration.
 exit 0

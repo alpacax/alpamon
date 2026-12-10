@@ -17,7 +17,7 @@ github_hosts=(github.com api.github.com raw.githubusercontent.com
 } | sudo tee -a /etc/hosts >/dev/null
 sudo dscacheutil -flushcache
 sudo killall -HUP mDNSResponder
-for host in "${github_hosts[@]:0:3}"; do
+for host in "${github_hosts[@]}"; do
   status=$(curl -sI --connect-timeout 3 --max-time 5 -o /dev/null -w '%{http_code}' "https://$host" || true)
   if [[ "$status" != 000 ]]; then
     printf 'GitHub is still reachable at https://%s\n' "$host" >&2
@@ -93,13 +93,11 @@ probe() {
 }
 
 probe "$RELEASE_TAG"
-if [[ "$LATEST_AVAILABLE" == true ]]; then
-  download "$base/latest.json" "$work/latest.json"
-  tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+'
-  if [[ "$RELEASE_PREFIX" == alpamon-rehearsal ]]; then
-    tag_pattern+='(-[0-9A-Za-z.-]+)?'
-  fi
-  latest_tag=$(jq -er --arg pattern "$tag_pattern\$" '.tag_name | select(test($pattern))' "$work/latest.json")
-  latest_hash=$(jq -er '.checksums_sha256 | select(test("^[0-9a-fA-F]{64}$")) | ascii_downcase' "$work/latest.json")
-  probe "$latest_tag" "$latest_hash"
+download "$base/latest.json" "$work/latest.json"
+tag_pattern='^v[0-9]+\.[0-9]+\.[0-9]+'
+if [[ "$RELEASE_PREFIX" == alpamon-rehearsal ]]; then
+  tag_pattern+='(-[0-9A-Za-z.-]+)?'
 fi
+latest_tag=$(jq -er --arg pattern "$tag_pattern\$" '.tag_name | select(test($pattern))' "$work/latest.json")
+latest_hash=$(jq -er '.checksums_sha256 | select(test("^[0-9a-fA-F]{64}$")) | ascii_downcase' "$work/latest.json")
+probe "$latest_tag" "$latest_hash"

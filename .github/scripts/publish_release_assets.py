@@ -22,6 +22,7 @@ ALIASES = ("alpamon-windows-amd64.zip", "alpamon-checksums.sha256")
 SOURCE = Path("scripts/install.ps1")
 MAX_POINTER_BYTES = 4096
 MAX_PUT_BYTES = 5 * 1024**3
+FIRST_PRODUCTION_RELEASE = (2, 11, 0)
 
 
 @dataclass(frozen=True)
@@ -147,15 +148,10 @@ def parse_pointer(body, *, rehearsal=False):
     return pointer
 
 
-def get_pointer(bucket, key, *, allow_missing=False):
-    # Prefix-scoped listing can make S3 respond with 403 for an absent key.
-    missing = ("403", "404", "AccessDenied", "Forbidden", "NoSuchKey", "NotFound") if allow_missing else ()
+def get_pointer(bucket, key):
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "pointer.json"
-        metadata = bucket.s3("get-object", "--key", key, "--range", f"bytes=0-{MAX_POINTER_BYTES}", path,
-                             expected_errors=missing)
-        if metadata is None:
-            return None
+        metadata = bucket.s3("get-object", "--key", key, "--range", f"bytes=0-{MAX_POINTER_BYTES}", path)
         etag = metadata.get("ETag")
         if not etag:
             raise S3Error(f"S3 did not return an ETag for {key}")
@@ -164,8 +160,8 @@ def get_pointer(bucket, key, *, allow_missing=False):
 
 def advance_pointer(bucket, key, tag, sha256, prerelease, *, rehearsal=False):
     if not rehearsal and (prerelease or version_order(tag) is None):
-        current = get_pointer(bucket, key, allow_missing=True)
-        return parse_pointer(current[0]) if current else None
+        current, _ = get_pointer(bucket, key)
+        return parse_pointer(current)
 
     desired = {"tag_name": tag, "checksums_sha256": sha256}
     with tempfile.TemporaryDirectory() as temp:
@@ -228,9 +224,17 @@ def verify_public_pointer(bucket, key, pointer, *, rehearsal=False):
 
 
 def publish(bucket, prefix, release, bundle, readback, github_release):
-    hashes = validate(release, bundle, SOURCE)
     rehearsal = prefix == "alpamon-rehearsal"
+    if not rehearsal:
+        core_tag, _, suffix = release.tag.partition("-")
+        version = version_order(core_tag)
+        if version < FIRST_PRODUCTION_RELEASE or (version == FIRST_PRODUCTION_RELEASE and suffix):
+            raise ValueError(f"{release.tag} predates the first supported production release v2.11.0")
+
+    hashes = validate(release, bundle, SOURCE)
     prerelease = rehearsal or github_prerelease(release, hashes, github_release)
+    if not rehearsal and version == FIRST_PRODUCTION_RELEASE and prerelease:
+        raise ValueError("v2.11.0 must be published as a GA release before publishing prereleases")
     location = f"{prefix}/releases/{release.tag}"
 
     def put(name):
@@ -250,9 +254,7 @@ def publish(bucket, prefix, release, bundle, readback, github_release):
     verify(release.manifest)
     key = f"{prefix}/latest.json"
     pointer = advance_pointer(bucket, key, release.tag, hashes[release.manifest], prerelease, rehearsal=rehearsal)
-    if pointer:
-        verify_public_pointer(bucket, key, pointer, rehearsal=rehearsal)
-    return pointer is not None
+    verify_public_pointer(bucket, key, pointer, rehearsal=rehearsal)
 
 
 def main():
@@ -271,8 +273,8 @@ def main():
     prefix = "alpamon-rehearsal" if rehearsal else "alpamon"
     bucket = Bucket(os.environ["PACKAGE_BUCKET"])
     with tempfile.TemporaryDirectory(dir=runner_temp) as temp:
-        latest = publish(bucket, prefix, release, bundle, Path(temp), runner_temp / "github-release.json")
-    output(prefix=prefix, tag=release.tag, **{"latest-available": str(latest).lower()})
+        publish(bucket, prefix, release, bundle, Path(temp), runner_temp / "github-release.json")
+    output(prefix=prefix, tag=release.tag)
     print(f"Verified {release.tag} through {PUBLIC}/{prefix}/releases/{release.tag}", flush=True)
 
 

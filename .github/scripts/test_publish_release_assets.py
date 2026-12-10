@@ -109,13 +109,19 @@ class BundleTests(unittest.TestCase):
 
         def pointer(*_args, **_kwargs):
             events.append(("pointer", self.release.tag))
+            return {"tag_name": self.release.tag, "checksums_sha256": digest(self.manifest)}
+
+        def read_pointer(_bucket, _key, selection, *, rehearsal):
+            self.assertFalse(rehearsal)
+            events.append(("read-pointer", selection["tag_name"]))
 
         bucket.put.side_effect = put
         readback = self.bundle.parent / "readback"
         readback.mkdir()
         with (patch("publish_release_assets.SOURCE", self.source),
               patch("publish_release_assets.fetch", side_effect=fetch),
-              patch("publish_release_assets.advance_pointer", side_effect=pointer)):
+              patch("publish_release_assets.advance_pointer", side_effect=pointer),
+              patch("publish_release_assets.verify_public_pointer", side_effect=read_pointer)):
             publish(bucket, "alpamon", self.release, self.bundle, readback, self.github_release)
 
         versioned = self.release.assets - set(ALIASES)
@@ -124,8 +130,35 @@ class BundleTests(unittest.TestCase):
         self.assertCountEqual(events[len(versioned):len(assets)], [("put", name) for name in ALIASES])
         self.assertCountEqual(events[len(assets):2 * len(assets)], [("read", name) for name in assets])
         self.assertEqual(events[2 * len(assets):], [
-            ("put", self.release.manifest), ("read", self.release.manifest), ("pointer", self.release.tag),
+            ("put", self.release.manifest), ("read", self.release.manifest),
+            ("pointer", self.release.tag), ("read-pointer", self.release.tag),
         ])
+
+    def test_production_version_floor(self):
+        cases = [
+            ("alpamon", "v2.10.1", False), ("alpamon", "v2.11.0-rc.1", False),
+            ("alpamon", "v2.11.0", True), ("alpamon", "v2.12.0-rc.1", True),
+            ("alpamon-rehearsal", "v2.10.0-SNAPSHOT-abcd123.1.1", True),
+        ]
+        for prefix, tag, supported in cases:
+            with self.subTest(prefix=prefix, tag=tag):
+                bucket = Mock()
+                with patch("publish_release_assets.validate", side_effect=ValueError("Reached bundle validation")) as check:
+                    expected = "Reached bundle validation" if supported else "first supported production release v2.11.0"
+                    with self.assertRaisesRegex(ValueError, expected):
+                        publish(bucket, prefix, Release(tag), self.bundle, self.bundle.parent, self.github_release)
+                    self.assertEqual(check.called, supported)
+                self.assertEqual(bucket.mock_calls, [])
+
+    def test_first_production_tag_must_be_a_github_ga_release(self):
+        self.metadata["isPrerelease"] = True
+        self.github_release.write_text(json.dumps(self.metadata), encoding="ascii")
+        bucket = Mock()
+        with (patch("publish_release_assets.SOURCE", self.source),
+              patch("publish_release_assets.fetch", side_effect=AssertionError("Unexpected public read-back"))):
+            with self.assertRaisesRegex(ValueError, "v2.11.0 must be published as a GA release"):
+                publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+        self.assertEqual(bucket.mock_calls, [])
 
 
 class WriteOnceTests(unittest.TestCase):
@@ -213,7 +246,7 @@ class PointerTests(unittest.TestCase):
         reads, writes = iter(reads), iter(writes)
         bucket = Mock()
 
-        def s3(operation, key_flag, actual_key, *args, expected_errors):
+        def s3(operation, key_flag, actual_key, *args, expected_errors=()):
             self.assertEqual((key_flag, actual_key), ("--key", key))
             if operation == "get-object":
                 etag, tag = next(reads)
@@ -241,6 +274,16 @@ class PointerTests(unittest.TestCase):
                 bucket = self.bucket(KEY, [('"stable"', "v2.11.0")])
                 self.assertEqual(advance_pointer(bucket, KEY, tag, SHA256, prerelease), self.pointer("v2.11.0"))
                 self.assertEqual(self.operations(bucket), ["get-object"])
+
+    def test_prerelease_fails_when_pointer_read_is_denied(self):
+        stderr = "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied"
+        process = subprocess.CompletedProcess([], 254, stdout="", stderr=stderr)
+        with patch("mirror_packages.subprocess.run", return_value=process) as run:
+            with self.assertRaises(S3Error) as error:
+                advance_pointer(Bucket("release-fixture"), KEY, "v2.12.0-rc.1", SHA256, True)
+        self.assertEqual(error.exception.code, "AccessDenied")
+        self.assertEqual(run.call_args.args[0][2], "get-object")
+        run.assert_called_once()
 
     def test_absent_pointer_is_created_without_a_preflight_read(self):
         bucket = self.bucket(KEY, [('"new"', "v2.11.0")], [(('--if-none-match', '*'), {})])
@@ -334,10 +377,10 @@ class MainTests(unittest.TestCase):
                 env = {"GITHUB_REF": ref, "RELEASE_TAG": tag, "PACKAGE_BUCKET": "fixture", "RUNNER_TEMP": temp,
                        "GITHUB_OUTPUT": str(Path(temp) / "output")}
                 with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
-                      patch("publish_release_assets.publish", return_value=True) as publish, patch("builtins.print")):
+                      patch("publish_release_assets.publish") as publish, patch("builtins.print")):
                     main()
                 self.assertEqual(publish.call_args.args[1:3], (prefix, Release(tag)))
-                self.assertIn(f"prefix={prefix}\n", (Path(temp) / "output").read_text(encoding="utf-8"))
+                self.assertEqual((Path(temp) / "output").read_text(encoding="utf-8"), f"prefix={prefix}\ntag={tag}\n")
 
     def test_non_release_ref_is_rejected_before_publishing(self):
         env = {"GITHUB_REF": "refs/heads/main", "RELEASE_TAG": "v2.11.0", "RUNNER_TEMP": "/unused"}
