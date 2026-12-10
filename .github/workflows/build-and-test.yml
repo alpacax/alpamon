@@ -29,6 +29,16 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
+  release-scripts:
+    name: Test the release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the unit tests
+        run: python3 -m unittest discover -s .github/scripts
+
   # pkg/wsclient is imported by alpacax/alpamon-kube, a separate module that
   # pins an alpamon tag, and its whole value is that it is a leaf: WebSocket
   # transport and nothing else. The day it imports pkg/config, pkg/utils,
