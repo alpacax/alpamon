@@ -11,15 +11,18 @@ $githubHosts = 'github.com', 'api.github.com', 'raw.githubusercontent.com',
 Add-Content -LiteralPath $hostsFile -Value (@('') + @($githubHosts | ForEach-Object { "0.0.0.0 $_"; ":: $_" }))
 & ipconfig.exe /flushdns
 if ($LASTEXITCODE -ne 0) { throw 'Could not flush the DNS cache.' }
-foreach ($githubHost in $githubHosts[0..2]) {
-    $reachable = $true
+foreach ($githubHost in $githubHosts) {
     try {
-        Invoke-WebRequest -Uri "https://$githubHost" -Method Head -TimeoutSec 5 -UseBasicParsing -MaximumRedirection 0 | Out-Null
+        $addresses = [Net.Dns]::GetHostAddresses($githubHost)
     }
-    catch {
-        $reachable = $null -ne $_.Exception.Response
+    catch [Net.Sockets.SocketException] {
+        continue
     }
-    if ($reachable) { throw "GitHub is still reachable at https://$githubHost." }
+    foreach ($address in $addresses) {
+        if ($address.IPAddressToString -notin @('0.0.0.0', '::')) {
+            throw "GitHub hostname $githubHost resolves to $address despite the hosts file block."
+        }
+    }
 }
 
 function Assert-ProtectedDirectory($Path) {
@@ -71,7 +74,8 @@ function Invoke-InstallerProbe($Installer, $Tag, [ValidateSet('Archive', 'Manife
         $failure = $_.Exception.Message
     }
     if ($FailureMode -eq 'LegacyVersion') {
-        if ($state.WorkDir -or $failure -notlike 'packages.alpacax.com serves v2.11.0 and later.*GitHub.') {
+        $legacyUrl = "https://github.com/alpacax/alpamon/releases/tag/v$($Tag.TrimStart('v'))"
+        if ($state.WorkDir -or $failure -notlike "packages.alpacax.com serves v2.11.0 and later.*$legacyUrl") {
             throw "Expected an older version to be rejected before downloads. Got: $failure"
         }
         Write-Host 'Older version rejected before downloads.'
@@ -121,7 +125,7 @@ $installerLines = @(Get-Content -LiteralPath $manifest | Where-Object { $_ -cmat
 if ($installerLines.Count -ne 1 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash -ne $installerLines[0].Substring(0, 64)) {
     throw 'Could not verify the mirrored install.ps1.'
 }
-Invoke-InstallerProbe $installer 'v2.10.0' -FailureMode LegacyVersion
+Invoke-InstallerProbe $installer '2.10.0' -FailureMode LegacyVersion
 Invoke-InstallerProbe $installer 'v2.11.0-rc.1' -FailureMode LegacyVersion
 if ($baseUrl -ne $production) {
     $content = [IO.File]::ReadAllText($installer)

@@ -68,7 +68,8 @@ try {
             $requested = [version]$Matches[1]
             $firstMirrored = [version]'2.11.0'
             if ($requested -lt $firstMirrored -or ($requested -eq $firstMirrored -and $Version.Contains('-'))) {
-                throw "packages.alpacax.com serves v2.11.0 and later. For $Version, use that release's installation instructions on GitHub."
+                $legacyTag = "v$($Version.TrimStart('v'))"
+                throw "packages.alpacax.com serves v2.11.0 and later. Use the installation instructions at https://github.com/alpacax/alpamon/releases/tag/$legacyTag"
             }
         }
     }

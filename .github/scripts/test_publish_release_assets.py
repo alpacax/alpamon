@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import http.client
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -175,6 +176,32 @@ class WriteOnceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Write-once checksum conflict"):
             self.try_existing(None, b"different bytes")
         self.assertEqual(self.requests, ["head-object", "put-object", "head-object", "get-object"])
+
+
+class AwsCliErrorTests(unittest.TestCase):
+    def put_with_error(self, stderr):
+        process = subprocess.CompletedProcess([], 254, stdout="", stderr=stderr)
+        with patch("mirror_packages.subprocess.run", return_value=process):
+            return Bucket("release-fixture").s3("put-object", "--key", KEY, "--if-none-match", "*",
+                                                expected_errors=("412", "PreconditionFailed"))
+
+    def test_conditional_put_precondition_failed(self):
+        stderr = ("An error occurred (PreconditionFailed) when calling the PutObject operation: "
+                  "At least one of the pre-conditions you specified did not hold")
+        self.assertIsNone(self.put_with_error(stderr))
+
+    def test_conditional_put_conflict_has_error_code(self):
+        stderr = ("An error occurred (ConditionalRequestConflict) when calling the PutObject operation: "
+                  "A conflicting conditional operation is currently in progress against this resource.")
+        with self.assertRaises(S3Error) as error:
+            self.put_with_error(stderr)
+        self.assertEqual(error.exception.code, "ConditionalRequestConflict")
+
+    def test_endpoint_connection_error_has_no_service_error_code(self):
+        stderr = 'Could not connect to the endpoint URL: "https://s3.us-east-1.amazonaws.com/release-fixture/alpamon/latest.json"'
+        with self.assertRaises(S3Error) as error:
+            self.put_with_error(stderr)
+        self.assertIsNone(error.exception.code)
 
 
 class PointerTests(unittest.TestCase):

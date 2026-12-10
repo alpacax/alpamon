@@ -657,6 +657,7 @@ jobs:
 
   probe-release-windows:
     needs: publish-release-assets
+    if: ${{ !cancelled() && needs.publish-release-assets.result == 'success' }}
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -686,6 +687,7 @@ jobs:
 
   probe-release-macos:
     needs: publish-release-assets
+    if: ${{ !cancelled() && needs.publish-release-assets.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
