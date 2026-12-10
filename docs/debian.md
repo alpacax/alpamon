@@ -2,7 +2,9 @@
 
 ## Repository scope for agent upgrades
 
-`alpamon upgrade` refreshes only the alpamon source files: each `.list` or `.sources` file under `/etc/apt/sources.list.d` that carries an enabled packagecloud alpamon repository. It resolves those files by scanning every `.list` and `.sources` entry there for an active line naming one of the channel repositories `.github/workflows/release.yml` publishes to: `packagecloud.io/alpacax/alpamon/` (stable), `packagecloud.io/alpacax/alpamon-latest/` (rc), or `packagecloud.io/alpacax/alpamon-dev/` (dev, beta, alpha). A commented-out `.list` line or a deb822 stanza with `Enabled: no` does not count, since apt itself skips them too.
+An agent upgrade scopes its refresh to `.list` and `.sources` files under `/etc/apt/sources.list.d` that contain an enabled Alpamon source. It recognizes the Packagecloud paths `packagecloud.io/alpacax/alpamon/` (stable), `packagecloud.io/alpacax/alpamon-latest/` (RC), and `packagecloud.io/alpacax/alpamon-dev/` (dev, beta, alpha).
+
+It also checks the URL in a `deb` or `deb-src` line and the `URIs` in a deb822 stanza for `packages.alpacax.com/apt/stable`, `/apt/latest`, or `/apt/dev`. A mirror URL uses the exact host, HTTP or HTTPS on its default port, and a channel path or a path beneath it. The URL omits credentials. The scan skips commented-out `.list` lines and deb822 stanzas with `Enabled: no`.
 
 A host that carries more than one channel refreshes all of them, one `apt-get update` per file, so a release promoted to stable is seen by a host running an rc build and the next rc is seen too. The cost is that an outage of any enabled channel repository fails the upgrade: a host that moved from dev to stable but kept its `alpamon-dev` source is blocked while that repository is down. A leftover source also lets the install pick that channel's build when it is newer, so remove the source of a channel the host no longer follows.
 
