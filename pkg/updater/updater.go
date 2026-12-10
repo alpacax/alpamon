@@ -2,7 +2,6 @@ package updater
 
 import (
 	"archive/tar"
-	"bufio"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -20,11 +19,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
 const (
-	defaultReleaseBaseURL = "https://github.com/alpacax/alpamon/releases/download"
+	defaultReleaseBaseURL = "https://github.com/alpacax/alpamon/releases/download" // Pinned fallback.
+	packageReleaseBaseURL = utils.AlpamonPackageBaseURL + "/releases"
 	downloadTimeout       = 5 * time.Minute
 	maxArchiveSize        = 100 * 1024 * 1024 // 100 MB
 	maxExtractSize        = 500 * 1024 * 1024 // 500 MB
@@ -49,9 +50,12 @@ var ErrSelfUpdateInProgress = errors.New("self-update already in progress")
 // SelfUpdateFunc is the signature of SelfUpdate, held as a field so tests can inject a fake.
 type SelfUpdateFunc func(ctx context.Context, latestVersion string, opts Options) error
 
-// Options configures the self-update behavior. Use defaults for production.
+// Options configures the self-update behavior.
 type Options struct {
 	BaseURL string // Override release base URL (for testing)
+
+	// ChecksumsSHA256 is required for the ordinary self-update.
+	ChecksumsSHA256 string
 
 	// Keyring overrides the compiled-in release keyring for the pinned path.
 	// Tests only; production leaves it nil. The legacy path ignores it.
@@ -61,10 +65,8 @@ type Options struct {
 	// DefaultServiceManager(). The legacy path ignores it.
 	ServiceManager ServiceManager
 
-	// Test seams for the pinned path: allowHTTP admits the plain-HTTP URLs an
-	// httptest server hands out, binaryPath replaces os.Executable.
-	allowHTTP  bool
-	binaryPath string
+	allowHTTP  bool   // Allow plain HTTP in pinned-update tests.
+	binaryPath string // Override the installed binary path in tests.
 }
 
 func (o Options) baseURL() string {
@@ -95,7 +97,7 @@ func ReleaseSelfUpdateLatch() {
 	selfUpdateInFlight.Store(false)
 }
 
-// SelfUpdate downloads the latest binary from GitHub Releases,
+// SelfUpdate downloads the requested binary from the package host,
 // verifies its checksum, and replaces the current binary.
 func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 	if !AcquireUpgradeLatch() {
@@ -127,13 +129,9 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 
 	log.Info().Str("version", latestVersion).Msg("Starting self-update.")
 
-	currentPath, err := os.Executable()
+	currentPath, err := currentBinaryPath(opts)
 	if err != nil {
-		return fmt.Errorf("failed to determine current binary path: %w", err)
-	}
-	currentPath, err = filepath.EvalSymlinks(currentPath)
-	if err != nil {
-		return fmt.Errorf("failed to resolve binary symlink: %w", err)
+		return err
 	}
 
 	tempDir, err := os.MkdirTemp("", "alpamon-update-")
@@ -142,42 +140,21 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 	}
 	defer func() { _ = os.RemoveAll(tempDir) }()
 
-	baseURL := opts.baseURL()
-
-	// 1. Download archive
-	archiveName := archiveFilename(latestVersion)
-	archivePath := filepath.Join(tempDir, archiveName)
-	archiveURL := fmt.Sprintf("%s/%s/%s", baseURL, latestVersion, archiveName)
-
-	log.Debug().Str("url", archiveURL).Msg("Downloading release archive.")
-	if err := downloadFile(ctx, archiveURL, archivePath); err != nil {
-		return fmt.Errorf("failed to download release: %w", err)
+	archivePath, err := downloadRelease(ctx, latestVersion, opts, tempDir)
+	if err != nil {
+		return err
 	}
 
-	// 2. Verify checksum
-	// TODO(security): Add GPG or cosign signature verification. Currently only
-	// HTTPS + SHA256 checksum is verified, which does not protect against
-	// compromised GitHub releases. Since alpamon runs as root, a tampered binary
-	// grants full server access.
-	checksumFileURL := checksumURL(baseURL, latestVersion)
-	if err := verifyChecksum(ctx, archivePath, archiveName, checksumFileURL); err != nil {
-		return fmt.Errorf("checksum verification failed: %w", err)
-	}
-	log.Debug().Msg("Checksum verified.")
-
-	// 3. Extract binary
 	extractedPath := filepath.Join(tempDir, binaryName)
 	if err := extractBinary(archivePath, extractedPath); err != nil {
 		return fmt.Errorf("failed to extract binary: %w", err)
 	}
 
-	// 4. Validate binary format (architecture check without execution)
 	if err := validateBinaryFormat(extractedPath); err != nil {
 		return fmt.Errorf("binary format validation failed: %w", err)
 	}
 	log.Debug().Msg("Binary format validated.")
 
-	// 5. Replace current binary atomically
 	if err := replaceBinary(extractedPath, currentPath); err != nil {
 		return fmt.Errorf("failed to replace binary: %w", err)
 	}
@@ -185,6 +162,51 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 	log.Info().Str("version", latestVersion).Msg("Self-update completed.")
 	success = true
 	return nil
+}
+
+func downloadRelease(ctx context.Context, tag string, opts Options, tempDir string) (string, error) {
+	if !sha256HexRe.MatchString(opts.ChecksumsSHA256) {
+		return "", errors.New("invalid release pointer digest: expected 64 lowercase hexadecimal characters")
+	}
+
+	// TODO(security): Add own-key signatures. Ordinary updates trust TLS to packages.alpacax.com and the pointer, manifest, and archive digests.
+	baseURL := opts.BaseURL
+	if baseURL == "" {
+		baseURL = packageReleaseBaseURL
+	}
+
+	// Use the process proxy settings for release files. The package proxy applies only to the pointer.
+	client := utils.NewPackageClient("", 30*time.Second)
+	checksums, err := downloadBytes(ctx, client, checksumURL(baseURL, tag), maxChecksumFileSize)
+	if err != nil {
+		return "", fmt.Errorf("failed to download checksums: %w", err)
+	}
+	digest := sha256.Sum256(checksums)
+	if hex.EncodeToString(digest[:]) != opts.ChecksumsSHA256 {
+		return "", errors.New("checksums digest does not match the release pointer")
+	}
+
+	archiveName := archiveFilename(tag)
+	expected, err := lookupChecksum(checksums, archiveName)
+	if err != nil {
+		return "", fmt.Errorf("checksum verification failed: %w", err)
+	}
+	archivePath := filepath.Join(tempDir, archiveName)
+	archiveURL := fmt.Sprintf("%s/%s/%s", baseURL, tag, archiveName)
+	client.Timeout = downloadTimeout
+	log.Debug().Str("url", archiveURL).Msg("Downloading release archive.")
+	if err := downloadFileWith(ctx, client, archiveURL, archivePath); err != nil {
+		return "", fmt.Errorf("failed to download release: %w", err)
+	}
+	actual, err := fileSHA256(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash archive: %w", err)
+	}
+	if actual != expected {
+		return "", fmt.Errorf("archive checksum mismatch: expected %s, got %s", expected, actual)
+	}
+	log.Debug().Msg("Checksum verified.")
+	return archivePath, nil
 }
 
 func archiveFilename(version string) string {
@@ -203,10 +225,6 @@ func isAlpamonBinary(name string) bool {
 func checksumURL(baseURL, version string) string {
 	v := strings.TrimPrefix(version, "v")
 	return fmt.Sprintf("%s/%s/%s-%s-checksums.sha256", baseURL, version, binaryName, v)
-}
-
-func downloadFile(ctx context.Context, url, destPath string) error {
-	return downloadFileWith(ctx, &http.Client{Timeout: downloadTimeout}, url, destPath)
 }
 
 func downloadFileWith(ctx context.Context, client *http.Client, url, destPath string) error {
@@ -251,59 +269,6 @@ func downloadFileWith(ctx context.Context, client *http.Client, url, destPath st
 	if written > maxArchiveSize {
 		writeErr = fmt.Errorf("downloaded file too large: limit is %d bytes", maxArchiveSize)
 		return writeErr
-	}
-
-	return nil
-}
-
-func verifyChecksum(ctx context.Context, archivePath, archiveName, checksumFileURL string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumFileURL, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create checksum request: %w", err)
-	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to download checksums: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("checksums file returned status %d", resp.StatusCode)
-	}
-
-	// Parse checksums: "{hash}  {filename}"
-	var expectedHash string
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxChecksumFileSize))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) == 2 && fields[1] == archiveName {
-			expectedHash = fields[0]
-			break
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("failed to read checksums: %w", err)
-	}
-	if expectedHash == "" {
-		return fmt.Errorf("checksum not found for %s", archiveName)
-	}
-
-	// Compute actual hash
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("failed to open archive for hashing: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf("failed to hash archive: %w", err)
-	}
-	actualHash := hex.EncodeToString(h.Sum(nil))
-
-	if actualHash != expectedHash {
-		return fmt.Errorf("checksum mismatch: expected %s, got %s", expectedHash, actualHash)
 	}
 
 	return nil

@@ -8,15 +8,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/testutil"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -83,7 +89,7 @@ func TestDownloadFile(t *testing.T) {
 	defer server.Close()
 
 	destPath := filepath.Join(t.TempDir(), "downloaded")
-	require.NoError(t, downloadFile(context.Background(), server.URL, destPath))
+	require.NoError(t, downloadFileWith(t.Context(), server.Client(), server.URL, destPath))
 
 	got, err := os.ReadFile(destPath)
 	require.NoError(t, err)
@@ -103,7 +109,7 @@ func TestDownloadFile_NotFound(t *testing.T) {
 	defer server.Close()
 
 	destPath := filepath.Join(t.TempDir(), "downloaded")
-	err := downloadFile(context.Background(), server.URL, destPath)
+	err := downloadFileWith(t.Context(), server.Client(), server.URL, destPath)
 	assert.ErrorContains(t, err, "404")
 }
 
@@ -122,7 +128,7 @@ func TestDownloadFile_Oversize(t *testing.T) {
 	defer server.Close()
 
 	destPath := filepath.Join(t.TempDir(), "downloaded")
-	err := downloadFile(context.Background(), server.URL, destPath)
+	err := downloadFileWith(t.Context(), server.Client(), server.URL, destPath)
 	assert.ErrorContains(t, err, "too large")
 }
 
@@ -140,42 +146,203 @@ func TestDownloadFile_ContextCancelled(t *testing.T) {
 	cancel() // Cancel immediately
 
 	destPath := filepath.Join(t.TempDir(), "downloaded")
-	assert.Error(t, downloadFile(ctx, server.URL, destPath), "expected error for cancelled context")
+	assert.Error(t, downloadFileWith(ctx, server.Client(), server.URL, destPath), "expected error for cancelled context")
 }
 
-func TestVerifyChecksum(t *testing.T) {
-	archiveContent := []byte("fake archive content")
-	hash := sha256Hex(archiveContent)
-	archiveName := "alpamon-1.0.0-darwin-arm64.tar.gz"
+func TestDownloadReleaseVerification(t *testing.T) {
+	const tag = "v1.0.0"
+	const archive = "archive content"
+	name := archiveFilename(tag)
+	line := fmt.Sprintf("%s  %s\n", sha256Hex([]byte(archive)), name)
+	pointerDigest := sha256Hex([]byte(line))
+	changedArchive := fmt.Sprintf("%s  %s\n", sha256Hex([]byte("other bytes")), name)
+	differentFilename := fmt.Sprintf("%s  other-%s\n", sha256Hex([]byte(archive)), name)
+	malformedEntry := "abcd  " + name + "\n"
 
-	checksumBody := fmt.Sprintf("%s  %s\n%s  other-file.tar.gz\n", hash, archiveName, "deadbeef")
+	tests := []struct {
+		name           string
+		manifest       string
+		pointerDigest  string
+		wantErr        string
+		wantNoRequests bool
+		wantArchive    bool
+	}{
+		{name: "pointer", manifest: line, pointerDigest: pointerDigest, wantArchive: true},
+		{name: "missing pointer digest", manifest: line, wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "short pointer digest", manifest: line, pointerDigest: pointerDigest[:62], wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "uppercase pointer digest", manifest: line, pointerDigest: strings.ToUpper(pointerDigest), wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "non-hex pointer digest", manifest: line, pointerDigest: strings.Repeat("g", 64), wantErr: "invalid release pointer digest", wantNoRequests: true},
+		{name: "changed manifest", manifest: line + "\n", pointerDigest: pointerDigest, wantErr: "checksums digest does not match the release pointer"},
+		{name: "changed archive", manifest: changedArchive, pointerDigest: sha256Hex([]byte(changedArchive)), wantErr: "archive checksum mismatch", wantArchive: true},
+		{name: "duplicate entry", manifest: line + line, pointerDigest: sha256Hex([]byte(line + line)), wantErr: "more than once"},
+		{name: "different filename", manifest: differentFilename, pointerDigest: sha256Hex([]byte(differentFilename)), wantErr: "no entry"},
+		{name: "malformed digest", manifest: malformedEntry, pointerDigest: sha256Hex([]byte(malformedEntry)), wantErr: "not a SHA-256 digest"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requested, archiveRequested atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requested.Store(true)
+				switch r.URL.Path {
+				case "/v1.0.0/alpamon-1.0.0-checksums.sha256":
+					_, _ = io.WriteString(w, tt.manifest)
+				case "/" + tag + "/" + name:
+					archiveRequested.Store(true)
+					_, _ = io.WriteString(w, archive)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(checksumBody))
-	}))
-	defer server.Close()
-
-	archivePath := filepath.Join(t.TempDir(), archiveName)
-	require.NoError(t, os.WriteFile(archivePath, archiveContent, 0644))
-
-	err := verifyChecksum(context.Background(), archivePath, archiveName, server.URL+"/checksums.sha256")
-	require.NoError(t, err)
+			opts := Options{BaseURL: server.URL, ChecksumsSHA256: tt.pointerDigest}
+			path, err := downloadRelease(t.Context(), tag, opts, t.TempDir())
+			assert.Equal(t, !tt.wantNoRequests, requested.Load(), "unexpected download request state")
+			assert.Equal(t, tt.wantArchive, archiveRequested.Load())
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, archive, string(got))
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, path)
+			}
+		})
+	}
 }
 
-func TestVerifyChecksum_Mismatch(t *testing.T) {
-	archiveName := "alpamon-1.0.0-darwin-arm64.tar.gz"
-	checksumBody := fmt.Sprintf("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  %s\n", archiveName)
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(checksumBody))
+func TestReleaseDownloadsScopePackageProxy(t *testing.T) {
+	const tag = "v2.11.0"
+	const archive = "archive content"
+	const pointerPath = "/alpamon/latest.json"
+	const manifestPath = "/alpamon/releases/v2.11.0/alpamon-2.11.0-checksums.sha256"
+	archivePath := "/alpamon/releases/" + tag + "/" + archiveFilename(tag)
+	manifest := fmt.Sprintf("%s  %s\n", sha256Hex([]byte(archive)), archiveFilename(tag))
+	digest := sha256Hex([]byte(manifest))
+	pointerDigest := digest
+	var mu sync.Mutex
+	var proxiedPaths, directPaths []string
+	pointer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxiedPaths = append(proxiedPaths, r.URL.Path)
+		digest := pointerDigest
+		mu.Unlock()
+		if r.URL.Path != pointerPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"tag_name":%q,"checksums_sha256":%q}`, tag, digest)
 	}))
-	defer server.Close()
+	defer pointer.Close()
 
-	archivePath := filepath.Join(t.TempDir(), archiveName)
-	require.NoError(t, os.WriteFile(archivePath, []byte("different content"), 0644))
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		directPaths = append(directPaths, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case manifestPath:
+			_, _ = io.WriteString(w, manifest)
+		case archivePath:
+			_, _ = io.WriteString(w, archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer source.Close()
 
-	err := verifyChecksum(context.Background(), archivePath, archiveName, server.URL+"/checksums.sha256")
-	assert.ErrorContains(t, err, "mismatch")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "packages.alpacax.com:443" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		remote, err := (&net.Dialer{Timeout: time.Second}).DialContext(r.Context(), "tcp", pointer.Listener.Addr().String())
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = remote.Close() }()
+		client, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = client.Close() }()
+		if _, err := buf.WriteString("HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			return
+		}
+		if err := buf.Flush(); err != nil {
+			return
+		}
+		go func() {
+			_, _ = io.Copy(remote, buf)
+			_ = remote.Close()
+		}()
+		_, _ = io.Copy(client, remote)
+	}))
+	defer proxy.Close()
+
+	originalTransport := http.DefaultTransport
+	transport := source.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case "packages.alpacax.com:443":
+			addr = source.Listener.Addr().String()
+		case proxy.Listener.Addr().String():
+		default:
+			return nil, fmt.Errorf("unexpected release test address %s", addr)
+		}
+		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, addr)
+	}
+	http.DefaultTransport = transport
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		http.DefaultTransport = originalTransport
+	})
+
+	t.Run("matching pointer", func(t *testing.T) {
+		gotTag, gotDigest := utils.GetLatestVersion(proxy.URL)
+		require.Equal(t, tag, gotTag)
+		require.Equal(t, digest, gotDigest)
+		_, err := downloadRelease(t.Context(), gotTag, Options{ChecksumsSHA256: gotDigest}, t.TempDir())
+		mu.Lock()
+		assert.Equal(t, []string{pointerPath}, proxiedPaths)
+		assert.Equal(t, []string{manifestPath, archivePath}, directPaths)
+		mu.Unlock()
+		require.NoError(t, err)
+	})
+
+	t.Run("mismatched pointer", func(t *testing.T) {
+		otherDigest := sha256Hex([]byte(manifest + "\n"))
+		mu.Lock()
+		pointerDigest, proxiedPaths, directPaths = otherDigest, nil, nil
+		mu.Unlock()
+
+		dir := t.TempDir()
+		currentPath := filepath.Join(dir, "current-alpamon")
+		const installed = "existing Alpamon binary"
+		require.NoError(t, os.WriteFile(currentPath, []byte(installed), 0600))
+		lockPath := UpgradeLockPath
+		UpgradeLockPath = filepath.Join(dir, "upgrade.lock")
+		t.Cleanup(func() {
+			ReleaseSelfUpdateLatch()
+			UpgradeLockPath = lockPath
+		})
+
+		gotTag, gotDigest := utils.GetLatestVersion(proxy.URL)
+		require.Equal(t, tag, gotTag)
+		require.Equal(t, otherDigest, gotDigest)
+		err := SelfUpdate(t.Context(), gotTag, Options{ChecksumsSHA256: gotDigest, binaryPath: currentPath})
+		mu.Lock()
+		assert.Equal(t, []string{pointerPath}, proxiedPaths)
+		assert.Equal(t, []string{manifestPath}, directPaths)
+		mu.Unlock()
+		require.ErrorContains(t, err, "checksums digest does not match the release pointer")
+		current, err := os.ReadFile(currentPath)
+		require.NoError(t, err)
+		assert.Equal(t, installed, string(current))
+	})
 }
 
 func TestExtractBinary(t *testing.T) {

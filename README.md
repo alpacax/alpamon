@@ -195,7 +195,7 @@ Get-Content "$env:ProgramData\alpamon\log\alpamon.log" -Wait -Tail 50
 
 ## Upgrade
 
-Alpamon supports in-place self-update: from the Alpacon console, send an upgrade command, or run `alpamon upgrade` locally. The agent downloads the release archive from GitHub, verifies its SHA-256 checksum, validates the binary header, and swaps the running binary atomically. On Windows the running `.exe` is renamed to `alpamon.exe.old` first and cleaned up on next service start.
+To upgrade Alpamon in place, send an upgrade command from the Alpacon console. On Windows and macOS, an upgrade without a target version downloads the release archive from `packages.alpacax.com`. The agent verifies the archive's SHA-256 checksum, validates the binary header, and swaps the running binary atomically. On Windows the running `.exe` is renamed to `alpamon.exe.old` first and cleaned up on next service start.
 
 ### Pinned upgrades
 
