@@ -580,6 +580,7 @@ jobs:
   build-and-test:
     needs:
       - verify-tidy
+      - release-scripts
       - leaf-guard
       - importable-guard
       - race
