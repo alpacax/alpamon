@@ -15,6 +15,8 @@ Installed on each managed server, Alpamon establishes an outbound-only connectio
 
 **System requirements**: 128MB RAM, 150MB free disk, outbound HTTPS to your Alpacon workspace.
 
+On macOS and Windows, installation and ordinary self-update also require outbound HTTPS to `packages.alpacax.com`.
+
 On Linux and macOS, automatic editor setup requires outbound HTTPS to
 `github.com` and `release-assets.githubusercontent.com` to download the
 pinned code-server release.
@@ -48,48 +50,82 @@ sudo alpamon register --url https://<workspace> --token <TOKEN>
 
 ### macOS
 
+For a new install, use Bash to download and verify the archive for your Mac. The package host serves Alpamon v2.11.0 and later.
+
 ```bash
-# Pick the right arch for your Mac: amd64 (Intel) or arm64 (Apple Silicon)
-ARCH=$(uname -m | sed 's/x86_64/amd64/')
-VERSION=$(curl -s https://api.github.com/repos/alpacax/alpamon/releases/latest | grep tag_name | cut -d'"' -f4)
-curl -LO "https://github.com/alpacax/alpamon/releases/download/${VERSION}/alpamon-${VERSION#v}-darwin-${ARCH}.tar.gz"
-tar xzf alpamon-*.tar.gz
-sudo mv alpamon /usr/local/bin/
-sudo alpamon register --url https://<workspace> --token <TOKEN>
+(
+  set -euo pipefail
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    arm64) arch=arm64 ;;
+    *) echo 'Unsupported macOS architecture' >&2; exit 1 ;;
+  esac
+
+  base=https://packages.alpacax.com/alpamon
+  pointer=$(curl -fsS "$base/latest.json")
+  release=$(osascript -l JavaScript - "$pointer" <<'JXA'
+function run(args) {
+  const pointer = JSON.parse(args[0]);
+  return pointer.tag_name + ' ' + pointer.checksums_sha256;
+}
+JXA
+  )
+  read -r tag manifest_hash <<< "$release"
+  if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$manifest_hash" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo 'Invalid Alpamon release pointer' >&2
+    exit 1
+  fi
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  cd "$work"
+  version=${tag#v}
+  url="$base/releases/$tag"
+  archive="alpamon-$version-darwin-$arch.tar.gz"
+  manifest="alpamon-$version-checksums.sha256"
+  curl -fsS -o "$manifest" "$url/$manifest"
+  printf '%s  %s\n' "$manifest_hash" "$manifest" | shasum -a 256 -c -
+  archive_hash=$(awk -v name="$archive" '
+    substr($0, 67) == name {
+      count++; hash = substr($0, 1, 64); separator = substr($0, 65, 2)
+      if (separator != "  " && separator != " *") invalid = 1
+    }
+    END { if (count != 1 || invalid) exit 1; print hash }
+  ' "$manifest")
+  if [[ ! "$archive_hash" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "Invalid checksum for $archive" >&2
+    exit 1
+  fi
+  curl -fsS -o "$archive" "$url/$archive"
+  printf '%s  %s\n' "$archive_hash" "$archive" | shasum -a 256 -c -
+  tar -xzf "$archive" alpamon
+
+  install_dir=/Library/PrivilegedHelperTools/com.alpacax.alpamon
+  sudo install -d -o root -g wheel -m 0755 "$install_dir"
+  sudo install -o root -g wheel -m 0755 alpamon "$install_dir/alpamon"
+  sudo "$install_dir/alpamon" register --url "https://<workspace>" --token "<TOKEN>"
+)
 ```
 
 ### Windows
 
-See [**docs/windows.md**](docs/windows.md) for the full install / upgrade / uninstall runbook, feature compatibility matrix, and troubleshooting.
+Copy the install command from your Alpacon workspace and run it in an elevated PowerShell session. The workspace command checks the install script against a pinned SHA-256 before running it.
 
-Open an elevated PowerShell (Administrator), then run one of:
+To download a copy of `install.ps1` for inspection, run the following in PowerShell from a directory you control. The package host serves Alpamon v2.11.0 and later.
 
-**Manual** — download `alpamon-X.Y.Z-windows-amd64.zip` from [Releases](https://github.com/alpacax/alpamon/releases), extract, and run:
 ```powershell
-.\alpamon.exe register --url https://<workspace> --token <TOKEN>
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+$base = 'https://packages.alpacax.com/alpamon'
+$latest = Invoke-RestMethod -Uri "$base/latest.json" -UseBasicParsing -MaximumRedirection 0
+$tag = $latest.tag_name
+if ($tag -isnot [string] -or $tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid Alpamon release tag.' }
+Invoke-WebRequest -Uri "$base/releases/$tag/install.ps1" -UseBasicParsing -MaximumRedirection 0 -OutFile 'install.ps1'
 ```
 
-**Automated download-then-run** — preferred for cloud-init, EC2 UserData, Packer, Azure Custom Script Extension. Keeps the installer on disk for audit and avoids executing arbitrary remote content under Administrator:
-```powershell
-$env:ALPAMON_URL   = "https://<workspace>"
-$env:ALPAMON_TOKEN = "<TOKEN>"
-$installer = Join-Path $env:TEMP 'alpamon-install.ps1'
-Invoke-WebRequest -UseBasicParsing `
-    -Uri 'https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1' `
-    -OutFile $installer
-& powershell -ExecutionPolicy Bypass -File $installer
-```
-
-The install script itself verifies the release archive's SHA-256 against the checksums file published with the release before extracting or executing anything.
-
-A terser pipe-to-`iex` form is also supported for quick one-liners but trades auditability for brevity:
-```powershell
-$env:ALPAMON_URL   = "https://<workspace>"
-$env:ALPAMON_TOKEN = "<TOKEN>"
-iwr https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1 -UseB | iex
-```
-
-`register` copies the binary to `C:\Program Files\alpamon\`, creates the Windows Service (`StartType=Automatic (Delayed)`, Recovery Actions configured), and starts it. Re-running `register` is idempotent.
+The [Windows runbook](docs/windows.md) covers how to verify and run a downloaded script, install from a ZIP archive, upgrade, and uninstall.
 
 ## PAM module (optional, Linux only)
 

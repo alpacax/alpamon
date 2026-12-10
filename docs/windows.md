@@ -21,51 +21,51 @@ For Linux/macOS installation paths, see the [project README](../README.md).
   a user-writable directory.
 - **Outbound HTTPS** to:
   - your Alpacon workspace URL
-  - `github.com` and `objects.githubusercontent.com` (for
-    `install.ps1` downloads and self-update checks)
+  - `packages.alpacax.com` for installation and ordinary self-update
 - **150 MB free disk**, **128 MB RAM** minimum.
+
+Pinned upgrades that use GitHub Releases also require outbound HTTPS to
+`github.com` and `release-assets.githubusercontent.com`. The agent uses
+GitHub when a pinned request omits the artifact or checksums URL.
 
 ## Install
 
-Windows releases publish both a versioned `.tar.gz` archive and a
-`.zip` archive, both signed on transport (Authenticode signing of the
-binary itself is tracked as a follow-up; see [unsupported
-features](#unsupported-on-windows)). The `.tar.gz` artifact is what
-`install.ps1` and the in-agent self-updater consume; the `.zip`
-artifact supports manual extract workflows and the stable-alias
-download described below. There are two supported install paths.
+The package host serves Alpamon v2.11.0 and later over HTTPS. The
+installer and updater use the versioned `.tar.gz` archive. For manual
+installation, use the `.zip` archive.
 
 ### Option A: `install.ps1` (recommended)
 
-`scripts/install.ps1` is designed for cloud-init, EC2 UserData, Packer,
-and Azure Custom Script Extension. It verifies the SHA-256 of the
-downloaded archive against the release checksums file before extracting
-or executing anything.
+Copy the install command from your Alpacon workspace and run it in
+an elevated PowerShell session. The workspace command checks
+`install.ps1` against a pinned SHA-256 before running it.
+
+To download and verify the script yourself for cloud-init, EC2 UserData,
+Packer, or Azure Custom Script Extension, load the [release download
+commands](#verify-a-release-download) and run the following in the same
+PowerShell session.
 
 ```powershell
-# Elevated PowerShell (Run as Administrator)
-$env:ALPAMON_URL   = "https://<workspace>"
-$env:ALPAMON_TOKEN = "<TOKEN>"
-$installer = Join-Path $env:TEMP 'alpamon-install.ps1'
-Invoke-WebRequest -UseBasicParsing `
-    -Uri 'https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1' `
-    -OutFile $installer
-& powershell -ExecutionPolicy Bypass -File $installer
+$latest = Get-AlpamonLatestRelease
+Save-AlpamonReleaseFile -Tag $latest.tag_name -FileName 'install.ps1' -ManifestHash $latest.checksums_sha256
+$windowsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+& $windowsPowerShell -ExecutionPolicy Bypass -File .\install.ps1 -Url "https://<workspace>" -Token "<TOKEN>"
 ```
 
-The installer will:
+The installer will do the following.
 
-1. Resolve the latest release tag (or use `$env:ALPAMON_VERSION` if
-   you pin one).
-2. Download the `alpamon-<version>-windows-amd64.tar.gz` archive and
-   the sibling `alpamon-<version>-checksums.sha256`.
-3. Verify the archive SHA-256 against the checksums file; fail hard if
-   they disagree.
-4. Extract into a scratch directory in `$env:TEMP`.
-5. Invoke `alpamon.exe register --url <workspace> --token <token>`,
-   which copies the binary into `%ProgramFiles%\alpamon\alpamon.exe`
+1. Read the tag and checksums digest from `latest.json`. To select a
+   specific release, set `-Version` or `$env:ALPAMON_VERSION`.
+2. Create a work directory under `%ProgramFiles%` and verify that its
+   access rules restrict it to Administrators and SYSTEM.
+3. Download the release's checksums file. For the latest install,
+   verify its SHA-256 against the digest from `latest.json`.
+4. Download the versioned Windows archive, check its SHA-256 against
+   the release checksums file, and extract it in the protected directory.
+5. Stop any running Alpamon service and run `alpamon.exe register`.
+   Registration copies the binary to `%ProgramFiles%\alpamon\alpamon.exe`
    and starts the service.
-6. Delete the scratch directory on success *or* failure.
+6. Attempt to remove the protected directory when the installer exits.
 
 #### Re-running `install.ps1`
 
@@ -79,30 +79,15 @@ Re-running on an **already-registered** host still fails at the
 `alpamon register` step, because `register` refuses to run when
 `%ProgramData%\alpamon\alpamon.conf` already exists—this matches the
 Linux and macOS behavior and prevents a silent re-registration. To
-upgrade an already-registered host, use `alpamon upgrade` or the
+upgrade an already-registered host, send an upgrade command from the
+Alpacon console or use the
 [Manual fallback](#manual-fallback) recipe below. To recover a host left
 half-registered by a failed attempt, or to deliberately register it
 again, see [Unregister and re-register](#unregister-and-re-register).
 
-If the install fails after the service was stopped, the script
-best-effort restarts the previously-running service before exiting
-non-zero, so a transient network or checksum failure does not leave
-the host with a downed agent. On Windows PowerShell 5.1 the script
-forces TLS 1.2+ at the .NET `ServicePointManager` level, so stock
-Server 2019 images do not need a manual TLS shim. On PowerShell 7.x
-the installer relies on the .NET HttpClient defaults instead—see
-[PowerShell compatibility](#powershell-compatibility) for the full
-matrix.
-
-A terser pipe-to-`iex` form is also supported; it still performs the
-checksum verification inside the script, but trades local-audit
-friendliness for brevity:
-
-```powershell
-$env:ALPAMON_URL   = "https://<workspace>"
-$env:ALPAMON_TOKEN = "<TOKEN>"
-iwr https://raw.githubusercontent.com/alpacax/alpamon/main/scripts/install.ps1 -UseB | iex
-```
+The installer completes its downloads and checksum verification before
+stopping the service. If registration fails after the service was
+stopped, the installer attempts to restart the previously running service.
 
 ### PowerShell compatibility
 
@@ -143,60 +128,92 @@ selected:
 
 ### Option B: manual extract + `alpamon register`
 
+Load the [release download commands](#verify-a-release-download) and
+choose a version. The ZIP is at
+`https://packages.alpacax.com/alpamon/releases/v<version>/alpamon-<version>-windows-amd64.zip`.
+The commands verify it against the release checksums file before extraction.
+
 ```powershell
-# Elevated PowerShell (Run as Administrator)
-$version = "X.Y.Z"  # tag without leading "v"
+$version = '2.11.0'
+$archive = "alpamon-$version-windows-amd64.zip"
+Save-AlpamonReleaseFile -Tag "v$version" -FileName $archive
+Expand-Archive -LiteralPath $archive -DestinationPath '.\alpamon-extracted'
+```
 
-Invoke-WebRequest -UseBasicParsing `
-  -Uri "https://github.com/alpacax/alpamon/releases/download/v$version/alpamon-$version-windows-amd64.zip" `
-  -OutFile "$env:TEMP\alpamon.zip"
+For a [manual upgrade](#manual-fallback), use `.\alpamon-extracted\alpamon.exe`
+from this verified extraction as the replacement binary.
 
-Expand-Archive -Path "$env:TEMP\alpamon.zip" -DestinationPath "$env:TEMP\alpamon-install" -Force
+Register the extracted binary.
 
-& "$env:TEMP\alpamon-install\alpamon.exe" register `
+```powershell
+& .\alpamon-extracted\alpamon.exe register `
     --url "https://<workspace>" --token "<TOKEN>"
 ```
 
 `register` refuses to run on an already-registered host: if
 `%ProgramData%\alpamon\alpamon.conf` exists it exits non-zero rather
 than silently re-provisioning. This matches the Linux and macOS
-behavior. To upgrade an already-registered host use `alpamon upgrade`
-(or the [Manual fallback](#manual-fallback) recipe below); to
-re-register from scratch, first [Uninstall](#uninstall) and then run
+behavior. To upgrade an already-registered host, send an upgrade command
+from the Alpacon console or use the [manual fallback](#manual-fallback).
+To re-register from scratch, first [uninstall](#uninstall) and then run
 Option A or Option B.
 
-> The zip can be extracted anywhere—`alpamon.exe register` copies
-> itself into `%ProgramFiles%\alpamon\alpamon.exe` and re-executes from
-> there, so the Windows Service Manager entry always points at a
-> stable install path.
+`alpamon.exe register` copies itself to `%ProgramFiles%\alpamon\alpamon.exe`
+and sets up the service to run from that location.
 
 #### Stable-name download URL
 
-For provisioning flows that don't want to pin to a specific version
-(image build pipelines, Ansible roles, `alpacon-server` registration
-templates), every release also attaches an unversioned
-`alpamon-windows-amd64.zip`:
+Each release includes the stable filename `alpamon-windows-amd64.zip`.
+Read `tag_name` from `latest.json`, then download
+`releases/<tag_name>/alpamon-windows-amd64.zip`. The commands check the
+release checksums file against the pointer and the ZIP against the
+checksum for that filename.
 
 ```powershell
-$stableUrl = "https://github.com/alpacax/alpamon/releases/latest/download/alpamon-windows-amd64.zip"
-Invoke-WebRequest -UseBasicParsing -Uri $stableUrl -OutFile "$env:TEMP\alpamon.zip"
+$latest = Get-AlpamonLatestRelease
+Save-AlpamonReleaseFile -Tag $latest.tag_name -FileName 'alpamon-windows-amd64.zip' -ManifestHash $latest.checksums_sha256
 ```
 
-The bytes are identical to the versioned archive (same SHA-256 in the
-published checksums file), so audit trails are preserved: compute the
-hash of the downloaded alias and look for a matching
-`alpamon-<ver>-windows-amd64.zip` line in the release's
-`alpamon-<ver>-checksums.sha256`.
+### Verify a release download
 
-Notes:
+Run this block once from an elevated PowerShell session in a fresh
+directory writable only by Administrators and SYSTEM. Keep the same
+session for the install or download recipe you choose.
 
-- This alias is available from **alpamon v2.1.3 onward**. For older
-  tags, only the versioned archive is published.
-- `install.ps1` and the in-agent self-updater intentionally continue
-  to resolve a specific tag and download the versioned `.tar.gz`
-  (`pkg/updater/updater.go` hardcodes the `.tar.gz` suffix and
-  requires an exact version to record), so they are unaffected by the
-  alias.
+```powershell
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+$base = 'https://packages.alpacax.com/alpamon'
+
+function Get-AlpamonLatestRelease {
+    $latest = Invoke-RestMethod -Uri "$base/latest.json" -UseBasicParsing -MaximumRedirection 0
+    if ($latest.tag_name -isnot [string] -or $latest.tag_name -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z' -or
+        $latest.checksums_sha256 -isnot [string] -or $latest.checksums_sha256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+        throw 'Invalid Alpamon release pointer.'
+    }
+    $latest
+}
+
+function Save-AlpamonReleaseFile([string]$Tag, [string]$FileName, [string]$ManifestHash) {
+    $release = "$base/releases/$Tag"
+    $version = $Tag.Substring(1)
+    $checksums = "alpamon-$version-checksums.sha256"
+    Invoke-WebRequest -Uri "$release/$checksums" -UseBasicParsing -MaximumRedirection 0 -OutFile $checksums
+    if ($ManifestHash -and (Get-FileHash -Algorithm SHA256 -LiteralPath $checksums).Hash -ne $ManifestHash) {
+        throw "SHA-256 mismatch for $checksums."
+    }
+
+    $pattern = '\A([a-fA-F0-9]{64}) [ *]' + [regex]::Escape($FileName) + '\z'
+    $entries = @(Select-String -LiteralPath $checksums -CaseSensitive -Pattern $pattern)
+    if ($entries.Count -ne 1) { throw "Expected one checksum for $FileName." }
+    Invoke-WebRequest -Uri "$release/$FileName" -UseBasicParsing -MaximumRedirection 0 -OutFile $FileName
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $FileName).Hash -ne $entries[0].Matches[0].Groups[1].Value) {
+        throw "SHA-256 mismatch for $FileName."
+    }
+}
+```
 
 ## Paths
 
@@ -340,12 +357,12 @@ paths; run either from **elevated** PowerShell:
 ```powershell
 # One step: unregister, then register fresh.
 & "$env:ProgramFiles\alpamon\alpamon.exe" register --force `
-    --url https://<workspace> --token <token>
+    --url "https://<workspace>" --token "<token>"
 
 # Or two explicit steps:
 & "$env:ProgramFiles\alpamon\alpamon.exe" unregister --yes
 & "$env:ProgramFiles\alpamon\alpamon.exe" register `
-    --url https://<workspace> --token <token>
+    --url "https://<workspace>" --token "<token>"
 ```
 
 `unregister` best-effort deletes the server record on the Alpacon
@@ -458,7 +475,7 @@ recovery log.
 | `install.ps1 must be run from an elevated (Administrator) PowerShell` | Non-elevated session | Right-click PowerShell → Run as Administrator |
 | `failed to create install directory: access is denied` during `register` | Non-elevated session (same root cause) | As above |
 | `failed to create destination ... the process cannot access the file because it is being used by another process` | Existing `alpamon` service still holds the binary open (only seen when running `alpamon register` directly, not via `install.ps1`) | `Stop-Service alpamon` before rerunning, or use `install.ps1` which stops the service automatically |
-| `Install failed; attempting to restart previously-running alpamon service` (warning from `install.ps1`) | Download, checksum, extract, or `register` failed after the service was stopped | Read the preceding error for the root cause; the previously-running service is restarted on a best-effort basis, so the host is back in its prior state |
+| `Install failed; attempting to restart previously-running alpamon service` (warning from `install.ps1`) | The installer failed while stopping the service or registering Alpamon | Read the preceding error for the cause and verify whether the service restarted |
 | `connect to service manager: access is denied` | Non-elevated session, or Group Policy blocking SCM access | Elevate; if policy-blocked, contact your domain admin |
 | Service enters `StartPending` and never reaches `Running` | Bad config file, missing network, or dispatcher panic at startup | Inspect `%ProgramData%\alpamon\log\alpamon.log`; the crash reason is logged before SCM times the service out |
 | `alpamon.exe.old` lingering after upgrade | Normal: deletion is scheduled for next service start | `Restart-Service alpamon` to force the cleanup |
