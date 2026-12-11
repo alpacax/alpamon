@@ -122,11 +122,11 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		return nil, fmt.Errorf("there is no corresponding %s username in this server", username)
 	}
 
-	groupGid := usr.Gid
+	groupGID := usr.Gid
 	grp, err := demoteLookupGroup(groupname)
 	switch {
 	case err == nil:
-		groupGid = grp.Gid
+		groupGID = grp.Gid
 	case demoteGOOS == "darwin" && errors.As(err, new(user.UnknownGroupError)) && (isRoot || runsAsPrimaryIdentity(usr)):
 		// The server sends the account name as the group; macOS accounts belong to staff instead.
 	default:
@@ -138,7 +138,7 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		return nil, err
 	}
 
-	gid, err := strconv.ParseUint(groupGid, 10, 32)
+	gid, err := strconv.ParseUint(groupGID, 10, 32)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +170,6 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 	}, nil
 }
 
-// runsAsPrimaryIdentity reports whether the agent runs as usr's uid and primary gid.
 func runsAsPrimaryIdentity(usr *user.User) bool {
 	return usr.Uid == strconv.Itoa(demoteGetuid()) && usr.Gid == strconv.Itoa(demoteGetgid())
 }
