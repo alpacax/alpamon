@@ -18,17 +18,38 @@ const openDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O
 // O_NOCTTY keeps a tty node from becoming the agent's controlling terminal.
 const openFileFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
 
-// Tests swap these hooks in to race the walk.
 var (
-	afterReadDir = func(dir string) {}
-	beforeOpen   = func(child string) {} // after the stat, before the open
+	errBecameDir = errors.New("became a directory")
+	errTooWide   = errors.New("too many subdirectories waiting to be walked")
 )
 
+// maxPendingBytes caps the names of subdirectories listed but not yet walked, so a tree
+// with millions of them fails the walk instead of exhausting the agent's memory.
+var maxPendingBytes = 16 << 20
+
+const stringHeader = 16 // what a string costs beside its bytes
+
+// Tests set these to race the walk; left nil, the walk builds no path it does not report.
+var (
+	afterReadDir func(dir string)
+	beforeOpen   func(child string) // after the stat, before the open
+)
+
+// A frame holds its own name, not its path: paths held per level grow with the square of
+// the depth, and a user can nest a chain deep enough to exhaust the root agent's memory.
 type dirFrame struct {
-	path  string
-	dev   uint64
-	ino   uint64
-	names []string
+	name     string
+	dev, ino uint64
+	subdirs  []string
+	pending  int // bytes subdirs added to chownWalk.pending
+}
+
+type chownWalk struct {
+	uid, gid, linkOwner int
+	archive             bool
+	skipped             int
+	pending             int
+	stack               []*dirFrame // stack[0].name is the root path
 }
 
 // ChownRecursive changes the owner of path and everything under it. Symlinks inside the
@@ -37,7 +58,7 @@ type dirFrame struct {
 // the tree, so it is chowned only when linkOwner owns it; -1 skips every such file.
 // Sockets are skipped. Entries removed while the walk runs are skipped. On error, entries
 // already chowned keep their new owner. skipped counts the hard-linked files left alone.
-func ChownRecursive(path string, uid, gid, linkOwner int) (skipped int, err error) {
+func ChownRecursive(ctx context.Context, path string, uid, gid, linkOwner int) (skipped int, err error) {
 	if path == "" {
 		return 0, errors.New("path must not be empty")
 	}
@@ -46,10 +67,13 @@ func ChownRecursive(path string, uid, gid, linkOwner int) (skipped int, err erro
 	// Open first: a stat before it would leave a window to swap the root.
 	fd, err := unix.Open(path, openDirFlags, 0)
 	if err == nil {
-		return chownTree(context.Background(), fd, path, uid, gid, linkOwner, false)
+		return chownTree(ctx, fd, path, uid, gid, linkOwner, false /* archive */)
 	}
 	if !errors.Is(err, unix.ENOTDIR) && !errors.Is(err, unix.ELOOP) {
 		return 0, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	// Not a directory, and Linux reports a symlink to a file as ENOTDIR: treat it as a file in the tree.
 	var st unix.Stat_t
@@ -62,7 +86,7 @@ func ChownRecursive(path string, uid, gid, linkOwner int) (skipped int, err erro
 	case unix.S_IFDIR:
 		return 0, &os.PathError{Op: "open", Path: path, Err: err} // became a directory after the open
 	}
-	left, err := chownFile(unix.AT_FDCWD, path, &st, uid, gid, linkOwner, false)
+	left, err := chownFile(unix.AT_FDCWD, path, &st, uid, gid, linkOwner, false /* archive */)
 	if err != nil {
 		return 0, &os.PathError{Op: "chown", Path: path, Err: err}
 	}
@@ -72,9 +96,24 @@ func ChownRecursive(path string, uid, gid, linkOwner int) (skipped int, err erro
 	return 0, nil
 }
 
-// chownTree takes ownership of fd, the open root. It holds one directory fd at a time so depth
-// cannot hit the fd limit, and fails closed when ".." is not the directory it left.
+// ChownDirRecursive is ChownRecursive for a tree whose root must be a directory: a root
+// that is a symlink or any other file fails with ELOOP or ENOTDIR and is left alone.
+func ChownDirRecursive(ctx context.Context, path string, uid, gid, linkOwner int) (skipped int, err error) {
+	if path == "" {
+		return 0, errors.New("path must not be empty")
+	}
+	path = filepath.Clean(path)
+	fd, err := unix.Open(path, openDirFlags, 0)
+	if err != nil {
+		return 0, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return chownTree(ctx, fd, path, uid, gid, linkOwner, false /* archive */)
+}
+
+// chownTree takes ownership of fd, the open root. It holds a fixed number of fds whatever the
+// depth, so depth cannot hit the fd limit, and fails closed when ".." is not the directory it left.
 func chownTree(ctx context.Context, fd int, root string, uid, gid, linkOwner int, archive bool) (skipped int, err error) {
+	w := &chownWalk{uid: uid, gid: gid, linkOwner: linkOwner, archive: archive}
 	defer func() {
 		if cerr := unix.Close(fd); cerr != nil && err == nil {
 			err = fmt.Errorf("close %s: %w", root, cerr) // only a finished walk is back at root
@@ -84,79 +123,153 @@ func chownTree(ctx context.Context, fd int, root string, uid, gid, linkOwner int
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	top, err := enterDir(fd, root, uid, gid)
-	if err != nil {
-		return 0, err
+	if err := w.enterDir(ctx, fd, root); err != nil {
+		return w.skipped, err
 	}
-	stack := []*dirFrame{top}
 	for {
 		if err := ctx.Err(); err != nil {
-			return skipped, err
+			return w.skipped, err
 		}
-		cur := stack[len(stack)-1]
-		if len(cur.names) == 0 {
-			stack = stack[:len(stack)-1]
-			if len(stack) == 0 {
-				return skipped, nil
+		cur := w.stack[len(w.stack)-1]
+		if len(cur.subdirs) == 0 {
+			w.pending -= cur.pending
+			w.stack[len(w.stack)-1] = nil // the backing array would keep its names alive
+			w.stack = w.stack[:len(w.stack)-1]
+			if len(w.stack) == 0 {
+				return w.skipped, nil
 			}
-			parent := stack[len(stack)-1]
+			parent := w.stack[len(w.stack)-1]
 			pfd, err := openChownChild(fd, "..", openDirFlags, archive)
 			if err != nil {
-				return skipped, fmt.Errorf("open %s: %w", parent.path, err)
+				return w.skipped, fmt.Errorf("open %s: %w", w.path(""), err)
 			}
 			_ = unix.Close(fd)
 			fd = pfd
-			dev, ino, err := dirID(fd, parent.path)
+			dev, ino, err := dirID(fd)
 			if err != nil {
-				return skipped, err
+				return w.skipped, fmt.Errorf("stat %s: %w", w.path(""), err)
 			}
 			if dev != parent.dev || ino != parent.ino {
-				return skipped, fmt.Errorf("%s changed while walking", parent.path)
+				return w.skipped, fmt.Errorf("%s changed while walking", w.path(""))
 			}
 			continue
 		}
 
-		name := cur.names[0]
-		cur.names = cur.names[1:]
-		child := filepath.Join(cur.path, name)
-
-		var st unix.Stat_t
-		if err := statChownChild(fd, name, &st, archive); err != nil {
+		name := cur.subdirs[0]
+		cur.subdirs = cur.subdirs[1:]
+		isDir, err := w.entry(fd, name) // listed as a directory, but it may have changed since
+		if err != nil {
+			return w.skipped, err
+		}
+		if !isDir {
+			continue
+		}
+		if beforeOpen != nil {
+			beforeOpen(w.path(name))
+		}
+		cfd, err := openChownChild(fd, name, openDirFlags, archive)
+		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				continue
 			}
-			return skipped, fmt.Errorf("stat %s: %w", child, err)
+			return w.skipped, fmt.Errorf("open %s: %w", w.path(name), err) // ELOOP or ENOTDIR: replaced, fail closed
 		}
-		switch uint32(st.Mode) & unix.S_IFMT {
-		case unix.S_IFLNK:
-			continue
-		case unix.S_IFDIR:
-			beforeOpen(child)
-			cfd, err := openChownChild(fd, name, openDirFlags, archive)
-			if err != nil {
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				return skipped, fmt.Errorf("open %s: %w", child, err) // ELOOP or ENOTDIR: replaced, fail closed
-			}
-			_ = unix.Close(fd)
-			fd = cfd
-			frame, err := enterDir(fd, child, uid, gid)
-			if err != nil {
-				return skipped, err
-			}
-			stack = append(stack, frame)
-		default:
-			beforeOpen(child)
-			left, err := chownFile(fd, name, &st, uid, gid, linkOwner, archive)
-			if err != nil {
-				return skipped, fmt.Errorf("chown %s: %w", child, err)
-			}
-			if left {
-				skipped++
-			}
+		_ = unix.Close(fd)
+		fd = cfd
+		if err := w.enterDir(ctx, fd, name); err != nil {
+			return w.skipped, err
 		}
 	}
+}
+
+func (w *chownWalk) path(name string) string {
+	parts := make([]string, 0, len(w.stack)+1)
+	for _, f := range w.stack {
+		parts = append(parts, f.name)
+	}
+	return filepath.Join(append(parts, name)...)
+}
+
+// enterDir pushes the directory behind fd, chowns it, then lists it a batch at a time,
+// chowning the files it lists and keeping only the subdirectories for the walk to enter.
+func (w *chownWalk) enterDir(ctx context.Context, fd int, name string) error {
+	frame := &dirFrame{name: name}
+	w.stack = append(w.stack, frame)
+	dev, ino, err := dirID(fd)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", w.path(""), err)
+	}
+	frame.dev, frame.ino = dev, ino
+	if err := unix.Fchown(fd, w.uid, w.gid); err != nil {
+		return fmt.Errorf("chown %s: %w", w.path(""), err)
+	}
+	lfd, err := unix.Openat(fd, ".", openDirFlags, 0) // os.File owns the fd it wraps; the walk closes fd itself
+	if err != nil {
+		return fmt.Errorf("open %s: %w", w.path(""), err)
+	}
+	list := os.NewFile(uintptr(lfd), name)
+	defer func() { _ = list.Close() }()
+
+	entryFailed := false // entry errors already name their path
+	err = EachName(ctx, list, func(name string) error {
+		isDir, err := w.entry(fd, name)
+		if err != nil {
+			entryFailed = true
+			return err
+		}
+		if isDir {
+			frame.pending += len(name) + stringHeader
+			w.pending += len(name) + stringHeader
+			if w.pending > maxPendingBytes {
+				entryFailed = true
+				return fmt.Errorf("walk %s: %w", w.path(""), errTooWide)
+			}
+			frame.subdirs = append(frame.subdirs, name)
+		}
+		return nil
+	})
+	if err != nil {
+		if entryFailed || ctx.Err() != nil {
+			return err
+		}
+		return fmt.Errorf("read %s: %w", w.path(""), err)
+	}
+	if afterReadDir != nil {
+		afterReadDir(w.path(""))
+	}
+	return nil
+}
+
+// entry chowns name under fd unless it is a directory, which it reports back for the
+// walk to enter. Symlinks and entries already removed are left alone.
+func (w *chownWalk) entry(fd int, name string) (isDir bool, err error) {
+	var st unix.Stat_t
+	if err := statChownChild(fd, name, &st, w.archive); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %s: %w", w.path(name), err)
+	}
+	switch uint32(st.Mode) & unix.S_IFMT {
+	case unix.S_IFLNK:
+		return false, nil
+	case unix.S_IFDIR:
+		return true, nil
+	}
+	if beforeOpen != nil {
+		beforeOpen(w.path(name))
+	}
+	left, err := chownFile(fd, name, &st, w.uid, w.gid, w.linkOwner, w.archive)
+	if errors.Is(err, errBecameDir) {
+		return true, nil // the walk reopens it as a directory and checks it again
+	}
+	if err != nil {
+		return false, fmt.Errorf("chown %s: %w", w.path(name), err)
+	}
+	if left {
+		w.skipped++
+	}
+	return false, nil
 }
 
 // chownFile chowns a non-directory through its own descriptor, so the inode whose link
@@ -169,6 +282,9 @@ func chownFile(dirfd int, name string, st *unix.Stat_t, uid, gid, linkOwner int,
 		defer func() { _ = unix.Close(fd) }()
 		if err := unix.Fstat(fd, st); err != nil {
 			return false, err
+		}
+		if uint32(st.Mode)&unix.S_IFMT == unix.S_IFDIR {
+			return false, errBecameDir
 		}
 		if !mayChown(st, linkOwner) {
 			return true, nil
@@ -196,44 +312,10 @@ func mayChown(st *unix.Stat_t, linkOwner int) bool {
 	return st.Nlink <= 1 || int64(st.Uid) == int64(linkOwner)
 }
 
-// enterDir chowns the directory behind fd and records its identity and entries.
-func enterDir(fd int, path string, uid, gid int) (*dirFrame, error) {
-	dev, ino, err := dirID(fd, path)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Fchown(fd, uid, gid); err != nil {
-		return nil, fmt.Errorf("chown %s: %w", path, err)
-	}
-	names, err := readDirNames(fd, path)
-	if err != nil {
-		return nil, err
-	}
-	afterReadDir(path)
-	return &dirFrame{path: path, dev: dev, ino: ino, names: names}, nil
-}
-
-func dirID(fd int, path string) (dev, ino uint64, err error) {
+func dirID(fd int) (dev, ino uint64, err error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return 0, 0, fmt.Errorf("stat %s: %w", path, err)
+		return 0, 0, err
 	}
 	return uint64(st.Dev), st.Ino, nil
-}
-
-// readDirNames lists the directory behind fd through a fresh descriptor, because
-// os.File takes ownership of the fd it wraps and the walk closes fd itself.
-func readDirNames(fd int, path string) ([]string, error) {
-	lfd, err := unix.Openat(fd, ".", openDirFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	f := os.NewFile(uintptr(lfd), path)
-	defer func() { _ = f.Close() }()
-
-	names, err := f.Readdirnames(-1)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	return names, nil
 }

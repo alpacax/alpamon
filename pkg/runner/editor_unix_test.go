@@ -456,6 +456,44 @@ func TestSetupUserDataDirFollowsASymlinkedHome(t *testing.T) {
 		"the files belong in the directory the link points at")
 }
 
+func TestSetupUserDataFilesGivesWhatItCreatesToTheOwner(t *testing.T) {
+	home := t.TempDir()
+	uid, gid := movableIDs(t, home)
+
+	require.NoError(t, setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), uid, gid))
+
+	want := [2]uint32{uint32(uid), uint32(gid)}
+	for _, rel := range []string{"data", filepath.Join("data", userDataUserDir),
+		filepath.Join("data", userDataConfigFile), filepath.Join("data", userDataUserDir, userDataSettingsFile)} {
+		assert.Equal(t, want, fileOwner(t, filepath.Join(home, rel)), rel)
+	}
+}
+
+// The walk is best effort, so a failed one must still leave the session user able to read the config.
+func TestSetupUserDataDirOwnsTheConfigWhenTheWalkFails(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("only root hands the user data dir to another account")
+	}
+	home := t.TempDir()
+	cfg := GetCodeServerConfig()
+	dataDir := filepath.Join(home, cfg.UserDataDirName)
+	require.NoError(t, os.Mkdir(dataDir, 0700))
+	other := filepath.Join(dataDir, "other")
+	require.NoError(t, os.WriteFile(other, nil, 0600))
+	uid, gid := movableIDs(t, other)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // fails the walk before it re-owns anything
+
+	_, err := setupUserDataDir(ctx, home, "nobody", "")
+
+	require.NoError(t, err)
+	assert.Equal(t, [2]uint32{0, 0}, fileOwner(t, other), "the walk must have failed")
+	want := [2]uint32{uint32(uid), uint32(gid)}
+	for _, rel := range []string{".", userDataUserDir, userDataConfigFile, filepath.Join(userDataUserDir, userDataSettingsFile)} {
+		assert.Equal(t, want, fileOwner(t, filepath.Join(dataDir, rel)), rel)
+	}
+}
+
 // TestChownUserDataDirDoesNotFollowSymlinks plants a symlink to a file the
 // target user must not own. As root the file is created in the temp dir; as a
 // regular user /etc/passwd stands in, where following the link would fail with
@@ -478,15 +516,29 @@ func TestChownUserDataDirDoesNotFollowSymlinks(t *testing.T) {
 	// walk having re-owned nothing at all.
 	ordinary := filepath.Join(userDataDir, "ordinary")
 	require.NoError(t, os.WriteFile(ordinary, nil, 0600))
-	username, groupname := movableOwnership(t, ordinary)
+	uid, gid := movableIDs(t, ordinary)
 	beforeOrdinary := fileOwner(t, ordinary)
 
-	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, username, groupname))
+	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, uid, gid))
 
 	assert.Equal(t, beforeTarget, fileOwner(t, target), "a symlink target must keep its owner")
 	assert.Equal(t, beforeLink, fileOwner(t, link), "the link itself is not the walk's to re-own either")
 	assert.NotEqual(t, beforeOrdinary, fileOwner(t, ordinary),
 		"the walk must still re-own the files this tree is the only name for")
+}
+
+// A symlink planted over the user data dir name must not hand its target to the user.
+func TestChownUserDataDirRefusesASymlinkedRoot(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.Symlink(target, link))
+	uid, gid := movableIDs(t, target)
+	before := fileOwner(t, target)
+
+	err := chownUserDataDir(t.Context(), link, uid, gid)
+
+	assert.Error(t, err)
+	assert.Equal(t, before, fileOwner(t, target))
 }
 
 // fileOwner reads both ids, since a non-root process can only ever move the
@@ -498,6 +550,14 @@ func fileOwner(t *testing.T, path string) [2]uint32 {
 	require.NoError(t, err)
 	st := info.Sys().(*syscall.Stat_t)
 	return [2]uint32{st.Uid, st.Gid}
+}
+
+// movableIDs is movableOwnership as the ids lookupOwner resolves it to.
+func movableIDs(t *testing.T, path string) (uid, gid int) {
+	t.Helper()
+	uid, gid, err := lookupOwner(movableOwnership(t, path))
+	require.NoError(t, err)
+	return uid, gid
 }
 
 // movableOwnership returns a user and group chownUserDataDir can actually move
@@ -545,7 +605,7 @@ func TestWriteFileAtReplacesInPlaceFile(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = parent.Close() })
 
-	require.NoError(t, writeFileAt(parent, "f", []byte("new")))
+	require.NoError(t, writeFileAt(parent, "f", []byte("new"), -1, -1))
 
 	kept, err := os.ReadFile(filepath.Join(dir, "witness"))
 	require.NoError(t, err)
@@ -581,7 +641,7 @@ func TestWriteFileAtKeepsTheModeItReplaces(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = parent.Close() })
 
-	require.NoError(t, writeFileAt(parent, "f", []byte("new")))
+	require.NoError(t, writeFileAt(parent, "f", []byte("new"), -1, -1))
 
 	info, err := os.Stat(target)
 	require.NoError(t, err)
@@ -632,7 +692,7 @@ func TestWriteFileAtLeavesNothingWhenTheTempWriteFails(t *testing.T) {
 	// digit and ".tmp", so three under the limit is enough to push it over.
 	name := strings.Repeat("n", nameLimit(t, dir)-3)
 
-	require.Error(t, writeFileAt(parent, name, []byte("x")))
+	require.Error(t, writeFileAt(parent, name, []byte("x"), -1, -1))
 
 	_, err = os.Stat(filepath.Join(dir, name))
 	assert.ErrorIs(t, err, os.ErrNotExist, "a write that failed must leave no file at the target")
@@ -731,11 +791,11 @@ func TestChownUserDataDirSkipsHardLinkedFiles(t *testing.T) {
 	ordinary := filepath.Join(userDataDir, "ordinary")
 	require.NoError(t, os.WriteFile(ordinary, nil, 0600))
 
-	username, groupname := movableOwnership(t, outside)
+	uid, gid := movableIDs(t, outside)
 	beforeOutside := fileOwner(t, outside)
 	beforeOrdinary := fileOwner(t, ordinary)
 
-	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, username, groupname))
+	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, uid, gid))
 
 	assert.Equal(t, beforeOutside, fileOwner(t, outside),
 		"an inode that answers to another name outside the tree must keep its owner")
@@ -758,11 +818,11 @@ func TestChownUserDataDirSkipsHardLinkedNonRegularFiles(t *testing.T) {
 	ordinary := filepath.Join(userDataDir, "ordinary")
 	require.NoError(t, os.WriteFile(ordinary, nil, 0600))
 
-	username, groupname := movableOwnership(t, outside)
+	uid, gid := movableIDs(t, outside)
 	beforeOutside := fileOwner(t, outside)
 	beforeOrdinary := fileOwner(t, ordinary)
 
-	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, username, groupname))
+	require.NoError(t, chownUserDataDir(t.Context(), userDataDir, uid, gid))
 
 	assert.Equal(t, beforeOutside, fileOwner(t, outside),
 		"a non-regular inode that answers to another name outside the tree must keep its owner")
@@ -770,85 +830,21 @@ func TestChownUserDataDirSkipsHardLinkedNonRegularFiles(t *testing.T) {
 		"the walk must still re-own the files this tree is the only name for")
 }
 
-// TestChownUserDataDirStopsOnACancelledContext pins the narrow half: a walk
-// handed a context that is already done re-owns nothing and says why. That the
-// walk also stops once it is under way is TestEachNameStopsMidDirectory.
+// A done context re-owns nothing; mid-walk cancellation is TestChownRecursive_StopsMidDirectoryOnCancel.
 func TestChownUserDataDirStopsOnACancelledContext(t *testing.T) {
 	userDataDir := t.TempDir()
 	entry := filepath.Join(userDataDir, "f")
 	require.NoError(t, os.WriteFile(entry, nil, 0600))
 
-	username, groupname := movableOwnership(t, entry)
+	uid, gid := movableIDs(t, entry)
 	beforeDir, beforeEntry := fileOwner(t, userDataDir), fileOwner(t, entry)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	assert.ErrorIs(t, chownUserDataDir(ctx, userDataDir, username, groupname), context.Canceled)
+	assert.ErrorIs(t, chownUserDataDir(ctx, userDataDir, uid, gid), context.Canceled)
 	assert.Equal(t, beforeDir, fileOwner(t, userDataDir), "the root of the tree is re-owned before any entry is")
 	assert.Equal(t, beforeEntry, fileOwner(t, entry), "a cancelled walk must re-own nothing at all")
-}
-
-// TestEachNameStopsMidDirectory: a cancel that registered only before the first
-// read would still let one closed session chown its way through a directory of
-// any width, leaving another such walk behind on every open and close.
-func TestEachNameStopsMidDirectory(t *testing.T) {
-	dir := t.TempDir()
-	for i := range readdirBatch + 1 {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, 0600))
-	}
-
-	parent, err := openDir(dir, dirFlags)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = parent.Close() })
-
-	ctx, cancel := context.WithCancel(t.Context())
-	seen := 0
-	err = eachName(ctx, parent, func(string) error {
-		seen++
-		cancel()
-		return nil
-	})
-
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, 1, seen, "the cancel must land before the next entry, not at the next batch")
-}
-
-// TestChownUserDataDirStopsDescendingAtTheLimit: the walk holds one directory fd
-// per level, which the agent shares with the WebSocket connection and the FTP
-// sessions. It stops rather than fails, since readdir order decides whether the
-// deep subtree comes before or after the settings.json that has to change hands.
-// The witness one level down is what tells "stopped at the limit" from "never
-// descended at all": handing User/settings.json to the demoted user is the
-// reason the walk descends, and the deepest entry alone cannot say it happened.
-func TestChownUserDataDirStopsDescendingAtTheLimit(t *testing.T) {
-	root := t.TempDir()
-
-	deepest := filepath.Join(root, "deep")
-	for range maxChownDepth + 1 {
-		deepest = filepath.Join(deepest, "d")
-	}
-	require.NoError(t, os.MkdirAll(deepest, 0755))
-
-	sibling := filepath.Join(root, userDataSettingsFile)
-	require.NoError(t, os.WriteFile(sibling, nil, 0600))
-
-	nested := filepath.Join(root, "deep", userDataSettingsFile)
-	require.NoError(t, os.WriteFile(nested, nil, 0600))
-
-	username, groupname := movableOwnership(t, sibling)
-	beforeSibling := fileOwner(t, sibling)
-	beforeNested := fileOwner(t, nested)
-	beforeDeepest := fileOwner(t, deepest)
-
-	require.NoError(t, chownUserDataDir(t.Context(), root, username, groupname))
-
-	assert.NotEqual(t, beforeSibling, fileOwner(t, sibling),
-		"a subtree too deep to enter must not cost the files beside it their owner")
-	assert.NotEqual(t, beforeNested, fileOwner(t, nested),
-		"the walk must re-own what it descends into, which is why it descends")
-	assert.Equal(t, beforeDeepest, fileOwner(t, deepest),
-		"the walk must not descend past the descriptor budget")
 }
 
 // TestSetupUserDataDirRefusesAMissingHome pins the behavior for an account

@@ -974,14 +974,22 @@ func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) 
 		return "", fmt.Errorf("failed to marshal settings: %w", err)
 	}
 
+	uid, gid := -1, -1
+	if os.Getuid() == 0 {
+		if uid, gid, err = lookupOwner(username, groupname); err != nil {
+			log.Warn().Err(err).Msg("Failed to change ownership of user data dir.")
+			uid, gid = -1, -1
+		}
+	}
+
 	// Create the directories with config.yaml (code-server daemon settings)
 	// and User/settings.json (VS Code editor settings).
-	if err := setupUserDataFiles(ctx, homeDir, cfg.UserDataDirName, []byte(cfg.ToConfigYAML()), settingsData); err != nil {
+	if err := setupUserDataFiles(ctx, homeDir, cfg.UserDataDirName, []byte(cfg.ToConfigYAML()), settingsData, uid, gid); err != nil {
 		return "", fmt.Errorf("failed to set up user data dir: %w", err)
 	}
 
-	if os.Getuid() == 0 {
-		if err := chownUserDataDir(ctx, userDataDir, username, groupname); err != nil {
+	if uid != -1 {
+		if err := chownUserDataDir(ctx, userDataDir, uid, gid); err != nil {
 			log.Warn().Err(err).Msg("Failed to change ownership of user data dir.")
 		}
 	}
@@ -990,34 +998,39 @@ func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) 
 	return userDataDir, nil
 }
 
-// chownUserDataDir changes ownership of the user data directory and its contents.
-func chownUserDataDir(ctx context.Context, userDataDir, username, groupname string) error {
+// lookupOwner resolves username, and groupname or else username's primary group, to ids.
+func lookupOwner(username, groupname string) (uid, gid int, err error) {
 	usr, err := user.Lookup(username)
 	if err != nil {
-		return fmt.Errorf("user %s not found: %w", username, err)
+		return 0, 0, fmt.Errorf("user %s not found: %w", username, err)
 	}
 
-	uid, err := strconv.Atoi(usr.Uid)
+	uid, err = strconv.Atoi(usr.Uid)
 	if err != nil {
-		return fmt.Errorf("invalid uid: %w", err)
+		return 0, 0, fmt.Errorf("invalid uid: %w", err)
 	}
 
-	// Use user's primary group if groupname is empty
 	gidStr := usr.Gid
 	if groupname != "" {
 		group, err := user.LookupGroup(groupname)
 		if err != nil {
-			return fmt.Errorf("group %s not found: %w", groupname, err)
+			return 0, 0, fmt.Errorf("group %s not found: %w", groupname, err)
 		}
 		gidStr = group.Gid
 	}
 
-	gid, err := strconv.Atoi(gidStr)
+	gid, err = strconv.Atoi(gidStr)
 	if err != nil {
-		return fmt.Errorf("invalid gid: %w", err)
+		return 0, 0, fmt.Errorf("invalid gid: %w", err)
 	}
+	return uid, gid, nil
+}
 
-	return chownTreeNoFollow(ctx, userDataDir, uid, gid)
+// chownUserDataDir changes ownership of the user data directory and its contents.
+func chownUserDataDir(ctx context.Context, userDataDir string, uid, gid int) error {
+	// -1: a hard link the user planted in the tree may name a file outside it.
+	_, err := utils.ChownDirRecursive(ctx, userDataDir, uid, gid, -1)
+	return err
 }
 
 func (m *CodeServerManager) dialSocket() (net.Conn, error) {

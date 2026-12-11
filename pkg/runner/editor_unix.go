@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 )
@@ -30,20 +30,9 @@ const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLO
 // admins do point home directories at another filesystem by symlink.
 const homeDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
 
-// For an entry of unknown type, so that stat and chown act on the descriptor
-// rather than on a name the user can rename something else onto in between.
-// O_RDONLY on a FIFO would wait for a writer; O_NOFOLLOW makes a symlink ELOOP;
+// O_NONBLOCK keeps a FIFO from waiting for a writer; O_NOFOLLOW makes a symlink ELOOP;
 // O_NOCTTY keeps a tty node from becoming the agent's controlling terminal.
 const entryFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
-
-// Reading a user-controlled directory whole would materialize millions of
-// strings in the root agent and put the first cancellation check after all of it.
-const readdirBatch = 512
-
-// The walk holds one directory fd per level, and alpamon.service sets no
-// LimitNOFILE, so a chain the user nested deep enough would starve the WebSocket
-// connection and the FTP sessions. Nothing code-server writes is near this.
-const maxChownDepth = 64
 
 // A temp file only outlives writeFileAt if the process dies between the create
 // and the rename, so the cut keeps a sweep off one another session is filling.
@@ -63,22 +52,30 @@ const (
 
 func tempPrefix(name string) string { return "." + name + "." }
 
-// setupUserDataFiles creates dirName/User under homeDir and writes config.yaml
-// and User/settings.json, refusing to traverse or write through symlinks.
-func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData, settingsData []byte) error {
+// fchownUnlessUnset leaves fd alone when uid is -1, as it is for an agent not running as root.
+func fchownUnlessUnset(fd, uid, gid int) error {
+	if uid == -1 {
+		return nil
+	}
+	return unix.Fchown(fd, uid, gid)
+}
+
+// setupUserDataFiles creates dirName/User under homeDir and writes config.yaml and User/settings.json,
+// refusing to traverse or write through symlinks. Unless uid is -1, it gives all four to uid:gid.
+func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData, settingsData []byte, uid, gid int) error {
 	home, err := openDir(homeDir, homeDirFlags)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = home.Close() }()
 
-	dataDir, err := mkdirOpenAt(home, dirName)
+	dataDir, err := mkdirOpenAt(home, dirName, uid, gid)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dataDir.Close() }()
 
-	userDir, err := mkdirOpenAt(dataDir, userDataUserDir)
+	userDir, err := mkdirOpenAt(dataDir, userDataUserDir, uid, gid)
 	if err != nil {
 		return err
 	}
@@ -87,105 +84,10 @@ func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData
 	sweepStaleTemps(ctx, dataDir, userDataConfigFile)
 	sweepStaleTemps(ctx, userDir, userDataSettingsFile)
 
-	if err := writeFileAt(dataDir, userDataConfigFile, configData); err != nil {
+	if err := writeFileAt(dataDir, userDataConfigFile, configData, uid, gid); err != nil {
 		return err
 	}
-	return writeFileAt(userDir, userDataSettingsFile, settingsData)
-}
-
-// eachName calls fn for every entry in dir, a batch at a time, and stops as soon
-// as ctx is done: closing the editor session has to end a walk over a directory
-// the user made as wide as they liked.
-func eachName(ctx context.Context, dir *os.File, fn func(name string) error) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		names, err := dir.Readdirnames(readdirBatch)
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, name := range names {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := fn(name); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-// chownTreeNoFollow re-owns the tree under root, holding every entry open before
-// acting on it. What it cannot open that way—symlinks, sockets—it leaves alone
-// rather than reaching by name.
-func chownTreeNoFollow(ctx context.Context, root string, uid, gid int) error {
-	dir, err := openDir(root, dirFlags)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := dir.Chown(uid, gid); err != nil {
-		return err
-	}
-	return chownChildren(ctx, dir, uid, gid, maxChownDepth)
-}
-
-func chownChildren(ctx context.Context, dir *os.File, uid, gid, depth int) error {
-	dirfd := int(dir.Fd())
-	return eachName(ctx, dir, func(name string) error {
-		path := filepath.Join(dir.Name(), name)
-		fd, err := unix.Openat(dirfd, name, entryFlags, 0)
-		if err != nil {
-			// ELOOP is a symlink, ENXIO a socket, ENOENT one a live code-server
-			// just removed, and none is worth leaving the settings.json elsewhere
-			// in the tree root-owned. Anything else is about the process rather
-			// than the entry—EMFILE and ENFILE would skip every one of them and
-			// still report success—so it fails the walk.
-			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENOENT) {
-				return nil
-			}
-			return &os.PathError{Op: "open", Path: path, Err: err}
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			_ = unix.Close(fd)
-			return &os.PathError{Op: "stat", Path: path, Err: err}
-		}
-		isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
-		// A hard link is a second name for one inode, and the user can plant one
-		// over anything link() lets them reach. Directories always carry a second
-		// name in ".", so the count means this only for the other types.
-		if !isDir && st.Nlink > 1 {
-			_ = unix.Close(fd)
-			return nil
-		}
-		if err := unix.Fchown(fd, uid, gid); err != nil {
-			_ = unix.Close(fd)
-			return &os.PathError{Op: "chown", Path: path, Err: err}
-		}
-		// Skip the subtree, not the walk: the files this run wrote have to change
-		// hands whatever the user parked beside them, and readdir order decides
-		// which the walk meets first.
-		if !isDir || depth <= 0 {
-			if isDir {
-				log.Warn().Msgf("Not descending past %d levels at %s; ownership below it is left as it is.", maxChownDepth, path)
-			}
-			_ = unix.Close(fd)
-			return nil
-		}
-		child := os.NewFile(uintptr(fd), path)
-		err = chownChildren(ctx, child, uid, gid, depth-1)
-		_ = child.Close()
-		return err
-	})
+	return writeFileAt(userDir, userDataSettingsFile, settingsData, uid, gid)
 }
 
 // openDir opens path as a directory fd. Under dirFlags the final component must
@@ -200,7 +102,7 @@ func openDir(path string, flags int) (*os.File, error) {
 
 // mkdirOpenAt creates name under parent if missing and opens it. A symlink or
 // regular file squatting on the name fails the open (ELOOP or ENOTDIR).
-func mkdirOpenAt(parent *os.File, name string) (*os.File, error) {
+func mkdirOpenAt(parent *os.File, name string, uid, gid int) (*os.File, error) {
 	path := filepath.Join(parent.Name(), name)
 	if err := unix.Mkdirat(int(parent.Fd()), name, userDataDirMode); err != nil && !errors.Is(err, unix.EEXIST) {
 		return nil, &os.PathError{Op: "mkdir", Path: path, Err: err}
@@ -217,6 +119,10 @@ func mkdirOpenAt(parent *os.File, name string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
+	if err := fchownUnlessUnset(fd, uid, gid); err != nil {
+		_ = unix.Close(fd)
+		return nil, &os.PathError{Op: "chown", Path: path, Err: err}
+	}
 	return os.NewFile(uintptr(fd), path), nil
 }
 
@@ -226,7 +132,7 @@ func mkdirOpenAt(parent *os.File, name string) (*os.File, error) {
 func sweepStaleTemps(ctx context.Context, parent *os.File, name string) {
 	dirfd := int(parent.Fd())
 	prefix, cutoff := tempPrefix(name), time.Now().Add(-staleTempAge)
-	err := eachName(ctx, parent, func(entry string) error {
+	err := utils.EachName(ctx, parent, func(entry string) error {
 		if !strings.HasPrefix(entry, prefix) || !strings.HasSuffix(entry, tempSuffix) {
 			return nil
 		}
@@ -253,7 +159,7 @@ func sweepStaleTemps(ctx context.Context, parent *os.File, name string) {
 // writeFileAt replaces name under parent through a sibling temp file and
 // renameat, so a running code-server watching settings.json reads the old file
 // or the new one, never the empty window an O_TRUNC write opens.
-func writeFileAt(parent *os.File, name string, data []byte) error {
+func writeFileAt(parent *os.File, name string, data []byte, uid, gid int) error {
 	dirfd := int(parent.Fd())
 	path := filepath.Join(parent.Name(), name)
 
@@ -287,6 +193,11 @@ func writeFileAt(parent *os.File, name string, data []byte) error {
 		_ = f.Close()
 		_ = unix.Unlinkat(dirfd, tmp, 0)
 		return &os.PathError{Op: "chmod", Path: tmpPath, Err: err}
+	}
+	if err := fchownUnlessUnset(fd, uid, gid); err != nil {
+		_ = f.Close()
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return &os.PathError{Op: "chown", Path: tmpPath, Err: err}
 	}
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
