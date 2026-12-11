@@ -480,7 +480,7 @@ func TestChownRecursive_ChownsEveryEntryAcrossReaddirBatches(t *testing.T) {
 func deepChain(t *testing.T, depth int) string {
 	t.Helper()
 	root := t.TempDir()
-	name := strings.Repeat("d", 200)
+	name := strings.Repeat("d", 10) // 300 levels stay under PATH_MAX, which Linux CI enforces on mkdirat
 	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	require.NoError(t, err)
 	for range depth {
@@ -514,7 +514,7 @@ func TestChownRecursive_AllocatesInProportionToDepth(t *testing.T) {
 	small := allocatedByChown(t, shallow, uid, gid)
 	large := allocatedByChown(t, deep, uid, gid)
 
-	assert.Less(t, large, 3*small, "allocated %d bytes at depth %d and %d at depth %d", small, depth, large, 2*depth)
+	assert.Less(t, 2*large, 5*small, "allocated %d bytes at depth %d and %d at depth %d", small, depth, large, 2*depth) // 2x linear, 2.9x quadratic
 }
 
 func TestChownRecursive_StopsMidDirectoryOnCancel(t *testing.T) {
@@ -558,6 +558,46 @@ func TestChownRecursive_StopsBeforeTheNextSubdirectoryOnCancel(t *testing.T) {
 	assertOwner(t, root, uid, gid)
 	aKept()
 	bKept()
+}
+
+func withPendingBudget(t *testing.T, names int) {
+	t.Helper()
+	prev := maxPendingBytes
+	maxPendingBytes = names * (1 + stringHeader) // for one-letter names
+	t.Cleanup(func() { maxPendingBytes = prev })
+}
+
+func TestChownRecursive_FailsWhenMoreSubdirectoriesWaitThanTheBudget(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, d), 0o755))
+	}
+	uid, gid := newOwnerFor(t, root)
+	withPendingBudget(t, 4)
+
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	assert.ErrorIs(t, err, errTooWide)
+}
+
+func TestChownRecursive_ReturnsTheBudgetOfADirectoryItLeaves(t *testing.T) {
+	root := t.TempDir()
+	var dirs []string
+	for _, d := range []string{"a", "b"} {
+		for _, sub := range []string{"x", "y"} {
+			dirs = append(dirs, filepath.Join(root, d, sub))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, d, sub), 0o755))
+		}
+	}
+	uid, gid := newOwnerFor(t, root)
+	withPendingBudget(t, 4) // root's two and one child's two wait at once; all six never do
+
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	require.NoError(t, err)
+	for _, d := range dirs {
+		assertOwner(t, d, uid, gid)
+	}
 }
 
 func TestChownDirRecursive_RefusesARootThatIsNotADirectory(t *testing.T) {

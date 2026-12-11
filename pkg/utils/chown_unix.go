@@ -18,7 +18,16 @@ const openDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O
 // O_NOCTTY keeps a tty node from becoming the agent's controlling terminal.
 const openFileFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
 
-var errBecameDir = errors.New("became a directory")
+var (
+	errBecameDir = errors.New("became a directory")
+	errTooWide   = errors.New("too many subdirectories waiting to be walked")
+)
+
+// maxPendingBytes caps the names of subdirectories listed but not yet walked, so a tree
+// with millions of them fails the walk instead of exhausting the agent's memory.
+var maxPendingBytes = 16 << 20
+
+const stringHeader = 16 // what a string costs beside its bytes
 
 // Tests set these to race the walk; left nil, the walk builds no path it does not report.
 var (
@@ -32,12 +41,14 @@ type dirFrame struct {
 	name     string
 	dev, ino uint64
 	subdirs  []string
+	pending  int // bytes subdirs added to chownWalk.pending
 }
 
 type chownWalk struct {
 	uid, gid, linkOwner int
 	archive             bool
 	skipped             int
+	pending             int
 	stack               []*dirFrame // stack[0].name is the root path
 }
 
@@ -121,6 +132,7 @@ func chownTree(ctx context.Context, fd int, root string, uid, gid, linkOwner int
 		}
 		cur := w.stack[len(w.stack)-1]
 		if len(cur.subdirs) == 0 {
+			w.pending -= cur.pending
 			w.stack = w.stack[:len(w.stack)-1]
 			if len(w.stack) == 0 {
 				return w.skipped, nil
@@ -205,6 +217,12 @@ func (w *chownWalk) enterDir(ctx context.Context, fd int, name string) error {
 			return err
 		}
 		if isDir {
+			frame.pending += len(name) + stringHeader
+			w.pending += len(name) + stringHeader
+			if w.pending > maxPendingBytes {
+				entryFailed = true
+				return fmt.Errorf("walk %s: %w", w.path(""), errTooWide)
+			}
 			frame.subdirs = append(frame.subdirs, name)
 		}
 		return nil
