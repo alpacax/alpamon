@@ -21,7 +21,9 @@ func validateEnvironment(env map[string]string) error {
 		}
 		switch name {
 		case "BASHOPTS",
+			"BASH_COMPAT",
 			"BASH_ENV",
+			"CDPATH",
 			"CORECLR_ENABLE_PROFILING",
 			"CORECLR_PROFILER_PATH",
 			"DOTNET_STARTUP_HOOKS",
@@ -39,6 +41,7 @@ func validateEnvironment(env map[string]string) error {
 			"PERL5LIB",
 			"PERL5OPT",
 			"PERLLIB",
+			"POSIXLY_CORRECT",
 			"PROMPT_COMMAND",
 			"PS4",
 			"PYTHONHOME",
