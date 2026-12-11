@@ -3,6 +3,7 @@
 package utils
 
 import (
+	"errors"
 	"math"
 	"os/user"
 	"strconv"
@@ -13,10 +14,11 @@ import (
 )
 
 func TestDemoteValidatesGroup(t *testing.T) {
-	oldUID, oldUser, oldGroup, oldIDs := demoteGetuid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs
+	oldUID, oldUser, oldGroup, oldIDs, oldGOOS := demoteGetuid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs, demoteGOOS
 	t.Cleanup(func() {
-		demoteGetuid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs = oldUID, oldUser, oldGroup, oldIDs
+		demoteGetuid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs, demoteGOOS = oldUID, oldUser, oldGroup, oldIDs, oldGOOS
 	})
+	demoteGOOS = "linux" // darwin substitutes the primary group for an unknown one
 
 	for _, uid := range []int{0, 1000} {
 		for _, tt := range []struct {
@@ -227,4 +229,58 @@ func TestDemotedSysProcAttr_AppliesPlatformCap(t *testing.T) {
 		assert.Len(t, groups, len(groupIds)+1)
 	}
 	assert.Equal(t, uint32(99), groups[0])
+}
+
+func TestDemoteOnDarwinFallsBackToPrimaryGroupWhenGroupIsMissing(t *testing.T) {
+	oldUID, oldGID, oldUser, oldGroup, oldIDs, oldGOOS := demoteGetuid, demoteGetgid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs, demoteGOOS
+	t.Cleanup(func() {
+		demoteGetuid, demoteGetgid, demoteLookupUser, demoteLookupGroup, demoteGroupIDs, demoteGOOS = oldUID, oldGID, oldUser, oldGroup, oldIDs, oldGOOS
+	})
+	groups := map[string]string{"staff": "20", "admin": "80", "wheel": "0"}
+	demoteLookupUser = func(name string) (*user.User, error) {
+		return &user.User{Username: name, Uid: "501", Gid: "20", HomeDir: "/Users/alice"}, nil
+	}
+	demoteLookupGroup = func(name string) (*user.Group, error) {
+		if gid, ok := groups[name]; ok {
+			return &user.Group{Name: name, Gid: gid}, nil
+		}
+		if name == "unreachable" {
+			return nil, errors.New("directory service unavailable")
+		}
+		return nil, user.UnknownGroupError(name)
+	}
+	demoteGroupIDs = func(*user.User) ([]string, error) { return []string{"20", "80"}, nil }
+
+	for _, tt := range []struct {
+		name, goos, group, wantGID, wantErr string
+		agentUID, agentGID                  int
+	}{
+		{name: "missing group on darwin uses primary group", goos: "darwin", group: "alice", wantGID: "20"},
+		{name: "existing group on darwin is kept", goos: "darwin", group: "admin", wantGID: "80"},
+		{name: "existing non-member group on darwin is refused", goos: "darwin", group: "wheel", wantErr: "groupname wheel is not in user alice's group list"},
+		{name: "missing group on linux is refused", goos: "linux", group: "alice", wantErr: "there is no corresponding alice groupname in this server"},
+		{name: "failed group lookup on darwin is refused", goos: "darwin", group: "unreachable", wantErr: "there is no corresponding unreachable groupname in this server"},
+		{name: "missing group on darwin as the same non-root account keeps current credentials", goos: "darwin", group: "alice", agentUID: 501, agentGID: 20},
+		{name: "missing group on darwin as another non-root account is refused", goos: "darwin", group: "alice", agentUID: 502, agentGID: 20, wantErr: "there is no corresponding alice groupname in this server"},
+		{name: "missing group on darwin as the same account under another group is refused", goos: "darwin", group: "alice", agentUID: 501, agentGID: 0, wantErr: "there is no corresponding alice groupname in this server"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			demoteGOOS = tt.goos
+			demoteGetuid = func() int { return tt.agentUID }
+			demoteGetgid = func() int { return tt.agentGID }
+			result, err := Demote("alice", tt.group, DemoteOptions{ValidateGroup: true})
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				assert.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			if tt.agentUID != 0 {
+				assert.Nil(t, result, "non-root execution retains current credentials")
+				return
+			}
+			require.NotNil(t, result)
+			assert.Equal(t, tt.wantGID, strconv.FormatUint(uint64(result.SysProcAttr.Credential.Gid), 10))
+		})
+	}
 }

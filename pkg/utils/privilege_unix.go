@@ -3,9 +3,11 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
+	"runtime"
 	"slices"
 	"strconv"
 	"syscall"
@@ -15,9 +17,11 @@ import (
 
 var (
 	demoteGetuid      = os.Getuid
+	demoteGetgid      = os.Getgid
 	demoteLookupUser  = user.Lookup
 	demoteLookupGroup = user.LookupGroup
 	demoteGroupIDs    = (*user.User).GroupIds
+	demoteGOOS        = runtime.GOOS
 )
 
 // DemotedSysProcAttr is the single entry point for demotions that keep the
@@ -118,8 +122,14 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		return nil, fmt.Errorf("there is no corresponding %s username in this server", username)
 	}
 
+	groupGid := usr.Gid
 	grp, err := demoteLookupGroup(groupname)
-	if err != nil {
+	switch {
+	case err == nil:
+		groupGid = grp.Gid
+	case demoteGOOS == "darwin" && errors.As(err, new(user.UnknownGroupError)) && (isRoot || runsAsPrimaryIdentity(usr)):
+		// The server sends the account name as the group; macOS accounts belong to staff instead.
+	default:
 		return nil, fmt.Errorf("there is no corresponding %s groupname in this server", groupname)
 	}
 
@@ -128,7 +138,7 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		return nil, err
 	}
 
-	gid, err := strconv.ParseUint(grp.Gid, 10, 32)
+	gid, err := strconv.ParseUint(groupGid, 10, 32)
 	if err != nil {
 		return nil, err
 	}
@@ -152,10 +162,15 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		return nil, nil
 	}
 
-	log.Debug().Msgf("Demote permission to match user: %s, group: %s.", username, groupname)
+	log.Debug().Msgf("Demote permission to match user: %s, group: %s (gid %d).", username, groupname, gid)
 
 	return &DemoteResult{
 		SysProcAttr: sysProcAttr,
 		User:        usr,
 	}, nil
+}
+
+// runsAsPrimaryIdentity reports whether the agent runs as usr's uid and primary gid.
+func runsAsPrimaryIdentity(usr *user.User) bool {
+	return usr.Uid == strconv.Itoa(demoteGetuid()) && usr.Gid == strconv.Itoa(demoteGetgid())
 }
