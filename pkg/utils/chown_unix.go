@@ -133,6 +133,7 @@ func chownTree(ctx context.Context, fd int, root string, uid, gid, linkOwner int
 		cur := w.stack[len(w.stack)-1]
 		if len(cur.subdirs) == 0 {
 			w.pending -= cur.pending
+			w.stack[len(w.stack)-1] = nil // the backing array would keep its names alive
 			w.stack = w.stack[:len(w.stack)-1]
 			if len(w.stack) == 0 {
 				return w.skipped, nil

@@ -507,6 +507,9 @@ func allocatedByChown(t *testing.T, root string, uid, gid int) uint64 {
 // A user can nest a chain deep enough that memory growing with the square of the depth
 // would exhaust the root agent, so doubling the depth must about double the allocation.
 func TestChownRecursive_AllocatesInProportionToDepth(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes directory reads allocate at random")
+	}
 	const depth = 150
 	shallow, deep := deepChain(t, depth), deepChain(t, 2*depth)
 	uid, gid := newOwnerFor(t, shallow)
