@@ -5,7 +5,9 @@ package utils
 import (
 	"errors"
 	"math"
+	"os"
 	"os/user"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -280,7 +282,48 @@ func TestDemoteOnDarwinFallsBackToPrimaryGroupWhenGroupIsMissing(t *testing.T) {
 				return
 			}
 			require.NotNil(t, result)
+			assert.Equal(t, uint32(501), result.SysProcAttr.Credential.Uid)
 			assert.Equal(t, tt.wantGID, strconv.FormatUint(uint64(result.SysProcAttr.Credential.Gid), 10))
 		})
 	}
+}
+
+func TestDemoteOnDarwinAcceptsAccountNameAsGroupForTheAgentAccount(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("covers the non-root agent")
+	}
+	current := currentAccountWithoutSameNameGroup(t)
+
+	result, err := Demote(current.Username, current.Username, DemoteOptions{ValidateGroup: true})
+
+	require.NoError(t, err)
+	assert.Nil(t, result, "non-root execution retains current credentials")
+}
+
+func TestDemoteOnDarwinDemotesToTheAccountsPrimaryGroupWhenGroupIsMissing(t *testing.T) {
+	current := currentAccountWithoutSameNameGroup(t)
+	oldUID := demoteGetuid
+	t.Cleanup(func() { demoteGetuid = oldUID })
+	demoteGetuid = func() int { return 0 }
+
+	result, err := Demote(current.Username, current.Username, DemoteOptions{ValidateGroup: true})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, current.Uid, strconv.FormatUint(uint64(result.SysProcAttr.Credential.Uid), 10))
+	assert.Equal(t, current.Gid, strconv.FormatUint(uint64(result.SysProcAttr.Credential.Gid), 10))
+}
+
+func currentAccountWithoutSameNameGroup(t *testing.T) *user.User {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS directory service only")
+	}
+	current, err := user.Current()
+	require.NoError(t, err)
+	_, err = user.LookupGroup(current.Username)
+	if err == nil {
+		t.Skipf("the directory service has a %s group", current.Username)
+	}
+	require.True(t, errors.As(err, new(user.UnknownGroupError)), "group lookup: %v", err)
+	return current
 }
