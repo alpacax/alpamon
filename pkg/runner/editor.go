@@ -1017,7 +1017,9 @@ func chownUserDataDir(ctx context.Context, userDataDir, username, groupname stri
 		return fmt.Errorf("invalid gid: %w", err)
 	}
 
-	return chownTreeNoFollow(ctx, userDataDir, uid, gid)
+	// -1: a hard link the user planted in the tree may name a file outside it.
+	_, err = utils.ChownDirRecursive(ctx, userDataDir, uid, gid, -1)
+	return err
 }
 
 func (m *CodeServerManager) dialSocket() (net.Conn, error) {
