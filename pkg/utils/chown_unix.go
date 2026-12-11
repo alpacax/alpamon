@@ -169,7 +169,6 @@ func chownTree(ctx context.Context, fd int, root string, uid, gid, linkOwner int
 	}
 }
 
-// path joins the names on the stack, then name; only errors and test hooks need it.
 func (w *chownWalk) path(name string) string {
 	parts := make([]string, 0, len(w.stack)+1)
 	for _, f := range w.stack {
