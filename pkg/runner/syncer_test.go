@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -358,4 +360,80 @@ func TestStartupTimeSync(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStartupTimeSyncSkipsUsersAndGroupsSync(t *testing.T) {
+	startupTime.done.Store(false)
+	t.Cleanup(func() { startupTime.done.Store(false) })
+	previousCollect := timeRowSyncer.collect
+	timeRowSyncer.collect = func() (TimeData, error) {
+		return TimeData{Datetime: "2026-12-11T10:01:00Z", Timezone: "UTC", Uptime: 3660}, nil
+	}
+	t.Cleanup(func() { timeRowSyncer.collect = previousCollect })
+
+	timeRequested := make(chan struct{})
+	releaseTime := make(chan struct{})
+	unblockTime := sync.OnceFunc(func() { close(releaseTime) })
+	var timeGets, timePatches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/proc/time/-/sync/":
+			if timeGets.Add(1) == 1 {
+				close(timeRequested)
+			}
+			select {
+			case <-releaseTime:
+			case <-r.Context().Done():
+				return
+			}
+			_, err := io.WriteString(w, `{"id":"1","datetime":"2026-12-11T10:01:00Z","timezone":"UTC","uptime":3750}`)
+			assert.NoError(t, err)
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/proc/time/1/":
+			timePatches.Add(1)
+		case r.Method == http.MethodPost && r.URL.Path == syncCheckURL:
+			_, err := io.WriteString(w, `{"sync_required":[]}`)
+			assert.NoError(t, err)
+		case r.URL.Path == accessPolicyURL:
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/servers/servers/-/sync/" || r.URL.Path == "/api/events/events/":
+			w.WriteHeader(http.StatusOK)
+		default:
+			assert.Fail(t, "unexpected request", "%s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	previousThreads, previousQueue := config.GlobalSettings.HTTPThreads, scheduler.Rqueue
+	config.GlobalSettings.HTTPThreads = 1
+	t.Cleanup(func() {
+		config.GlobalSettings.HTTPThreads, scheduler.Rqueue = previousThreads, previousQueue
+	})
+	session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
+	reporters := scheduler.StartReporters(session, agent.NewContextManager())
+	t.Cleanup(func() { assert.NoError(t, reporters.Shutdown(5*time.Second)) })
+
+	priorityDone := make(chan struct{})
+	safego.Go("test priority inventory sync", func() {
+		defer close(priorityDone)
+		SyncSystemInfo(session, []string{"groups", "users"})
+	}, nil)
+	defer func() {
+		unblockTime()
+		<-priorityDone
+	}()
+	select {
+	case <-priorityDone:
+	case <-timeRequested:
+		t.Fatal("groups and users sync requested the stalled time endpoint")
+	case <-time.After(5 * time.Second):
+		t.Fatal("groups and users sync did not finish")
+	}
+	require.Zero(t, timeGets.Load())
+	require.False(t, startupTime.done.Load())
+
+	unblockTime()
+	SyncSystemInfo(session, nil)
+	assert.EqualValues(t, 1, timeGets.Load())
+	assert.EqualValues(t, 1, timePatches.Load())
+	assert.True(t, startupTime.done.Load())
 }

@@ -253,12 +253,11 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	log.Debug().Msg("Start system information synchronization.")
 
-	skipTime := startupTime.syncIfPending(session)
+	fullSync := len(keys) == 0
+	skipTime := (fullSync || slices.Contains(keys, "time")) && startupTime.syncIfPending(session)
 
 	syncMutex.Lock()
 	defer syncMutex.Unlock()
-
-	fullSync := len(keys) == 0
 
 	// Warn about unknown keys from caller (e.g., info sync command).
 	if !fullSync {
