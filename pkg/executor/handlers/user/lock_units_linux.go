@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 )
 
 const unitShowProperties = "Id,User,LoadState,DynamicUser,Transient,ActiveState,Triggers,Accept"
@@ -158,6 +161,9 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 			}
 		}
 	}
+	// disable-linger stops the account's user manager, so nothing may list it
+	// any more. show loads it from user@.service and resolves User=%i.
+	services = append(services, "user@"+strconv.FormatUint(uid, 10)+".service")
 	var probes []string
 	seen := make(map[string]bool)
 	for _, service := range services {
@@ -175,6 +181,12 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 	for service, props := range extra {
 		properties[service] = props
 	}
+	type nssOwner struct {
+		uid   uint64
+		found bool
+		err   error
+	}
+	nssOwners := make(map[string]nssOwner)
 	var units []accountUnit
 	clear(seen)
 	for _, service := range services {
@@ -187,24 +199,49 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 			continue
 		}
 		owner := props["User"]
-		if owner == "" && props["LoadState"] != "loaded" && props["LoadState"] != "masked" {
-			errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
-			continue
+		if owner == "" {
+			switch props["LoadState"] {
+			case "loaded", "masked":
+			case "not-found", "bad-setting":
+				// systemd starts nothing from a unit file it cannot find or parse.
+				continue
+			default:
+				errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
+				continue
+			}
 		}
 		matches := owner == name || owner == strconv.FormatUint(uid, 10)
 		if owner != "" && owner != "root" && !matches {
 			if ownerUID, err := strconv.ParseUint(owner, 10, 32); err == nil {
 				matches = ownerUID == uid
 			} else {
-				account, err := l.handler.lookupUser(owner)
-				if err != nil || account == nil {
-					if props["DynamicUser"] == "yes" {
-						continue
-					}
+				account, found, err := common.UserExists(l.handler.lookupUser, owner)
+				switch {
+				case err == nil && found && account != nil:
+					matches = account.Uid == strconv.FormatUint(uid, 10)
+				case err != nil || found || strings.ContainsAny(owner[:1], "+0123456789"):
+					// A failed lookup leaves the owner unknown, and older systemd
+					// may read a User= led by a digit or "+" as a uid.
 					errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
 					continue
+				default:
+					// lookupUser reads only /etc/passwd, so ask NSS. Exit 2 means getent
+					// found no account by that name, which can include an unavailable
+					// directory backend; any other result leaves the owner unknown.
+					result, cached := nssOwners[owner]
+					if !cached {
+						result.uid, result.found, result.err = l.nssUID(ctx, owner)
+						nssOwners[owner] = result
+					}
+					if result.err != nil {
+						errs = append(errs, fmt.Errorf("unit_unresolved: %s: %w", service, result.err))
+						continue
+					}
+					if !result.found {
+						continue
+					}
+					matches = result.uid == uid
 				}
-				matches = account.Uid == strconv.FormatUint(uid, 10)
 			}
 		}
 		if !matches {
@@ -220,6 +257,31 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 		units = append(units, unit)
 	}
 	return units, errors.Join(errs...)
+}
+
+func (l *linuxAccountLocker) nssUID(ctx context.Context, name string) (uint64, bool, error) {
+	getent, err := l.resolveTool("getent")
+	if err != nil {
+		return 0, false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	code, output, err := l.handler.Executor.Run(ctx, getent, "passwd", "--", name)
+	if code == 2 {
+		return 0, false, nil
+	}
+	if code != 0 || err != nil {
+		return 0, false, fmt.Errorf("getent exited %d: %s (%v)", code, strings.TrimSpace(output), err)
+	}
+	fields := strings.Split(strings.TrimSpace(output), ":")
+	if len(fields) != 7 {
+		return 0, false, fmt.Errorf("getent returned an invalid passwd entry")
+	}
+	uid, err := strconv.ParseUint(fields[2], 10, 32)
+	if err != nil {
+		return 0, false, fmt.Errorf("getent returned an invalid uid: %w", err)
+	}
+	return uid, true, nil
 }
 
 func (l *linuxAccountLocker) installDropIns(ctx context.Context, name string, units []accountUnit, states map[string]accountLockState, state *accountLockState) error {

@@ -191,6 +191,9 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 	var units []accountUnit
 	var unitErr error
 	if l.systemctl != "" {
+		// Reload so the listing reflects the unit files on disk, before
+		// disable-linger stops the user manager and a reload could unload it.
+		_, reloadErr := l.run(ctx, l.systemctl, "daemon-reload")
 		_, err := l.readFile(filepath.Join("/var/lib/systemd/linger", name))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("account_state_failed: cannot read lingering: %w", err))
@@ -205,6 +208,7 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 		}
 		unitCtx, cancelUnits := context.WithTimeout(ctx, unitWorkTimeout)
 		units, unitErr = l.accountUnits(unitCtx, name, uid)
+		unitErr = errors.Join(reloadErr, unitErr)
 		for _, unit := range units {
 			for _, trigger := range unit.triggers {
 				if !slices.Contains(state.Triggers, trigger) {
@@ -215,7 +219,7 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 		if stateErr == nil && unitCtx.Err() == nil {
 			unitErr = errors.Join(unitErr, l.installDropIns(unitCtx, name, units, states, &state))
 		}
-		_, reloadErr := l.run(unitCtx, l.systemctl, "daemon-reload")
+		_, reloadErr = l.run(unitCtx, l.systemctl, "daemon-reload")
 		unitErr = errors.Join(unitErr, unitCtx.Err(), reloadErr, l.stopServices(unitCtx, name, uid, units))
 		cancelUnits()
 	}
@@ -362,11 +366,12 @@ func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string,
 		return errors.Join(terminateErr, err)
 	}
 	for line := range strings.SplitSeq(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		// logind prints "No users." even with --no-legend.
+		line = strings.TrimSpace(line)
+		if line == "" || line == "No users." {
 			continue
 		}
-		listedUID, err := strconv.ParseUint(fields[0], 10, 32)
+		listedUID, err := strconv.ParseUint(strings.Fields(line)[0], 10, 32)
 		if err != nil || listedUID == uid {
 			return terminateErr
 		}

@@ -115,11 +115,14 @@ func TestAccountLockRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
 			want := [][]string{{"/usr/sbin/usermod", "-L", "--", "deploy"}, {"/usr/sbin/usermod", "-e", "1", "--", "deploy"}}
+			if tc.systemd {
+				want = append(want, []string{"/usr/bin/systemctl", "daemon-reload"})
+			}
 			if tc.linger {
 				want = append(want, []string{"/usr/bin/loginctl", "disable-linger", "--", "1001"})
 			}
 			if tc.systemd {
-				want = append(want, loadedUnitsArgv(), []string{"/usr/bin/systemctl", "list-unit-files", "--type=service", "--no-legend"}, []string{"/usr/bin/systemctl", "daemon-reload"})
+				want = append(want, loadedUnitsArgv(), []string{"/usr/bin/systemctl", "list-unit-files", "--type=service", "--no-legend"}, []string{"/usr/bin/systemctl", "show", "--property=" + unitShowProperties, "--", "user@1001.service"}, []string{"/usr/bin/systemctl", "daemon-reload"})
 				want = append(want, []string{"/usr/bin/loginctl", "terminate-user", "--", "1001"})
 			}
 			assert.Equal(t, want, commandArgv(f.exec))
@@ -333,6 +336,7 @@ func TestAccountLockSystemd(t *testing.T) {
 		{"already absent from logind", "deploy", "0 root\n", true, false},
 		{"logind still owns user", "deploy", "1001 deploy\n", true, true},
 		{"invalid logind output", "deploy", "invalid\n", true, true},
+		{"logind lists no users", "deploy", "No users.\n", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLockFixture(t)
@@ -767,10 +771,11 @@ func TestAccountLockCollectsFailuresBeforeTermination(t *testing.T) {
 	f.l.terminate = func(context.Context, uint64, func(context.Context) error) (int, error) {
 		ended = true
 		calls := commandArgv(f.exec)
-		require.GreaterOrEqual(t, len(calls), 3)
+		require.GreaterOrEqual(t, len(calls), 4)
 		assert.Equal(t, []string{"/usr/sbin/usermod", "-L", "--", "deploy"}, calls[0])
 		assert.Equal(t, []string{"/usr/sbin/usermod", "-e", "1", "--", "deploy"}, calls[1])
-		assert.Equal(t, []string{"/usr/bin/loginctl", "disable-linger", "--", "1001"}, calls[2])
+		assert.Equal(t, []string{"/usr/bin/systemctl", "daemon-reload"}, calls[2])
+		assert.Equal(t, []string{"/usr/bin/loginctl", "disable-linger", "--", "1001"}, calls[3])
 		return 1, errors.New("termination failed")
 	}
 	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
