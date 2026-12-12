@@ -78,7 +78,10 @@ type WebsocketClient struct {
 	connectBackoff *authBackoff
 
 	// workSessions admits governed commands and fences paused sessions.
-	workSessions *WorkSessionRegistry
+	workSessions      *WorkSessionRegistry
+	planStepIdentity  planStepIdentityResolver
+	planStepRefusalMu sync.Mutex
+	planStepRefusals  chan func()
 
 	// onAuthenticated holds a callback invoked from Serve after the
 	// first successful ReadMessage on each new connection. Used by the
@@ -303,6 +306,7 @@ func (wc *WebsocketClient) SetReadDeadline(t time.Time) error {
 
 // RunForever serves the command channel; see Serve.
 func (wc *WebsocketClient) RunForever(ctx context.Context) {
+	safego.Go("plan-step capability reporting", func() { wc.monitorPlanStepCapabilities(ctx) }, nil)
 	wc.Serve(ctx, func(message []byte) bool {
 		return wc.commandRequestHandler(message) == outcomeReconnect
 	})
@@ -357,6 +361,9 @@ func (wc *WebsocketClient) Serve(
 				authenticatedThisConn = true
 				if cb := wc.onAuthenticated.Load(); cb != nil {
 					(*cb)()
+				}
+				if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
+					safego.Go("refresh server capabilities", func() { syncServerData(wc.apiSession) }, nil)
 				}
 			}
 			if handle(message) {
@@ -636,7 +643,12 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		if msg.Command != nil {
 			wc.cancellations.cancel(msg.Command.ID)
 		}
+	case protocol.MessageTypePlanStep:
+		wc.handlePlanStep(message)
 	case protocol.MessageTypeCommand:
+		if hasPlanStepFields(message) {
+			return outcomeContinue
+		}
 		if msg.Command == nil {
 			log.Warn().Msg("Command message without command data")
 			return outcomeContinue
@@ -750,9 +762,14 @@ func (wc *WebsocketClient) WorkSessions() *WorkSessionRegistry {
 }
 
 func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol.CommandData) {
+	wc.submitCommand(command, data, nil)
+}
+
+func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol.CommandData, plan *planStepAdmission) {
 	// Create CommandRunner with dispatcher for direct execution
 	commandRunner := NewCommandRunner(wc, wc.apiSession, command, data, wc.dispatcher)
 	commandRunner.workSessions = wc.workSessions
+	commandRunner.planStep = plan
 
 	// Each handler manages its own timeout; safety net prevents leaked goroutines.
 	// When PoolDefaultTimeout > 0, ensure it always exceeds the longest handler
@@ -768,7 +785,9 @@ func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol
 	baseCtx, cancel := wc.ctxManager.NewContext(safetyTimeout)
 	ctx, state := wc.cancellations.register(baseCtx, command.ID)
 	ctx = context.WithValue(ctx, cancellationRegistryKey{}, &wc.cancellations)
-	commandRunner.finishCancellation = func() (bool, []int) { return wc.cancellations.finish(command.ID, state) }
+	commandRunner.finishCancellation = func() (bool, []int) {
+		return wc.cancellations.unregister(command.ID, state, plan == nil || plan.consumed)
+	}
 
 	err := wc.pool.Submit(baseCtx, func() error {
 		defer cancel()
@@ -782,11 +801,24 @@ func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol
 		// Send failure notification
 		start := time.Now()
 		payload := protocol.NewCommandResponse(false, fmt.Sprintf("Failed to submit command: %v", err), time.Since(start).Seconds(), 1)
-		payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
-		scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),
-			payload,
-			10,
-			time.Time{},
-		)
+		report := func() {
+			reportable := plan == nil || plan.canReportFailure(ctx, wc)
+			payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
+			if !reportable {
+				return
+			}
+			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),
+				payload,
+				10,
+				time.Time{},
+			)
+		}
+		if plan != nil {
+			if !wc.queuePlanStepRefusal(report) {
+				commandRunner.finishCancellation()
+			}
+		} else {
+			report()
+		}
 	}
 }

@@ -203,6 +203,15 @@ func commitAndNotify(data *commitData) {
 		"description": "Committed system information. version: %s"}`, version.Version), 80, time.Time{})
 }
 
+// WithReportBody samples capabilities at delivery, including each queued retry.
+func (data *commitData) WithReportBody(send func(any) bool) {
+	serverPublisher.commission(func() {
+		snapshot := *data
+		snapshot.Capabilities = agentCapabilities()
+		send(&snapshot)
+	})
+}
+
 // collectEssentialData collects only the essential categories (info, os)
 // plus server-level fields (version, pam_version, load). The resulting
 // commitData omits deferred fields via omitempty tags.
@@ -323,23 +332,86 @@ func takeExposureKey(keys []string) (rest []string, exposureOnly bool) {
 	return rest, len(rest) == 0
 }
 
-func syncServerData(session *scheduler.Session) {
-	loadAvg, err := getLoadAverage()
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to retrieve load average.")
-	}
-	entry := commitDefs["server"]
-	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), newServerData(loadAvg), 80, time.Time{})
+type capabilityPublisher struct {
+	mu         sync.Mutex
+	last       []string
+	sending    bool
+	dirty      bool
+	generation uint64
 }
 
-func newServerData(load float64) *ServerData {
+func (p *capabilityPublisher) commission(send func()) {
+	send()
+	p.mu.Lock()
+	p.generation++
+	p.last = nil
+	p.mu.Unlock()
+	notifyCapabilityRefresh()
+}
+
+func (p *capabilityPublisher) publish(force bool, capabilities func() []string, send func([]string) bool) {
+	p.mu.Lock()
+	if p.sending {
+		p.dirty = true
+		p.mu.Unlock()
+		return
+	}
+	p.sending = true
+	generation := p.generation
+	last := p.last
+	p.mu.Unlock()
+
+	current := capabilities()
+	skip := !force && last != nil && slices.Equal(current, last)
+	ok := skip || send(current)
+
+	p.mu.Lock()
+	if ok && p.generation == generation && !p.dirty {
+		p.last = slices.Clone(current)
+	} else {
+		p.last = nil
+	}
+	refresh := p.dirty || p.generation != generation
+	p.dirty = false
+	p.sending = false
+	p.mu.Unlock()
+	if refresh {
+		notifyCapabilityRefresh()
+	}
+}
+
+var serverPublisher capabilityPublisher
+
+func syncServerData(session *scheduler.Session) { publishServerData(session, true) }
+
+func publishServerData(session *scheduler.Session, force bool) {
+	if session == nil || session.Client == nil {
+		return
+	}
+	serverPublisher.publish(force, agentCapabilities, func(capabilities []string) bool {
+		loadAvg, err := getLoadAverage()
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to retrieve load average.")
+		}
+		data := serverDataWithCapabilities(loadAvg, capabilities)
+		entry := commitDefs["server"]
+		_, status, err := session.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), data, 10*time.Second)
+		if err != nil || status < 200 || status >= 300 {
+			log.Warn().Err(err).Int("status", status).Msg("Server data report failed.")
+			return false
+		}
+		return true
+	})
+}
+
+func serverDataWithCapabilities(load float64, capabilities []string) *ServerData {
 	return &ServerData{
 		Version:      version.Version,
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
 		Load:         load,
-		Capabilities: agentCapabilities(),
+		Capabilities: capabilities,
 	}
 }
 

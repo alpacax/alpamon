@@ -206,7 +206,7 @@ func (e *Executor) Execute(ctx context.Context, opts CommandOptions) (int, strin
 	// so it is passed through exactly as given—no expansion here, and no shell
 	// downstream to split words or honor operators.
 	args := opts.Args
-	if opts.ExecFile == nil {
+	if opts.ExecFile == nil && !opts.NoExpand {
 		args = e.expandArgs(opts.Args, env)
 	}
 
@@ -244,7 +244,9 @@ func (e *Executor) Execute(ctx context.Context, opts CommandOptions) (int, strin
 	}
 
 	// Set up privilege demotion if username specified
-	if opts.Username != "" && opts.Username != "root" {
+	if credentials := common.CommandCredentialsFromContext(ctx); credentials != nil {
+		cmd.SysProcAttr = credentials
+	} else if opts.Username != "" && opts.Username != "root" {
 		sysProcAttr, err := e.demotePrivileges(opts.Username, opts.Groupname)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to demote privileges")
@@ -408,6 +410,7 @@ func invokePIDHook(pidHook func(pid int), pid int) {
 
 // CommandOptions defines options for command execution
 type CommandOptions struct {
+	NoExpand   bool              // Pass arguments to the executable verbatim.
 	Args       []string          // Command and arguments
 	Username   string            // Username to run as (empty = current user)
 	Groupname  string            // Group to run as
@@ -601,6 +604,7 @@ func (e *Executor) ExecWithHook(ctx context.Context, args []string, username, gr
 func (e *Executor) ExecWithStreamingHook(ctx context.Context, args []string, username, groupname string, env map[string]string, timeout time.Duration, commandID string, pidHook func(pid int), chunkCallback func(ctx context.Context, content string)) (int, string, error) {
 	return e.Execute(ctx, CommandOptions{
 		Args:          args,
+		NoExpand:      common.LiteralArguments(ctx),
 		Username:      username,
 		Groupname:     groupname,
 		Env:           env,

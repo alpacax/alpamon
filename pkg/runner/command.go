@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -47,6 +48,7 @@ type CommandRunner struct {
 	// workSessions admits commands attributed to a Work Session; with none,
 	// governed commands are refused.
 	workSessions *WorkSessionRegistry
+	planStep     *planStepAdmission
 }
 
 func NewCommandRunner(wsClient *WebsocketClient, apiSession *scheduler.Session, command protocol.Command, data protocol.CommandData, dispatcher CommandDispatcher) *CommandRunner {
@@ -109,21 +111,35 @@ func (cr *CommandRunner) newChunkCallback() func(ctx context.Context, content st
 func (cr *CommandRunner) Run(ctx context.Context) error {
 	var exitCode int
 	var result string
+	if cr.planStep != nil {
+		exitCode = 1
+	}
+	reportFinish := cr.command.ID != ""
+	planStepFinished := false
 	start := time.Now()
 
 	defer func() {
 		var cancelled bool
 		var survivors []int
+		if reportFinish && cr.planStep != nil && !cr.planStep.consumed {
+			reportFinish = cr.planStep.canReportFailure(ctx, cr.wsClient)
+		}
+		if cr.planStep != nil && !planStepFinished && ctx.Err() != nil {
+			commandcancel.FromContext(ctx).Observe()
+		}
 		if cr.finishCancellation != nil {
 			cancelled, survivors = cr.finishCancellation()
 		}
-		if cr.command.ID != "" {
+		if reportFinish {
 			finURL := fmt.Sprintf(eventCommandFinURL, cr.command.ID)
 			payload := protocol.NewCommandResponse(exitCode == 0, result, time.Since(start).Seconds(), exitCode)
 			payload.Cancelled, payload.Survivors = cancelled, survivors
 			// Best-effort hint only (retries and concurrent reporters can
 			// still race); server must reassemble via seq.
 			scheduler.Rqueue.Post(finURL, payload, 11, time.Time{})
+			if cr.planStep != nil && planStepFinished {
+				cr.planStep.recordExit(cr.wsClient.ctxManager.Root(), exitCode)
+			}
 		}
 	}()
 
@@ -155,6 +171,17 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		exitCode = 1
 		result = commandEnvRefusedResult
 		return nil
+	}
+
+	if cr.planStep != nil {
+		credentials, err := cr.planStep.resolveIdentity(cr.command.User, cr.command.Group)
+		if err != nil || credentials == nil {
+			log.Warn().Err(err).Msg("Unable to apply plan-step credentials.")
+			exitCode = 1
+			result = "plan_step execution identity unavailable"
+			return nil
+		}
+		ctx = common.WithCommandCredentials(ctx, credentials)
 	}
 
 	ctx, releaseWorkSession, refusal := cr.admitWorkSession(ctx)
@@ -190,6 +217,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			Groupname:     cr.command.Group,
 			Env:           cr.command.Env,
 			AllowSh:       cr.command.AllowSh,
+			SingleStart:   cr.planStep != nil,
 			ChunkCallback: cr.newChunkCallback(),
 		}
 	case "file":
@@ -231,10 +259,42 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		return nil
 	}
 
+	if cr.planStep != nil {
+		startCtx, err := cr.planStep.admit(ctx, cr.apiSession, cr.command.ID)
+		if errors.Is(err, planstep.ErrConsumed) {
+			// Only the original delivery can report the execution outcome.
+			reportFinish = false
+			log.Info().Str("command_id", cr.command.ID).Msg("Ignored consumed plan-step delivery.")
+			return nil
+		}
+		if errors.Is(err, planstep.ErrNonceConflict) {
+			reportFinish = false
+			cr.wsClient.rejectCommand(cr.command.ID, planstep.ErrNonceConflict.Error())
+			return nil
+		}
+		if err != nil {
+			exitCode = 1
+			result = err.Error()
+			return nil
+		}
+		ctx = startCtx
+	}
+
 	log.Debug().Msgf("Executing %s command: %s", cr.command.Shell, command)
 
+	var planStepStarted bool
+	if cr.planStep != nil {
+		observe := common.ProcessObserverFromContext(ctx)
+		ctx = common.WithProcessObserver(ctx, func(commandID string, pid int) {
+			planStepStarted = true
+			if observe != nil {
+				observe(commandID, pid)
+			}
+		})
+	}
 	var err error
 	exitCode, result, err = cr.dispatcher.Execute(ctx, command, args)
+	planStepFinished = planStepStarted
 	if errors.Is(err, context.Canceled) || errors.Is(err, commandcancel.ErrCancelled) {
 		commandcancel.FromContext(ctx).Observe()
 	}
