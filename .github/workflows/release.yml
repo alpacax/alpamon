@@ -41,7 +41,30 @@ permissions:
   contents: write
 
 jobs:
+  verify-release-ref:
+    name: Verify release ref
+    # A dispatch mirrors packages from Packagecloud and builds nothing.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify tag is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The commit is on main when it is main's head or behind it.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/refs%2Fheads%2Fmain...$GITHUB_SHA?per_page=1" --jq .status)
+          case "$status" in
+            identical|behind) echo "Tag $GITHUB_REF_NAME (${GITHUB_SHA:0:7}) is on main." ;;
+            *)
+              echo "::error::Tag $GITHUB_REF_NAME (${GITHUB_SHA:0:7}) must be created on a commit of main."
+              exit 1
+              ;;
+          esac
+
   build-and-test:
+    needs: [verify-release-ref]
     if: github.event_name == 'push'
     uses: ./.github/workflows/build-and-test.yml
 
