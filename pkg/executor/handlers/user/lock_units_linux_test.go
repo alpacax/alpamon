@@ -480,6 +480,45 @@ func TestAccountLockFirstReloadFails(t *testing.T) {
 	}
 }
 
+func TestAccountLockNSSBudget(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	lines := []string{"worker.service"}
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	// Enough distinct owners that serial 5s lookups would outlast unitWorkTimeout.
+	for i := range 13 {
+		unit := fmt.Sprintf("remote-%02d.service", i)
+		lines = append(lines, unit)
+		setUnitProperty(f, unit, "User", fmt.Sprintf("remote-account-%02d", i))
+	}
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+	f.h.lookupUser = func(name string) (*user.User, error) {
+		if name == "deploy" {
+			return &user.User{Username: name, Uid: "1001"}, nil
+		}
+		return nil, user.UnknownUserError(name)
+	}
+	getents := 0
+	f.exec.beforeRun = func(ctx context.Context, name string, _ []string) {
+		if name == "/usr/bin/getent" {
+			getents++
+			<-ctx.Done()
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+		require.NoError(t, err)
+		assert.Equal(t, 1, code, output)
+		assert.Contains(t, output, "unit_block_failed:")
+		assert.Contains(t, output, "unit_unresolved: remote-12.service")
+		// Three 5s lookups spend the 15s budget; the rest fail without running.
+		assert.Equal(t, 3, getents)
+		for _, root := range f.l.files.unitDirs {
+			assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+		}
+	})
+}
+
 func getentResult(code int, output string) *struct {
 	code   int
 	output string
@@ -699,7 +738,7 @@ func TestAccountLockUnresolvedSocketService(t *testing.T) {
 			setSocketConfig(f, "listener.socket", "[Socket]\nService="+service+"\n")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "User", "")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "LoadState", "not-found")
-			units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+			units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
 			if service == "missing@.service" {
 				// A template systemd cannot load starts no instance.
 				require.NoError(t, err)
@@ -1002,7 +1041,7 @@ func TestAccountUnitDiscoveryBatches(t *testing.T) {
 		names = append(names, fmt.Sprintf("worker-%03d.service", i))
 	}
 	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(names, "\n"), nil)
-	units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+	units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
 	require.NoError(t, err)
 	assert.Empty(t, units)
 	var shows int
@@ -1035,7 +1074,7 @@ func TestAccountUnitDiscoveryBadChunk(t *testing.T) {
 				setUnitProperty(f, name, "User", "deploy")
 				setUnitProperty(f, name, "ActiveState", "active")
 			}
-			units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+			units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
 			require.EqualError(t, err, "unit_unresolved: broken.service: account_command_failed: systemctl exited 1: single failed (<nil>)")
 			assert.Equal(t, []accountUnit{{name: names[0], running: true}, {name: names[2], running: true}}, units)
 			var shows [][]string
@@ -1154,7 +1193,7 @@ Service=worker-actual@.service
 	for _, unit := range []string{"actual@alpamon-lock-probe.service", "worker-actual@alpamon-lock-probe.service"} {
 		setUnitProperty(f, unit, "User", "deploy")
 	}
-	units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+	units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
 	require.NoError(t, err)
 	require.Len(t, units, 2)
 	assert.Equal(t, "actual@.service", units[0].name)

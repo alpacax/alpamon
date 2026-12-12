@@ -207,7 +207,7 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 			}
 		}
 		unitCtx, cancelUnits := context.WithTimeout(ctx, unitWorkTimeout)
-		units, unitErr = l.accountUnits(unitCtx, name, uid)
+		units, unitErr = l.accountUnits(unitCtx, ctx, name, uid)
 		unitErr = errors.Join(reloadErr, unitErr)
 		for _, unit := range units {
 			for _, trigger := range unit.triggers {

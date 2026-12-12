@@ -312,4 +312,37 @@ func TestAccountLockSystemdIntegration(t *testing.T) {
 		t.Log("digit-led User= reported unresolved; the lock failed closed with the password still locked")
 	})
 
+	t.Run("socket triggering a service that is not installed", func(t *testing.T) {
+		socket := "alpamon-lock-orphan.socket"
+		service := "alpamon-lock-orphan.service"
+		// An ordering dependency keeps the socket loaded without starting it,
+		// as a stock socket is when its service is not installed.
+		anchor := "alpamon-lock-orphan-anchor.service"
+		files := map[string]string{
+			socket: "[Socket]\nListenStream=/run/alpamon-lock-orphan.sock\n",
+			anchor: "[Unit]\nAfter=" + socket + "\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n",
+		}
+		for unit, body := range files {
+			require.NoError(t, os.WriteFile(filepath.Join("/etc/systemd/system", unit), []byte(body), 0644))
+		}
+		run("/usr/bin/systemctl", "daemon-reload")
+		run("/usr/bin/systemctl", "start", anchor)
+		require.Contains(t, run("/usr/bin/systemctl", "list-units", "--all", "--no-legend", "--plain", socket), socket)
+		require.Equal(t, "loaded", property(socket, "LoadState"))
+		require.Equal(t, service, property(socket, "Triggers"))
+		require.Equal(t, "not-found", property(service, "LoadState"))
+		changeAccount("lockuser", name)
+		for _, root := range []string{"/run/systemd/system", "/etc/systemd/system"} {
+			_, err := os.Stat(filepath.Join(root, service+".d"))
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		}
+		changeAccount("unlockuser", name)
+		run("/usr/bin/systemctl", "stop", anchor)
+		for unit := range files {
+			require.NoError(t, os.Remove(filepath.Join("/etc/systemd/system", unit)))
+		}
+		run("/usr/bin/systemctl", "daemon-reload")
+		t.Log("loaded socket whose triggered service is not installed did not block the lock")
+	})
+
 }

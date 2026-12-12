@@ -16,6 +16,10 @@ import (
 const unitShowProperties = "Id,User,LoadState,DynamicUser,Transient,ActiveState,Triggers,Accept"
 const unitBatchSize = 128
 
+// NSS lookups share this budget apart from the unit work, so slow lookups
+// cannot use up the time that drop-ins and stops need.
+const nssLookupBudget = 15 * time.Second
+
 type accountUnit struct {
 	name           string
 	transient      bool
@@ -88,7 +92,7 @@ func (l *linuxAccountLocker) unitProperties(ctx context.Context, names []string)
 	return properties, errors.Join(errs...)
 }
 
-func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid uint64) ([]accountUnit, error) {
+func (l *linuxAccountLocker) accountUnits(ctx, lookupCtx context.Context, name string, uid uint64) ([]accountUnit, error) {
 	var names []string
 	seenNames := make(map[string]bool)
 	var errs []error
@@ -187,6 +191,7 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 		err   error
 	}
 	nssOwners := make(map[string]nssOwner)
+	var nssDeadline time.Time
 	var units []accountUnit
 	clear(seen)
 	for _, service := range services {
@@ -230,7 +235,10 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 					// directory backend; any other result leaves the owner unknown.
 					result, cached := nssOwners[owner]
 					if !cached {
-						result.uid, result.found, result.err = l.nssUID(ctx, owner)
+						if nssDeadline.IsZero() {
+							nssDeadline = time.Now().Add(nssLookupBudget)
+						}
+						result.uid, result.found, result.err = l.nssUID(lookupCtx, nssDeadline, owner)
 						nssOwners[owner] = result
 					}
 					if result.err != nil {
@@ -259,14 +267,25 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 	return units, errors.Join(errs...)
 }
 
-func (l *linuxAccountLocker) nssUID(ctx context.Context, name string) (uint64, bool, error) {
+func (l *linuxAccountLocker) nssUID(ctx context.Context, budget time.Time, name string) (uint64, bool, error) {
 	getent, err := l.resolveTool("getent")
 	if err != nil {
 		return 0, false, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	now := time.Now()
+	if !now.Before(budget) {
+		return 0, false, fmt.Errorf("lookup budget spent")
+	}
+	deadline := now.Add(5 * time.Second)
+	if budget.Before(deadline) {
+		deadline = budget
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	code, output, err := l.handler.Executor.Run(ctx, getent, "passwd", "--", name)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, false, fmt.Errorf("getent did not finish: %w", ctxErr)
+	}
 	if code == 2 {
 		return 0, false, nil
 	}
