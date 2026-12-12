@@ -1,9 +1,8 @@
 name: Release commit
 
-# The tag ruleset requires the `release-commit` status from the
-# alpacax-release-check App, so a release tag can only be created on a commit
-# that was pushed to main. Only this job can mint that App's token: the key is
-# in the `release-status` environment, which only main accepts.
+# The release tag ruleset trusts the status that the alpacax-release-check-alpamon App,
+# installed on this repository only, writes on the last commit of each push to
+# main. Its key is in the release-status environment, which only main can use.
 on:
   push:
     branches: [main]
