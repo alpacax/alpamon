@@ -199,7 +199,7 @@ func TestFileUpload_UseBlob_OsFile_NoDoubleClose(t *testing.T) {
 	h := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 	args := &common.CommandArgs{UseBlob: true, Content: srv.URL}
 
-	code, err := h.fileUpload(args, f, 5, "blob.bin", false)
+	code, err := h.fileUpload(t.Context(), args, f, 5, "blob.bin", false)
 	require.NoError(t, err, "fileUpload want nil (regression of v2.1.6 double-close)")
 	assert.Equal(t, http.StatusOK, code, "fileUpload code")
 }
@@ -227,7 +227,7 @@ func TestFileUpload_UseBlob_CloseErrorPropagates(t *testing.T) {
 	h := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 	args := &common.CommandArgs{UseBlob: true, Content: srv.URL}
 
-	_, err := h.fileUpload(args, er, 5, "blob.bin", false)
+	_, err := h.fileUpload(t.Context(), args, er, 5, "blob.bin", false)
 	require.ErrorIs(t, err, closeSentinel, "fileUpload err want chain containing sentinel")
 	assert.Equal(t, 1, er.closeCnt, "errReader.Close call count, want exactly 1 (double-close regression)")
 }
@@ -252,7 +252,7 @@ func TestFileUpload_UseBlob_PutErrorTakesPrecedence(t *testing.T) {
 	// in the window between listener close and the PUT attempt.
 	args := &common.CommandArgs{UseBlob: true, Content: "http://127.0.0.1:0/blob"}
 
-	_, err := h.fileUpload(args, er, 5, "blob.bin", false)
+	_, err := h.fileUpload(t.Context(), args, er, 5, "blob.bin", false)
 	require.Error(t, err, "fileUpload returned nil err, want PUT transport error")
 	assert.NotErrorIs(t, err, closeSentinel, "PUT transport error should take precedence over close error")
 }

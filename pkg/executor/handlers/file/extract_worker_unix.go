@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
@@ -31,7 +32,7 @@ const extractWorkerCommand = "extract"
 func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *syscall.SysProcAttr) error {
 	if sysProcAttr == nil {
 		var status bytes.Buffer
-		if utils.RunExtractWorker(srcPath, destDir, &status) != 0 {
+		if utils.RunExtractWorker(ctx, srcPath, destDir, &status, transferProgress(ctx)) != 0 {
 			return extractFailure(status.String())
 		}
 		return nil
@@ -44,14 +45,11 @@ func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *sys
 
 	cmd := exec.CommandContext(ctx, executable, extractWorkerCommand, srcPath, destDir)
 	cmd.SysProcAttr = sysProcAttr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
 	status := &stderrCap{cap: stderrCapSize}
 	cmd.Stderr = status
-	// Nothing here reads the environment, and the worker runs as the
-	// requesting user, who could otherwise read the agent's environment out
-	// of the worker's own /proc entry.
-	cmd.Env = []string{}
-
-	if runErr := cmd.Run(); runErr != nil {
+	if runErr := runWorkerWithProgress(ctx, cmd); runErr != nil {
 		if msg := strings.TrimSpace(status.buf.String()); msg != "" {
 			return fmt.Errorf("%w: %s", runErr, msg)
 		}

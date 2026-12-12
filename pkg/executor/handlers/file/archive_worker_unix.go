@@ -27,7 +27,7 @@ const archiveWorkerCommand = "archive"
 // builds in-process, because there is no identity to drop to.
 func createArchiveAs(ctx context.Context, destPath string, paths []string, recursive bool, sysProcAttr *syscall.SysProcAttr) (utils.SkippedReport, error) {
 	if sysProcAttr == nil {
-		skipped, err := utils.CreateZip(destPath, paths, recursive)
+		skipped, err := utils.CreateZipWithProgress(ctx, destPath, paths, recursive, transferProgress(ctx))
 		return utils.SkippedReport{Entries: skipped, Total: len(skipped)}, err
 	}
 
@@ -55,12 +55,7 @@ func createArchiveAs(ctx context.Context, destPath string, paths []string, recur
 	cmd.Stdout = archive
 	status := &stderrCap{cap: stderrCapSize}
 	cmd.Stderr = status
-	// The worker reads nothing from the environment, and it runs as the
-	// requesting user, who could otherwise read the agent's environment out
-	// of the worker's own /proc entry.
-	cmd.Env = []string{}
-
-	runErr := cmd.Run()
+	runErr := runWorkerWithProgress(ctx, cmd)
 	if cerr := archive.Close(); runErr == nil && cerr != nil {
 		return utils.SkippedReport{}, cerr
 	}

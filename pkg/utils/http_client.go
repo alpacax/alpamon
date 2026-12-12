@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -95,11 +96,11 @@ func WithoutKeepAlives(rt http.RoundTripper) http.RoundTripper {
 // truncating (which would hide server error details).
 const putMaxResponseSize = 1 << 20 // 1 MiB
 
-// Put issues a PUT request. Pass contentLength=-1 to force chunked transfer.
+// Put issues a PUT request using the caller's context. Pass contentLength=-1 to force chunked transfer.
 //
 // codeql[go/request-forgery]: Intentional - HTTP client for admin-specified URLs
-func Put(url string, body io.Reader, contentLength int64, timeout time.Duration) ([]byte, int, error) {
-	req, err := http.NewRequest(http.MethodPut, url, body) // lgtm[go/request-forgery]
+func Put(ctx context.Context, url string, body io.Reader, contentLength int64) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body) // lgtm[go/request-forgery]
 	if err != nil {
 		return nil, 0, err
 	}
@@ -107,7 +108,7 @@ func Put(url string, body io.Reader, contentLength int64, timeout time.Duration)
 	// bytes/strings readers, which would defeat a caller's -1 chunked opt-in.
 	req.ContentLength = contentLength
 
-	client := &http.Client{Transport: WithoutKeepAlives(transport()), Timeout: timeout}
+	client := &http.Client{Transport: WithoutKeepAlives(transport())}
 
 	resp, err := client.Do(req)
 	if err != nil {

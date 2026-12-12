@@ -3,8 +3,16 @@
 package utils
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
+
+	"github.com/alpacax/alpamon/v2/internal/transferio"
+	"golang.org/x/sys/unix"
 )
 
 // symlinkUnsupported reports whether os.Symlink failed because the host makes no
@@ -17,14 +25,37 @@ func symlinkUnsupported(error) bool { return false }
 // source is the file that was checked. It covers that component only.
 const noFollow = syscall.O_NOFOLLOW
 
-// chmodDir sets mode on the directory at path without following a link that
-// may have taken its place since it was checked: a handle opened with
-// O_NOFOLLOW is the directory itself, and fchmod acts on the handle.
-func chmodDir(path string, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+// chmodDir opens the entry relative to its parent and applies the mode to the
+// open directory.
+func chmodDir(path string, mode os.FileMode, useDefault bool) error {
+	parent, err := transferio.OpenDirectoryForLookup(filepath.Dir(path), unix.O_NOFOLLOW)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	return f.Chmod(mode)
+	defer func() { _ = unix.Close(parent) }()
+	dir, err := unix.Openat(parent, filepath.Base(path), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	if useDefault {
+		mode, err = transferio.CreationMode(dir, 0755, mode)
+		if err != nil {
+			return err
+		}
+	}
+	return unix.Fchmod(dir, uint32(mode.Perm()))
+}
+
+// Read the inherited umask in a separate process so concurrent extractions
+// never change the agent's mask.
+func defaultExtractionMode(ctx context.Context) (os.FileMode, error) {
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "umask")
+	cmd.Env = []string{}
+	output, err := cmd.Output()
+	if err != nil {
+		return 0, err
+	}
+	mask, err := strconv.ParseUint(strings.TrimSpace(string(output)), 8, 32)
+	return 0755 &^ os.FileMode(mask), err
 }

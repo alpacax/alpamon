@@ -22,7 +22,7 @@ import (
 // goes missing.
 func requireZip(t *testing.T, dest string, paths []string, recursive bool) {
 	t.Helper()
-	skipped, err := CreateZip(dest, paths, recursive)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, paths, recursive, nil)
 	require.NoError(t, err)
 	require.Empty(t, skipped)
 }
@@ -791,7 +791,7 @@ func TestCreateZipAndUnzip_SelfReferentialLinkSurvives(t *testing.T) {
 		t.Skip("Unix-specific behavior")
 	}
 
-	// The host allows x -> x on disk, so CreateZip archives it and the round
+	// The host allows x -> x on disk, so the archive stores it and the round
 	// trip must not end in a rejection.
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")
@@ -1306,16 +1306,16 @@ func TestUnzip_ErrorNamesTheEntry(t *testing.T) {
 
 func TestIsEmptyDir(t *testing.T) {
 	dir := t.TempDir()
-	empty, err := isEmptyDir(dir)
+	empty, err := isEmptyDir(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, empty)
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), nil, 0644))
-	empty, err = isEmptyDir(dir)
+	empty, err = isEmptyDir(t.Context(), dir)
 	require.NoError(t, err)
 	assert.False(t, empty)
 
-	_, err = isEmptyDir(filepath.Join(dir, "missing"))
+	_, err = isEmptyDir(t.Context(), filepath.Join(dir, "missing"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
