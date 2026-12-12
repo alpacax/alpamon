@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -451,7 +454,7 @@ func TestCompareUserDataDetectRealChanges(t *testing.T) {
 		"ShadowExpireDate change should be detected")
 }
 
-func TestTimeDataGetComparableData(t *testing.T) {
+func TestTimeDataGetData(t *testing.T) {
 	timeData := TimeData{
 		ID:       "test-id",
 		Datetime: "2024-01-01T00:00:00Z",
@@ -465,39 +468,47 @@ func TestTimeDataGetComparableData(t *testing.T) {
 	assert.Equal(t, "2024-01-01T00:00:00Z", data.Datetime)
 	assert.Equal(t, "Asia/Seoul", data.Timezone)
 	assert.Equal(t, uint64(86400), data.Uptime)
-
-	// GetComparableData should only include Timezone (for comparison)
-	comparable := timeData.GetComparableData().(TimeData)
-	assert.Equal(t, "Asia/Seoul", comparable.Timezone)
-	assert.Empty(t, comparable.Datetime, "GetComparableData should exclude Datetime")
-	assert.Equal(t, uint64(0), comparable.Uptime, "GetComparableData should exclude Uptime")
 }
 
-func TestTimeDataComparisonIgnoresDatetime(t *testing.T) {
-	// Two TimeData with same timezone but different datetime/uptime
-	time1 := TimeData{
-		Datetime: "2024-01-01T00:00:00Z",
-		Timezone: "Asia/Seoul",
-		Uptime:   86400,
+func TestTimeDataComparison(t *testing.T) {
+	remote := TimeData{Datetime: "2026-12-11T09:00:00Z", Timezone: "UTC", Uptime: 3600}
+	for _, tt := range []struct {
+		name     string
+		datetime string
+		uptime   uint64
+		timezone string
+		equal    bool
+	}{
+		{"new boot an hour later", "2026-12-11T10:01:00Z", 3660, "UTC", false},
+		{"same boot after update", "2026-12-11T10:01:00Z", 7260, "UTC", true},
+		{"60 seconds ahead", "2026-12-11T10:01:00Z", 7200, "UTC", true},
+		{"60 seconds behind", "2026-12-11T10:01:00Z", 7320, "UTC", true},
+		{"120 second boundary", "2026-12-11T10:02:00Z", 7200, "UTC", true},
+		{"beyond 120 seconds", "2026-12-11T10:02:01Z", 7200, "UTC", false},
+		{"timezone changed", "2026-12-11T19:00:00+09:00", 7200, "KST", false},
+		{"zero uptime", "2026-12-11T08:00:00Z", 0, "UTC", true},
+		{"missing datetime", "", 7200, "UTC", false},
+		{"invalid datetime", "invalid", 7200, "UTC", false},
+		{"invalid uptime", "2026-12-11T10:00:00Z", ^uint64(0), "UTC", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			current := TimeData{Datetime: tt.datetime, Timezone: tt.timezone, Uptime: tt.uptime}
+			assert.Equal(t, tt.equal, cmp.Equal(current.GetComparableData(), remote.GetComparableData()))
+			assert.Equal(t, tt.equal, cmp.Equal(remote.GetComparableData(), current.GetComparableData()))
+		})
 	}
-	time2 := TimeData{
-		Datetime: "2024-01-01T01:00:00Z",
-		Timezone: "Asia/Seoul",
-		Uptime:   90000,
-	}
+}
 
-	// Comparable data should be equal (only Timezone matters)
-	assert.Equal(t, time1.GetComparableData(), time2.GetComparableData(),
-		"Same timezone with different datetime/uptime should be equal for comparison")
+func TestSyncRequiredKeysChecksTimeWhenHashesMatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, syncCheckURL, r.URL.Path)
+		_, err := w.Write([]byte(`{"sync_required":[]}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(srv.Close)
 
-	// Different timezone should be detected
-	time3 := TimeData{
-		Datetime: "2024-01-01T00:00:00Z",
-		Timezone: "US/Pacific",
-		Uptime:   86400,
-	}
-	assert.NotEqual(t, time1.GetComparableData(), time3.GetComparableData(),
-		"Different timezone should be detected")
+	session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
+	assert.Equal(t, []string{"time"}, syncRequiredKeys(session, collectSnapshot([]string{"os", "time"})))
 }
 
 func TestOtherTypesGetComparableData(t *testing.T) {

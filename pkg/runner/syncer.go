@@ -43,10 +43,11 @@ var syncers = []syncable{
 	&singleRowSyncer[SystemData]{key: "info", collect: getSystemData},
 	&singleRowSyncer[OSData]{key: "os", collect: getOsData},
 	&singleRowSyncer[TimeData]{
-		key:     "time",
-		collect: getTimeData,
+		key:          "time",
+		collect:      getTimeData,
+		decodeRemote: decodeTimeData,
 		hashTransform: func(td TimeData) any {
-			return td.GetComparableData()
+			return TimeData{Timezone: td.Timezone}
 		},
 	},
 	&multiRowSyncer[GroupData]{key: "groups", collect: getGroupData},
@@ -67,6 +68,7 @@ var syncers = []syncable{
 type singleRowSyncer[T ComparableData] struct {
 	key           string
 	collect       func() (T, error)
+	decodeRemote  func([]byte) (T, error)
 	hashTransform func(T) any
 }
 
@@ -103,7 +105,12 @@ func (s *singleRowSyncer[T]) syncData(session *scheduler.Session, data any, hash
 	switch statusCode {
 	case http.StatusOK:
 		var remote T
-		if err := json.Unmarshal(resp, &remote); err != nil {
+		if s.decodeRemote != nil {
+			remote, err = s.decodeRemote(resp)
+		} else {
+			err = json.Unmarshal(resp, &remote)
+		}
+		if err != nil {
 			log.Error().Err(err).Msgf("Failed to unmarshal remote data for %s.", s.key)
 			return
 		}
@@ -113,6 +120,27 @@ func (s *singleRowSyncer[T]) syncData(session *scheduler.Session, data any, hash
 	default:
 		log.Error().Msgf("Unexpected HTTP %d when syncing %s.", statusCode, s.key)
 	}
+}
+
+func decodeTimeData(data []byte) (TimeData, error) {
+	var row struct {
+		ID       string          `json:"id"`
+		Timezone string          `json:"timezone"`
+		Datetime json.RawMessage `json:"datetime"`
+		Uptime   json.RawMessage `json:"uptime"`
+	}
+	if err := json.Unmarshal(data, &row); err != nil {
+		return TimeData{}, err
+	}
+	remote := TimeData{ID: row.ID, Timezone: row.Timezone}
+	var datetime string
+	var uptime *uint64
+	// Keep the row ID when a time field is unusable so a PATCH can repair the row.
+	if json.Unmarshal(row.Datetime, &datetime) == nil && json.Unmarshal(row.Uptime, &uptime) == nil && uptime != nil {
+		remote.Datetime = datetime
+		remote.Uptime = *uptime
+	}
+	return remote, nil
 }
 
 // multiRowSyncer handles categories with multiple data rows (users, groups, etc.).
