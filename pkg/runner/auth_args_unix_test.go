@@ -368,13 +368,9 @@ func TestWait(t *testing.T) {
 		distinct := req
 		distinct.PID, distinct.RequestID = 46, "46"
 		separate, _ := startPAMFrame(t, am, sudoArgsFrame(t, distinct, `,"args":["p","a","b"]`), nil)
-		require.Equal(t, wantInterim, separate.interim(t))
-		posts = api.postsTo("/sudo-approval/")
-		require.Len(t, posts, 3)
-		verdict := serverVerdict(distinct, true, "")
-		verdict.ApprovalNonce = posts[2].body["approval_nonce"].(string)
-		require.NoError(t, am.HandleSudoApprovalResponse(verdict))
-		assert.Contains(t, separate.output(t), `"approved":true`)
+		synctest.Wait()
+		assert.Len(t, api.postsTo("/sudo-approval/"), 2, "the duplicate must not send another POST")
+		assert.Contains(t, separate.output(t), `"error_code":"`+sudoCodeAlreadyWaiting+`"`)
 
 		require.NoError(t, first.conn.Close())
 		<-first.done
@@ -385,13 +381,13 @@ func TestWait(t *testing.T) {
 		current, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a","b"]`), nil)
 		require.Equal(t, wantInterim, current.interim(t))
 		posts = api.postsTo("/sudo-approval/")
-		require.Len(t, posts, 4)
-		assert.Equal(t, []any{"p", "a", "b"}, posts[3].body["args"])
-		assert.Equal(t, "other", posts[3].body["runas_user"])
+		require.Len(t, posts, 3)
+		assert.Equal(t, []any{"p", "a", "b"}, posts[2].body["args"])
+		assert.Equal(t, "other", posts[2].body["runas_user"])
 		assert.Error(t, am.HandleSudoApprovalResponse(stale))
 
 		good := serverVerdict(req, true, "")
-		good.ApprovalNonce = posts[3].body["approval_nonce"].(string)
+		good.ApprovalNonce = posts[2].body["approval_nonce"].(string)
 		require.NoError(t, am.HandleSudoApprovalResponse(good))
 		good.ApprovalNonce = ""
 		assert.Equal(t, wantInterim+marshalResponse(t, good), current.output(t))
@@ -410,6 +406,34 @@ func TestWait(t *testing.T) {
 			assert.NotContains(t, end.body, "args")
 			assert.Equal(t, "p a b", end.body["command"])
 		}
+	})
+}
+
+func TestWaitContinuesAfterPIDReuseWithDifferentArgumentBoundaries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := &fakeAlpacon{approvalBody: pendingBody(300)}
+		am := newHoldTestManager(t, api)
+		req := holdTestRequest("44", true)
+		req.Command = "p a b"
+
+		old, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a b"]`), nil)
+		require.Equal(t, wantInterim, old.interim(t))
+		current, socket := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a","b"]`), nil)
+		require.Equal(t, wantInterim, current.interim(t))
+		assert.Equal(t, wantInterim, old.output(t))
+		assert.Empty(t, api.postsTo("/wait-ended/"))
+
+		verdict := serverVerdict(req, true, "")
+		assert.ErrorContains(t, am.HandleSudoApprovalResponse(verdict), "ended wait")
+		assert.Equal(t, 1, socket.writeCount(), "late verdict reached the successor")
+
+		posts := api.postsTo("/sudo-approval/")
+		require.Len(t, posts, 2)
+		verdict.ApprovalNonce = posts[1].body["approval_nonce"].(string)
+		require.NoError(t, am.HandleSudoApprovalResponse(verdict))
+		verdict.ApprovalNonce = ""
+		assert.Equal(t, wantInterim+marshalResponse(t, verdict), current.output(t))
+		assert.Empty(t, api.postsTo("/wait-ended/"))
 	})
 }
 
