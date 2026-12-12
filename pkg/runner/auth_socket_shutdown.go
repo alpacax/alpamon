@@ -2,13 +2,16 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/internal/safego"
@@ -60,6 +63,8 @@ const (
 	authRequestReadTimeout = time.Second
 )
 
+const sudoJSONCodeUnitSize = len(`\u0000`)
+
 type sudoArgumentFields struct {
 	Command json.RawMessage `json:"command"`
 	Args    json.RawMessage `json:"args"`
@@ -105,7 +110,11 @@ func readAuthRequest(reader io.Reader, started func()) (data []byte, err error) 
 	var frame json.RawMessage
 	if err := decoder.Decode(&frame); err != nil {
 		var syntaxError *json.SyntaxError
-		if authSudoArgsReadLimit-limited.N >= authSocketReadBufferSize && !errors.As(err, &syntaxError) {
+		if errors.As(err, &syntaxError) {
+			if syntaxError.Offset > authSocketReadBufferSize {
+				return nil, errAuthFrameTooLarge
+			}
+		} else if authSudoArgsReadLimit-limited.N >= authSocketReadBufferSize {
 			return nil, errAuthFrameTooLarge
 		}
 		return nil, err
@@ -129,6 +138,9 @@ func readAuthRequest(reader io.Reader, started func()) (data []byte, err error) 
 // decodeSudoArgs returns nil for absent or invalid arguments. A present empty
 // list stays non-nil so the POST can distinguish it from omission.
 func decodeSudoArgs(raw json.RawMessage) []string {
+	if !utf8.Valid(raw) || !validSudoSurrogateEscapes(raw) {
+		return nil
+	}
 	var words []*string
 	if err := json.Unmarshal(raw, &words); err != nil || words == nil {
 		return nil
@@ -141,6 +153,42 @@ func decodeSudoArgs(raw json.RawMessage) []string {
 		args[i] = *word
 	}
 	return args
+}
+
+// The JSON decoder replaces unpaired surrogates with U+FFFD, which the
+// argument format also uses as an escape marker.
+func validSudoSurrogateEscapes(raw []byte) bool {
+	for {
+		offset := bytes.IndexByte(raw, '\\')
+		if offset < 0 {
+			return true
+		}
+		escape := raw[offset:]
+		if len(escape) < 2 {
+			return false
+		}
+		raw = escape[2:]
+		unit := sudoJSONCodeUnit(escape)
+		if !utf16.IsSurrogate(unit) {
+			continue
+		}
+		rest := escape[sudoJSONCodeUnitSize:]
+		if utf16.DecodeRune(unit, sudoJSONCodeUnit(rest)) == utf8.RuneError {
+			return false
+		}
+		raw = rest[sudoJSONCodeUnitSize:]
+	}
+}
+
+func sudoJSONCodeUnit(escape []byte) rune {
+	if len(escape) < sudoJSONCodeUnitSize || escape[0] != '\\' || escape[1] != 'u' {
+		return utf8.RuneError
+	}
+	unit, err := strconv.ParseUint(string(escape[2:sudoJSONCodeUnitSize]), 16, 16)
+	if err != nil {
+		return utf8.RuneError
+	}
+	return rune(unit)
 }
 
 func validSudoArg(arg string) bool {

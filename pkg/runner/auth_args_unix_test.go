@@ -40,6 +40,8 @@ func TestRelay(t *testing.T) {
 		htmlArg            = "<>&\xe2\x80\xa8\xe2\x80\xa9"
 		htmlArgsJSON       = `["p","` + htmlArg + `"]`
 		htmlPostArg        = `\u003c\u003e\u0026\u2028\u2029`
+		invalidUTF8Args    = `["p","` + "\xff\xff" + `"]`
+		unpairedHighArgs   = `["p","\ud800\ud800"]`
 	)
 	type relayCase struct {
 		name, fields, command, args                string
@@ -55,6 +57,14 @@ func TestRelay(t *testing.T) {
 		{name: "null command with empty word", fields: `,"command":null,"args":[""]`},
 		{name: "empty command disagrees", fields: `,"command":"","args":["p"]`},
 		{name: "disagreement", fields: `,"command":"p ","args":["p"]`, command: "p "},
+		{name: "invalid UTF-8 with command", fields: `,"command":"p ��","args":` + invalidUTF8Args, command: "p ��"},
+		{name: "invalid UTF-8 without command", fields: `,"args":` + invalidUTF8Args, denied: true},
+		{name: "escaped replacement characters", fields: `,"args":["p","\ufffd\ufffd"]`, command: "p ��", args: `["p","��"]`},
+		{name: "unpaired high surrogates with command", fields: `,"command":"p ��","args":` + unpairedHighArgs, command: "p ��"},
+		{name: "unpaired high surrogates without command", fields: `,"args":` + unpairedHighArgs, denied: true},
+		{name: "unpaired low surrogates", fields: `,"args":["p","\uDC00\udfff"]`, denied: true},
+		{name: "escaped surrogate pair", fields: `,"args":["p","\ud83d\uDe00"]`, command: "p 😀", args: `["p","😀"]`},
+		{name: "literal surrogate escape text", fields: `,"args":["p","\\ud800"]`, command: `p \ud800`, args: `["p","\\ud800"]`},
 		{
 			name: "HTML and Unicode separator escapes", fields: `,"args":` + htmlArgsJSON,
 			command: "p " + htmlArg, args: htmlArgsJSON,
@@ -220,6 +230,114 @@ func TestSplit(t *testing.T) {
 	}
 }
 
+func TestSplitSyntaxErrorOffset(t *testing.T) {
+	padding := strings.Repeat(" ", 8192)
+	t.Run("outside legacy limit", func(t *testing.T) {
+		_, err := readAuthRequest(strings.NewReader(padding+"!"), func() {})
+		assert.ErrorIs(t, err, errAuthFrameTooLarge)
+	})
+	t.Run("inside legacy limit", func(t *testing.T) {
+		_, err := readAuthRequest(strings.NewReader("!"+padding), func() {})
+		var syntaxError *json.SyntaxError
+		require.ErrorAs(t, err, &syntaxError)
+		assert.EqualValues(t, 1, syntaxError.Offset)
+	})
+	t.Run("at legacy limit", func(t *testing.T) {
+		_, err := readAuthRequest(strings.NewReader(padding[1:]+"!"), func() {})
+		var syntaxError *json.SyntaxError
+		require.ErrorAs(t, err, &syntaxError)
+		assert.EqualValues(t, 8192, syntaxError.Offset)
+	})
+}
+
+func TestLateSudoVerdictKeepsArgumentBoundaries(t *testing.T) {
+	const (
+		command = `,"command":"p a b"`
+		joined  = `,"args":["p","a b"]`
+		split   = `,"args":["p","a","b"]`
+	)
+	for _, tc := range []struct {
+		name, oldArgs, newArgs string
+		approved               bool
+	}{
+		{name: "different boundaries", oldArgs: joined, newArgs: split},
+		{name: "previous arguments present", oldArgs: joined},
+		{name: "current arguments present", newArgs: joined},
+		{name: "same arguments", oldArgs: joined, newArgs: joined, approved: true},
+		{name: "legacy pair", approved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newHoldTestManager(t, &fakeAlpacon{approvalBody: `{"status":"mfa_required"}`})
+				req := holdTestRequest("44", false)
+				req.Command = "p a b"
+				old, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, command+tc.oldArgs), nil)
+				<-old.done
+				assert.Contains(t, old.output(t), `"reason":"Response timeout"`)
+
+				current, socket := startPAMFrame(t, am, sudoArgsFrame(t, req, command+tc.newArgs), nil)
+				synctest.Wait()
+				verdict := serverVerdict(req, true, "")
+				err := am.HandleSudoApprovalResponse(verdict)
+				if tc.approved {
+					require.NoError(t, err)
+					assert.Equal(t, marshalResponse(t, verdict), current.output(t))
+					return
+				}
+				assert.Error(t, err)
+				assert.Zero(t, socket.writeCount(), "late verdict reached the successor")
+				<-current.done
+				assert.Contains(t, current.output(t), `"reason":"Response timeout"`)
+			})
+		})
+	}
+
+	t.Run("different boundaries after held wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			am := newHoldTestManager(t, &fakeAlpacon{approvalBody: pendingBody(300)})
+			req := holdTestRequest("44", true)
+			req.Command = "p a b"
+			old, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, command+joined), nil)
+			require.Equal(t, wantInterim, old.interim(t))
+			require.NoError(t, old.conn.Close())
+			<-old.done
+			synctest.Wait()
+
+			current, socket := startPAMFrame(t, am, sudoArgsFrame(t, req, command+split), nil)
+			require.Equal(t, wantInterim, current.interim(t))
+			err := am.HandleSudoApprovalResponse(serverVerdict(req, true, ""))
+			assert.ErrorContains(t, err, "ended wait")
+			assert.Equal(t, 1, socket.writeCount(), "the successor must only receive its interim frame")
+			require.NoError(t, current.conn.Close())
+			<-current.done
+		})
+	})
+}
+
+func TestSudoVerdictAllowsDifferentCommandAfterPIDReuse(t *testing.T) {
+	for _, tc := range []struct{ name, oldArgs string }{
+		{name: "previous arguments present", oldArgs: `,"args":["q"]`},
+		{name: "legacy previous request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newHoldTestManager(t, &fakeAlpacon{approvalBody: `{"status":"mfa_required"}`})
+				req := holdTestRequest("44", false)
+				old, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"command":"q"`+tc.oldArgs), nil)
+				<-old.done
+				assert.Contains(t, old.output(t), `"reason":"Response timeout"`)
+
+				req.Command = "p a b"
+				current, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"command":"p a b","args":["p","a b"]`), nil)
+				synctest.Wait()
+				verdict := serverVerdict(req, true, "")
+				require.NoError(t, am.HandleSudoApprovalResponse(verdict))
+				assert.Equal(t, marshalResponse(t, verdict), current.output(t))
+			})
+		})
+	}
+}
+
 func TestWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := &fakeAlpacon{
@@ -243,9 +361,20 @@ func TestWait(t *testing.T) {
 
 		duplicate := req
 		duplicate.PID, duplicate.RequestID = 45, "45"
-		dup, _ := startPAMFrame(t, am, sudoArgsFrame(t, duplicate, `,"args":["p","a","b"]`), nil)
+		dup, _ := startPAMFrame(t, am, sudoArgsFrame(t, duplicate, `,"args":["p","a b"]`), nil)
 		assert.Contains(t, dup.output(t), `"error_code":"`+sudoCodeAlreadyWaiting+`"`)
 		require.Len(t, api.postsTo("/sudo-approval/"), 2)
+
+		distinct := req
+		distinct.PID, distinct.RequestID = 46, "46"
+		separate, _ := startPAMFrame(t, am, sudoArgsFrame(t, distinct, `,"args":["p","a","b"]`), nil)
+		require.Equal(t, wantInterim, separate.interim(t))
+		posts = api.postsTo("/sudo-approval/")
+		require.Len(t, posts, 3)
+		verdict := serverVerdict(distinct, true, "")
+		verdict.ApprovalNonce = posts[2].body["approval_nonce"].(string)
+		require.NoError(t, am.HandleSudoApprovalResponse(verdict))
+		assert.Contains(t, separate.output(t), `"approved":true`)
 
 		require.NoError(t, first.conn.Close())
 		<-first.done
@@ -256,13 +385,13 @@ func TestWait(t *testing.T) {
 		current, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a","b"]`), nil)
 		require.Equal(t, wantInterim, current.interim(t))
 		posts = api.postsTo("/sudo-approval/")
-		require.Len(t, posts, 3)
-		assert.Equal(t, []any{"p", "a", "b"}, posts[2].body["args"])
-		assert.Equal(t, "other", posts[2].body["runas_user"])
+		require.Len(t, posts, 4)
+		assert.Equal(t, []any{"p", "a", "b"}, posts[3].body["args"])
+		assert.Equal(t, "other", posts[3].body["runas_user"])
 		assert.Error(t, am.HandleSudoApprovalResponse(stale))
 
 		good := serverVerdict(req, true, "")
-		good.ApprovalNonce = posts[2].body["approval_nonce"].(string)
+		good.ApprovalNonce = posts[3].body["approval_nonce"].(string)
 		require.NoError(t, am.HandleSudoApprovalResponse(good))
 		good.ApprovalNonce = ""
 		assert.Equal(t, wantInterim+marshalResponse(t, good), current.output(t))
