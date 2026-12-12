@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -31,6 +34,15 @@ type syncable interface {
 	syncData(session *scheduler.Session, data any, hash string)
 }
 
+var timeRowSyncer = &singleRowSyncer[TimeData]{
+	key:          "time",
+	collect:      getTimeData,
+	decodeRemote: decodeTimeData,
+	hashTransform: func(td TimeData) any {
+		return TimeData{Timezone: td.Timezone}
+	},
+}
+
 // syncers registers all 9 syncable data categories.
 // server and firewall are handled separately.
 //
@@ -42,14 +54,7 @@ type syncable interface {
 var syncers = []syncable{
 	&singleRowSyncer[SystemData]{key: "info", collect: getSystemData},
 	&singleRowSyncer[OSData]{key: "os", collect: getOsData},
-	&singleRowSyncer[TimeData]{
-		key:          "time",
-		collect:      getTimeData,
-		decodeRemote: decodeTimeData,
-		hashTransform: func(td TimeData) any {
-			return TimeData{Timezone: td.Timezone}
-		},
-	},
+	timeRowSyncer,
 	&multiRowSyncer[GroupData]{key: "groups", collect: getGroupData},
 	&multiRowSyncer[UserData]{
 		key:     "users",
@@ -122,23 +127,96 @@ func (s *singleRowSyncer[T]) syncData(session *scheduler.Session, data any, hash
 	}
 }
 
+type startupTimeSync struct {
+	mu   sync.Mutex
+	done atomic.Bool
+}
+
+// syncIfPending reports whether the startup attempt owns time for this sync.
+func (s *startupTimeSync) syncIfPending(session *scheduler.Session) bool {
+	if s.done.Load() {
+		return false
+	}
+	if !s.mu.TryLock() {
+		// Another sync can proceed with the rest of its inventory while startup sends time.
+		return !s.done.Load()
+	}
+	defer s.mu.Unlock()
+	if s.done.Load() {
+		return false
+	}
+
+	current, err := timeRowSyncer.collect()
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to collect startup time sample.")
+		return true
+	}
+	if sendStartupTime(session, current) {
+		s.done.Store(true)
+	}
+	return true
+}
+
+func sendStartupTime(session *scheduler.Session, current TimeData) bool {
+	entry := timeRowSyncer.Def()
+	resp, status, err := session.Get(utils.JoinPath(entry.URL, entry.URLSuffix), scheduler.DefaultRequestTimeout)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to read time at startup.")
+		return false
+	}
+
+	method, url := http.MethodPost, entry.URL
+	switch status {
+	case http.StatusOK:
+		remote, err := decodeTimeData(resp)
+		if err != nil {
+			log.Warn().Err(err).Msg("Failed to decode time at startup.")
+			return false
+		}
+		if current.sameSample(remote) {
+			return true
+		}
+		method, url = http.MethodPatch, entry.URL+remote.ID+"/"
+	case http.StatusNotFound:
+		// Create the first time row.
+	default:
+		log.Warn().Int("status", status).Msg("Unexpected response when reading time at startup.")
+		return false
+	}
+
+	headers := syncHashHeader(timeRowSyncer.ComputeHash(current))
+	_, status, _, err = session.RequestWithHeaders(method, url, current.GetData(), scheduler.DefaultRequestTimeout, headers)
+	if err != nil || status < 200 || status >= 300 {
+		log.Warn().Err(err).Int("status", status).Msg("Failed to write time at startup.")
+		return false
+	}
+	return true
+}
+
 func decodeTimeData(data []byte) (TimeData, error) {
 	var row struct {
 		ID       string          `json:"id"`
-		Timezone string          `json:"timezone"`
+		Timezone json.RawMessage `json:"timezone"`
 		Datetime json.RawMessage `json:"datetime"`
 		Uptime   json.RawMessage `json:"uptime"`
 	}
 	if err := json.Unmarshal(data, &row); err != nil {
 		return TimeData{}, err
 	}
-	remote := TimeData{ID: row.ID, Timezone: row.Timezone}
+	if row.ID == "" {
+		return TimeData{}, errors.New("time row is missing its ID")
+	}
+	remote := TimeData{ID: row.ID}
 	var datetime string
 	var uptime *uint64
+	var timezone *string
 	// Keep the row ID when a time field is unusable so a PATCH can repair the row.
-	if json.Unmarshal(row.Datetime, &datetime) == nil && json.Unmarshal(row.Uptime, &uptime) == nil && uptime != nil {
+	if json.Unmarshal(row.Datetime, &datetime) == nil &&
+		json.Unmarshal(row.Uptime, &uptime) == nil && uptime != nil &&
+		json.Unmarshal(row.Timezone, &timezone) == nil && timezone != nil {
 		remote.Datetime = datetime
 		remote.Uptime = *uptime
+		remote.Timezone = *timezone
 	}
 	return remote, nil
 }

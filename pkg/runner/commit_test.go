@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,7 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
-	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -497,18 +494,6 @@ func TestTimeDataComparison(t *testing.T) {
 			assert.Equal(t, tt.equal, cmp.Equal(remote.GetComparableData(), current.GetComparableData()))
 		})
 	}
-}
-
-func TestSyncRequiredKeysChecksTimeWhenHashesMatch(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, syncCheckURL, r.URL.Path)
-		_, err := w.Write([]byte(`{"sync_required":[]}`))
-		assert.NoError(t, err)
-	}))
-	t.Cleanup(srv.Close)
-
-	session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
-	assert.Equal(t, []string{"time"}, syncRequiredKeys(session, collectSnapshot([]string{"os", "time"})))
 }
 
 func TestOtherTypesGetComparableData(t *testing.T) {

@@ -63,6 +63,7 @@ const (
 )
 
 var syncMutex sync.Mutex
+var startupTime startupTimeSync
 
 // essentialSyncKeys are categories included in the lightweight commit.
 // These provide enough data for the server to set commissioned=True
@@ -252,6 +253,8 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	log.Debug().Msg("Start system information synchronization.")
 
+	skipTime := startupTime.syncIfPending(session)
+
 	syncMutex.Lock()
 	defer syncMutex.Unlock()
 
@@ -277,6 +280,9 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 	// Step 2 & 3: check hashes with server and sync changed categories.
 	if !snap.empty() {
 		for _, key := range syncRequiredKeys(session, snap) {
+			if key == "time" && skipTime {
+				continue
+			}
 			data, exists := snap.data[key]
 			if !exists {
 				log.Warn().Str("key", key).Msg("Server requested sync for uncollected category, skipping.")
@@ -400,10 +406,6 @@ func syncRequiredKeys(session *scheduler.Session, snap syncSnapshot) []string {
 	requiredSet := make(map[string]struct{}, len(required))
 	for _, key := range required {
 		requiredSet[key] = struct{}{}
-	}
-	// The timezone hash cannot express boot-time tolerance or validate the stored sample.
-	if _, collected := snap.data["time"]; collected {
-		requiredSet["time"] = struct{}{}
 	}
 	normalized := make([]string, 0, len(required))
 	for _, s := range syncers {

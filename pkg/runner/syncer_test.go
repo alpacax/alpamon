@@ -197,6 +197,7 @@ func TestTimeSyncRepairsStaleOrInvalidServerData(t *testing.T) {
 		{"missing uptime", `{"id":"1","datetime":"2026-12-11T09:00:00Z","timezone":"UTC"}`},
 		{"null uptime", `{"id":"1","datetime":"2026-12-11T09:00:00Z","timezone":"UTC","uptime":null}`},
 		{"invalid uptime", `{"id":"1","datetime":"2026-12-11T10:01:00Z","timezone":"UTC","uptime":-1}`},
+		{"wrong timezone type", `{"id":"1","datetime":"2026-12-11T10:01:00Z","timezone":123,"uptime":3660}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -252,6 +253,108 @@ func TestTimeSyncRepairsStaleOrInvalidServerData(t *testing.T) {
 				writes := append([]TimeData(nil), patches...)
 				mu.Unlock()
 				require.Equal(t, []TimeData{sample}, writes, "expected one PATCH across successive time syncs")
+			}
+		})
+	}
+}
+
+func TestStartupTimeSync(t *testing.T) {
+	const (
+		syncURL  = "/api/proc/time/-/sync/"
+		rowURL   = "/api/proc/time/1/"
+		listURL  = "/api/proc/time/"
+		row      = `{"id":"1","datetime":"2026-12-11T10:01:00Z","timezone":"UTC","uptime":3750}`
+		exact    = `{"id":"1","datetime":"2026-12-11T10:01:00+00:00","timezone":"UTC","uptime":3660}`
+		sameBoot = `{"id":"1","datetime":"2026-12-11T10:00:00Z","timezone":"UTC","uptime":3600}`
+	)
+	type requestCounts struct{ gets, patches, posts int }
+	for _, tt := range []struct {
+		name       string
+		remote     string
+		failMethod string
+		want       []requestCounts
+	}{
+		{"reboot within 120 seconds", row, "", []requestCounts{{gets: 1, patches: 1}, {gets: 1, patches: 1}}},
+		{"same boot with an older sample", sameBoot, "", []requestCounts{{gets: 1, patches: 1}, {gets: 1, patches: 1}}},
+		{"identical sample", exact, "", []requestCounts{{gets: 1}, {gets: 1}}},
+		{"missing row", "", "", []requestCounts{{gets: 1, posts: 1}, {gets: 1, posts: 1}}},
+		{"failed GET retries", row, http.MethodGet, []requestCounts{{gets: 1}, {gets: 2, patches: 1}, {gets: 2, patches: 1}}},
+		{"failed PATCH retries", row, http.MethodPatch, []requestCounts{{gets: 1, patches: 1}, {gets: 2, patches: 2}, {gets: 2, patches: 2}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sample := TimeData{Datetime: "2026-12-11T10:01:00Z", Timezone: "UTC", Uptime: 3660}
+			startupTime.done.Store(false)
+			t.Cleanup(func() { startupTime.done.Store(false) })
+			previousCollect := timeRowSyncer.collect
+			timeRowSyncer.collect = func() (TimeData, error) { return sample, nil }
+			t.Cleanup(func() { timeRowSyncer.collect = previousCollect })
+
+			var mu sync.Mutex
+			var counts requestCounts
+			remote, failMethod := tt.remote, tt.failMethod
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == syncCheckURL:
+					_, err := io.WriteString(w, `{"sync_required":[]}`)
+					assert.NoError(t, err)
+				case r.Method == http.MethodGet && r.URL.Path == syncURL:
+					counts.gets++
+					if assert.True(t, syncMutex.TryLock(), "startup GET holds the shared sync mutex") {
+						syncMutex.Unlock()
+					}
+					if failMethod == http.MethodGet {
+						failMethod = ""
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if remote == "" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					_, err := io.WriteString(w, remote)
+					assert.NoError(t, err)
+				case r.Method == http.MethodPatch && r.URL.Path == rowURL:
+					counts.patches++
+					assert.Equal(t, timeRowSyncer.ComputeHash(sample), r.Header.Get("X-Sync-Hash"))
+					var submitted TimeData
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&submitted))
+					assert.Equal(t, sample, submitted)
+					if failMethod == http.MethodPatch {
+						failMethod = ""
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					remote = exact
+				case r.Method == http.MethodPost && r.URL.Path == listURL:
+					counts.posts++
+					assert.Equal(t, timeRowSyncer.ComputeHash(sample), r.Header.Get("X-Sync-Hash"))
+					remote = exact
+					w.WriteHeader(http.StatusCreated)
+				case r.URL.Path == "/api/servers/servers/-/sync/" || r.URL.Path == "/api/events/events/":
+					w.WriteHeader(http.StatusOK)
+				default:
+					assert.Fail(t, "unexpected request", "%s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			previousThreads, previousQueue := config.GlobalSettings.HTTPThreads, scheduler.Rqueue
+			config.GlobalSettings.HTTPThreads = 1
+			t.Cleanup(func() {
+				config.GlobalSettings.HTTPThreads, scheduler.Rqueue = previousThreads, previousQueue
+			})
+			session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
+			reporters := scheduler.StartReporters(session, agent.NewContextManager())
+			t.Cleanup(func() { assert.NoError(t, reporters.Shutdown(5*time.Second)) })
+
+			for attempt, want := range tt.want {
+				SyncSystemInfo(session, []string{"time"})
+				mu.Lock()
+				got := counts
+				mu.Unlock()
+				assert.Equal(t, want, got, "request counts after sync %d", attempt+1)
 			}
 		})
 	}
