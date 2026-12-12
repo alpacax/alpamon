@@ -63,6 +63,7 @@ const (
 )
 
 var syncMutex sync.Mutex
+var startupTime startupTimeSync
 
 // essentialSyncKeys are categories included in the lightweight commit.
 // These provide enough data for the server to set commissioned=True
@@ -252,10 +253,11 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	log.Debug().Msg("Start system information synchronization.")
 
+	fullSync := len(keys) == 0
+	skipTime := (fullSync || slices.Contains(keys, "time")) && startupTime.syncIfPending(session)
+
 	syncMutex.Lock()
 	defer syncMutex.Unlock()
-
-	fullSync := len(keys) == 0
 
 	// Warn about unknown keys from caller (e.g., info sync command).
 	if !fullSync {
@@ -277,6 +279,9 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 	// Step 2 & 3: check hashes with server and sync changed categories.
 	if !snap.empty() {
 		for _, key := range syncRequiredKeys(session, snap) {
+			if key == "time" && skipTime {
+				continue
+			}
 			data, exists := snap.data[key]
 			if !exists {
 				log.Warn().Str("key", key).Msg("Server requested sync for uncollected category, skipping.")
