@@ -487,7 +487,7 @@ func TestAccountLockNSSBudget(t *testing.T) {
 	f.l.systemd = func() bool { return true }
 	lines := []string{"worker.service"}
 	setUnitProperty(f, "worker.service", "User", "deploy")
-	// Enough distinct owners that serial 5s lookups would outlast unitWorkTimeout.
+	// Enough distinct owners that serial 5s lookups would outlast discovery.
 	for i := range 13 {
 		unit := fmt.Sprintf("remote-%02d.service", i)
 		lines = append(lines, unit)
@@ -525,12 +525,17 @@ func TestAccountLockBlockingDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		fillers     int
+		overrun     bool
 		wantTimeout bool
 	}{
-		// Six 9s show batches finish just inside the discovery deadline.
-		{name: "slow discovery", fillers: 600},
-		// Eight 9s batches outlast it, after the first batch matched worker.service.
-		{name: "discovery times out", fillers: 900, wantTimeout: true},
+		// Four 9s show batches end at 36s, leaving 24s for blocking.
+		{name: "discovery finishes early", fillers: 300},
+		// Eight batches would take 72s; discovery stops at 40s, after the first
+		// batch matched worker.service, and blocking gets the other 20s.
+		{name: "discovery uses its full 40s", fillers: 900, wantTimeout: true},
+		// The batch running at 40s ignores the deadline and ends at 45s; blocking
+		// still gets 20s rather than the 15s left of the minute.
+		{name: "discovery overruns its deadline", fillers: 900, overrun: true, wantTimeout: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLockFixture(t)
@@ -543,24 +548,36 @@ func TestAccountLockBlockingDeadline(t *testing.T) {
 			setUnitProperty(f, "worker.service", "User", "deploy")
 			setUnitProperty(f, "worker.service", "ActiveState", "active")
 			reloads := 0
+			var blockingErrs []error
 			f.exec.beforeRun = func(ctx context.Context, _ string, args []string) {
-				wait := time.Duration(0)
 				switch {
 				case args[0] == "show" && strings.HasPrefix(args[1], "--property=Id,"):
-					wait = 9 * time.Second
-				case args[0] == "daemon-reload":
-					reloads++
-					if reloads == 2 {
-						// The reload after the drop-ins needs time of its own.
-						wait = 9 * time.Second
+					if ctx.Err() != nil {
+						return
 					}
+					if tc.overrun {
+						time.Sleep(9 * time.Second)
+						return
+					}
+				case args[0] == "daemon-reload":
+					// The first reload runs before discovery.
+					if reloads++; reloads == 1 {
+						return
+					}
+				case args[0] == "stop":
+				default:
+					return
 				}
 				select {
-				case <-time.After(wait):
+				case <-time.After(9 * time.Second):
 				case <-ctx.Done():
+				}
+				if args[0] != "show" {
+					blockingErrs = append(blockingErrs, ctx.Err())
 				}
 			}
 			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
 				code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
 				require.NoError(t, err)
 				if tc.wantTimeout {
@@ -570,6 +587,9 @@ func TestAccountLockBlockingDeadline(t *testing.T) {
 				} else {
 					assert.Zero(t, code, output)
 				}
+				// The reload and the stop each took 9s on a live context.
+				assert.Equal(t, []error{nil, nil}, blockingErrs)
+				assert.LessOrEqual(t, time.Since(start), unitWorkTimeout+5*time.Second)
 				for _, root := range f.l.files.unitDirs {
 					assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
 				}
@@ -577,6 +597,39 @@ func TestAccountLockBlockingDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAccountLockTerminationAfterSlowestUnitPath(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.files["/var/lib/systemd/linger/deploy"] = ""
+	// Enough units that discovery runs into its own deadline.
+	lines := []string{"worker.service"}
+	for i := range 900 {
+		lines = append(lines, fmt.Sprintf("filler-%03d.service", i))
+	}
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	setUnitProperty(f, "worker.service", "ActiveState", "active")
+	// Every command runs until its own 10s cap or its phase deadline ends it.
+	f.exec.beforeRun = func(ctx context.Context, _ string, _ []string) { <-ctx.Done() }
+	var remaining time.Duration
+	f.l.terminate = func(ctx context.Context, _ uint64, _ func(context.Context) error) (int, error) {
+		assert.NoError(t, ctx.Err())
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		remaining = time.Until(deadline)
+		return 0, nil
+	}
+	synctest.Test(t, func(t *testing.T) {
+		_, _, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+		require.NoError(t, err)
+		// Two usermod calls, the first reload and disable-linger take 40s, and
+		// unit work 60s (40s discovery, then a 10s reload and a 10s stop), so
+		// termination starts with 20s of the handler timeout left.
+		assert.Equal(t, common.UserTimeout-100*time.Second, remaining)
+		assert.Greater(t, remaining, processTerminationBound)
+	})
 }
 
 func getentResult(code int, output string) *struct {
@@ -1168,7 +1221,7 @@ func TestAccountUnitDeadlinePreservesTermination(t *testing.T) {
 		assert.NoError(t, ctx.Err())
 		deadline, ok := ctx.Deadline()
 		assert.True(t, ok)
-		assert.Equal(t, time.Minute, time.Until(deadline))
+		assert.Equal(t, 2*time.Minute-unitDiscoveryTimeout, time.Until(deadline))
 		return 1, nil
 	}
 	synctest.Test(t, func(t *testing.T) {
@@ -1179,7 +1232,7 @@ func TestAccountUnitDeadlinePreservesTermination(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, code)
 		assert.Contains(t, output, "unit_block_failed:")
-		assert.Equal(t, unitWorkTimeout, time.Since(start))
+		assert.Equal(t, unitDiscoveryTimeout, time.Since(start))
 		assert.True(t, ended)
 	})
 }

@@ -19,7 +19,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const unitWorkTimeout = 60 * time.Second
+// Unit work stays within unitWorkTimeout: discovery gets at most
+// unitDiscoveryTimeout, and blocking the units it matched gets the rest of the
+// minute but never less than unitBlockMinimum.
+const (
+	unitWorkTimeout      = 60 * time.Second
+	unitDiscoveryTimeout = 40 * time.Second
+	unitBlockMinimum     = 20 * time.Second
+)
 
 var errUserNotFound = errors.New("user_not_found")
 
@@ -206,9 +213,8 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				save()
 			}
 		}
-		// Discovery and blocking get separate deadlines, so slow discovery cannot
-		// use up the time that blocking the units it matched needs.
-		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, unitWorkTimeout)
+		unitStart := time.Now()
+		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, unitDiscoveryTimeout)
 		units, unitErr = l.accountUnits(discoveryCtx, name, uid)
 		unitErr = errors.Join(reloadErr, unitErr, discoveryCtx.Err())
 		cancelDiscovery()
@@ -219,7 +225,7 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				}
 			}
 		}
-		blockCtx, cancelBlock := context.WithTimeout(ctx, unitWorkTimeout)
+		blockCtx, cancelBlock := context.WithTimeout(ctx, max(unitWorkTimeout-time.Since(unitStart), unitBlockMinimum))
 		if stateErr == nil && blockCtx.Err() == nil {
 			unitErr = errors.Join(unitErr, l.installDropIns(blockCtx, name, units, states, &state))
 		}
