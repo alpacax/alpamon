@@ -247,7 +247,7 @@ func TestAccountLockSystemdIntegration(t *testing.T) {
 		t.Log("Accept=no socket and path stayed stopped after trigger-limit-hit; unlock reported both and started no service")
 	})
 
-	t.Run("unit naming a missing account does not block the lock", func(t *testing.T) {
+	t.Run("unresolvable unit still contains account", func(t *testing.T) {
 		args := accountArgs(name)
 		gid, err := strconv.ParseUint(run("/usr/bin/id", "-g", name), 10, 32)
 		require.NoError(t, err)
@@ -270,12 +270,9 @@ func TestAccountLockSystemdIntegration(t *testing.T) {
 		defer cancel()
 		code, output, err := h.Execute(ctx, "lockuser", args)
 		require.NoError(t, err)
-		assert.Zero(t, code, output)
-		assert.NotContains(t, output, "unit_unresolved")
-		for _, root := range []string{"/run/systemd/system", "/etc/systemd/system"} {
-			_, err := os.Stat(filepath.Join(root, "alpamon-lock-unresolved.service.d"))
-			assert.ErrorIs(t, err, os.ErrNotExist)
-		}
+		assert.Equal(t, 1, code)
+		assert.Contains(t, output, "unit_block_failed:")
+		assert.Contains(t, output, "unit_unresolved: alpamon-lock-unresolved.service")
 		assert.Equal(t, "L", strings.Fields(run("/usr/bin/passwd", "-S", name))[1])
 		assert.Contains(t, run("/usr/bin/chage", "-l", name), "Jan 02, 1970")
 		select {
@@ -283,12 +280,12 @@ func TestAccountLockSystemdIntegration(t *testing.T) {
 			waited = true
 			assert.Error(t, err)
 		case <-ctx.Done():
-			t.Fatal("account process survived the lock")
+			t.Fatal("account process survived unit discovery failure")
 		}
 		require.NoError(t, os.Remove(path))
 		run("/usr/bin/systemctl", "daemon-reload")
 		changeAccount("unlockuser", name)
-		t.Log("unit whose User= names no account skipped; password locked, account expired, and process ended")
+		t.Log("unresolvable installed unit reported; password locked, account expired, and process ended")
 	})
 
 	t.Run("unit with an undeterminable owner fails the lock", func(t *testing.T) {

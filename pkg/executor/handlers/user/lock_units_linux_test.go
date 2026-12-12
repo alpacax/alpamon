@@ -210,7 +210,7 @@ func TestAccountLockDynamicUser(t *testing.T) {
 		{name: "dynamic owner in nss with another uid", dynamicUser: "yes", nssEntry: "service-account:*:61184:61184::/:/usr/sbin/nologin\n"},
 		{name: "dynamic owner lookup error", dynamicUser: "yes", lookupErr: errors.New("lookup failed"), wantUnresolved: true},
 		{name: "dynamic property fails", dynamicUser: "yes", showFails: true, wantUnresolved: true},
-		{name: "unknown static user", dynamicUser: "no"},
+		{name: "unknown static user", dynamicUser: "no", wantUnresolved: true},
 		{name: "existing matching account", ownerUID: "1001", dynamicUser: "yes", wantDropIn: true},
 		{name: "existing unrelated account", ownerUID: "1002", dynamicUser: "yes"},
 	} {
@@ -280,7 +280,7 @@ func TestAccountLockUnitOwnership(t *testing.T) {
 		wantDropIn     bool
 		wantUnresolved bool
 	}{
-		{name: "owner account missing", props: map[string]string{"User": "gone-account", "DynamicUser": "no"}, getent: getentResult(2, "")},
+		{name: "owner account missing", props: map[string]string{"User": "gone-account", "DynamicUser": "no"}, getent: getentResult(2, ""), wantUnresolved: true},
 		{name: "owner in nss with locked uid", props: map[string]string{"User": "gone-account", "ActiveState": "active"}, getent: getentResult(0, "gone-account:*:1001:1001::/home/gone-account:/bin/sh\n"), wantDropIn: true},
 		{name: "owner in nss with other uid", props: map[string]string{"User": "gone-account"}, getent: getentResult(0, "gone-account:*:1002:1002::/home/gone-account:/bin/sh\n")},
 		{name: "getent fails", props: map[string]string{"User": "gone-account"}, getent: getentResult(1, ""), wantUnresolved: true},
@@ -442,7 +442,9 @@ func TestAccountLockLooksUpOwnerOnce(t *testing.T) {
 	f.exec.SetResult("/usr/bin/getent passwd -- gone-account", 2, "", nil)
 	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
 	require.NoError(t, err)
-	require.Zero(t, code, output)
+	assert.Equal(t, 1, code, output)
+	assert.Contains(t, output, "unit_unresolved: one.service")
+	assert.Contains(t, output, "unit_unresolved: two.service")
 	getents := 0
 	for _, call := range commandArgv(f.exec) {
 		if call[0] == "/usr/bin/getent" {

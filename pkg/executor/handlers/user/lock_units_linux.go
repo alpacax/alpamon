@@ -230,9 +230,7 @@ func (l *linuxAccountLocker) accountUnits(ctx, lookupCtx context.Context, name s
 					errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
 					continue
 				default:
-					// lookupUser reads only /etc/passwd, so ask NSS. Exit 2 means getent
-					// found no account by that name, which can include an unavailable
-					// directory backend; any other result leaves the owner unknown.
+					// lookupUser reads only /etc/passwd, so ask NSS for the uid.
 					result, cached := nssOwners[owner]
 					if !cached {
 						if nssDeadline.IsZero() {
@@ -241,14 +239,20 @@ func (l *linuxAccountLocker) accountUnits(ctx, lookupCtx context.Context, name s
 						result.uid, result.found, result.err = l.nssUID(lookupCtx, nssDeadline, owner)
 						nssOwners[owner] = result
 					}
-					if result.err != nil {
+					switch {
+					case result.err != nil:
 						errs = append(errs, fmt.Errorf("unit_unresolved: %s: %w", service, result.err))
 						continue
-					}
-					if !result.found {
+					case result.found:
+						matches = result.uid == uid
+					case props["DynamicUser"] == "yes":
+						// For an absent name, systemd allocates a fresh uid from the dynamic range.
+						continue
+					default:
+						// Exit 2 cannot tell an absent account from an unavailable directory, so the owner stays unknown.
+						errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
 						continue
 					}
-					matches = result.uid == uid
 				}
 			}
 		}
