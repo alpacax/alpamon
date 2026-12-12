@@ -178,3 +178,81 @@ func TestUserSyncSendsNothingWhenTheShellListIsUnreadableAndNoUserChanged(t *tes
 
 	assert.Empty(t, writes)
 }
+
+func TestTimeSyncRepairsStaleOrInvalidServerData(t *testing.T) {
+	const (
+		current     = `{"datetime":"2026-12-11T10:01:00Z","timezone":"UTC","uptime":3660}`
+		syncURL     = "/api/proc/time/-/sync/"
+		rowURL      = "/api/proc/time/1/"
+		sentinelURL = "/sentinel/"
+	)
+	for _, tt := range []struct {
+		name   string
+		remote string
+	}{
+		{"reboot", `{"id":"1","datetime":"2026-12-11T09:00:00Z","timezone":"UTC","uptime":3600}`},
+		{"missing datetime", `{"id":"1","timezone":"UTC","uptime":3660}`},
+		{"invalid datetime", `{"id":"1","datetime":"invalid","timezone":"UTC","uptime":3660}`},
+		{"wrong datetime type", `{"id":"1","datetime":123,"timezone":"UTC","uptime":3660}`},
+		{"missing uptime", `{"id":"1","datetime":"2026-12-11T09:00:00Z","timezone":"UTC"}`},
+		{"null uptime", `{"id":"1","datetime":"2026-12-11T09:00:00Z","timezone":"UTC","uptime":null}`},
+		{"invalid uptime", `{"id":"1","datetime":"2026-12-11T10:01:00Z","timezone":"UTC","uptime":-1}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var patches []TimeData
+			remote := tt.remote
+			drained := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == syncURL:
+					_, err := io.WriteString(w, remote)
+					assert.NoError(t, err)
+				case r.Method == http.MethodPatch && r.URL.Path == rowURL:
+					var submitted TimeData
+					if assert.NoError(t, json.NewDecoder(r.Body).Decode(&submitted)) {
+						patches = append(patches, submitted)
+						submitted.ID = "1"
+						body, err := json.Marshal(submitted)
+						if assert.NoError(t, err) {
+							remote = string(body)
+						}
+					}
+				case r.URL.Path == sentinelURL:
+					drained <- struct{}{}
+				case r.URL.Path == "/api/events/events/":
+					w.WriteHeader(http.StatusCreated)
+				default:
+					assert.Fail(t, "unexpected request", "%s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			prevThreads := config.GlobalSettings.HTTPThreads
+			config.GlobalSettings.HTTPThreads = 1
+			t.Cleanup(func() { config.GlobalSettings.HTTPThreads = prevThreads })
+			session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
+			reporters := scheduler.StartReporters(session, agent.NewContextManager())
+			t.Cleanup(func() { assert.NoError(t, reporters.Shutdown(5*time.Second)) })
+
+			var sample TimeData
+			require.NoError(t, json.Unmarshal([]byte(current), &sample))
+			timeSyncer := syncerMap["time"]
+			for range 2 {
+				timeSyncer.syncData(session, sample, timeSyncer.ComputeHash(sample))
+				scheduler.Rqueue.Post(sentinelURL, nil, 80, time.Now().Add(10*time.Millisecond))
+				select {
+				case <-drained:
+				case <-time.After(10 * time.Second):
+					t.Fatal("queued time writes were not delivered")
+				}
+				mu.Lock()
+				writes := append([]TimeData(nil), patches...)
+				mu.Unlock()
+				require.Equal(t, []TimeData{sample}, writes, "expected one PATCH across successive time syncs")
+			}
+		})
+	}
+}

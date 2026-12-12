@@ -1,6 +1,12 @@
 package runner
 
-import "github.com/alpacax/alpamon/v2/pkg/utils"
+import (
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/utils"
+)
+
+const bootTimeTolerance = 120 * time.Second
 
 // SyncHashes maps sync category keys to their SHA-256 content hashes.
 type SyncHashes map[string]string
@@ -278,7 +284,29 @@ func (t TimeData) GetData() ComparableData {
 }
 
 func (t TimeData) GetComparableData() ComparableData {
-	return TimeData{Timezone: t.Timezone}
+	return comparableTimeData{TimeData: t}
+}
+
+type comparableTimeData struct{ TimeData }
+
+// Equal gives go-cmp the time-specific comparison without changing the payload.
+func (t comparableTimeData) Equal(other comparableTimeData) bool {
+	boot, valid := t.bootTime()
+	otherBoot, otherValid := other.bootTime()
+	return valid && otherValid && t.Timezone == other.Timezone && boot.Sub(otherBoot).Abs() <= bootTimeTolerance
+}
+
+func (t comparableTimeData) bootTime() (time.Time, bool) {
+	capturedAt, err := time.Parse(time.RFC3339, t.Datetime)
+	if err != nil {
+		return time.Time{}, false
+	}
+	// Check that subtraction stays in the server's datetime range before converting uptime to int64.
+	secondsSinceYearOne := capturedAt.Unix() - time.Time{}.Unix()
+	if secondsSinceYearOne < 0 || t.Uptime > uint64(secondsSinceYearOne) {
+		return time.Time{}, false
+	}
+	return time.Unix(capturedAt.Unix()-int64(t.Uptime), int64(capturedAt.Nanosecond())), true
 }
 
 func (u UserData) GetID() string {

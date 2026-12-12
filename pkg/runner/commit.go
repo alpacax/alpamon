@@ -401,6 +401,10 @@ func syncRequiredKeys(session *scheduler.Session, snap syncSnapshot) []string {
 	for _, key := range required {
 		requiredSet[key] = struct{}{}
 	}
+	// The timezone hash cannot express boot-time tolerance or validate the stored sample.
+	if _, collected := snap.data["time"]; collected {
+		requiredSet["time"] = struct{}{}
+	}
 	normalized := make([]string, 0, len(required))
 	for _, s := range syncers {
 		if _, ok := requiredSet[s.Key()]; ok {
