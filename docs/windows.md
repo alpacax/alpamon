@@ -292,15 +292,11 @@ Websh is treated today.
 
 ## Upgrade
 
-The agent ships with a self-updater that handles the normal case:
-
-- **From the Alpacon console**: issue an `upgrade` command. The
-  agent downloads the latest release archive from GitHub, verifies the
-  SHA-256 checksum, swaps the running binary, and restarts itself
-  under the Service Control Manager.
-- **Local CLI**: running `alpamon upgrade` (or re-running
-  `install.ps1` with a newer `$env:ALPAMON_VERSION`) triggers the same
-  flow.
+To upgrade a registered host, issue an `upgrade` command from the
+Alpacon console. For an upgrade without a target version, Alpamon
+downloads the latest release archive from `packages.alpacax.com`,
+verifies the SHA-256 checksum, swaps the running binary, and restarts
+under the Service Control Manager.
 
 Because Windows holds the running `.exe` locked, the updater renames
 the current binary to `alpamon.exe.old` via `MoveFileEx`, writes the
@@ -310,8 +306,7 @@ leave it—the next service start cleans it up automatically.
 
 ### Manual fallback
 
-If the self-update path fails (for example, outbound access to
-`github.com` is blocked at upgrade time):
+If the self-update fails, replace the binary manually.
 
 ```powershell
 Stop-Service alpamon

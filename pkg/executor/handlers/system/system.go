@@ -19,6 +19,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/mod/semver"
 )
 
 // unregisterURL is the alpacon-server endpoint that removes the server record for this agent;
@@ -199,15 +200,19 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		}
 	}
 
-	latestVersion := h.versionResolver.GetLatestVersion(packageProxy)
-	if latestVersion == "" {
-		// Closed-network deployments may not be able to reach api.github.com.
-		// Delegate "latest" to the package manager instead of failing here.
-		log.Warn().Msg("Failed to retrieve the latest Alpamon version from GitHub; proceeding with package manager upgrade.")
+	latestVersion, checksumsSHA256 := h.versionResolver.GetLatestVersion(packageProxy)
+	stalePointer := olderStableRelease(latestVersion, version.Version)
+	if stalePointer {
+		log.Info().Str("latest", latestVersion).Str("running", version.Version).
+			Msg("Ignoring a release pointer older than the running Alpamon version.")
+		switch utils.PackageManager {
+		case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+			latestVersion = ""
+		default:
+			return 0, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion), nil
+		}
 	}
 
-	// goreleaser strips the tag's leading "v" into version.Version, but GetLatestVersion keeps it;
-	// comparing as-is always looked outdated and drove a needless self-update and restart every time.
 	needAlpamon := latestVersion == "" || !sameVersion(version.Version, latestVersion)
 
 	// alpamon-pam versions independently of alpamon, so alpamon's tag says nothing about whether pam
@@ -233,6 +238,9 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	// refuse while a pinned attempt is still pending. Self updates take the latch themselves.
 	switch utils.PackageManager {
 	case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+		if latestVersion == "" && !stalePointer {
+			log.Warn().Msg("Could not read the Alpamon release pointer. Proceeding with the package manager.")
+		}
 		if !updater.AcquireUpgradeLatch() {
 			return 0, "Upgrade already in progress.", nil
 		}
@@ -301,10 +309,12 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		if latestVersion == "" {
 			// Self-update needs a concrete target version; there is no
 			// package manager to delegate "latest" to on these platforms.
-			return 1, "Failed to retrieve the latest Alpamon version from GitHub.",
-				errors.New("failed to retrieve the latest Alpamon version from GitHub")
+			return 1, "Failed to retrieve the latest Alpamon version from the package host.",
+				errors.New("failed to retrieve the latest Alpamon version from the package host")
 		}
-		return h.selfUpdate(ctx, latestVersion)
+		return h.selfUpdate(ctx, latestVersion, updater.Options{
+			ChecksumsSHA256: checksumsSHA256,
+		})
 	default:
 		return 1, fmt.Sprintf("Platform '%s' (package manager %q) not supported.", utils.PlatformLike, utils.PackageManager), nil
 	}
@@ -419,9 +429,8 @@ func (h *SystemHandler) unmovedPackages(ctx context.Context, versionsBefore map[
 	return stale
 }
 
-// selfUpdate downloads and replaces the binary from GitHub Releases, then triggers restart.
-func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string) (int, string, error) {
-	if err := h.selfUpdateFn(ctx, latestVersion, updater.Options{}); err != nil {
+func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string, opts updater.Options) (int, string, error) {
+	if err := h.selfUpdateFn(ctx, latestVersion, opts); err != nil {
 		if errors.Is(err, updater.ErrSelfUpdateInProgress) {
 			// Rejecting a duplicate is correct, not a failure; the run that owns
 			// the update handles its own restart, so don't schedule another.
@@ -662,6 +671,14 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 // "v" on either side. The build injected version has it stripped; a release tag keeps it.
 func sameVersion(a, b string) bool {
 	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
+}
+
+func olderStableRelease(tag, running string) bool {
+	runningTag := "v" + strings.TrimPrefix(running, "v")
+	// Require all three version components. semver also accepts shorthand tags.
+	withoutBuild, _, _ := strings.Cut(runningTag, "+")
+	return utils.IsStableReleaseTag(tag) && semver.Canonical(runningTag) == withoutBuild &&
+		semver.Compare(tag, runningTag) < 0
 }
 
 // sanitizePackageProxy validates the payload proxy URL once; an invalid value counts as absent for both the

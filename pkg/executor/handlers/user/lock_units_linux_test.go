@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -142,7 +143,7 @@ func TestAccountLockDropIns(t *testing.T) {
 		assert.NotEqual(t, "disable", call[1])
 	}
 	assert.Equal(t, 1, stops)
-	assert.Equal(t, 1, reloads)
+	assert.Equal(t, 2, reloads)
 	before := len(calls)
 	code, output, err = f.h.Execute(context.Background(), "unlockuser", args)
 	require.NoError(t, err)
@@ -158,45 +159,39 @@ func TestAccountLockDropIns(t *testing.T) {
 }
 
 func TestAccountLockUnitUnresolved(t *testing.T) {
-	for _, lookupFails := range []bool{false, true} {
-		t.Run(fmt.Sprint(lookupFails), func(t *testing.T) {
-			f := newLockFixture(t)
-			f.l.systemd = func() bool { return true }
-			f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, "unknown.service\nworker.service\nmissing.service", nil)
-			setUnitProperty(f, "unknown.service", "User", "missing-account")
-			setUnitProperty(f, "missing.service", "User", "missing-account")
-			setUnitProperty(f, "worker.service", "User", "deploy")
-			setUnitProperty(f, "worker.service", "ActiveState", "active")
-			ended := false
-			f.l.terminate = func(context.Context, uint64, func(context.Context) error) (int, error) {
-				ended = true
-				return 1, nil
-			}
-			f.h.lookupUser = func(name string) (*user.User, error) {
-				if name == "deploy" {
-					return &user.User{Uid: "1001"}, nil
-				}
-				if lookupFails {
-					return nil, errors.New("not found")
-				}
-				return nil, user.UnknownUserError(name)
-			}
-			code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
-			require.NoError(t, err)
-			assert.Equal(t, 1, code)
-			assert.Contains(t, output, "unit_unresolved: unknown.service")
-			assert.Contains(t, output, "unit_block_failed:")
-			assert.Contains(t, output, "unit_unresolved: missing.service")
-			assert.True(t, ended)
-			for _, root := range f.l.files.unitDirs {
-				assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
-			}
-			assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "stop", "--no-block", "--job-mode=ignore-dependencies", "--", "worker.service"})
-			assert.Contains(t, commandArgv(f.exec), []string{"/usr/sbin/usermod", "-L", "--", "deploy"})
-			assert.Contains(t, commandArgv(f.exec), []string{"/usr/sbin/usermod", "-e", "1", "--", "deploy"})
-			assert.FileExists(t, filepath.Join(f.l.files.markerDir, "deploy"))
-		})
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, "unknown.service\nworker.service\nmissing.service", nil)
+	setUnitProperty(f, "unknown.service", "User", "missing-account")
+	setUnitProperty(f, "missing.service", "User", "missing-account")
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	setUnitProperty(f, "worker.service", "ActiveState", "active")
+	ended := false
+	f.l.terminate = func(context.Context, uint64, func(context.Context) error) (int, error) {
+		ended = true
+		return 1, nil
 	}
+	// A failed lookup leaves the owner unknown, unlike an account that is absent.
+	f.h.lookupUser = func(name string) (*user.User, error) {
+		if name == "deploy" {
+			return &user.User{Uid: "1001"}, nil
+		}
+		return nil, errors.New("lookup failed")
+	}
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, output, "unit_unresolved: unknown.service")
+	assert.Contains(t, output, "unit_block_failed:")
+	assert.Contains(t, output, "unit_unresolved: missing.service")
+	assert.True(t, ended)
+	for _, root := range f.l.files.unitDirs {
+		assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+	}
+	assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "stop", "--no-block", "--job-mode=ignore-dependencies", "--", "worker.service"})
+	assert.Contains(t, commandArgv(f.exec), []string{"/usr/sbin/usermod", "-L", "--", "deploy"})
+	assert.Contains(t, commandArgv(f.exec), []string{"/usr/sbin/usermod", "-e", "1", "--", "deploy"})
+	assert.FileExists(t, filepath.Join(f.l.files.markerDir, "deploy"))
 }
 
 func TestAccountLockDynamicUser(t *testing.T) {
@@ -205,10 +200,15 @@ func TestAccountLockDynamicUser(t *testing.T) {
 		ownerUID       string
 		dynamicUser    string
 		showFails      bool
+		nssEntry       string
+		lookupErr      error
 		wantUnresolved bool
 		wantDropIn     bool
 	}{
 		{name: "unknown dynamic user", dynamicUser: "yes"},
+		{name: "dynamic owner in nss with the locked uid", dynamicUser: "yes", nssEntry: "service-account:*:1001:1001::/:/usr/sbin/nologin\n", wantDropIn: true},
+		{name: "dynamic owner in nss with another uid", dynamicUser: "yes", nssEntry: "service-account:*:61184:61184::/:/usr/sbin/nologin\n"},
+		{name: "dynamic owner lookup error", dynamicUser: "yes", lookupErr: errors.New("lookup failed"), wantUnresolved: true},
 		{name: "dynamic property fails", dynamicUser: "yes", showFails: true, wantUnresolved: true},
 		{name: "unknown static user", dynamicUser: "no", wantUnresolved: true},
 		{name: "existing matching account", ownerUID: "1001", dynamicUser: "yes", wantDropIn: true},
@@ -228,10 +228,18 @@ func TestAccountLockDynamicUser(t *testing.T) {
 				if tc.ownerUID != "" {
 					return &user.User{Uid: tc.ownerUID}, nil
 				}
+				if tc.lookupErr != nil {
+					return nil, tc.lookupErr
+				}
 				return nil, user.UnknownUserError(name)
 			}
 			if tc.showFails {
 				f.exec.SetResult("/usr/bin/systemctl show --property="+unitShowProperties+" -- dynamic.service", 1, "", errors.New("show failed"))
+			}
+			if tc.nssEntry != "" {
+				f.exec.SetResult("/usr/bin/getent passwd -- service-account", 0, tc.nssEntry, nil)
+			} else {
+				f.exec.SetResult("/usr/bin/getent passwd -- service-account", 2, "", nil)
 			}
 			code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
 			require.NoError(t, err)
@@ -256,6 +264,407 @@ func TestAccountLockDynamicUser(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountLockUnitOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		props     map[string]string
+		lookupErr error
+		showFails bool
+		getent    *struct {
+			code   int
+			output string
+		}
+		getentMissing  bool
+		wantDropIn     bool
+		wantUnresolved bool
+	}{
+		{name: "owner account missing", props: map[string]string{"User": "gone-account", "DynamicUser": "no"}, getent: getentResult(2, ""), wantUnresolved: true},
+		{name: "owner in nss with locked uid", props: map[string]string{"User": "gone-account", "ActiveState": "active"}, getent: getentResult(0, "gone-account:*:1001:1001::/home/gone-account:/bin/sh\n"), wantDropIn: true},
+		{name: "owner in nss with other uid", props: map[string]string{"User": "gone-account"}, getent: getentResult(0, "gone-account:*:1002:1002::/home/gone-account:/bin/sh\n")},
+		{name: "getent fails", props: map[string]string{"User": "gone-account"}, getent: getentResult(1, ""), wantUnresolved: true},
+		{name: "getent missing", props: map[string]string{"User": "gone-account"}, getentMissing: true, wantUnresolved: true},
+		{name: "getent output unparsable", props: map[string]string{"User": "gone-account"}, getent: getentResult(0, "gone-account\n"), wantUnresolved: true},
+		{name: "hex owner", props: map[string]string{"User": "0x3e9"}, getent: getentResult(2, ""), wantUnresolved: true},
+		{name: "plus owner", props: map[string]string{"User": "+1001"}, getent: getentResult(2, ""), wantUnresolved: true},
+		{name: "digit-led owner", props: map[string]string{"User": "1001abc"}, getent: getentResult(2, ""), wantUnresolved: true},
+		{name: "not found", props: map[string]string{"User": "", "LoadState": "not-found"}},
+		{name: "bad setting", props: map[string]string{"User": "", "LoadState": "bad-setting"}},
+		{name: "load error", props: map[string]string{"User": "", "LoadState": "error"}, wantUnresolved: true},
+		{name: "stub", props: map[string]string{"User": "", "LoadState": "stub"}, wantUnresolved: true},
+		{name: "masked", props: map[string]string{"User": "", "LoadState": "masked"}},
+		{name: "owned by name", props: map[string]string{"User": "deploy", "ActiveState": "active"}, wantDropIn: true},
+		{name: "owned by uid", props: map[string]string{"User": "1001", "ActiveState": "active"}, wantDropIn: true},
+		{name: "owned and masked", props: map[string]string{"User": "deploy", "LoadState": "masked"}, wantDropIn: true},
+		{name: "owned with bad setting", props: map[string]string{"User": "deploy", "LoadState": "bad-setting"}, wantDropIn: true},
+		{name: "owner lookup fails", props: map[string]string{"User": "ldap-account"}, lookupErr: errors.New("lookup failed"), wantUnresolved: true},
+		{name: "uid out of range", props: map[string]string{"User": "99999999999"}, getent: getentResult(2, ""), wantUnresolved: true},
+		{name: "load state unreadable", props: map[string]string{"User": "", "LoadState": ""}, wantUnresolved: true},
+		{name: "show fails", showFails: true, wantUnresolved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLockFixture(t)
+			f.l.systemd = func() bool { return true }
+			// The timer reaches other.service through Triggers=, so the probe also
+			// covers a service that list-units does not name.
+			f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, "worker.service loaded active running worker\nother.timer loaded active waiting other\n", nil)
+			setUnitProperty(f, "worker.service", "User", "deploy")
+			setUnitProperty(f, "worker.service", "ActiveState", "active")
+			setUnitProperty(f, "other.timer", "Triggers", "other.service")
+			for key, value := range tc.props {
+				setUnitProperty(f, "other.service", key, value)
+			}
+			if tc.showFails {
+				// Fail the probe batch too, so discovery retries each unit alone.
+				f.exec.SetResult("/usr/bin/systemctl show --property="+unitShowProperties+" -- other.service user@1001.service", 1, "", errors.New("show failed"))
+				f.exec.SetResult("/usr/bin/systemctl show --property="+unitShowProperties+" -- other.service", 1, "", errors.New("show failed"))
+			}
+			if tc.getent != nil {
+				f.exec.SetResult("/usr/bin/getent passwd -- "+tc.props["User"], tc.getent.code, tc.getent.output, nil)
+			}
+			if tc.getentMissing {
+				f.l.stat = func(path string) (os.FileInfo, error) {
+					if filepath.Base(path) == "getent" {
+						return nil, os.ErrNotExist
+					}
+					return os.Stat("/bin/sh")
+				}
+			}
+			f.h.lookupUser = func(name string) (*user.User, error) {
+				if name == "deploy" {
+					return &user.User{Username: name, Uid: "1001"}, nil
+				}
+				if tc.lookupErr != nil {
+					return nil, tc.lookupErr
+				}
+				return nil, user.UnknownUserError(name)
+			}
+			code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+			require.NoError(t, err)
+			if tc.wantUnresolved {
+				assert.Equal(t, 1, code, output)
+				assert.Contains(t, output, "unit_block_failed:")
+				assert.Contains(t, output, "unit_unresolved: other.service")
+			} else {
+				assert.Zero(t, code, output)
+			}
+			for _, root := range f.l.files.unitDirs {
+				assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+				path := filepath.Join(root, "other.service.d", lockDropInName)
+				if tc.wantDropIn {
+					assert.FileExists(t, path)
+				} else {
+					_, err := os.Stat(path)
+					assert.ErrorIs(t, err, os.ErrNotExist)
+				}
+			}
+			stop := []string{"/usr/bin/systemctl", "stop", "--no-block", "--job-mode=ignore-dependencies", "--", "worker.service"}
+			if tc.wantDropIn && tc.props["ActiveState"] == "active" {
+				stop = append(stop, "other.service")
+			}
+			assert.Contains(t, commandArgv(f.exec), stop)
+		})
+	}
+}
+
+func TestAccountLockTriggerOfMissingService(t *testing.T) {
+	for _, tc := range []struct{ trigger, service string }{
+		{"syslog.socket", "syslog.service"},
+		{"cleanup.timer", "cleanup.service"},
+		{"watch.path", "watch.service"},
+	} {
+		t.Run(tc.trigger, func(t *testing.T) {
+			f := newLockFixture(t)
+			f.l.systemd = func() bool { return true }
+			// The service is in neither listing, so only the trigger probe reaches it.
+			f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, tc.trigger+" loaded active listening "+tc.trigger+"\n", nil)
+			setUnitProperty(f, tc.trigger, "ActiveState", "active")
+			setUnitProperty(f, tc.trigger, "Triggers", tc.service)
+			setUnitProperty(f, tc.service, "User", "")
+			setUnitProperty(f, tc.service, "LoadState", "not-found")
+			code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+			require.NoError(t, err)
+			require.Zero(t, code, output)
+			assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "show", "--property=" + unitShowProperties, "--", tc.service, "user@1001.service"})
+			for _, root := range f.l.files.unitDirs {
+				_, err := os.Stat(filepath.Join(root, tc.service+".d"))
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+func TestAccountLockUnlistedUserManager(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	// list-units no longer names the instance once disable-linger stopped it,
+	// but show loads it from user@.service and resolves User=%i.
+	setUnitProperty(f, "user@1001.service", "User", "1001")
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	require.Zero(t, code, output)
+	assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "show", "--property=" + unitShowProperties, "--", "user@1001.service"})
+	for _, root := range f.l.files.unitDirs {
+		assert.FileExists(t, filepath.Join(root, "user@1001.service.d", lockDropInName))
+	}
+}
+
+func TestAccountLockWithoutUserManagerTemplate(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	// Without user@.service, the probe of the instance finds no unit file.
+	setUnitProperty(f, "user@1001.service", "User", "")
+	setUnitProperty(f, "user@1001.service", "LoadState", "not-found")
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	require.Zero(t, code, output)
+	assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "show", "--property=" + unitShowProperties, "--", "user@1001.service"})
+	for _, root := range f.l.files.unitDirs {
+		_, err := os.Stat(filepath.Join(root, "user@1001.service.d"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
+func TestAccountLockLooksUpOwnerOnce(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, "one.service\ntwo.service\n", nil)
+	for _, unit := range []string{"one.service", "two.service"} {
+		setUnitProperty(f, unit, "User", "gone-account")
+	}
+	f.h.lookupUser = func(name string) (*user.User, error) {
+		if name == "deploy" {
+			return &user.User{Username: name, Uid: "1001"}, nil
+		}
+		return nil, user.UnknownUserError(name)
+	}
+	f.exec.SetResult("/usr/bin/getent passwd -- gone-account", 2, "", nil)
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, code, output)
+	assert.Contains(t, output, "unit_unresolved: one.service")
+	assert.Contains(t, output, "unit_unresolved: two.service")
+	getents := 0
+	for _, call := range commandArgv(f.exec) {
+		if call[0] == "/usr/bin/getent" {
+			getents++
+		}
+	}
+	assert.Equal(t, 1, getents)
+}
+
+func TestAccountLockFirstReloadFails(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, "worker.service\n", nil)
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	reloads := 0
+	f.exec.beforeRun = func(_ context.Context, _ string, args []string) {
+		if len(args) == 1 && args[0] == "daemon-reload" {
+			reloads++
+			if reloads == 1 {
+				f.exec.SetResult("/usr/bin/systemctl daemon-reload", 1, "first reload failed", nil)
+			} else {
+				f.exec.SetResult("/usr/bin/systemctl daemon-reload", 0, "", nil)
+			}
+		}
+	}
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	assert.Equal(t, 1, code, output)
+	assert.Contains(t, output, "unit_block_failed:")
+	assert.Contains(t, output, "first reload failed")
+	assert.Equal(t, 2, reloads)
+	// The listing and the drop-ins still go ahead after the failed reload.
+	for _, root := range f.l.files.unitDirs {
+		assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+	}
+}
+
+func TestAccountLockNSSBudget(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	lines := []string{"worker.service"}
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	// Enough distinct owners that serial 5s lookups would outlast discovery.
+	for i := range 13 {
+		unit := fmt.Sprintf("remote-%02d.service", i)
+		lines = append(lines, unit)
+		setUnitProperty(f, unit, "User", fmt.Sprintf("remote-account-%02d", i))
+	}
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+	f.h.lookupUser = func(name string) (*user.User, error) {
+		if name == "deploy" {
+			return &user.User{Username: name, Uid: "1001"}, nil
+		}
+		return nil, user.UnknownUserError(name)
+	}
+	getents := 0
+	f.exec.beforeRun = func(ctx context.Context, name string, _ []string) {
+		if name == "/usr/bin/getent" {
+			getents++
+			<-ctx.Done()
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+		require.NoError(t, err)
+		assert.Equal(t, 1, code, output)
+		assert.Contains(t, output, "unit_block_failed:")
+		assert.Contains(t, output, "unit_unresolved: remote-12.service")
+		// Three 5s lookups spend the 15s budget; the rest fail without running.
+		assert.Equal(t, 3, getents)
+		for _, root := range f.l.files.unitDirs {
+			assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+		}
+	})
+}
+
+func TestAccountLockBlockingDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fillers     int
+		overrun     bool
+		wantTimeout bool
+	}{
+		// Four 9s show batches end at 36s, leaving 24s for blocking.
+		{name: "discovery finishes early", fillers: 300},
+		// Eight batches would take 72s; discovery stops at 40s, after the first
+		// batch matched worker.service, and blocking gets the other 20s.
+		{name: "discovery uses its full 40s", fillers: 900, wantTimeout: true},
+		// The batch running at 40s ignores the deadline and ends at 45s; blocking
+		// still gets 20s rather than the 15s left of the minute.
+		{name: "discovery overruns its deadline", fillers: 900, overrun: true, wantTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLockFixture(t)
+			f.l.systemd = func() bool { return true }
+			lines := []string{"worker.service"}
+			for i := range tc.fillers {
+				lines = append(lines, fmt.Sprintf("filler-%03d.service", i))
+			}
+			f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+			setUnitProperty(f, "worker.service", "User", "deploy")
+			setUnitProperty(f, "worker.service", "ActiveState", "active")
+			reloads := 0
+			var blockingErrs []error
+			f.exec.beforeRun = func(ctx context.Context, _ string, args []string) {
+				switch {
+				case args[0] == "show" && strings.HasPrefix(args[1], "--property=Id,"):
+					if ctx.Err() != nil {
+						return
+					}
+					if tc.overrun {
+						time.Sleep(9 * time.Second)
+						return
+					}
+				case args[0] == "daemon-reload":
+					// The first reload runs before discovery.
+					if reloads++; reloads == 1 {
+						return
+					}
+				case args[0] == "stop":
+				default:
+					return
+				}
+				select {
+				case <-time.After(9 * time.Second):
+				case <-ctx.Done():
+				}
+				if args[0] != "show" {
+					blockingErrs = append(blockingErrs, ctx.Err())
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+				require.NoError(t, err)
+				if tc.wantTimeout {
+					assert.Equal(t, 1, code, output)
+					assert.Contains(t, output, "unit_block_failed:")
+					assert.Contains(t, output, context.DeadlineExceeded.Error())
+				} else {
+					assert.Zero(t, code, output)
+				}
+				// The reload and the stop each took 9s on a live context.
+				assert.Equal(t, []error{nil, nil}, blockingErrs)
+				assert.LessOrEqual(t, time.Since(start), unitWorkTimeout+5*time.Second)
+				for _, root := range f.l.files.unitDirs {
+					assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+				}
+				assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "stop", "--no-block", "--job-mode=ignore-dependencies", "--", "worker.service"})
+			})
+		})
+	}
+}
+
+func TestAccountLockTerminationAfterSlowestUnitPath(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.files["/var/lib/systemd/linger/deploy"] = ""
+	// Enough units that discovery runs into its own deadline.
+	lines := []string{"worker.service"}
+	for i := range 900 {
+		lines = append(lines, fmt.Sprintf("filler-%03d.service", i))
+	}
+	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+	setUnitProperty(f, "worker.service", "User", "deploy")
+	setUnitProperty(f, "worker.service", "ActiveState", "active")
+	// Every command runs until its own 10s cap or its phase deadline ends it.
+	f.exec.beforeRun = func(ctx context.Context, _ string, _ []string) { <-ctx.Done() }
+	var remaining time.Duration
+	f.l.terminate = func(ctx context.Context, _ uint64, _ func(context.Context) error) (int, error) {
+		assert.NoError(t, ctx.Err())
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		remaining = time.Until(deadline)
+		return 0, nil
+	}
+	synctest.Test(t, func(t *testing.T) {
+		_, _, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+		require.NoError(t, err)
+		// Two usermod calls, the first reload and disable-linger take 40s, and
+		// unit work 60s (40s discovery, then a 10s reload and a 10s stop), so
+		// termination starts with 20s of the handler timeout left.
+		assert.Equal(t, common.UserTimeout-100*time.Second, remaining)
+		assert.Greater(t, remaining, processTerminationBound)
+	})
+}
+
+func getentResult(code int, output string) *struct {
+	code   int
+	output string
+} {
+	return &struct {
+		code   int
+		output string
+	}{code, output}
+}
+
+func TestAccountLockReloadsBeforeListingUnits(t *testing.T) {
+	f := newLockFixture(t)
+	f.l.systemd = func() bool { return true }
+	f.files["/var/lib/systemd/linger/deploy"] = ""
+	code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+	require.NoError(t, err)
+	require.Zero(t, code, output)
+	calls := commandArgv(f.exec)
+	index := func(want []string) int {
+		return slices.IndexFunc(calls, func(call []string) bool { return slices.Equal(call, want) })
+	}
+	reload := index([]string{"/usr/bin/systemctl", "daemon-reload"})
+	linger := index([]string{"/usr/bin/loginctl", "disable-linger", "--", "1001"})
+	list := index(loadedUnitsArgv())
+	require.NotEqual(t, -1, reload)
+	require.NotEqual(t, -1, linger)
+	require.NotEqual(t, -1, list)
+	// A reload after disable-linger would unload the stopped user@ instance
+	// before the listing could see it.
+	assert.Less(t, reload, linger)
+	assert.Less(t, linger, list)
+	// The second reload loads the drop-ins.
+	assert.Contains(t, calls[list:], []string{"/usr/bin/systemctl", "daemon-reload"})
 }
 
 func TestAccountStopTransientFailure(t *testing.T) {
@@ -442,7 +851,13 @@ func TestAccountLockUnresolvedSocketService(t *testing.T) {
 			setSocketConfig(f, "listener.socket", "[Socket]\nService="+service+"\n")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "User", "")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "LoadState", "not-found")
-			_, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+			units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
+			if service == "missing@.service" {
+				// A template systemd cannot load starts no instance.
+				require.NoError(t, err)
+				assert.Empty(t, units)
+				return
+			}
 			require.ErrorContains(t, err, "unit_unresolved:")
 		})
 	}
@@ -750,7 +1165,8 @@ func TestAccountUnitDiscoveryBatches(t *testing.T) {
 			assert.Equal(t, "--property="+unitShowProperties, call[2])
 		}
 	}
-	assert.Equal(t, 3, shows)
+	// Three batches list the units; the fourth probes the user manager.
+	assert.Equal(t, 4, shows)
 }
 
 func TestAccountUnitDiscoveryBadChunk(t *testing.T) {
@@ -780,7 +1196,7 @@ func TestAccountUnitDiscoveryBadChunk(t *testing.T) {
 					shows = append(shows, call[4:])
 				}
 			}
-			assert.Equal(t, [][]string{names, {names[0]}, {names[1]}, {names[2]}}, shows)
+			assert.Equal(t, [][]string{names, {names[0]}, {names[1]}, {names[2]}, {"user@1001.service"}}, shows)
 		})
 	}
 }
@@ -805,7 +1221,7 @@ func TestAccountUnitDeadlinePreservesTermination(t *testing.T) {
 		assert.NoError(t, ctx.Err())
 		deadline, ok := ctx.Deadline()
 		assert.True(t, ok)
-		assert.Equal(t, time.Minute, time.Until(deadline))
+		assert.Equal(t, 2*time.Minute-unitDiscoveryTimeout, time.Until(deadline))
 		return 1, nil
 	}
 	synctest.Test(t, func(t *testing.T) {
@@ -816,7 +1232,7 @@ func TestAccountUnitDeadlinePreservesTermination(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, code)
 		assert.Contains(t, output, "unit_block_failed:")
-		assert.Equal(t, unitWorkTimeout, time.Since(start))
+		assert.Equal(t, unitDiscoveryTimeout, time.Since(start))
 		assert.True(t, ended)
 	})
 }

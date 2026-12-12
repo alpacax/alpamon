@@ -6,12 +6,19 @@
 # A third queued run cancels the pending second run in its channel. Rerun the skipped tag for its probes and manifest check.
 # The later run mirrors the skipped release from Packagecloud without running its tag-specific checks.
 # The package-signing-test role can flush the whole distribution because IAM cannot scope invalidation paths.
-# An invalidation only flushes the cache. The rehearsal role writes only to apt/dev/ and yum/dev/.
+# An invalidation only flushes the cache. The rehearsal role writes only to apt/dev/, yum/dev/ and alpamon-rehearsal/.
 # RPM package checksums in Packagecloud's signed primary metadata are SHA-1, the same check dnf applies.
 # If Packagecloud republishes a pool filename with different bytes, the write-once policy refuses the upload and the job fails.
 # Remove the stale object with break-glass credentials.
 # Rerun this workflow for the channel with the write-once policy still in place.
 # After the rerun has uploaded the replacement, create a CloudFront invalidation for that exact object path.
+# Release assets publish after the Linux mirror and its probes pass. The versioned manifest marks the completed release.
+# Rerun the failed publisher job to reuse the original same-run artifact. If it has expired, recover from the exact
+# tag's GitHub release assets and verify them against the manifest SHA-256 in the build log before writing. Rebuilding
+# can change bytes and conflict with the write-once release keys.
+# If the build job fails after GoReleaser uploaded to GitHub, a rerun fails on duplicate release assets (HTTP 422).
+# The smoke tests, Packagecloud upload and package-host publication have not run for that tag. Do not publish it by
+# hand: mark its GitHub release as a prerelease and cut a new tag.
 name: Release
 
 on:
@@ -68,6 +75,8 @@ jobs:
       channel: ${{ steps.channel.outputs.channel }}
       repo: ${{ steps.channel.outputs.repo }}
       tag: ${{ steps.channel.outputs.tag }}
+      release-tag: ${{ steps.release-bundle.outputs.tag }}
+      release-artifact: ${{ steps.release-artifact.outputs.artifact-id }}
     steps:
       - name: Determine release channel
         id: channel
@@ -195,6 +204,18 @@ jobs:
           gh release upload "${{ github.ref_name }}" "$aliased" --clobber
           echo "Uploaded $aliased alongside $versioned"
 
+      - name: Stage release assets from this build
+        id: release-bundle
+        run: python3 .github/scripts/publish_release_assets.py stage
+
+      - name: Upload the release asset bundle
+        id: release-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+
       - name: Set TAG_NAME from channel output
         run: echo "TAG_NAME=${{ steps.channel.outputs.tag }}" >> $GITHUB_ENV
 
@@ -221,6 +242,44 @@ jobs:
         with:
           name: alpamon-${{ env.TAG_NAME }}-1.linux.arm64.rpm
           path: dist/alpamon-${{ env.TAG_NAME }}-1.linux.arm64.rpm
+
+  release-snapshot:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.channel == 'dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release-tag: ${{ steps.release-bundle.outputs.tag }}
+      release-artifact: ${{ steps.release-artifact.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the rehearsal snapshot
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: 'v2.18.3'
+          args: release --snapshot --clean --skip=publish
+
+      - name: Stage release assets from this build
+        id: release-bundle
+        run: python3 .github/scripts/publish_release_assets.py stage
+
+      - name: Upload the release asset bundle
+        id: release-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
 
   package-smoke-test:
     needs: [goreleaser]
@@ -557,3 +616,121 @@ jobs:
           DEB_VERSION: ${{ needs.mirror-packages.outputs.deb-version }}
           RPM_VERSION: ${{ needs.mirror-packages.outputs.rpm-version }}
         run: bash .github/scripts/probe_packages.sh
+
+  publish-release-assets:
+    needs: [goreleaser, release-snapshot, mirror-packages, probe-mirror]
+    if: >-
+      ${{ !cancelled() && needs.mirror-packages.result == 'success' && needs.probe-mirror.result == 'success' &&
+         ((github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+           needs.goreleaser.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.channel == 'dev' &&
+           needs.release-snapshot.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ github.ref == 'refs/heads/dev' && 'package-signing-test' || 'package-signing' }}
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: publish-release-assets-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.goreleaser.outputs.release-tag || needs.release-snapshot.outputs.release-tag }}
+    outputs:
+      prefix: ${{ steps.publish.outputs.prefix }}
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the same-run artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.goreleaser.outputs.release-artifact || needs.release-snapshot.outputs.release-artifact }}
+        run: test -n "$ARTIFACT_ID"
+
+      - name: Download the exact release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.goreleaser.outputs.release-artifact || needs.release-snapshot.outputs.release-artifact }}
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Read the release asset list and prerelease status
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets > "$RUNNER_TEMP/github-release.json"
+
+      - name: Check AWS CLI support for conditional writes
+        run: |
+          aws --version
+          aws s3api put-object --generate-cli-skeleton input | jq -e 'has("IfMatch") and has("IfNoneMatch")'
+
+      - name: Assume package publisher role
+        uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        with:
+          role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - name: Publish and verify release assets
+        id: publish
+        env:
+          PACKAGE_BUCKET: ${{ secrets.PACKAGE_BUCKET }}
+        run: python3 .github/scripts/publish_release_assets.py publish
+
+  probe-release-windows:
+    needs: publish-release-assets
+    if: ${{ !cancelled() && needs.publish-release-assets.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    env:
+      RELEASE_PREFIX: ${{ needs.publish-release-assets.outputs.prefix }}
+      RELEASE_TAG: ${{ needs.publish-release-assets.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the installer with GitHub blocked in Windows PowerShell
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: ./.github/scripts/probe_release_windows.ps1
+
+      - name: Verify the installer with GitHub blocked in PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./.github/scripts/probe_release_windows.ps1
+
+  probe-release-macos:
+    needs: publish-release-assets
+    if: ${{ !cancelled() && needs.publish-release-assets.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, arch: arm64}
+          - {runner: macos-15-intel, arch: amd64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify and run the mirrored binary with GitHub blocked
+        shell: bash
+        env:
+          RELEASE_PREFIX: ${{ needs.publish-release-assets.outputs.prefix }}
+          RELEASE_TAG: ${{ needs.publish-release-assets.outputs.tag }}
+          ALPAMON_ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/probe_release_macos.sh

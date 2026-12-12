@@ -19,7 +19,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const unitWorkTimeout = 60 * time.Second
+// Unit work stays within unitWorkTimeout: discovery gets at most
+// unitDiscoveryTimeout, and blocking the units it matched gets the rest of the
+// minute but never less than unitBlockMinimum.
+const (
+	unitWorkTimeout      = 60 * time.Second
+	unitDiscoveryTimeout = 40 * time.Second
+	unitBlockMinimum     = 20 * time.Second
+)
 
 var errUserNotFound = errors.New("user_not_found")
 
@@ -191,6 +198,9 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 	var units []accountUnit
 	var unitErr error
 	if l.systemctl != "" {
+		// Reload so the listing reflects the unit files on disk, before
+		// disable-linger stops the user manager and a reload could unload it.
+		_, reloadErr := l.run(ctx, l.systemctl, "daemon-reload")
 		_, err := l.readFile(filepath.Join("/var/lib/systemd/linger", name))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("account_state_failed: cannot read lingering: %w", err))
@@ -203,8 +213,11 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				save()
 			}
 		}
-		unitCtx, cancelUnits := context.WithTimeout(ctx, unitWorkTimeout)
-		units, unitErr = l.accountUnits(unitCtx, name, uid)
+		unitStart := time.Now()
+		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, unitDiscoveryTimeout)
+		units, unitErr = l.accountUnits(discoveryCtx, name, uid)
+		unitErr = errors.Join(reloadErr, unitErr, discoveryCtx.Err())
+		cancelDiscovery()
 		for _, unit := range units {
 			for _, trigger := range unit.triggers {
 				if !slices.Contains(state.Triggers, trigger) {
@@ -212,12 +225,13 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				}
 			}
 		}
-		if stateErr == nil && unitCtx.Err() == nil {
-			unitErr = errors.Join(unitErr, l.installDropIns(unitCtx, name, units, states, &state))
+		blockCtx, cancelBlock := context.WithTimeout(ctx, max(unitWorkTimeout-time.Since(unitStart), unitBlockMinimum))
+		if stateErr == nil && blockCtx.Err() == nil {
+			unitErr = errors.Join(unitErr, l.installDropIns(blockCtx, name, units, states, &state))
 		}
-		_, reloadErr := l.run(unitCtx, l.systemctl, "daemon-reload")
-		unitErr = errors.Join(unitErr, unitCtx.Err(), reloadErr, l.stopServices(unitCtx, name, uid, units))
-		cancelUnits()
+		_, reloadErr = l.run(blockCtx, l.systemctl, "daemon-reload")
+		unitErr = errors.Join(unitErr, blockCtx.Err(), reloadErr, l.stopServices(blockCtx, name, uid, units))
+		cancelBlock()
 	}
 
 	var terminateSessions func(context.Context) error
@@ -362,11 +376,12 @@ func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string,
 		return errors.Join(terminateErr, err)
 	}
 	for line := range strings.SplitSeq(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		// logind prints "No users." even with --no-legend.
+		line = strings.TrimSpace(line)
+		if line == "" || line == "No users." {
 			continue
 		}
-		listedUID, err := strconv.ParseUint(fields[0], 10, 32)
+		listedUID, err := strconv.ParseUint(strings.Fields(line)[0], 10, 32)
 		if err != nil || listedUID == uid {
 			return terminateErr
 		}

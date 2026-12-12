@@ -48,7 +48,9 @@ class FetchError(ValueError):
 
 
 class S3Error(ValueError):
-    pass
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 class SnapshotMismatch(ValueError):
@@ -385,7 +387,8 @@ class Bucket:
         if result.returncode:
             if any(f"({code})" in result.stderr for code in expected_errors):
                 return None
-            raise S3Error(f"S3 {operation} failed for the package repository")
+            code = re.search(r"\(([A-Za-z0-9]+)\) when calling", result.stderr)
+            raise S3Error(f"S3 {operation} failed for the package repository", code=code[1] if code else None)
         return json.loads(result.stdout or "{}")
 
     def has_object(self, key):

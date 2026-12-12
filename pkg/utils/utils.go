@@ -2,6 +2,8 @@ package utils
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,8 +20,14 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+const (
+	AlpamonPackageBaseURL = "https://packages.alpacax.com/alpamon"
+	maxReleasePointerSize = 1 << 20
+)
+
 var (
-	pattern = regexp.MustCompile(`[^\w@%+=:,./-]`)
+	pattern          = regexp.MustCompile(`[^\w@%+=:,./-]`)
+	stableReleaseTag = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 )
 
 func JoinPath(base string, paths ...string) string {
@@ -94,51 +102,77 @@ func GetSystemUser(username string) (*user.User, error) {
 	return usr, nil
 }
 
-// GetLatestVersion returns the latest alpamon release tag from GitHub, or ""
-// on any failure. proxyURL, when non-empty, routes only this request through
-// the given proxy so closed-network deployments can reach GitHub without
-// touching the agent's process environment or control-plane connection.
-func GetLatestVersion(proxyURL string) string {
-	req, err := http.NewRequest("GET", "https://api.github.com/repos/alpacax/alpamon/releases/latest", nil)
+// GetLatestVersion returns the package host's latest stable tag and its
+// manifest digest. Both are empty if the pointer cannot be read or validated.
+func GetLatestVersion(proxyURL string) (tag, checksumsSHA256 string) {
+	req, err := http.NewRequest(http.MethodGet, AlpamonPackageBaseURL+"/latest.json", nil)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	req.Header.Set("User-Agent", GetUserAgent("alpamon"))
 
-	client := NewVersionLookupClient(proxyURL)
+	client := NewPackageClient(proxyURL, 10*time.Second)
+	if client.Transport != nil {
+		defer client.CloseIdleConnections()
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", ""
 	}
-
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&release); err != nil {
-		return ""
-	}
-	return release.TagName
+	return parseReleasePointer(resp.Body)
 }
 
-// NewVersionLookupClient builds the HTTP client for the GitHub version lookup.
-// With an empty proxyURL it uses the default transport, which respects the
-// process-level proxy environment when present. With a proxyURL it uses a
-// per-request transport pinned to that proxy, so the payload-provided proxy
-// never leaks into the agent's process globals.
-func NewVersionLookupClient(proxyURL string) *http.Client {
-	client := &http.Client{Timeout: 10 * time.Second}
+func parseReleasePointer(body io.Reader) (tag, checksumsSHA256 string) {
+	data, err := io.ReadAll(io.LimitReader(body, maxReleasePointerSize+1))
+	if err != nil || len(data) > maxReleasePointerSize {
+		return "", ""
+	}
+	var release struct {
+		TagName         string `json:"tag_name"`
+		ChecksumsSHA256 string `json:"checksums_sha256"`
+	}
+	if err := json.Unmarshal(data, &release); err != nil || !IsStableReleaseTag(release.TagName) {
+		return "", ""
+	}
+	digest, err := hex.DecodeString(release.ChecksumsSHA256)
+	if err != nil || len(digest) != sha256.Size {
+		return "", ""
+	}
+	return release.TagName, strings.ToLower(release.ChecksumsSHA256)
+}
+
+// IsStableReleaseTag reports whether tag has the package host's stable tag format.
+func IsStableReleaseTag(tag string) bool {
+	return stableReleaseTag.MatchString(tag)
+}
+
+// NewPackageClient scopes an explicit proxy to package requests. With an empty
+// proxyURL, the default transport uses the process proxy environment.
+func NewPackageClient(proxyURL string, timeout time.Duration) *http.Client {
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("package redirect must use HTTPS")
+			}
+			return nil
+		},
+	}
 	if proxyURL == "" {
 		return client
 	}
 	parsed, err := url.Parse(proxyURL)
 	if err != nil || parsed.Host == "" {
 		// Don't log the raw value: proxy URLs may embed credentials (user:pass@).
-		log.Warn().Msg("Invalid package proxy URL; using default transport for version lookup.")
+		log.Warn().Msg("Invalid package proxy URL; using default transport for package requests.")
 		return client
 	}
 	// Clone the default transport so its settings (timeouts, TLS, HTTP/2)
