@@ -1,0 +1,56 @@
+[
+  {
+    "name": "one argument with a space",
+    "argv": [[112], [97, 32, 98]],
+    "command": "p a b",
+    "args": ["p", "a b"]
+  },
+  {
+    "name": "two arguments separated by a space",
+    "argv": [[112], [97], [98]],
+    "command": "p a b",
+    "args": ["p", "a", "b"]
+  },
+  {
+    "name": "empty arguments",
+    "argv": [[112], [], [97], []],
+    "command": "p  a ",
+    "args": ["p", "", "a", ""]
+  },
+  {
+    "name": "tab and JSON escapes",
+    "argv": [[112], [97, 9, 98], [34, 92]],
+    "command": "p a\tb \"\\",
+    "args": ["p", "a\tb", "\"\\"]
+  },
+  {
+    "name": "newline, C0 control and DEL",
+    "argv": [[112], [97, 10, 98], [1], [127]],
+    "command": "p a\nb \u0001 \u007f",
+    "args": ["p", "a\nb", "\u0001", "\u007f"]
+  },
+  {
+    "name": "multibyte Unicode",
+    "argv": [[112], [195, 169], [234, 176, 128, 240, 159, 166, 153]],
+    "command": "p é 가🦙",
+    "args": ["p", "é", "가🦙"]
+  },
+  {
+    "name": "invalid bytes and a literal replacement character",
+    "argv": [[112], [176, 161], [239, 191, 189]],
+    "command": "p �B0�A1 ��",
+    "args": ["p", "�B0�A1", "��"]
+  },
+  {
+    "name": "invalid UTF-8 split across arguments",
+    "argv": [[112], [226, 130], [172]],
+    "command": "p �E2�82 �AC",
+    "args": ["p", "�E2�82", "�AC"]
+  },
+  {
+    "name": "no arguments",
+    "argv": [],
+    "command": "",
+    "args": null
+  }
+]

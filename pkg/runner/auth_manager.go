@@ -430,10 +430,17 @@ func (am *AuthManager) untrackAuthSocket(conn net.Conn) {
 
 // sendSudoRequestWithRetry posts the request and returns the body of the
 // last answer, which says whether the server holds the request on success.
-func (am *AuthManager) sendSudoRequestWithRetry(sudoRequest *SudoRequest) ([]byte, error) {
+func (am *AuthManager) sendSudoRequestWithRetry(sudoRequest *SudoRequest, args []string) ([]byte, error) {
 	var body []byte
 	req := sudoRequest.Request
-	err := am.postWithRetry(sudoApprovalURL(req), req, func(answer []byte) {
+	payload := struct {
+		SudoApprovalRequest
+		Args *[]string `json:"args,omitempty"`
+	}{SudoApprovalRequest: req}
+	if args != nil {
+		payload.Args = &args
+	}
+	err := am.postWithRetry(sudoApprovalURL(req), payload, func(answer []byte) {
 		body = answer
 		am.bindPostAnswer(sudoRequest, answer)
 	})
@@ -585,7 +592,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		close(socket.read)
 	}
 	if err != nil {
-		log.Warn().Err(err).Msg("Failed to read sudo request")
+		log.Warn().Msg("Failed to read sudo request")
 		if errors.Is(err, errAuthFrameTooLarge) {
 			deny(errAuthFrameTooLarge.Error())
 		} else {
@@ -594,9 +601,12 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		return
 	}
 
-	var baseReq BaseRequest
+	var baseReq struct {
+		BaseRequest
+		sudoArgumentFields
+	}
 	if err := json.Unmarshal(frame, &baseReq); err != nil {
-		log.Warn().Err(err).Msg("Invalid JSON request")
+		log.Warn().Msg("Invalid JSON request")
 		deny("Invalid sudo_approval_request")
 		return
 	}
@@ -612,7 +622,6 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			Int("peer_pid", peer.pid).
 			Int("peer_uid", peer.uid).
 			Int("claimed_pid", baseReq.PID).
-			Str("type", baseReq.Type).
 			Msg("Auth socket request claims a pid other than the peer process; denying it")
 		deny("No Authority")
 		return
@@ -620,20 +629,35 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 
 	var isAlpconReq IsAlpconRequest
 	var approvalReq SudoApprovalRequest
+	var approvalArgs []string
 	switch baseReq.Type {
 	case "check_user":
 		if err := json.Unmarshal(frame, &isAlpconReq); err != nil {
-			log.Warn().Err(err).Msg("Invalid is_alpcon_request")
+			log.Warn().Msg("Invalid is_alpcon_request")
 			deny("Invalid sudo_approval_request")
 			return
 		}
 	case "sudo_approval":
 		err := json.Unmarshal(frame, &approvalReq)
 		if err != nil || approvalReq.RequestID != strconv.Itoa(approvalReq.PID) {
-			log.Warn().Err(err).Msg("Invalid sudo_approval_request")
+			log.Warn().Msg("Invalid sudo_approval_request")
 			drainRejectedAuthRequest(unixConn, reader)
 			am.sendSudoApprovalResponse(reply, approvalReq, false, "Invalid sudo_approval_request", "")
 			return
+		}
+		if len(baseReq.Args) != 0 && string(baseReq.Command) != "null" {
+			approvalArgs = decodeSudoArgs(baseReq.Args)
+			switch {
+			case len(baseReq.Command) == 0:
+				if approvalArgs == nil {
+					deny("Invalid sudo_approval_request")
+					return
+				}
+				approvalReq.Command = strings.Join(approvalArgs, " ")
+			case approvalArgs != nil && strings.Join(approvalArgs, " ") != approvalReq.Command:
+				approvalArgs = nil
+				log.Debug().Msg("Dropped sudo args because they disagree with the command")
+			}
 		}
 	case "session_event":
 		var event SessionEventRequest
@@ -687,7 +711,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		am.sendSudoCheck(reply, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
-		am.handleBoundSudoApprovalRequest(requestCtx, approvalReq, reply, binding, resolve, func(req *SudoRequest) {
+		am.handleBoundSudoApprovalRequest(requestCtx, approvalReq, approvalArgs, reply, binding, resolve, func(req *SudoRequest) {
 			writerOwnsClose = true
 			if socket != nil {
 				socket.writer = req.writer
@@ -699,7 +723,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		am.handleSessionEvent(frame, reply)
 
 	default:
-		log.Warn().Str("type", baseReq.Type).Msg("Unknown request type")
+		log.Warn().Msg("Unknown request type")
 		deny("Invalid sudo_approval_request")
 	}
 }
@@ -732,7 +756,7 @@ func (am *AuthManager) verifyPeer(conn net.Conn) (peerCred, bool) {
 // handleSudoApprovalRequest answers one sudo_approval request, parking the
 // caller's goroutine until the server replies or the wait times out. Closing
 // unixConn is the caller's job.
-func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context, sudoApprovalReq SudoApprovalRequest, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, handoff func(*SudoRequest), releaseSID ...func(int) (int, bool)) {
+func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context, sudoApprovalReq SudoApprovalRequest, args []string, unixConn net.Conn, binding sudoPeerBinding, resolve sudoIdentityResolver, handoff func(*SudoRequest), releaseSID ...func(int) (int, bool)) {
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	identity, session, managed, fence, abandoned := am.selectSudoRequest(requestCtx, sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
@@ -871,7 +895,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 		}
 		return
 	}
-	body, err := am.sendSudoRequestWithRetry(sudoRequest)
+	body, err := am.sendSudoRequestWithRetry(sudoRequest, args)
 	var pending *sudoHold
 	isPending := false
 	if err == nil {

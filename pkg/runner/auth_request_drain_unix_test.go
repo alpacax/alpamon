@@ -169,7 +169,10 @@ func TestAuthSocketDeniesAtOverallDrainDeadline(t *testing.T) {
 		client, server := net.Pipe()
 		defer func() { _ = client.Close() }()
 		go newTestAuthManager().handleSudoRequest(server)
-		_, err := client.Write(bytes.Repeat([]byte(" "), 8193))
+		const object = `{"type":"check_user"}`
+		frame := bytes.Repeat([]byte(" "), authSocketReadBufferSize+1)
+		copy(frame[len(frame)-len(object):], object)
+		_, err := client.Write(frame)
 		require.NoError(t, err)
 		start := time.Now()
 		written := make(chan struct{})

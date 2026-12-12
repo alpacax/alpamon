@@ -237,7 +237,7 @@ func (req SessionEventRequest) complete() bool {
 func (am *AuthManager) handleSessionEvent(data []byte, unixConn net.Conn) {
 	var req SessionEventRequest
 	if err := json.Unmarshal(data, &req); err != nil {
-		log.Warn().Err(err).Msg("Invalid session_event request")
+		log.Warn().Msg("Invalid session_event request")
 		am.sendSessionEventResponse(unixConn, false)
 		return
 	}
