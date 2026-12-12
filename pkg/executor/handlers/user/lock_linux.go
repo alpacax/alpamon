@@ -206,9 +206,12 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				save()
 			}
 		}
-		unitCtx, cancelUnits := context.WithTimeout(ctx, unitWorkTimeout)
-		units, unitErr = l.accountUnits(unitCtx, ctx, name, uid)
-		unitErr = errors.Join(reloadErr, unitErr)
+		// Discovery and blocking get separate deadlines, so slow discovery cannot
+		// use up the time that blocking the units it matched needs.
+		discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, unitWorkTimeout)
+		units, unitErr = l.accountUnits(discoveryCtx, name, uid)
+		unitErr = errors.Join(reloadErr, unitErr, discoveryCtx.Err())
+		cancelDiscovery()
 		for _, unit := range units {
 			for _, trigger := range unit.triggers {
 				if !slices.Contains(state.Triggers, trigger) {
@@ -216,12 +219,13 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				}
 			}
 		}
-		if stateErr == nil && unitCtx.Err() == nil {
-			unitErr = errors.Join(unitErr, l.installDropIns(unitCtx, name, units, states, &state))
+		blockCtx, cancelBlock := context.WithTimeout(ctx, unitWorkTimeout)
+		if stateErr == nil && blockCtx.Err() == nil {
+			unitErr = errors.Join(unitErr, l.installDropIns(blockCtx, name, units, states, &state))
 		}
-		_, reloadErr = l.run(unitCtx, l.systemctl, "daemon-reload")
-		unitErr = errors.Join(unitErr, unitCtx.Err(), reloadErr, l.stopServices(unitCtx, name, uid, units))
-		cancelUnits()
+		_, reloadErr = l.run(blockCtx, l.systemctl, "daemon-reload")
+		unitErr = errors.Join(unitErr, blockCtx.Err(), reloadErr, l.stopServices(blockCtx, name, uid, units))
+		cancelBlock()
 	}
 
 	var terminateSessions func(context.Context) error

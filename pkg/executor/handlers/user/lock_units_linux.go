@@ -16,8 +16,7 @@ import (
 const unitShowProperties = "Id,User,LoadState,DynamicUser,Transient,ActiveState,Triggers,Accept"
 const unitBatchSize = 128
 
-// NSS lookups share this budget apart from the unit work, so slow lookups
-// cannot use up the time that drop-ins and stops need.
+// NSS lookups share this part of the discovery deadline.
 const nssLookupBudget = 15 * time.Second
 
 type accountUnit struct {
@@ -92,7 +91,7 @@ func (l *linuxAccountLocker) unitProperties(ctx context.Context, names []string)
 	return properties, errors.Join(errs...)
 }
 
-func (l *linuxAccountLocker) accountUnits(ctx, lookupCtx context.Context, name string, uid uint64) ([]accountUnit, error) {
+func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid uint64) ([]accountUnit, error) {
 	var names []string
 	seenNames := make(map[string]bool)
 	var errs []error
@@ -236,7 +235,7 @@ func (l *linuxAccountLocker) accountUnits(ctx, lookupCtx context.Context, name s
 						if nssDeadline.IsZero() {
 							nssDeadline = time.Now().Add(nssLookupBudget)
 						}
-						result.uid, result.found, result.err = l.nssUID(lookupCtx, nssDeadline, owner)
+						result.uid, result.found, result.err = l.nssUID(ctx, nssDeadline, owner)
 						nssOwners[owner] = result
 					}
 					switch {

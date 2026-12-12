@@ -521,6 +521,64 @@ func TestAccountLockNSSBudget(t *testing.T) {
 	})
 }
 
+func TestAccountLockBlockingDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fillers     int
+		wantTimeout bool
+	}{
+		// Six 9s show batches finish just inside the discovery deadline.
+		{name: "slow discovery", fillers: 600},
+		// Eight 9s batches outlast it, after the first batch matched worker.service.
+		{name: "discovery times out", fillers: 900, wantTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLockFixture(t)
+			f.l.systemd = func() bool { return true }
+			lines := []string{"worker.service"}
+			for i := range tc.fillers {
+				lines = append(lines, fmt.Sprintf("filler-%03d.service", i))
+			}
+			f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(lines, "\n"), nil)
+			setUnitProperty(f, "worker.service", "User", "deploy")
+			setUnitProperty(f, "worker.service", "ActiveState", "active")
+			reloads := 0
+			f.exec.beforeRun = func(ctx context.Context, _ string, args []string) {
+				wait := time.Duration(0)
+				switch {
+				case args[0] == "show" && strings.HasPrefix(args[1], "--property=Id,"):
+					wait = 9 * time.Second
+				case args[0] == "daemon-reload":
+					reloads++
+					if reloads == 2 {
+						// The reload after the drop-ins needs time of its own.
+						wait = 9 * time.Second
+					}
+				}
+				select {
+				case <-time.After(wait):
+				case <-ctx.Done():
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				code, output, err := f.h.Execute(context.Background(), "lockuser", &common.CommandArgs{Username: "deploy", UID: 1001, LockUID: common.OptionalUint64{Value: 1001, Present: true}})
+				require.NoError(t, err)
+				if tc.wantTimeout {
+					assert.Equal(t, 1, code, output)
+					assert.Contains(t, output, "unit_block_failed:")
+					assert.Contains(t, output, context.DeadlineExceeded.Error())
+				} else {
+					assert.Zero(t, code, output)
+				}
+				for _, root := range f.l.files.unitDirs {
+					assert.FileExists(t, filepath.Join(root, "worker.service.d", lockDropInName))
+				}
+				assert.Contains(t, commandArgv(f.exec), []string{"/usr/bin/systemctl", "stop", "--no-block", "--job-mode=ignore-dependencies", "--", "worker.service"})
+			})
+		})
+	}
+}
+
 func getentResult(code int, output string) *struct {
 	code   int
 	output string
@@ -740,7 +798,7 @@ func TestAccountLockUnresolvedSocketService(t *testing.T) {
 			setSocketConfig(f, "listener.socket", "[Socket]\nService="+service+"\n")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "User", "")
 			setUnitProperty(f, "missing@alpamon-lock-probe.service", "LoadState", "not-found")
-			units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
+			units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
 			if service == "missing@.service" {
 				// A template systemd cannot load starts no instance.
 				require.NoError(t, err)
@@ -1043,7 +1101,7 @@ func TestAccountUnitDiscoveryBatches(t *testing.T) {
 		names = append(names, fmt.Sprintf("worker-%03d.service", i))
 	}
 	f.exec.SetResult(strings.Join(loadedUnitsArgv(), " "), 0, strings.Join(names, "\n"), nil)
-	units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
+	units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
 	require.NoError(t, err)
 	assert.Empty(t, units)
 	var shows int
@@ -1076,7 +1134,7 @@ func TestAccountUnitDiscoveryBadChunk(t *testing.T) {
 				setUnitProperty(f, name, "User", "deploy")
 				setUnitProperty(f, name, "ActiveState", "active")
 			}
-			units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
+			units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
 			require.EqualError(t, err, "unit_unresolved: broken.service: account_command_failed: systemctl exited 1: single failed (<nil>)")
 			assert.Equal(t, []accountUnit{{name: names[0], running: true}, {name: names[2], running: true}}, units)
 			var shows [][]string
@@ -1195,7 +1253,7 @@ Service=worker-actual@.service
 	for _, unit := range []string{"actual@alpamon-lock-probe.service", "worker-actual@alpamon-lock-probe.service"} {
 		setUnitProperty(f, unit, "User", "deploy")
 	}
-	units, err := f.l.accountUnits(context.Background(), context.Background(), "deploy", 1001)
+	units, err := f.l.accountUnits(context.Background(), "deploy", 1001)
 	require.NoError(t, err)
 	require.Len(t, units, 2)
 	assert.Equal(t, "actual@.service", units[0].name)
