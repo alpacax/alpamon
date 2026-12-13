@@ -538,7 +538,7 @@ jobs:
           persist-credentials: false
 
       - name: Assume package publisher role
-        uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
           aws-region: us-east-1
@@ -645,7 +645,7 @@ jobs:
           aws s3api put-object --generate-cli-skeleton input | jq -e 'has("IfMatch") and has("IfNoneMatch")'
 
       - name: Assume package publisher role
-        uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
           aws-region: us-east-1
