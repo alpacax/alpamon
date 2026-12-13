@@ -243,6 +243,9 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				switch r.URL.Path {
 				case "/api/events/commands/c1/ack/":
 					acks.Add(1)
+					var report map[string]string
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&report))
+					assert.Equal(t, map[string]string{"verification_outcome": "verified"}, report)
 					var consumed int
 					assert.NoError(t, db.QueryRowContext(r.Context(), "SELECT count(*) FROM consumed").Scan(&consumed))
 					assert.Equal(t, 1, consumed)
@@ -257,10 +260,12 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				case "/api/events/commands/c1/reject/":
 					var reason map[string]string
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&reason))
+					assert.NotContains(t, reason, "verification_outcome")
 					rejected <- reason["reason"]
 				case "/api/events/commands/c2/reject/":
 					var result map[string]string
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&result))
+					assert.NotContains(t, result, "verification_outcome")
 					conflicts <- result["reason"]
 				case "/test/report-barrier/":
 					reportsDrained <- struct{}{}

@@ -29,40 +29,55 @@ func registerDriver() {
 }
 
 func InitDB() *ent.Client {
-	dataDir := utils.DataDir()
-	dbPath := filepath.Join(dataDir, dbFileName)
-	if _, err := os.Stat(dataDir); os.IsNotExist(err) {
-		dbPath, _ = filepath.Abs(dbFileName)
+	dbPath, err := Path()
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to resolve database path.")
+		return nil
 	}
+	client, err := Open(context.Background(), dbPath)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to initialize database.")
+	}
+	return client
+}
 
+// Path resolves the installation's existing metrics database location.
+func Path() (string, error) {
+	dataDir, err := utils.InstallationDataDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dataDir, dbFileName), nil
+}
+
+// Open initializes a database at a resolved installation path.
+func Open(ctx context.Context, dbPath string) (*ent.Client, error) {
 	// O_CREATE at 0750 is the point: the sqlite driver would create the file at 0644.
 	dbFile, err := os.OpenFile(dbPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0750)
 	if err != nil {
-		log.Error().Err(err).Msgf("failed to open db file: %v.", err)
-		_, _ = fmt.Fprintf(os.Stderr, "Failed to open db file: %v\n", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("open database file: %w", err)
 	}
-	_ = dbFile.Close() // The migration and the ent client open the path themselves.
+	if err := dbFile.Close(); err != nil {
+		return nil, fmt.Errorf("close database file: %w", err)
+	}
 
 	registerDriver()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
 	err = RunMigration(dbPath, ctx)
 	if err != nil {
-		log.Error().Err(err).Msgf("failed to migrate db: %v.", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("migrate database: %w", err)
 	}
 
 	dbManager := NewDBClientManager(dbPath)
 	client, err := dbManager.GetClient()
 	if err != nil {
-		log.Error().Err(err).Msgf("failed to get db client: %v.", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("open database client: %w", err)
 	}
 
-	return client
+	return client, nil
 }
 
 func InitTestDB(path string) *ent.Client {

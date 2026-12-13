@@ -97,6 +97,7 @@ type TunnelClient struct {
 	daemonMu      sync.Mutex         // serializes daemon start against stop
 	daemonCmd     *exec.Cmd
 	daemonSocket  string        // UDS path, written before any stream reads it
+	daemonTempDir string        // temporary runtime directory, guarded by daemonMu
 	streamSem     chan struct{} // per-session stream concurrency limiter
 	closeOnce     sync.Once     // ensures Close is executed only once
 }

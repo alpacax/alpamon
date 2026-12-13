@@ -125,6 +125,7 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 		log.Fatal().Msg("Aborting...")
 	}
 
+	settings.ConfigPath = validConfigFile
 	return settings
 }
 
@@ -150,7 +151,7 @@ func validateConfig(config Config, wsPath string, controlWsPath string) (bool, S
 	valid := true
 	val := config.Server.URL
 	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
-		val = strings.TrimSuffix(val, "/")
+		val = NormalizeServerURL(val)
 		settings.ServerURL = val
 		wsBase := strings.Replace(val, "http", "ws", 1)
 		wsBase = strings.Replace(wsBase, "8000", "8081", 1) // just for local environment (not effected in prod)

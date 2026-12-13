@@ -175,7 +175,7 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 		homeDirectory = args.HomeDirectory
 	}
 
-	executable, err := os.Executable()
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to get executable path")
 		return 1, fmt.Sprintf("openftp: Failed to get executable path. %v", err), nil

@@ -73,7 +73,7 @@ func lookupChecksum(checksums []byte, name string) (string, error) {
 		return "", Classify(ClassDigestMismatch, fmt.Errorf("failed to read checksums: %w", err))
 	}
 	if found == "" {
-		return "", Classify(ClassDigestMismatch, fmt.Errorf("signed checksums file has no entry for %s", name))
+		return "", Classify(ClassDigestMismatch, fmt.Errorf("checksums file has no entry for %s", name))
 	}
 	if !sha256HexRe.MatchString(found) {
 		return "", Classify(ClassDigestMismatch, fmt.Errorf("checksums entry for %s is not a SHA-256 digest", name))

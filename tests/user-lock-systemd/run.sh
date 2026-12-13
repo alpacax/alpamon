@@ -9,7 +9,7 @@ cleanup() {
 }
 trap cleanup EXIT
 docker build -t alpamon-user-lock-systemd "$repo/tests/user-lock-systemd"
-docker run --rm --user 0 -v "$repo:/src:ro" -v "$artifacts:/out" -v "${GOCACHE:?GOCACHE must point to a disposable cache}:/cache" -e GOCACHE=/cache -e CGO_ENABLED=0 -w /src golang:1.26.11 go test -c -tags=integration -o /out/user.test ./pkg/executor/handlers/user
+docker run --rm --user 0 -v "$repo:/src:ro" -v "$artifacts:/out" -v "${GOCACHE:?GOCACHE must point to a disposable cache}:/cache" -e GOCACHE=/cache -e CGO_ENABLED=0 -w /src golang:1.26.12 go test -c -tags=integration -o /out/user.test ./pkg/executor/handlers/user
 docker run -d --name "$container" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -v "$artifacts:/tests:ro" alpamon-user-lock-systemd >/dev/null
 for attempt in $(seq 1 60); do
   if docker exec "$container" systemctl is-system-running --wait >/dev/null 2>&1; then break; fi

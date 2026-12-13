@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -38,7 +37,7 @@ func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *sys
 		return nil
 	}
 
-	executable, err := os.Executable()
+	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}

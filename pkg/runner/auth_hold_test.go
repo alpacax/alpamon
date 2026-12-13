@@ -46,6 +46,7 @@ type fakeAlpacon struct {
 type recordedPost struct {
 	path string
 	body map[string]any
+	raw  []byte
 }
 
 func (f *fakeAlpacon) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -54,7 +55,7 @@ func (f *fakeAlpacon) RoundTrip(r *http.Request) (*http.Response, error) {
 	_ = json.Unmarshal(raw, &body)
 
 	f.mu.Lock()
-	f.posts = append(f.posts, recordedPost{path: r.URL.Path, body: body})
+	f.posts = append(f.posts, recordedPost{path: r.URL.Path, body: body, raw: raw})
 	answer := "{}"
 	status := http.StatusOK
 	onApproval := f.onApproval
@@ -179,13 +180,18 @@ func startPAMClient(t *testing.T, am *AuthManager, req SudoApprovalRequest) (*pa
 // alpamon's writes.
 func startPAMClientWith(t *testing.T, am *AuthManager, req SudoApprovalRequest, onWrite func()) (*pamClient, *recordingConn) {
 	t.Helper()
+	data, err := json.Marshal(req)
+	require.NoError(t, err)
+	return startPAMFrame(t, am, data, onWrite)
+}
+
+func startPAMFrame(t *testing.T, am *AuthManager, data []byte, onWrite func()) (*pamClient, *recordingConn) {
+	t.Helper()
 	client, server := net.Pipe()
 	rec := &recordingConn{Conn: server, onWrite: onWrite}
 	go am.handleSudoRequest(rec)
 
-	data, err := json.Marshal(req)
-	require.NoError(t, err)
-	_, err = client.Write(data)
+	_, err := client.Write(data)
 	require.NoError(t, err)
 
 	pc := &pamClient{conn: client, lines: make(chan string, 8), done: make(chan struct{})}

@@ -99,8 +99,8 @@ type sudoHold struct {
 
 // endedHold retains the identity and individual expiry of a request that ended
 // with or without a verdict. The window assumes the server stops accepting a
-// grant's verdict well within it. Each record is fixed-size: 192 bytes on 64-bit
-// targets, at most 12 MiB for 65536 records, excluding map, slice and expiry
+// grant's verdict well within it. Each record is fixed-size: 224 bytes on 64-bit
+// targets, at most 14 MiB for 65536 records, excluding map, slice and expiry
 // queue overhead. Saturation starts at 65536 records per 24h10m, about 0.75
 // endings per second sustained. Records are capped at 64 per id. Saturation
 // keeps at most one small marker per id; ids are decimal PIDs, bounded by the
@@ -112,6 +112,7 @@ type endedHold struct {
 	commandID  [sha256.Size]byte
 	identity   [sha256.Size]byte
 	rawCommand [sha256.Size]byte
+	argsHash   [sha256.Size]byte
 	until      time.Time
 	// unheld marks an ending whose server-form command is unknown.
 	unheld bool
@@ -361,7 +362,7 @@ func (am *AuthManager) endDisplacedHold(sudoRequest *SudoRequest, hold *sudoHold
 	displaced := sudoRequest.displaced
 	report := displaced
 	if displaced {
-		am.rememberEndedLocked(&SudoRequest{Request: sudoRequest.Request, hold: hold})
+		am.rememberEndedLocked(&SudoRequest{Request: sudoRequest.Request, argsHash: sudoRequest.argsHash, hold: hold})
 		// The newer request's post already went out and may have joined this
 		// wait on the server, which keys it on the id and session. Ending it
 		// then would end the newer request's wait too; the server's own
@@ -484,7 +485,7 @@ func (am *AuthManager) takeHeldLocked(sudoRequest *SudoRequest, hold *sudoHold) 
 	if !am.takeInstanceLocked(sudoRequest) {
 		return false
 	}
-	am.rememberEndedLocked(&SudoRequest{Request: sudoRequest.Request, hold: hold})
+	am.rememberEndedLocked(&SudoRequest{Request: sudoRequest.Request, argsHash: sudoRequest.argsHash, hold: hold})
 	return true
 }
 
@@ -543,18 +544,13 @@ func (am *AuthManager) postWaitEndedOnce(parent context.Context, req SudoApprova
 }
 
 // liveHoldForLocked reports whether the same session (or deploy Command)
-// already holds a request for the same command and run-as user: one wait per
-// session. Waits across sessions are the server's to deduplicate, since two
+// already holds a request for the same command, requesting user and run-as
+// user. Waits across sessions are the server's to deduplicate, since two
 // Alpacon users may share one host account. Callers must hold am.mu.
 func (am *AuthManager) liveHoldForLocked(req SudoApprovalRequest) bool {
 	for _, session := range am.pidToSessionMap {
 		for _, other := range session.Requests {
-			if other.hold != nil &&
-				other.Request.SessionID == req.SessionID &&
-				other.Request.CommandID == req.CommandID &&
-				other.Request.Username == req.Username &&
-				other.Request.RunasUser == req.RunasUser &&
-				other.Request.Command == req.Command {
+			if other.hold != nil && other.Request.Username == req.Username && sameWait(other.Request, req) {
 				return true
 			}
 		}
@@ -574,9 +570,10 @@ func (am *AuthManager) findRequestLocked(requestID string) *SudoRequest {
 }
 
 // mismatchLocked checks session and held-command routing, then every live ending
-// for this id in the verdict's session. Held endings compare their known server
-// command and full identity. Unheld endings require the same identity, or a
-// verdict naming the current raw command and a different ended raw command.
+// for this id in the verdict's session. The same identity requires the same
+// argument hash. Held endings compare their known server command and full
+// identity. Unheld endings require the same identity, or a verdict naming the
+// current raw command and a different ended raw command.
 // Records in other sessions do not constrain matching. A saturated id refuses
 // every verdict until its unstored endings expire. Callers must hold am.mu.
 // A refused verdict leaves the request waiting until its own timeout.
@@ -606,9 +603,6 @@ func (am *AuthManager) mismatchLocked(response SudoApprovalResponse, req *SudoRe
 	responseSession := sha256.Sum256([]byte(response.SessionID))
 	responseCommandID := sha256.Sum256([]byte(response.CommandID))
 	for _, ended := range am.endedHolds[response.RequestID] {
-		if req != nil && ended.sameIdentity(req.Request) {
-			continue
-		}
 		if responseSession != ended.sessionID {
 			continue
 		}
@@ -617,6 +611,9 @@ func (am *AuthManager) mismatchLocked(response SudoApprovalResponse, req *SudoRe
 		}
 		command := ""
 		if req != nil {
+			if ended.identity == sudoIdentityHash(req.Request) && ended.argsHash == req.argsHash {
+				continue
+			}
 			command = req.Request.Command
 			if req.hold != nil {
 				command = req.hold.command
@@ -637,13 +634,13 @@ func (am *AuthManager) mismatchLocked(response SudoApprovalResponse, req *SudoRe
 	return ""
 }
 
-func (ended endedHold) sameIdentity(req SudoApprovalRequest) bool {
-	return ended.identity == sudoIdentityHash(req)
+func sudoIdentityHash(req SudoApprovalRequest) [sha256.Size]byte {
+	return hashSudoFields(req.SessionID, req.CommandID, req.Command, req.RunasUser, req.Username, req.Groupname, strconv.FormatBool(req.IsAlpconUser))
 }
 
-func sudoIdentityHash(req SudoApprovalRequest) [sha256.Size]byte {
+func hashSudoFields(fields ...string) [sha256.Size]byte {
 	h := sha256.New()
-	for _, field := range []string{req.SessionID, req.CommandID, req.Command, req.RunasUser, req.Username, req.Groupname, strconv.FormatBool(req.IsAlpconUser)} {
+	for _, field := range fields {
 		var size [8]byte
 		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
 		h.Write(size[:])
@@ -660,6 +657,7 @@ func (am *AuthManager) rememberEndedLocked(req *SudoRequest) {
 	r := req.Request
 	ended := endedHold{
 		rawCommand: sha256.Sum256([]byte(r.Command)),
+		argsHash:   req.argsHash,
 		unheld:     req.hold == nil,
 	}
 	if req.hold != nil {

@@ -174,7 +174,7 @@ func (wc *WebsocketClient) dispatchPlanStep(grant *signing.PlanStepGrant, revisi
 func (wc *WebsocketClient) refusePlanStep(p *planStepAdmission, reason string) {
 	wc.queuePlanStepRefusal(func() {
 		if p.canReportFailure(context.Background(), wc) {
-			wc.rejectCommand(p.claim.CommandID, reason)
+			wc.rejectCommand(p.claim.CommandID, reason, "")
 		}
 	})
 }
@@ -214,7 +214,7 @@ func (wc *WebsocketClient) queuePlanStepRefusal(report func()) bool {
 type planStepIdentityResolver func(username, group string) (*syscall.SysProcAttr, error)
 
 func resolvePlanStepIdentity(username, group string) (*syscall.SysProcAttr, error) {
-	identity, err := utils.Demote(username, group, utils.DemoteOptions{ValidateGroup: true})
+	identity, err := utils.DemoteExactGroup(username, group)
 	if err != nil || identity == nil {
 		return nil, err
 	}
@@ -253,7 +253,7 @@ func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketC
 		p.consumed = true
 		return true
 	case errors.Is(err, planstep.ErrNonceConflict):
-		wc.rejectCommand(p.claim.CommandID, planstep.ErrNonceConflict.Error())
+		wc.rejectCommand(p.claim.CommandID, planstep.ErrNonceConflict.Error(), "")
 	case errors.Is(err, planstep.ErrConsumed):
 		log.Info().Str("command_id", p.claim.CommandID).Msg("Ignored consumed plan-step delivery.")
 	default:
@@ -333,7 +333,8 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 		return http.ErrUseLastResponse
 	}
 	ackSession.Client = &ackClient
-	_, status, _, err := ackSession.PostWithContext(ctx, fmt.Sprintf(eventCommandAckURL, commandID), nil, 10*time.Second)
+	_, status, _, err := ackSession.PostWithContext(ctx, fmt.Sprintf(eventCommandAckURL, commandID),
+		commandVerificationReport{Outcome: verificationVerified}, 10*time.Second)
 	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return ctx, errors.New("plan_step acknowledgement failed")
 	}

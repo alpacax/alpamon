@@ -97,11 +97,9 @@ type APISession interface {
 
 // VersionResolver provides version information for upgrade decisions.
 type VersionResolver interface {
-	// GetLatestVersion returns the latest release tag from GitHub, or "" on
-	// failure. proxyURL, when non-empty, routes this lookup request through
-	// the given proxy (per-request transport; the agent's own process
-	// environment and control-plane connection are never affected).
-	GetLatestVersion(proxyURL string) string
+	// GetLatestVersion returns the latest stable tag and manifest digest, or
+	// two empty strings on failure. The optional proxy applies to this lookup.
+	GetLatestVersion(proxyURL string) (tag, checksumsSHA256 string)
 	GetPamVersion() string
 	InvalidatePamCache()
 }

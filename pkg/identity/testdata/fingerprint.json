@@ -1,0 +1,205 @@
+{
+  "salt": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+  "cases": [
+    {
+      "name": "firmware_guid_with_braces_and_uppercase",
+      "dimension": "firmware",
+      "platform": "windows",
+      "value": "{00112233-4455-6677-8899-AABBCCDDEEFF}",
+      "expected": {
+        "canonical_hex": "00112233445566778899aabbccddeeff",
+        "digest": "05lP3upEGJ_mcatCrosUvSEiZ9q3WZm-H7-4ylAWO1s"
+      }
+    },
+    {
+      "name": "firmware_uuid_compact_lowercase",
+      "dimension": "firmware",
+      "platform": "linux",
+      "value": "00112233445566778899aabbccddeeff",
+      "expected": {
+        "canonical_hex": "00112233445566778899aabbccddeeff",
+        "digest": "05lP3upEGJ_mcatCrosUvSEiZ9q3WZm-H7-4ylAWO1s"
+      }
+    },
+    {
+      "name": "firmware_uuid_all_zero",
+      "dimension": "firmware",
+      "platform": "linux",
+      "value": "00000000-0000-0000-0000-000000000000",
+      "expected": null
+    },
+    {
+      "name": "firmware_uuid_all_ones",
+      "dimension": "firmware",
+      "platform": "windows",
+      "value": "{FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF}",
+      "expected": null
+    },
+    {
+      "name": "firmware_uuid_smbios_placeholder",
+      "dimension": "firmware",
+      "platform": "darwin",
+      "value": "{03000200-0400-0500-0006-000700080009}",
+      "expected": null
+    },
+    {
+      "name": "firmware_uuid_malformed",
+      "dimension": "firmware",
+      "platform": "darwin",
+      "value": "00112233-4455-6677-8899-aabbccddeefz",
+      "expected": null
+    },
+    {
+      "name": "linux_machine_id",
+      "dimension": "os_install",
+      "platform": "linux",
+      "value": "DE8CF3D409A842B6B17451FD19F20111",
+      "expected": {
+        "canonical_hex": "de8cf3d409a842b6b17451fd19f20111",
+        "digest": "CY6zKUJ6J_ZoenpyNo4Jfmef9bLX_hW1sTgGBWYYNwo"
+      }
+    },
+    {
+      "name": "linux_machine_id_wrong_length",
+      "dimension": "os_install",
+      "platform": "linux",
+      "value": "de8cf3d409a842b6b17451fd19f201",
+      "expected": null
+    },
+    {
+      "name": "windows_machine_guid",
+      "dimension": "os_install",
+      "platform": "windows",
+      "value": "{00112233-4455-6677-8899-AABBCCDDEEFF}",
+      "expected": {
+        "canonical_hex": "00112233445566778899aabbccddeeff",
+        "digest": "85uZ602q_AWv-8lvzuhF0IT-CKUQblkWtZ8vHvAXrqU"
+      }
+    },
+    {
+      "name": "aws_cloud_tuple",
+      "dimension": "cloud",
+      "platform": "linux",
+      "tuple": [
+        "aws",
+        " 123456789012 ",
+        "\tus-east-1",
+        " I-01ABC\n"
+      ],
+      "expected": {
+        "canonical_hex": "0003617773000c313233343536373839303132000975732d656173742d310007692d3031616263",
+        "digest": "V2DTjHtCnTqIQQiu21U_vXNrYhDE_R7C9Dc6f6r82dE"
+      }
+    },
+    {
+      "name": "gcp_cloud_tuple",
+      "dimension": "cloud",
+      "platform": "linux",
+      "tuple": [
+        "gcp",
+        "project-1",
+        "us-central1-a",
+        "00018446744073709551615"
+      ],
+      "expected": {
+        "canonical_hex": "0003676370000970726f6a6563742d31000d75732d63656e7472616c312d6100143138343436373434303733373039353531363135",
+        "digest": "K2YzIJUNd7HuNMis9LWpiOPc8-5fRz7ZhBBd9kKygec"
+      }
+    },
+    {
+      "name": "azure_cloud_tuple",
+      "dimension": "cloud",
+      "platform": "windows",
+      "tuple": [
+        "azure",
+        "{12345678-1234-5678-90AB-CDEF01234567}",
+        "fe87654343218765ba0976543210fedc"
+      ],
+      "expected": {
+        "canonical_hex": "0005617a7572650010123456781234567890abcdef012345670010fe87654343218765ba0976543210fedc",
+        "digest": "ngFKJKGHG_I78zSqvc2G3RxqRx67cvos4d1EbCgpDXg"
+      }
+    },
+    {
+      "name": "incomplete_cloud_tuple",
+      "dimension": "cloud",
+      "platform": "linux",
+      "tuple": [
+        "aws",
+        " ",
+        "us-east-1",
+        "i-01abc"
+      ],
+      "expected": null
+    },
+    {
+      "name": "mac_colon",
+      "dimension": "mac",
+      "platform": "linux",
+      "value": "02:11:22:33:44:55",
+      "expected": {
+        "canonical_hex": "021122334455",
+        "digest": "sfM-gQmLIUZhPXAgasZNaX2uofjdRhsp4d9-kusrVj8"
+      }
+    },
+    {
+      "name": "mac_hyphen",
+      "dimension": "mac",
+      "platform": "windows",
+      "value": "02-11-22-33-44-55",
+      "expected": {
+        "canonical_hex": "021122334455",
+        "digest": "sfM-gQmLIUZhPXAgasZNaX2uofjdRhsp4d9-kusrVj8"
+      }
+    },
+    {
+      "name": "mac_multicast",
+      "dimension": "mac",
+      "platform": "windows",
+      "value": "01:11:22:33:44:55",
+      "expected": null
+    },
+    {
+      "name": "mac_wrong_length",
+      "dimension": "mac",
+      "platform": "linux",
+      "value": "02:11:22:33:44:55:66:77",
+      "expected": null
+    },
+    {
+      "name": "linux_os_install_all_zero",
+      "dimension": "os_install",
+      "platform": "linux",
+      "value": "00000000000000000000000000000000",
+      "expected": null
+    },
+    {
+      "name": "linux_os_install_all_ones",
+      "dimension": "os_install",
+      "platform": "linux",
+      "value": "ffffffffffffffffffffffffffffffff",
+      "expected": null
+    },
+    {
+      "name": "windows_os_install_all_zero",
+      "dimension": "os_install",
+      "platform": "windows",
+      "value": "{00000000-0000-0000-0000-000000000000}",
+      "expected": null
+    },
+    {
+      "name": "windows_os_install_all_ones",
+      "dimension": "os_install",
+      "platform": "windows",
+      "value": "{FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF}",
+      "expected": null
+    },
+    {
+      "name": "mac_all_zero",
+      "dimension": "mac",
+      "platform": "linux",
+      "value": "00:00:00:00:00:00",
+      "expected": null
+    }
+  ]
+}

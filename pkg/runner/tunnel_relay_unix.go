@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -22,6 +24,8 @@ const (
 
 	// How long the daemon gets to exit after SIGTERM before it is killed.
 	daemonStopGrace = 10 * time.Second
+	// Leave space for the NUL terminator in sockaddr_un.sun_path.
+	tunnelSocketPathLimit = len(unix.RawSockaddrUnix{}.Path) - 1
 )
 
 // startTunnelRelay spawns the per-session tunnel daemon (demoted to nobody when
@@ -46,31 +50,66 @@ func (tc *TunnelClient) startTunnelRelay() error {
 		return fmt.Errorf("failed to get tunnel daemon credentials: %w", err)
 	}
 
-	socketDir, err := ensureTunnelSocketDir(daemonCred)
+	socketDir, socketPath, tempDir, err := prepareTunnelSocket(utils.RunDir(), rand.Text()+".sock", daemonCred)
 	if err != nil {
 		return fmt.Errorf("failed to ensure tunnel socket directory: %w", err)
 	}
-	tc.daemonSocket = filepath.Join(socketDir, tc.sessionID+".sock")
-
-	cmd, err := spawnTunnelDaemon(tc.daemonSocket, daemonCred)
+	defer func() { _ = socketDir.Close() }()
+	cmd, err := spawnTunnelDaemon(socketPath, socketDir, daemonCred)
 	if err != nil {
+		removeTunnelSocketTempDir(tempDir)
 		return fmt.Errorf("failed to spawn tunnel daemon: %w", err)
 	}
 	tc.daemonCmd = cmd
+	tc.daemonSocket = socketPath
 
 	if err := tc.waitForDaemonReady(); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = utils.RemoveSocket(tc.daemonSocket)
+		removeTunnelSocketTempDir(tempDir)
 		// Cleared so a later stopTunnelRelay is a no-op instead of
 		// re-signaling and re-Waiting the already-reaped process.
 		tc.daemonCmd = nil
 		tc.daemonSocket = ""
 		return fmt.Errorf("tunnel daemon not ready: %w", err)
 	}
+	tc.daemonTempDir = tempDir
 
 	log.Info().Msgf("Tunnel daemon ready for session %s, socket: %s.", tc.sessionID, tc.daemonSocket)
 	return nil
+}
+
+func prepareTunnelSocket(runDir, socketName string, daemon *syscall.Credential) (*os.File, string, string, error) {
+	var tempDir string
+	socketPath := filepath.Join(runDir, tunnelSocketDirName, socketName)
+	if len(socketPath) > tunnelSocketPathLimit {
+		var err error
+		tempDir, err = os.MkdirTemp("/tmp", "alpamon-relay-")
+		if err != nil {
+			return nil, "", "", fmt.Errorf("failed to create a short tunnel runtime directory: %w", err)
+		}
+		runDir = tempDir
+		socketPath = filepath.Join(runDir, tunnelSocketDirName, socketName)
+		if len(socketPath) > tunnelSocketPathLimit {
+			removeTunnelSocketTempDir(tempDir)
+			return nil, "", "", fmt.Errorf("tunnel socket path is %d bytes, exceeding the Unix socket limit of %d bytes", len(socketPath), tunnelSocketPathLimit)
+		}
+	}
+	dir, err := ensureTunnelSocketDir(runDir, daemon)
+	if err != nil {
+		removeTunnelSocketTempDir(tempDir)
+		return nil, "", "", err
+	}
+	return dir, socketPath, tempDir, nil
+}
+
+func removeTunnelSocketTempDir(dir string) {
+	if dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Warn().Err(err).Msg("Failed to remove temporary tunnel runtime directory.")
+		}
+	}
 }
 
 // waitForDaemonReady polls the daemon socket until it accepts. It gives up as
@@ -149,5 +188,7 @@ func (tc *TunnelClient) stopTunnelRelay() {
 	}
 
 	_ = utils.RemoveSocket(tc.daemonSocket) // The daemon's Close already removed it unless the daemon was killed.
+	removeTunnelSocketTempDir(tc.daemonTempDir)
+	tc.daemonTempDir = ""
 	tc.daemonCmd = nil
 }

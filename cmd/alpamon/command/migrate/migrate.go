@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -243,6 +244,10 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("schedule restart: %w", err)
 	}
 
+	if err := sudopolicy.Revoke(filepath.Join(utils.DataDir(), sudopolicy.Filename), sudopolicy.RetryPath(utils.RunDir())); err != nil {
+		return fmt.Errorf("migration scheduled, clearing previous workspace sudo policy failed: %w", err)
+	}
+
 	fmt.Println()
 	fmt.Println("==========================================")
 	fmt.Println("Migration scheduled")
@@ -326,7 +331,7 @@ func fetchCurrentName(ctx context.Context, sc *config.ServerConfig) (string, err
 }
 
 func normalizeURL(u string) string {
-	return strings.TrimSuffix(strings.TrimSpace(u), "/")
+	return config.NormalizeServerURL(strings.TrimSpace(u))
 }
 
 func buildConfContent(url, id, key string, verify bool, caCertPath string) (string, error) {

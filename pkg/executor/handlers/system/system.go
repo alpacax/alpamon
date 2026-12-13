@@ -19,6 +19,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/mod/semver"
 )
 
 // unregisterURL is the alpacon-server endpoint that removes the server record for this agent;
@@ -199,15 +200,19 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		}
 	}
 
-	latestVersion := h.versionResolver.GetLatestVersion(packageProxy)
-	if latestVersion == "" {
-		// Closed-network deployments may not be able to reach api.github.com.
-		// Delegate "latest" to the package manager instead of failing here.
-		log.Warn().Msg("Failed to retrieve the latest Alpamon version from GitHub; proceeding with package manager upgrade.")
+	latestVersion, checksumsSHA256 := h.versionResolver.GetLatestVersion(packageProxy)
+	stalePointer := olderStableRelease(latestVersion, version.Version)
+	if stalePointer {
+		log.Info().Str("latest", latestVersion).Str("running", version.Version).
+			Msg("Ignoring a release pointer older than the running Alpamon version.")
+		switch utils.PackageManager {
+		case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+			latestVersion = ""
+		default:
+			return 0, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion), nil
+		}
 	}
 
-	// goreleaser strips the tag's leading "v" into version.Version, but GetLatestVersion keeps it;
-	// comparing as-is always looked outdated and drove a needless self-update and restart every time.
 	needAlpamon := latestVersion == "" || !sameVersion(version.Version, latestVersion)
 
 	// alpamon-pam versions independently of alpamon, so alpamon's tag says nothing about whether pam
@@ -233,6 +238,9 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	// refuse while a pinned attempt is still pending. Self updates take the latch themselves.
 	switch utils.PackageManager {
 	case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+		if latestVersion == "" && !stalePointer {
+			log.Warn().Msg("Could not read the Alpamon release pointer. Proceeding with the package manager.")
+		}
 		if !updater.AcquireUpgradeLatch() {
 			return 0, "Upgrade already in progress.", nil
 		}
@@ -301,10 +309,12 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		if latestVersion == "" {
 			// Self-update needs a concrete target version; there is no
 			// package manager to delegate "latest" to on these platforms.
-			return 1, "Failed to retrieve the latest Alpamon version from GitHub.",
-				errors.New("failed to retrieve the latest Alpamon version from GitHub")
+			return 1, "Failed to retrieve the latest Alpamon version from the package host.",
+				errors.New("failed to retrieve the latest Alpamon version from the package host")
 		}
-		return h.selfUpdate(ctx, latestVersion)
+		return h.selfUpdate(ctx, latestVersion, updater.Options{
+			ChecksumsSHA256: checksumsSHA256,
+		})
 	default:
 		return 1, fmt.Sprintf("Platform '%s' (package manager %q) not supported.", utils.PlatformLike, utils.PackageManager), nil
 	}
@@ -351,7 +361,7 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 	}
 
 	var aliases []string
-	var alias string
+	var alias, key string
 	enabled, matched := true, false
 	flush := func() {
 		if matched && enabled {
@@ -359,17 +369,34 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 		}
 	}
 
-	for line := range strings.SplitSeq(output, "\n") {
-		line = strings.TrimSpace(line)
+	for raw := range strings.SplitSeq(output, "\n") {
+		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]"):
 			flush()
 			alias = strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")
 			enabled, matched = true, false
+			key = ""
 		case strings.HasPrefix(line, "enabled="):
 			enabled = strings.TrimPrefix(line, "enabled=") == "1"
-		case updater.ContainsAlpamonRepo(line):
+			key = ""
+		case updater.ContainsPackagecloudRepo(line):
 			matched = true
+		case line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";"):
+			continue
+		default:
+			field, value, ok := strings.Cut(line, "=")
+			if ok && !strings.ContainsAny(field, ":/") {
+				key = strings.ToLower(strings.TrimSpace(field))
+			} else if raw[0] == ' ' || raw[0] == '\t' {
+				value = line
+			} else {
+				key = ""
+				continue
+			}
+			if updater.ContainsMirrorRPMRepo(key, value) {
+				matched = true
+			}
 		}
 	}
 	flush()
@@ -402,9 +429,8 @@ func (h *SystemHandler) unmovedPackages(ctx context.Context, versionsBefore map[
 	return stale
 }
 
-// selfUpdate downloads and replaces the binary from GitHub Releases, then triggers restart.
-func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string) (int, string, error) {
-	if err := h.selfUpdateFn(ctx, latestVersion, updater.Options{}); err != nil {
+func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string, opts updater.Options) (int, string, error) {
+	if err := h.selfUpdateFn(ctx, latestVersion, opts); err != nil {
 		if errors.Is(err, updater.ErrSelfUpdateInProgress) {
 			// Rejecting a duplicate is correct, not a failure; the run that owns
 			// the update handles its own restart, so don't schedule another.
@@ -647,6 +673,14 @@ func sameVersion(a, b string) bool {
 	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
 }
 
+func olderStableRelease(tag, running string) bool {
+	runningTag := "v" + strings.TrimPrefix(running, "v")
+	// Require all three version components. semver also accepts shorthand tags.
+	withoutBuild, _, _ := strings.Cut(runningTag, "+")
+	return utils.IsStableReleaseTag(tag) && semver.Canonical(runningTag) == withoutBuild &&
+		semver.Compare(tag, runningTag) < 0
+}
+
 // sanitizePackageProxy validates the payload proxy URL once; an invalid value counts as absent for both the
 // version lookup and the package manager environment. Never log the raw value: it may embed credentials.
 func sanitizePackageProxy(raw string) string {
@@ -735,16 +769,35 @@ func resolveAptAlpamonSources() []string {
 func hasActiveAlpamonLine(data string) bool {
 	for line := range strings.SplitSeq(data, "\n") {
 		line, _, _ = strings.Cut(line, "#") // one-line format: apt reads everything after # as a comment
-		if updater.ContainsAlpamonRepo(line) {
+		if updater.ContainsPackagecloudRepo(line) || updater.ContainsAlpamonRepo(aptSourceURI(line)) {
 			return true
 		}
 	}
 	return false
 }
 
+func aptSourceURI(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) < 2 || (fields[0] != "deb" && fields[0] != "deb-src") {
+		return ""
+	}
+	if !strings.HasPrefix(fields[1], "[") {
+		return fields[1]
+	}
+	for i := 1; i+1 < len(fields); i++ {
+		if strings.HasSuffix(fields[i], "]") {
+			return fields[i+1]
+		}
+	}
+	return ""
+}
+
 func hasEnabledAlpamonStanza(data string) bool {
-	enabled, matched := true, false
-	resolved := func() bool { return matched && enabled }
+	var enabledValue strings.Builder
+	matched, inURIs, inEnabled := false, false, false
+	resolved := func() bool {
+		return matched && !deb822FalseValues[strings.ToLower(strings.TrimSpace(enabledValue.String()))]
+	}
 
 	for line := range strings.SplitSeq(data, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -753,14 +806,29 @@ func hasEnabledAlpamonStanza(data string) bool {
 			if resolved() {
 				return true
 			}
-			enabled, matched = true, false
+			enabledValue.Reset()
+			matched, inURIs, inEnabled = false, false, false
 		case strings.HasPrefix(trimmed, "#"):
 			continue
 		default:
-			if key, value, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
-				enabled = !deb822FalseValues[strings.ToLower(strings.TrimSpace(value))]
+			key, value, ok := strings.Cut(trimmed, ":")
+			if line[0] == ' ' || line[0] == '\t' {
+				value = trimmed
+			} else {
+				key = strings.TrimSpace(key)
+				inURIs = ok && strings.EqualFold(key, "URIs")
+				inEnabled = ok && strings.EqualFold(key, "Enabled")
+				if inEnabled {
+					enabledValue.Reset()
+				}
 			}
-			if updater.ContainsAlpamonRepo(trimmed) {
+			if inEnabled {
+				if enabledValue.Len() > 0 {
+					enabledValue.WriteByte(' ')
+				}
+				enabledValue.WriteString(value)
+			}
+			if updater.ContainsPackagecloudRepo(trimmed) || (inURIs && updater.ContainsAlpamonRepo(value)) {
 				matched = true
 			}
 		}

@@ -79,6 +79,7 @@ func (m *MockWSClient) RestartCollector() {
 
 type MockVersionResolver struct {
 	LatestVersion       string
+	ChecksumsSHA256     string
 	PamVersion          string
 	InvalidatePamCalled bool
 	GotProxy            string
@@ -89,10 +90,10 @@ func newMockVersionResolver() *MockVersionResolver {
 	return &MockVersionResolver{LatestVersion: "v0.0.0-test", PamVersion: ""}
 }
 
-func (m *MockVersionResolver) GetLatestVersion(proxyURL string) string {
+func (m *MockVersionResolver) GetLatestVersion(proxyURL string) (string, string) {
 	m.LatestCalls++
 	m.GotProxy = proxyURL
-	return m.LatestVersion
+	return m.LatestVersion, m.ChecksumsSHA256
 }
 
 func (m *MockVersionResolver) GetPamVersion() string {
@@ -678,9 +679,6 @@ func TestSystemHandler_Upgrade_InvalidPackageProxy(t *testing.T) {
 	}
 }
 
-// TestSystemHandler_Upgrade_VersionLookupFailureProceeds verifies that a failed
-// GitHub version lookup (e.g. closed-network deployments) is no longer fatal on
-// linux: the upgrade proceeds and "latest" is delegated to the package manager.
 func TestSystemHandler_Upgrade_VersionLookupFailureProceeds(t *testing.T) {
 	mockExec := common.NewMockCommandExecutor(t)
 	mockWS := &MockWSClient{}
@@ -731,10 +729,10 @@ func TestSystemHandler_Upgrade_VersionLookupFailureSelfUpdate(t *testing.T) {
 	setPackageManagerAndID(t, utils.PkgBrew, "")
 
 	exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{})
-	require.ErrorContains(t, err, "failed to retrieve the latest Alpamon version from GitHub")
+	require.ErrorContains(t, err, "failed to retrieve the latest Alpamon version from the package host")
 	assert.Equal(t, 1, exitCode)
 	assert.False(t, called, "self-update must not run without a target version")
-	assert.Contains(t, output, "Failed to retrieve the latest Alpamon version from GitHub.")
+	assert.Contains(t, output, "Failed to retrieve the latest Alpamon version from the package host.")
 }
 
 func TestSystemHandler_Update(t *testing.T) {
@@ -876,13 +874,16 @@ func TestSystemHandler_UnregisterFromConsole_DeleteError(t *testing.T) {
 // zero-value PackageManager would hit the unsupported branch, not pass here.
 func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 	for _, tc := range []struct {
+		name           string
 		platformLike   string
 		packageManager string
+		runningVersion string
 	}{
-		{"darwin", utils.PkgBrew},
-		{"windows", utils.PkgNone},
+		{"darwin", "darwin", utils.PkgBrew, "dev"},
+		{"windows", "windows", utils.PkgNone, "dev"},
+		{"newer stable pointer", "darwin", utils.PkgBrew, "2.10.0"},
 	} {
-		t.Run(tc.platformLike, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mockExec := common.NewMockCommandExecutor(t)
 				mockWS := &MockWSClient{}
@@ -893,17 +894,20 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 					assert.True(t, mockWS.RestartCalled, "the restart scheduled after a self-update never fired")
 				})()
 
+				setVersion(t, tc.runningVersion)
 				mockVersions := &MockVersionResolver{
-					LatestVersion: "v9.9.9", // differs from version.Version ("dev") -> needAlpamon
-					PamVersion:    "",       // non-linux -> needPam always false anyway
+					LatestVersion:   "v2.11.0",
+					ChecksumsSHA256: strings.Repeat("ab", 32),
 				}
 				handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, mockVersions, nil)
 
 				var called bool
 				var gotVersion string
-				handler.selfUpdateFn = func(_ context.Context, v string, _ updater.Options) error {
+				var gotOptions updater.Options
+				handler.selfUpdateFn = func(_ context.Context, v string, opts updater.Options) error {
 					called = true
 					gotVersion = v
+					gotOptions = opts
 					return nil
 				}
 
@@ -912,11 +916,14 @@ func TestSystemHandler_Upgrade_SelfUpdate(t *testing.T) {
 				t.Cleanup(func() { utils.SetPlatformLike(originalPlatformLike) })
 				setPackageManagerAndID(t, tc.packageManager, "")
 
-				exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{})
+				const proxy = "http://proxy.example:3128"
+				exitCode, output, err := handler.Execute(context.Background(), common.Upgrade.String(), &common.CommandArgs{PackageProxy: proxy})
 
 				require.NoError(t, err)
 				assert.True(t, called, "selfUpdateFn must be called on %s", tc.platformLike)
-				assert.Equal(t, "v9.9.9", gotVersion)
+				assert.Equal(t, "v2.11.0", gotVersion)
+				assert.Equal(t, proxy, mockVersions.GotProxy)
+				assert.Equal(t, mockVersions.ChecksumsSHA256, gotOptions.ChecksumsSHA256)
 				assert.Equal(t, 0, exitCode)
 				assert.NotContains(t, output, "not supported", "%s must route to self-update", tc.platformLike)
 			})
@@ -938,7 +945,7 @@ func TestSystemHandler_SelfUpdate_AlreadyInProgress(t *testing.T) {
 		return updater.ErrSelfUpdateInProgress
 	}
 
-	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9")
+	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9", updater.Options{})
 
 	require.NoError(t, err, "in-progress must not surface as an error")
 	assert.Equal(t, 0, exitCode)
@@ -963,7 +970,7 @@ func TestSystemHandler_SelfUpdate_RestartScheduleFails(t *testing.T) {
 		return nil // update succeeded
 	}
 
-	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9")
+	exitCode, output, err := handler.selfUpdate(context.Background(), "v9.9.9", updater.Options{})
 
 	require.Error(t, err)
 	assert.Equal(t, 1, exitCode)
@@ -1050,6 +1057,41 @@ func TestSystemHandler_Upgrade_ScopesZypperToAlpamonRepo(t *testing.T) {
 			name:        "operator alias is honored",
 			repoExport:  "[alpacax-alpamon]\nenabled=1\nbaseurl=https://packagecloud.io/alpacax/alpamon/rpm_any/rpm_any/$basearch\n",
 			wantRefresh: "zypper --non-interactive refresh alpacax-alpamon",
+		},
+		{
+			name:        "mirror uses the same scoped refresh",
+			repoExport:  deadSection + "\n[alpamon-mirror]\nenabled=1\nbaseurl=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "mirror on a continued baseurl line",
+			repoExport:  "[m]\nenabled=1\nbaseurl=https://other.example/x\n        https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh m",
+		},
+		{
+			name:        "mirror in metadata is ignored",
+			repoExport:  deadSection + "name=https://packages.alpacax.com/yum/stable/\ngpgkey=https://packages.alpacax.com/yum/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
+			name:        "mirror on a continued metadata line is ignored",
+			repoExport:  deadSection + "gpgkey=https://other.example/key\n        https://packages.alpacax.com/yum/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
+		},
+		{
+			name:        "mirrorlist field supplies the mirror URL",
+			repoExport:  "[alpamon-mirror]\nenabled=1\nmirrorlist=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "metalink field supplies the mirror URL",
+			repoExport:  "[alpamon-mirror]\nenabled=1\nmetalink=https://packages.alpacax.com/yum/stable/x86_64\n",
+			wantRefresh: "zypper --non-interactive refresh alpamon-mirror",
+		},
+		{
+			name:        "APT mirror path is ignored",
+			repoExport:  "[apt-path]\nenabled=1\nbaseurl=https://packages.alpacax.com/apt/stable/\n",
+			wantRefresh: "zypper --non-interactive refresh",
 		},
 		{
 			name:        "no alpamon repo falls back to an unscoped refresh",
@@ -1214,6 +1256,36 @@ func TestResolveAptAlpamonSources_DisabledDeb822StanzaIsIgnored(t *testing.T) {
 	assert.Empty(t, resolveAptAlpamonSources())
 }
 
+func TestResolveAptAlpamonSources_FoldedDeb822EnabledValue(t *testing.T) {
+	const mirror = "https://packages.alpacax.com/apt/stable/"
+	const packagecloud = "https://packagecloud.io/alpacax/alpamon/ubuntu/"
+	tests := []struct {
+		name  string
+		uri   string
+		value string
+		want  bool
+	}{
+		{"disabled mirror", mirror, "no", false},
+		{"disabled Packagecloud", packagecloud, "no", false},
+		{"enabled mirror", mirror, "yes", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "alpamon.sources")
+			content := "Types: deb\nURIs: " + tt.uri + "\nSuites: any\nComponents: main\nEnabled:\n " + tt.value + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			setAptSourcesDir(t, dir)
+
+			if tt.want {
+				assert.Equal(t, []string{path}, resolveAptAlpamonSources())
+			} else {
+				assert.Empty(t, resolveAptAlpamonSources())
+			}
+		})
+	}
+}
+
 func TestResolveAptAlpamonSources_EnabledStanzaAfterDisabledOneInSameFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alpacax_alpamon.sources")
@@ -1295,6 +1367,25 @@ func TestResolveAptAlpamonSources_ReturnsEveryEnabledChannelSource(t *testing.T)
 			"mirror.list":          "deb https://mirror.example.com/ubuntu/ jammy main # was packagecloud.io/alpacax/alpamon-dev/\n",
 			"alpacax_alpamon.list": listLine("alpamon"),
 		}, []string{"alpacax_alpamon.list"}},
+		{"mirror sources are scoped in both formats", map[string]string{
+			"stable.list":    "deb https://packages.alpacax.com/apt/stable any main\n",
+			"latest.sources": "Types: deb\nURIs: https://packages.alpacax.com/apt/latest/\nSuites: any\nComponents: main\n",
+			"kubectl.list":   "deb https://packages.alpacax.com/kubectl/ any main\n",
+			"rpm.list":       "deb https://packages.alpacax.com/yum/stable/ any main\n",
+			"rpm.sources":    "Types: deb\nURIs: https://packages.alpacax.com/yum/stable/\nSuites: any\nComponents: main\n",
+		}, []string{"latest.sources", "stable.list"}},
+		{"mirror URIs can share or continue a field", map[string]string{
+			"continued.sources": "Types: deb\nURIs: https://other.example/x\n https://packages.alpacax.com/apt/latest\nSuites: any\nComponents: main\n",
+			"multiple.sources":  "Types: deb\nURIs:https://other.example/x https://packages.alpacax.com/apt/dev\nSuites: any\nComponents: main\n",
+		}, []string{"continued.sources", "multiple.sources"}},
+		{"mirror URLs in metadata are ignored", map[string]string{
+			"comma.list":                   "deb https://other.example/x,https://packages.alpacax.com/apt/stable/ any main\n",
+			"options.list":                 "deb [arch=amd64 signed-by=https://packages.alpacax.com/apt/stable/ lang=//packages.alpacax.com/apt/stable/] https://other.example/x any main\n",
+			"signed.sources":               "Types: deb\nURIs: https://other.example/x\nSuites: any\nComponents: main\nSigned-By: https://packages.alpacax.com/apt/stable/\n",
+			"signed-continuation.sources":  "Types: deb\nURIs: https://other.example/x\nSigned-By:\n https://packages.alpacax.com/apt/stable/\nSuites: any\nComponents: main\n",
+			"valid-double.list":            `deb [signed-by=/usr/share/keyrings/alpamon.gpg] "https://packages.alpacax.com/apt/latest/" any main` + "\n",
+			"single-quoted-tolerated.list": "deb [arch=amd64 signed-by=/usr/share/keyrings/alpamon.gpg] 'https://packages.alpacax.com/apt/stable' any main\n",
+		}, []string{"single-quoted-tolerated.list", "valid-double.list"}},
 	}
 
 	for _, tt := range tests {
@@ -1937,12 +2028,7 @@ func setVersion(t *testing.T, v string) {
 	t.Cleanup(func() { version.Version = original })
 }
 
-// TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade pins the normalization of
-// the two version sources. goreleaser injects version.Version without the
-// leading "v" while the GitHub release tag keeps it, so a released agent that
-// is already current must still recognize itself as up-to-date. Without the
-// normalization every released build looks outdated, and on darwin/windows
-// that re-downloads and reinstalls an identical binary and restarts the agent.
+// GoReleaser strips the leading "v" that the release pointer keeps.
 func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	mockExec := common.NewMockCommandExecutor(t)
 	mockWS := &MockWSClient{}
@@ -1951,10 +2037,10 @@ func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	defer func() { _ = workerPool.Shutdown(1 * time.Second) }()
 	defer ctxManager.Shutdown()
 
-	setVersion(t, "2.5.0") // as injected by goreleaser's {{.Version}}
+	setVersion(t, "2.5.0")
 
 	mockVersions := &MockVersionResolver{
-		LatestVersion: "v2.5.0", // as returned by the GitHub releases API
+		LatestVersion: "v2.5.0",
 		PamVersion:    "",
 	}
 	handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, mockVersions, nil)
@@ -1977,6 +2063,102 @@ func TestSystemHandler_Upgrade_TagPrefixIsNotAnUpgrade(t *testing.T) {
 	assert.Contains(t, output, "up-to-date")
 	assert.False(t, selfUpdateCalled, "an already-current agent must not reinstall itself")
 	assert.False(t, mockWS.RestartCalled, "an already-current agent must not restart")
+}
+
+func TestSystemHandler_Upgrade_IgnoresStaleReleasePointer(t *testing.T) {
+	for _, tc := range []struct {
+		packageManager string
+		running        string
+	}{
+		{utils.PkgBrew, "2.10.0"},
+		{utils.PkgNone, "2.10.0-rc.1"},
+	} {
+		t.Run(tc.packageManager, func(t *testing.T) {
+			mockExec := common.NewMockCommandExecutor(t)
+			mockWS := &MockWSClient{}
+			ctxManager := agent.NewContextManager()
+			workerPool := pool.NewPool(2, 10)
+			t.Cleanup(ctxManager.Shutdown)
+			t.Cleanup(func() { require.NoError(t, workerPool.Shutdown(time.Second)) })
+			setVersion(t, tc.running)
+			setPackageManagerAndID(t, tc.packageManager, "")
+			handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool,
+				&MockVersionResolver{LatestVersion: "v2.9.99"}, nil)
+			var selfUpdateCalled bool
+			handler.selfUpdateFn = func(context.Context, string, updater.Options) error {
+				selfUpdateCalled = true
+				return errors.New("unexpected self-update")
+			}
+
+			exitCode, output, err := handler.Execute(t.Context(), common.Upgrade.String(), &common.CommandArgs{})
+			require.NoError(t, err)
+			assert.Zero(t, exitCode)
+			assert.Contains(t, output, "older release (v2.9.99)")
+			assert.Empty(t, mockExec.GetExecutedCommands())
+			assert.False(t, selfUpdateCalled)
+			assert.False(t, mockWS.RestartCalled)
+		})
+	}
+}
+
+func TestSystemHandler_Upgrade_StaleReleasePointerUsesPackageManager(t *testing.T) {
+	for _, tc := range []struct {
+		packageManager string
+		command        string
+		action         string
+	}{
+		{utils.PkgApt, "apt-get", "install"},
+		{utils.PkgYum, "yum", "update"},
+		{utils.PkgZypper, "zypper", "update"},
+	} {
+		t.Run(tc.packageManager, func(t *testing.T) {
+			mockExec := common.NewMockCommandExecutor(t)
+			ctxManager := agent.NewContextManager()
+			workerPool := pool.NewPool(2, 10)
+			t.Cleanup(ctxManager.Shutdown)
+			t.Cleanup(func() { require.NoError(t, workerPool.Shutdown(time.Second)) })
+			setVersion(t, "2.10.0")
+			setPackageManagerAndID(t, tc.packageManager, "")
+			handler := NewSystemHandler(mockExec, &MockWSClient{}, ctxManager, workerPool,
+				&MockVersionResolver{LatestVersion: "v2.9.99"}, nil)
+
+			exitCode, _, err := handler.Execute(t.Context(), common.Upgrade.String(), &common.CommandArgs{})
+			require.NoError(t, err)
+			assert.Zero(t, exitCode)
+			install := findLastExecuted(mockExec, tc.command)
+			require.NotNil(t, install, "a stale pointer must still reach the package manager")
+			assert.Contains(t, install.Args, tc.action)
+			assert.Contains(t, install.Args, "alpamon")
+		})
+	}
+}
+
+func TestOlderStableRelease(t *testing.T) {
+	tests := []struct {
+		name    string
+		tag     string
+		running string
+		stale   bool
+	}{
+		{"newer minor", "v2.11.0", "2.10.0", false},
+		{"newer patch", "v2.10.1", "2.10.0", false},
+		{"newer major", "v3.0.0", "2.99.99", false},
+		{"same release", "v2.10.0", "2.10.0", false},
+		{"older minor", "v2.9.99", "2.10.0", true},
+		{"older than prerelease", "v2.11.0", "2.12.0-rc.1", true},
+		{"stable after prerelease", "v2.12.0", "2.12.0-rc.1", false},
+		{"older than build with metadata", "v2.11.0", "v2.12.0+build.1", true},
+		{"leading zero in tag", "v02.10.0", "2.11.0", false},
+		{"malformed tag", "v2.10", "2.11.0", false},
+		{"development build", "v2.10.0", "dev", false},
+		{"empty running version", "v2.10.0", "", false},
+		{"incomplete running version", "v2.10.0", "2.11", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.stale, olderStableRelease(tt.tag, tt.running))
+		})
+	}
 }
 
 // TestSystemHandler_Upgrade_PamIsNotComparedToAlpamonRelease pins that the

@@ -1,6 +1,7 @@
 package config
 
 type Settings struct {
+	ConfigPath         string `json:"-"`
 	ServerURL          string
 	WSPath             string
 	ControlWSPath      string

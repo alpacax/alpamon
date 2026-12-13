@@ -402,7 +402,14 @@ func TestAccessPolicy_ParsesDetectLocalAccess(t *testing.T) {
 	var policy AccessPolicy
 	require.NoError(t, json.Unmarshal([]byte(raw), &policy), "unmarshal failed")
 	assert.True(t, policy.DetectLocalAccess, "expected DetectLocalAccess=true")
-	assert.False(t, policy.BlockLocalSudo, "expected BlockLocalSudo=false")
+	require.NotNil(t, policy.BlockLocalSudo)
+	assert.False(t, *policy.BlockLocalSudo, "expected BlockLocalSudo=false")
+}
+
+func TestAccessPolicyOmittedBlockLocalSudo(t *testing.T) {
+	var policy AccessPolicy
+	require.NoError(t, json.Unmarshal([]byte("{}"), &policy))
+	assert.Nil(t, policy.BlockLocalSudo)
 }
 
 // suLoginFrame is the session_event one `su -` sends from a terminal: no

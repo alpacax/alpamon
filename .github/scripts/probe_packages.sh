@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${1:-} != container ]]; then
+  script=$(realpath "$0")
+  key_dir=$(dirname "$script")/../package-keys
+  case "$CHANNEL" in stable|latest|dev) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
+  APT_SHA256=$(awk -v file="$CHANNEL.gpg" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  RPM_SHA256=$(awk -v file="$CHANNEL.asc" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  if [[ ! "$APT_SHA256" =~ ^[a-f0-9]{64}$ || ! "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+    printf 'Expected 64 lowercase hex digits for each %s key SHA-256, got APT=%q and RPM=%q\n' \
+      "$CHANNEL" "$APT_SHA256" "$RPM_SHA256" >&2
+    exit 1
+  fi
+  APT_KEY=$(base64 -w0 "$key_dir/$CHANNEL.gpg")
+  RPM_KEY=$(base64 -w0 "$key_dir/$CHANNEL.asc")
+  export APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
+  hosts=(packagecloud.io github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
+  args=()
+  for host in "${hosts[@]}"; do
+    args+=(--add-host "$host:0.0.0.0")
+  done
+  run_probe() {
+    local mode=$1 status=0 log
+    log=$(mktemp)
+    docker run --rm --entrypoint /bin/bash "${args[@]}" \
+      -e IMAGE -e FAMILY -e CHANNEL -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
+      -e RELEASE_VERSION -e DEB_VERSION -e RPM_VERSION \
+      -v "$script:/probe.sh:ro" "$IMAGE" /probe.sh container "$mode" | tee "$log" || status=$?
+    {
+      printf '\n- %s, %s: exit %s\n' "$IMAGE" "$mode" "$status"
+      sed -n 's/^RESULT: /  - /p' "$log"
+    } >> "$GITHUB_STEP_SUMMARY"
+    rm -f -- "$log"
+    return "$status"
+  }
+  if [[ ${1:-} == by-name ]]; then
+    run_probe by-name
+    exit
+  fi
+  status=0
+  run_probe by-name || status=1
+  run_probe pinned || status=1
+  if [[ "$TAMPER" == true ]]; then
+    run_probe tamper || status=1
+  fi
+  exit "$status"
+fi
+
+mode=$2
+origin=https://packages.alpacax.com
+export LC_ALL=C
+readonly PACKAGE=alpamon
+
+record() {
+  printf 'RESULT: %s\n' "$*"
+}
+
+assert_packagecloud_blocked() {
+  if ! grep -Eq '^0\.0\.0\.0[[:blank:]]+packagecloud\.io([[:blank:]]|$)' /etc/hosts ||
+    curl --noproxy '*' --connect-timeout 2 --max-time 5 -sS -o /dev/null https://packagecloud.io 2>/dev/null; then
+    echo 'Probe container can route to Packagecloud'
+    exit 1
+  fi
+  record 'Packagecloud blackhole is active'
+}
+
+apt_versions() {
+  apt-cache madison "$1" | awk -F'|' -v origin="$origin/apt/$CHANNEL" '
+    {sub(/^ */, "", $3); split($3, source, " "); sub(/\/$/, "", source[1])}
+    source[1] == origin {gsub(/ /, "", $2); print $2}
+  '
+}
+
+apt_install() {
+  local native candidate installed
+  export DEBIAN_FRONTEND=noninteractive
+  # Debian 11's security suite left deb.debian.org when LTS ended.
+  # Use the Debian archive over HTTP to bootstrap the CA certificates.
+  if grep -qx 'VERSION_CODENAME=bullseye' /etc/os-release; then
+    sed -i 's|^deb http://deb\.debian\.org/debian-security bullseye-security |deb http://archive.debian.org/debian-security bullseye-security |' /etc/apt/sources.list
+  fi
+  apt-get update
+  apt-get install -y ca-certificates curl systemd
+  assert_packagecloud_blocked
+  curl -fsS "$origin/apt/$CHANNEL/alpacax-archive-keyring.gpg" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
+  install -d -m 0755 /usr/share/keyrings &&
+    echo "$APT_KEY" | base64 -d > /usr/share/keyrings/alpacax-archive-keyring.gpg &&
+    echo "$APT_SHA256  /usr/share/keyrings/alpacax-archive-keyring.gpg" | sha256sum -c - &&
+    echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] $origin/apt/$CHANNEL/ any main" > /etc/apt/sources.list.d/alpamon.list &&
+    apt-get update || return 1
+  if [[ "$mode" == tamper ]]; then
+    tamper_apt
+    return
+  fi
+  native=$(apt_versions "$PACKAGE")
+  if [[ -n "$DEB_VERSION" ]] && ! grep -Fxq -- "$DEB_VERSION" <<< "$native"; then
+    echo "$PACKAGE $DEB_VERSION missing from APT index"
+    exit 1
+  fi
+  candidate=${native%%$'\n'*}
+  if [[ -z "$candidate" ]]; then
+    printf 'Expected a non-empty APT candidate for %s, got %q\n' "$PACKAGE" "$candidate" >&2
+    exit 1
+  fi
+  if [[ "$mode" == by-name ]]; then
+    apt-get install -y "$PACKAGE"
+  else
+    candidate=${DEB_VERSION:-$candidate}
+    apt-get install -y "$PACKAGE=$candidate"
+  fi
+  # shellcheck disable=SC2016
+  installed=$(dpkg-query -W -f='${Version}' "$PACKAGE")
+  if [[ "$installed" != "$candidate" ]]; then
+    printf 'Expected APT to install %s version %q, got %q\n' "$PACKAGE" "$candidate" "$installed" >&2
+    exit 1
+  fi
+  assert_binary "$installed"
+  if [[ "$mode" == by-name ]]; then
+    if [[ -n $(apt_versions alpamon-pam) ]]; then
+      if [[ $(dpkg-query -W -f='${db:Status-Status}' alpamon-pam 2>/dev/null) == installed ]]; then
+        record 'PAM installed as a recommendation'
+      elif apt-get install -y alpamon-pam && [[ $(dpkg-query -W -f='${db:Status-Status}' alpamon-pam) == installed ]]; then
+        record 'PAM installed explicitly'
+      else
+        record 'PAM installation failed'
+        return 1
+      fi
+    else
+      record 'PAM not yet published'
+    fi
+    if [[ ${IMAGE%%@*} == ubuntu:24.04 && $(dpkg --print-architecture) == amd64 ]]; then
+      local i386_index="$origin/apt/$CHANNEL/dists/any/main/binary-i386/Packages"
+      # APT can skip downloads for indexes whose signed size is zero.
+      if dpkg --add-architecture i386 &&
+        apt-get --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/alpamon.list \
+          -o Dir::Etc::sourceparts=- update &&
+        /usr/lib/apt/apt-helper download-file "$i386_index" /tmp/alpamon-i386-Packages; then
+        record 'APT update and index download with i386 enabled succeeded'
+      else
+        record 'APT update or index download with i386 enabled failed'
+        return 1
+      fi
+    fi
+  fi
+}
+
+rpm_install() {
+  local native candidate installed manager pkgdir=/etc/yum.repos.d basearch="\$basearch"
+  if [[ "$FAMILY" == suse ]]; then
+    manager=zypper
+    pkgdir=/etc/zypp/repos.d
+    if ! command -v curl >/dev/null; then
+      zypper --non-interactive install ca-certificates curl
+    fi
+    install -d -m 0755 /etc/pki/rpm-gpg
+  elif command -v dnf >/dev/null; then
+    manager=dnf
+  else
+    manager=yum
+  fi
+  if ! command -v curl >/dev/null; then
+    "$manager" -y install ca-certificates curl
+  fi
+  assert_packagecloud_blocked
+  curl -fsS "$origin/yum/$CHANNEL/RPM-GPG-KEY-alpacax" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
+  install -d -m 0755 /etc/pki/rpm-gpg &&
+    echo "$RPM_KEY" | base64 -d > /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
+    echo "$RPM_SHA256  /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax" | sha256sum -c - &&
+    rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
+    printf '[alpamon]\nname=Alpamon\nbaseurl=https://packages.alpacax.com/yum/%s/%s\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax\n' "$CHANNEL" "$basearch" > "$pkgdir/alpamon.repo" || return 1
+  if [[ "$FAMILY" == suse ]]; then
+    printf 'autorefresh=1\ntype=rpm-md\npkg_gpgcheck=0\n' >> "$pkgdir/alpamon.repo"
+    zypper --non-interactive refresh alpamon
+  fi
+  if [[ "$mode" == tamper ]]; then
+    tamper_rpm "$manager" "$pkgdir"
+    return
+  fi
+  if [[ "$FAMILY" == suse ]]; then
+    native=$(zypper --non-interactive search -s -r alpamon -x "$PACKAGE" |
+      awk -F'|' -v package="$PACKAGE" '$2 == " " package " " {gsub(/ /,"",$4); print $4}')
+    candidate=${native%%$'\n'*}
+  else
+    native=$(rpm_versions "$manager" "$PACKAGE" --showduplicates)
+    candidate=$(rpm_versions "$manager" "$PACKAGE")
+  fi
+  if [[ -n "$RPM_VERSION" ]] && ! grep -Fxq -- "$RPM_VERSION" <<< "$native"; then
+    echo "$PACKAGE $RPM_VERSION missing from RPM-MD index"
+    exit 1
+  fi
+  if [[ -z "$candidate" ]]; then
+    printf 'Expected a non-empty RPM candidate for %s, got %q\n' "$PACKAGE" "$candidate" >&2
+    exit 1
+  fi
+  if [[ "$mode" == by-name ]]; then
+    install_rpm "$PACKAGE"
+  else
+    candidate=${RPM_VERSION:-$candidate}
+    install_rpm "$PACKAGE-$candidate"
+  fi
+  installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$PACKAGE")
+  if [[ "$installed" != "$candidate" ]]; then
+    printf 'Expected the RPM client to install %s version %q, got %q\n' "$PACKAGE" "$candidate" "$installed" >&2
+    exit 1
+  fi
+  assert_binary "${installed%-1}"
+  if [[ "$mode" == by-name ]]; then
+    if [[ "$FAMILY" == suse ]]; then
+      native=$(zypper --non-interactive search -s -r alpamon -x alpamon-pam || true)
+    else
+      native=$(rpm_versions "$manager" alpamon-pam || true)
+    fi
+    if rpm -q alpamon-pam >/dev/null; then
+      record 'PAM installed as a recommendation'
+    elif [[ -z "$native" || "$native" == *'No matching items found'* ]]; then
+      record 'PAM not yet published'
+    elif install_rpm alpamon-pam && rpm -q alpamon-pam; then
+      record 'PAM installed explicitly'
+    else
+      record 'PAM installation failed'
+      return 1
+    fi
+  fi
+}
+
+rpm_versions() {
+  local manager=$1 package=$2 available=--available
+  shift 2
+  if [[ "$manager" == yum ]]; then
+    available=available
+  fi
+  "$manager" -y --disablerepo='*' --enablerepo=alpamon list "$@" "$available" "$package" |
+    awk -v package="$package" '$1 == package ".x86_64" || $1 == package ".aarch64" {sub(/^0:/,"",$2); print $2}'
+}
+
+install_rpm() {
+  if [[ "$FAMILY" == suse ]]; then
+    zypper --non-interactive install "$1"
+  else
+    dnf -y install "$1" || yum -y install "$1"
+  fi
+}
+
+assert_binary() {
+  local expected=$1 actual
+  if [[ "$mode" == pinned && -n "$RELEASE_VERSION" ]]; then
+    expected=$RELEASE_VERSION
+  else
+    expected=${expected//\~/-}
+    expected=${expected//_/-}
+  fi
+  actual=$(alpamon --version)
+  if [[ "$actual" != "$expected" && "$actual" != "v$expected" ]]; then
+    printf 'Expected %s --version to report %q or %q, got %q\n' "$PACKAGE" "$expected" "v$expected" "$actual" >&2
+    exit 1
+  fi
+  record "Installed $PACKAGE $expected"
+}
+
+tamper_apt() {
+  local arch base mirror=/tmp/apt-test offset hash
+  arch=$(dpkg --print-architecture)
+  base="$mirror/dists/any"
+  install -d -m 0755 "$base/main/binary-$arch" /tmp/apt-before /tmp/apt-after
+  curl -fsS "$origin/apt/$CHANNEL/dists/any/InRelease" -o "$base/InRelease"
+  curl -fsS "$origin/apt/$CHANNEL/dists/any/main/binary-$arch/Packages.gz" -o "$base/main/binary-$arch/Packages.gz"
+  hash=$(sha256sum "$base/main/binary-$arch/Packages.gz" | cut -d' ' -f1)
+  install -D -m 0644 "$base/main/binary-$arch/Packages.gz" "$base/main/binary-$arch/by-hash/SHA256/$hash"
+  echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] file:$mirror any main" > /tmp/apt-test.list
+  local options=(-o Dir::Etc::sourcelist=/tmp/apt-test.list -o Dir::Etc::sourceparts=-)
+  apt-get "${options[@]}" -o Dir::State::lists=/tmp/apt-before update
+  if ! offset=$(LC_ALL=C grep -abo 'Origin: packagecloud.io' "$base/InRelease" | cut -d: -f1) ||
+    [[ ! "$offset" =~ ^[0-9]+$ ]]; then
+    printf 'Expected a numeric InRelease offset for %q, got %q\n' 'Origin: packagecloud.io' "$offset" >&2
+    exit 1
+  fi
+  printf 'X' | dd of="$base/InRelease" bs=1 seek="$((offset + 8))" conv=notrunc status=none
+  if apt-get "${options[@]}" -o Dir::State::lists=/tmp/apt-after update > /tmp/tamper.log 2>&1; then
+    echo 'APT accepted modified InRelease'
+    exit 1
+  fi
+  cat /tmp/tamper.log
+  grep -Ei 'BADSIG|invalid signature|signature verification' /tmp/tamper.log
+  record 'APT refused the modified InRelease signature'
+}
+
+tamper_rpm() {
+  local manager=$1 pkgdir=$2 arch repo file offset current replacement=0
+  arch=$(rpm --eval '%{_arch}')
+  repo="$origin/yum/$CHANNEL/$arch"
+  install -d -m 0755 /tmp/rpm-test/repodata
+  curl -fsS "$repo/repodata/repomd.xml" -o /tmp/rpm-test/repodata/repomd.xml
+  curl -fsS "$repo/repodata/repomd.xml.asc" -o /tmp/rpm-test/repodata/repomd.xml.asc
+  while IFS= read -r file; do
+    if [[ ! "$file" =~ ^repodata/[A-Za-z0-9._-]+$ ]]; then
+      printf 'Expected a repomd.xml path matching %s, got %q\n' '^repodata/[A-Za-z0-9._-]+$' "$file" >&2
+      exit 1
+    fi
+    curl -fsS "$repo/$file" -o "/tmp/rpm-test/$file"
+  done < <(sed -n 's|.*<location href="\([^"]*\)".*|\1|p' /tmp/rpm-test/repodata/repomd.xml)
+  sed 's|^baseurl=.*|baseurl=file:///tmp/rpm-test/|; s/^\[alpamon\]/[alpamon-tamper]/' \
+    "$pkgdir/alpamon.repo" > "$pkgdir/alpamon-tamper.repo"
+  local before after
+  if [[ "$FAMILY" == suse ]]; then
+    before=(zypper --non-interactive refresh -f alpamon-tamper)
+    after=("${before[@]}")
+  else
+    local options=("$manager" -y --disablerepo='*' --enablerepo=alpamon-tamper
+      --setopt=alpamon-tamper.skip_if_unavailable=false)
+    before=("${options[@]}" --setopt=cachedir=/tmp/rpm-before makecache)
+    after=("${options[@]}" --setopt=cachedir=/tmp/rpm-after makecache)
+  fi
+  "${before[@]}"
+  if ! offset=$(LC_ALL=C grep -abo '<timestamp>' /tmp/rpm-test/repodata/repomd.xml | awk -F: 'NR == 1 {print $1}') ||
+    [[ ! "$offset" =~ ^[0-9]+$ ]]; then
+    printf 'Expected a numeric repomd.xml offset for %q, got %q\n' '<timestamp>' "$offset" >&2
+    exit 1
+  fi
+  offset=$((offset + 11))
+  current=$(dd if=/tmp/rpm-test/repodata/repomd.xml bs=1 skip="$offset" count=1 status=none)
+  if [[ ! "$current" =~ ^[0-9]$ ]]; then
+    printf 'Expected a timestamp digit in repomd.xml at byte %s, got %q\n' "$offset" "$current" >&2
+    exit 1
+  fi
+  if [[ "$current" == "$replacement" ]]; then
+    replacement=1
+  fi
+  printf '%s' "$replacement" | dd of=/tmp/rpm-test/repodata/repomd.xml bs=1 seek="$offset" conv=notrunc status=none
+  if "${after[@]}" > /tmp/tamper.log 2>&1; then
+    echo 'RPM client accepted modified repomd.xml'
+    exit 1
+  fi
+  cat /tmp/tamper.log
+  grep -Ei 'bad (GPG )?signature|GPG.*verification|signature.*(failed|invalid)' /tmp/tamper.log
+  record 'RPM client refused the modified repomd.xml signature'
+}
+
+case "$FAMILY" in
+  apt) apt_install ;;
+  rpm|suse) rpm_install ;;
+  *) exit 1 ;;
+esac

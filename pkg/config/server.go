@@ -38,6 +38,11 @@ type ServerConfig struct {
 	Key string `ini:"key"`
 }
 
+// NormalizeServerURL removes the optional trailing slash from the base URL.
+func NormalizeServerURL(url string) string {
+	return strings.TrimSuffix(url, "/")
+}
+
 // ReadServer parses path as INI and returns the [server] url/id/key. Unlike
 // LoadConfig it returns a normal error (no log.Fatal) so callers on recovery
 // paths (migrate, unregister) can degrade gracefully—e.g. treat a missing or

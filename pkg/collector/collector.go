@@ -44,11 +44,12 @@ type Collector struct {
 	// waits on it, because not waiting is the point of the bound; it is
 	// here so that goroutine is accounted for and a test can show it ends
 	// when the transport returns rather than leaking.
-	flushWG    sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
-	ctxManager *agent.ContextManager
-	stopOnce   sync.Once
+	flushWG      sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	ctxManager   *agent.ContextManager
+	stopOnce     sync.Once
+	stopTimedOut bool
 }
 
 type collectConf struct {
@@ -256,15 +257,23 @@ func (c *Collector) retryWithBackoff(ctx context.Context, metric base.MetricData
 // Stop never closes the metric queues—a check still running past the
 // bounded wait could still publish, racing a send against a closed channel.
 func (c *Collector) Stop() {
+	c.StopAndReportTimeout()
+}
+
+// StopAndReportTimeout stops the collector and reports whether its bounded
+// shutdown returned with work still in flight.
+func (c *Collector) StopAndReportTimeout() bool {
 	c.stopOnce.Do(func() {
 		if c.cancel != nil {
 			c.cancel()
 		}
 
 		if !c.scheduler.Stop() {
+			c.stopTimedOut = true
 			log.Warn().Msgf("scheduler did not join within %s", agent.ShutdownWaitBudget)
 		}
 		if !agent.WaitWithTimeout(&c.wg, agent.ShutdownWaitBudget) {
+			c.stopTimedOut = true
 			log.Warn().Msgf("collector goroutines did not join within %s", agent.ShutdownWaitBudget)
 		}
 
@@ -273,12 +282,14 @@ func (c *Collector) Stop() {
 		ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
 		defer cancel()
 
-		sent, dropped := c.flushPending(ctx)
+		sent, dropped, timedOut := c.flushPending(ctx)
+		c.stopTimedOut = c.stopTimedOut || timedOut
 		if sent+dropped > 0 {
 			log.Info().Msgf("Collector flushed %d pending metric(s) on stop, dropped %d.", sent, dropped)
 		}
 
 	})
+	return c.stopTimedOut
 }
 
 // flushPending empties both queues and attempts each metric once, with no
@@ -315,10 +326,10 @@ func (c *Collector) Stop() {
 // publishes after the drain has gone past is dropped exactly as it is
 // dropped today. Ordinarily both waits join well within their budget, so
 // the drain has the queues to itself.
-func (c *Collector) flushPending(ctx context.Context) (sent int, dropped int) {
+func (c *Collector) flushPending(ctx context.Context) (sent int, dropped int, timedOut bool) {
 	pending := append(drainQueue(c.buffer.SuccessQueue), drainQueue(c.buffer.FailureQueue)...)
 	if len(pending) == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
 
 	var flushed atomic.Int64
@@ -347,11 +358,12 @@ func (c *Collector) flushPending(ctx context.Context) (sent int, dropped int) {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		timedOut = true
 	}
 
 	sent = int(flushed.Load())
 
-	return sent, len(pending) - sent
+	return sent, len(pending) - sent, timedOut
 }
 
 // drainQueue takes everything queue holds right now, without blocking and

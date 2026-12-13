@@ -1,0 +1,34 @@
+{
+  "prospective_secret": {
+    "raw_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "client_nonce": "6oZqdX5MOLq_qBJ8vppAnT4fk6AP8UiP9zX8-Rev_9A",
+    "cases": [
+      {
+        "name": "canonical",
+        "input": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "accepted": true
+      },
+      {
+        "name": "padding",
+        "input": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "accepted": false
+      },
+      {
+        "name": "spare_tail_bits",
+        "input": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9",
+        "accepted": false
+      },
+      {
+        "name": "wrong_length",
+        "input": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh",
+        "accepted": false
+      },
+      {
+        "name": "standard_base64_alphabet",
+        "input": "/AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "accepted": false
+      }
+    ]
+  }
+}

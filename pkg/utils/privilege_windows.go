@@ -36,3 +36,8 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 		Msg("Privilege demotion not supported on Windows. Session will run as the service account.")
 	return nil, nil
 }
+
+// DemoteExactGroup requires Unix-style credential demotion.
+func DemoteExactGroup(_, _ string) (*DemoteResult, error) {
+	return nil, fmt.Errorf("exact group demotion is unavailable on Windows")
+}

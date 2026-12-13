@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,6 +86,12 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	noRollback = false
 	noCloudProbe = true // keep detectCloudTags from touching the network
 	tags = nil
+	oldRetry := policyRetryPath
+	t.Cleanup(func() { policyRetryPath = oldRetry })
+	policyRetryPath = filepath.Join(filepath.Dir(cfg), "local-sudo-writer-retry")
+	oldPolicyPath := localSudoPolicyPath
+	t.Cleanup(func() { localSudoPolicyPath = oldPolicyPath })
+	localSudoPolicyPath = filepath.Join(filepath.Dir(cfg), "local-sudo-blocked")
 	configPath = cfg
 	detectCloud = func(context.Context) (*cloud.Metadata, error) { return nil, cloud.ErrNoCloudProvider }
 
@@ -186,6 +194,35 @@ func TestRunRegister_ForceRetiresOldRegistrationAfterNewSucceeds(t *testing.T) {
 	data, readErr := os.ReadFile(cfg)
 	require.NoError(t, readErr)
 	assert.Contains(t, string(data), "id = new-id", "config must be rewritten with the new identity")
+}
+
+func TestRunRegister_ForceKeepsSudoPolicyWithTrailingSlash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local sudo policy is Unix-only")
+	}
+	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
+	writeConf(t, cfg, serverURL, "old-id", "old-key")
+	registration := config.ServerConfig{URL: serverURL, ID: "old-id", Key: "old-key"}
+	write, _, err := sudopolicy.OpenWriter(localSudoPolicyPath, cfg, policyRetryPath, registration)
+	require.NoError(t, err)
+	require.NoError(t, write(true, os.Geteuid()))
+	serverURL += "/"
+	force = true
+	var started bool
+	startServiceFn = func() error {
+		started = true
+		_, err := os.Stat(filepath.Join(filepath.Dir(localSudoPolicyPath), "local-sudo-writer"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		settings := config.LoadConfig([]string{cfg}, "", "")
+		registration := config.ServerConfig{URL: settings.ServerURL, ID: settings.ID, Key: settings.Key}
+		_, blocked, err := sudopolicy.OpenWriter(localSudoPolicyPath, cfg, policyRetryPath, registration)
+		require.NoError(t, err)
+		assert.True(t, blocked)
+		return nil
+	}
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.True(t, started)
+	assert.FileExists(t, localSudoPolicyPath)
 }
 
 func TestRunRegister_ForceStopsServiceEvenWhenPriorConfigUnreadable(t *testing.T) {
@@ -321,8 +358,13 @@ func TestRunUnregister_DeletesRemoteServiceAndConfig(t *testing.T) {
 	var removeCalled bool
 	removeServiceFn = func() error { removeCalled = true; return nil }
 
+	require.NoError(t, os.WriteFile(localSudoPolicyPath, nil, 0600))
 	err := runUnregister(testCmd(), nil)
 	require.NoError(t, err)
+	if runtime.GOOS != "windows" {
+		_, err = os.Stat(localSudoPolicyPath)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
 	assert.True(t, deleted, "unregister must DELETE the remote record")
 	assert.Contains(t, auth, `id="srv-1"`, "unregister must authenticate with the server id/key")
 	assert.True(t, removeCalled, "unregister must remove the OS service")
