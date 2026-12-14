@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import bz2
+from dataclasses import replace
 import gzip
 import hashlib
 import os
@@ -21,6 +22,89 @@ INRELEASE = "apt/dev/dists/any/InRelease"
 
 
 class MirrorPackagesTest(unittest.TestCase):
+    def test_channel_configuration(self):
+        expected = {
+            "stable": ("alpacax/alpamon", "45EEEFC6B61A4E5D6470FEB11AB4A4C1C4261A52"),
+            "latest": ("alpacax/alpamon-latest", "92211134CC9DB56E46A46401EBD7E931E557DF3F"),
+            "dev": ("alpacax/alpamon-dev", "470EC599EE6D4B1B789370A012AB73ADDAA0DBA6"),
+            "cli": ("alpacax/alpacon", "64BDECB415582080CBA4406BC81B3F848E825C4F"),
+        }
+        for channel, (repository, fingerprint) in expected.items():
+            with self.subTest(channel=channel):
+                config = mirror.CHANNELS[channel]
+                package = "alpacon" if channel == "cli" else "alpamon"
+                self.assertEqual(repository, config.repository)
+                self.assertEqual(channel, config.prefix)
+                self.assertEqual(fingerprint, config.fingerprint)
+                self.assertEqual((f"{channel}.gpg", f"{channel}.asc"), config.key_files)
+                self.assertEqual(package, config.package)
+                release_repository = "alpacax/alpacon-cli" if channel == "cli" else "alpacax/alpamon"
+                self.assertEqual(release_repository, config.release_checksums.repository)
+
+    def test_cli_key_names_are_distinct_from_alpamon(self):
+        # The probe uses the published basenames for the local key files too.
+        cli_keys = mirror.CHANNELS["cli"].published_key_files
+        self.assertEqual(("alpacon-archive-keyring.gpg", "RPM-GPG-KEY-alpacon"), cli_keys)
+        for channel in ("stable", "latest", "dev"):
+            with self.subTest(channel=channel):
+                self.assertTrue(set(cli_keys).isdisjoint(mirror.CHANNELS[channel].published_key_files))
+
+    def test_rejects_unknown_channel_before_fetching(self):
+        with (patch.dict(os.environ, {"CHANNEL": "unknown"}, clear=True),
+              patch.object(mirror, "fetch") as fetch):
+            with self.assertRaisesRegex(ValueError, "Expected channel"):
+                mirror.mirror()
+            fetch.assert_not_called()
+
+    def test_rejects_wrong_key_fingerprint_even_when_served_bytes_match(self):
+        config = replace(mirror.CHANNELS["cli"], fingerprint=mirror.CHANNELS["stable"].fingerprint)
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(mirror, "fetch", return_value=mirror.KEYS / "cli.asc")):
+            with self.assertRaisesRegex(ValueError, f"expected {config.fingerprint}, got 64BDECB4"):
+                mirror.keyring(config, "cli", Path(temp))
+
+    def test_release_manifest_matches_package_assets_and_rejects_a_wrong_checksum(self):
+        for channel in ("stable", "cli"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temp:
+                staging = Path(temp)
+                package = "alpacon" if channel == "cli" else "alpamon"
+                repository = "alpacon-cli" if channel == "cli" else "alpamon"
+                snapshot = mirror.Snapshot(staging, channel, "https://example.org", Path("keyring"))
+                manifest = staging / f"{package}-1.21.2-checksums.sha256"
+                entries = []
+                for deb_arch, rpm_arch in mirror.ARCHES.items():
+                    rpm_asset = (f"alpacon_1.21.2_linux_{deb_arch}.rpm" if channel == "cli"
+                                 else f"alpamon-1.21.2-1.linux.{deb_arch}.rpm")
+                    for ext, arch, version, asset in (
+                        ("deb", deb_arch, "1.21.2", f"{package}_1.21.2_linux_{deb_arch}.deb"),
+                        ("rpm", rpm_arch, "1.21.2-1", rpm_asset),
+                    ):
+                        key = f"index/{package}-{arch}.{ext}"
+                        path = staging / key
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_text(key)
+                        checksum = mirror.digest(path)
+                        snapshot.add(mirror.Package(key, package, version, arch, checksum, "sha256"))
+                        entries.append(f"{checksum}  {asset}\n")
+                manifest.write_text("".join(entries))
+                with patch.object(mirror, "fetch", return_value=manifest) as fetch:
+                    snapshot.verify_release_manifest("v1.21.2")
+                    fetch.assert_called_once_with(
+                        f"https://github.com/alpacax/{repository}/releases/download/v1.21.2/{manifest.name}",
+                        manifest,
+                    )
+                    path.write_bytes(b"wrong package")
+                    with self.assertRaisesRegex(ValueError, f"sha256 mismatch for {path.name}"):
+                        snapshot.verify_release_manifest("v1.21.2")
+
+    def test_channel_without_release_checksums_does_not_fetch_a_manifest(self):
+        config = replace(mirror.CHANNELS["cli"], release_checksums=None)
+        with (patch.dict(mirror.CHANNELS, {"cli": config}),
+              patch.object(mirror, "fetch") as fetch):
+            snapshot = mirror.Snapshot(Path("staging"), "cli", "https://example.org", Path("keyring"))
+            snapshot.verify_release_manifest("v1.21.2")
+            fetch.assert_not_called()
+
     def test_publishes_every_apt_index_at_plain_and_write_once_paths(self):
         indexes = {
             "main/binary-i386/Packages": b"",
