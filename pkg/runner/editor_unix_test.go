@@ -459,14 +459,38 @@ func TestSetupUserDataDirFollowsASymlinkedHome(t *testing.T) {
 func TestSetupUserDataFilesGivesWhatItCreatesToTheOwner(t *testing.T) {
 	home := t.TempDir()
 	uid, gid := movableIDs(t, home)
+	owner := &userDataOwner{uid: uid, gid: gid}
 
-	require.NoError(t, setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), uid, gid))
+	require.NoError(t, setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), owner))
+
+	require.NoError(t, owner.err)
 
 	want := [2]uint32{uint32(uid), uint32(gid)}
 	for _, rel := range []string{"data", filepath.Join("data", userDataUserDir),
 		filepath.Join("data", userDataConfigFile), filepath.Join("data", userDataUserDir, userDataSettingsFile)} {
 		assert.Equal(t, want, fileOwner(t, filepath.Join(home, rel)), rel)
 	}
+}
+
+// On an all_squash NFS home even root's chown is refused, yet the session can use the files.
+func TestSetupUserDataFilesWritesTheConfigWhenTheChownIsRefused(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root's chown is not refused on a local filesystem")
+	}
+	home := t.TempDir()
+	owner := &userDataOwner{uid: 0, gid: 0} // a regular user may not give a file to root
+
+	err := setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), owner)
+
+	require.NoError(t, err)
+	assert.ErrorIs(t, owner.err, unix.EPERM)
+	for _, rel := range []string{userDataUserDir, userDataConfigFile, filepath.Join(userDataUserDir, userDataSettingsFile)} {
+		assert.ErrorContains(t, owner.err, filepath.Join(home, "data", rel), "every refusal is kept for the warning")
+	}
+	data, err := os.ReadFile(filepath.Join(home, "data", userDataUserDir, userDataSettingsFile))
+	require.NoError(t, err)
+	assert.Equal(t, "s", string(data))
+	assert.FileExists(t, filepath.Join(home, "data", userDataConfigFile))
 }
 
 // The walk is best effort, so a failed one must still leave the session user able to read the config.
@@ -606,7 +630,7 @@ func TestWriteFileAtReplacesInPlaceFile(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = parent.Close() })
 
-	require.NoError(t, writeFileAt(parent, "f", []byte("new"), -1, -1))
+	require.NoError(t, writeFileAt(parent, "f", []byte("new"), nil))
 
 	kept, err := os.ReadFile(filepath.Join(dir, "witness"))
 	require.NoError(t, err)
@@ -642,7 +666,7 @@ func TestWriteFileAtKeepsTheModeItReplaces(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = parent.Close() })
 
-	require.NoError(t, writeFileAt(parent, "f", []byte("new"), -1, -1))
+	require.NoError(t, writeFileAt(parent, "f", []byte("new"), nil))
 
 	info, err := os.Stat(target)
 	require.NoError(t, err)
@@ -693,7 +717,7 @@ func TestWriteFileAtLeavesNothingWhenTheTempWriteFails(t *testing.T) {
 	// digit and ".tmp", so three under the limit is enough to push it over.
 	name := strings.Repeat("n", nameLimit(t, dir)-3)
 
-	require.Error(t, writeFileAt(parent, name, []byte("x"), -1, -1))
+	require.Error(t, writeFileAt(parent, name, []byte("x"), nil))
 
 	_, err = os.Stat(filepath.Join(dir, name))
 	assert.ErrorIs(t, err, os.ErrNotExist, "a write that failed must leave no file at the target")

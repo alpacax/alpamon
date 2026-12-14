@@ -960,7 +960,7 @@ func validateUserDataDirName(name string) error {
 }
 
 // setupUserDataDir creates the user-data-dir with config.yaml and settings.json for code-server.
-// If running as root, ownership of created files is changed to the specified user.
+// As root it tries to give what it creates to the session user, logging what it cannot.
 func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) (string, error) {
 	cfg := GetCodeServerConfig()
 
@@ -974,28 +974,39 @@ func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) 
 		return "", fmt.Errorf("failed to marshal settings: %w", err)
 	}
 
-	uid, gid := -1, -1
+	var owner *userDataOwner
 	if os.Getuid() == 0 {
-		if uid, gid, err = lookupOwner(username, groupname); err != nil {
+		if uid, gid, err := lookupOwner(username, groupname); err != nil {
 			log.Warn().Err(err).Msg("Failed to change ownership of user data dir.")
-			uid, gid = -1, -1
+		} else {
+			owner = &userDataOwner{uid: uid, gid: gid}
 		}
 	}
 
 	// Create the directories with config.yaml (code-server daemon settings)
 	// and User/settings.json (VS Code editor settings).
-	if err := setupUserDataFiles(ctx, homeDir, cfg.UserDataDirName, []byte(cfg.ToConfigYAML()), settingsData, uid, gid); err != nil {
+	if err := setupUserDataFiles(ctx, homeDir, cfg.UserDataDirName, []byte(cfg.ToConfigYAML()), settingsData, owner); err != nil {
+		if owner != nil {
+			err = errors.Join(err, owner.err)
+		}
 		return "", fmt.Errorf("failed to set up user data dir: %w", err)
 	}
 
-	if uid != -1 {
-		if err := chownUserDataDir(ctx, userDataDir, uid, gid); err != nil {
+	if owner != nil {
+		if err := errors.Join(owner.err, chownUserDataDir(ctx, userDataDir, owner.uid, owner.gid)); err != nil {
 			log.Warn().Err(err).Msg("Failed to change ownership of user data dir.")
 		}
 	}
 
 	log.Debug().Msgf("Created user data directory at %s with config.", userDataDir)
 	return userDataDir, nil
+}
+
+// userDataOwner is who setupUserDataFiles hands what it creates to. A refused chown lands in err
+// rather than failing the setup: on an all_squash NFS home the session can use the files anyway.
+type userDataOwner struct {
+	uid, gid int
+	err      error
 }
 
 // lookupOwner resolves username, and groupname or else username's primary group, to ids.

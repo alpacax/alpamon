@@ -52,30 +52,32 @@ const (
 
 func tempPrefix(name string) string { return "." + name + "." }
 
-// fchownUnlessUnset leaves fd alone when uid is -1, as it is for an agent not running as root.
-func fchownUnlessUnset(fd, uid, gid int) error {
-	if uid == -1 {
-		return nil
+// chown gives fd to o, recording a refusal in o.err; a nil o leaves fd alone.
+func (o *userDataOwner) chown(fd int, path string) {
+	if o == nil {
+		return
 	}
-	return unix.Fchown(fd, uid, gid)
+	if err := unix.Fchown(fd, o.uid, o.gid); err != nil {
+		o.err = errors.Join(o.err, &os.PathError{Op: "chown", Path: path, Err: err})
+	}
 }
 
 // setupUserDataFiles creates dirName/User under homeDir and writes config.yaml and User/settings.json,
-// refusing to traverse or write through symlinks. Unless uid is -1, it gives all four to uid:gid.
-func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData, settingsData []byte, uid, gid int) error {
+// refusing to traverse or write through symlinks. It tries to hand all four to a non-nil owner.
+func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData, settingsData []byte, owner *userDataOwner) error {
 	home, err := openDir(homeDir, homeDirFlags)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = home.Close() }()
 
-	dataDir, err := mkdirOpenAt(home, dirName, uid, gid)
+	dataDir, err := mkdirOpenAt(home, dirName, owner)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dataDir.Close() }()
 
-	userDir, err := mkdirOpenAt(dataDir, userDataUserDir, uid, gid)
+	userDir, err := mkdirOpenAt(dataDir, userDataUserDir, owner)
 	if err != nil {
 		return err
 	}
@@ -84,10 +86,10 @@ func setupUserDataFiles(ctx context.Context, homeDir, dirName string, configData
 	sweepStaleTemps(ctx, dataDir, userDataConfigFile)
 	sweepStaleTemps(ctx, userDir, userDataSettingsFile)
 
-	if err := writeFileAt(dataDir, userDataConfigFile, configData, uid, gid); err != nil {
+	if err := writeFileAt(dataDir, userDataConfigFile, configData, owner); err != nil {
 		return err
 	}
-	return writeFileAt(userDir, userDataSettingsFile, settingsData, uid, gid)
+	return writeFileAt(userDir, userDataSettingsFile, settingsData, owner)
 }
 
 // openDir opens path as a directory fd. Under dirFlags the final component must
@@ -102,7 +104,7 @@ func openDir(path string, flags int) (*os.File, error) {
 
 // mkdirOpenAt creates name under parent if missing and opens it. A symlink or
 // regular file squatting on the name fails the open (ELOOP or ENOTDIR).
-func mkdirOpenAt(parent *os.File, name string, uid, gid int) (*os.File, error) {
+func mkdirOpenAt(parent *os.File, name string, owner *userDataOwner) (*os.File, error) {
 	path := filepath.Join(parent.Name(), name)
 	if err := unix.Mkdirat(int(parent.Fd()), name, userDataDirMode); err != nil && !errors.Is(err, unix.EEXIST) {
 		return nil, &os.PathError{Op: "mkdir", Path: path, Err: err}
@@ -119,10 +121,7 @@ func mkdirOpenAt(parent *os.File, name string, uid, gid int) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
-	if err := fchownUnlessUnset(fd, uid, gid); err != nil {
-		_ = unix.Close(fd)
-		return nil, &os.PathError{Op: "chown", Path: path, Err: err}
-	}
+	owner.chown(fd, path)
 	return os.NewFile(uintptr(fd), path), nil
 }
 
@@ -159,7 +158,7 @@ func sweepStaleTemps(ctx context.Context, parent *os.File, name string) {
 // writeFileAt replaces name under parent through a sibling temp file and
 // renameat, so a running code-server watching settings.json reads the old file
 // or the new one, never the empty window an O_TRUNC write opens.
-func writeFileAt(parent *os.File, name string, data []byte, uid, gid int) error {
+func writeFileAt(parent *os.File, name string, data []byte, owner *userDataOwner) error {
 	dirfd := int(parent.Fd())
 	path := filepath.Join(parent.Name(), name)
 
@@ -194,11 +193,7 @@ func writeFileAt(parent *os.File, name string, data []byte, uid, gid int) error 
 		_ = unix.Unlinkat(dirfd, tmp, 0)
 		return &os.PathError{Op: "chmod", Path: tmpPath, Err: err}
 	}
-	if err := fchownUnlessUnset(fd, uid, gid); err != nil {
-		_ = f.Close()
-		_ = unix.Unlinkat(dirfd, tmp, 0)
-		return &os.PathError{Op: "chown", Path: tmpPath, Err: err}
-	}
+	owner.chown(fd, path)
 	_, writeErr := f.Write(data)
 	closeErr := f.Close()
 	if err := cmp.Or(writeErr, closeErr); err != nil {
