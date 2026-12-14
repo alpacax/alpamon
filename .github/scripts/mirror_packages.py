@@ -54,6 +54,27 @@ CHANNELS = {
                    "alpacon", ReleaseChecksums(
                        "alpacax/alpacon-cli", "alpacon_{version}_linux_{arch}.deb", "alpacon_{version}_linux_{arch}.rpm",
                    )),
+    "cert-authority": Channel(
+        "alpacax/alpamon-cert-authority", "cert-authority", "59F66BEED352623BF300876191D19EC1B70C73D0",
+        ("cert-authority.gpg", "cert-authority.asc"),
+        ("alpamon-cert-authority-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-cert-authority"), "alpamon-cert-authority",
+    ),
+    "dns": Channel(
+        "alpacax/alpamon-dns-plugin", "dns", "8D37343CD51E03B9587319A632D4C8E5ECE3725B",
+        ("dns.gpg", "dns.asc"),
+        ("alpamon-dns-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dns-plugin"), "alpamon-dns-plugin",
+    ),
+    "proxy": Channel(
+        "alpacax/alpamon-proxy-plugin", "proxy", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21",
+        ("proxy.gpg", "proxy.asc"),
+        ("alpamon-proxy-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-proxy-plugin"), "alpamon-proxy-plugin",
+    ),
+    "repository": Channel(
+        "alpacax/alpamon-repository-plugin", "repository", "1E803D5DC79232237AAB9E53C28257CD0DF2BBA0",
+        ("repository.gpg", "repository.asc"),
+        ("alpamon-repository-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-repository-plugin"),
+        "alpamon-repository-plugin",
+    ),
 }
 ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
 PUBLIC = "https://packages.alpacax.com"
