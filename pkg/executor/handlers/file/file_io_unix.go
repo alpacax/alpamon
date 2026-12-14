@@ -4,6 +4,7 @@ package file
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +16,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -38,6 +41,9 @@ func (e *errCapReader) Read(p []byte) (int, error) {
 
 // readFileAs reads a file, using a demoted cat process when privilege demotion is active.
 func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if sysProcAttr == nil {
 		f, err := os.Open(path)
 		if err != nil {
@@ -72,6 +78,8 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 	cmd := fileHelperCommand(ctx, "/bin/cat", "--", path)
 	cmd.SysProcAttr = sysProcAttr
 	cmd.Env = env
+	// Pipe writes can complete only as the reader drains the buffer, so the
+	// parent's cat reads track disk progress to within one pipe buffer.
 	rc, err := newCmdReadCloser(cmd)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to start cat: %w", err)
@@ -99,25 +107,29 @@ func firstMissingAncestor(dir string) string {
 	}
 }
 
-// removeAsRequester unlinks path under the requesting user's own permissions instead of the
-// agent's (root), so a symlink swapped into a path component after the caller's Lstat check
-// cannot redirect a root-privileged unlink. Run errors are swallowed: rm -f already reports
-// success on a missing target, and there is no recovery available from a demoted rm failing.
-// context.WithoutCancel is deliberate--context cancellation is one of the ways this cleanup
-// path is reached, and the removal must still run even after ctx is done.
-func removeAsRequester(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) {
+// removeTemporaryAsRequester retries cleanup when a worker could not run its deferred cleanup.
+func removeTemporaryAsRequester(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	cmd := fileHelperCommand(ctx, "/bin/rm", "-f", path)
+	cmd := fileHelperCommand(ctx, "/bin/rm", "-f", "--", path)
 	cmd.SysProcAttr = sysProcAttr
-	env, err := fileHelperEnvironment(sysProcAttr)
-	if err != nil {
-		return
-	}
-	cmd.Env = env
+	cmd.Env = []string{}
 	_ = cmd.Run()
 	if ctx.Err() != nil {
-		log.Warn().Err(ctx.Err()).Msg("File removal timed out")
+		log.Warn().Err(ctx.Err()).Msg("Temporary file removal timed out")
+	}
+}
+
+func recoverCopyAsRequester(ctx context.Context, executable, path, identity string, attr *syscall.SysProcAttr) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	cmd := fileHelperCommand(ctx, executable, transferio.WriteWorkerCommand, path, identity, transferio.WriteWorkerCleanup)
+	cmd.SysProcAttr = attr
+	cmd.Env = []string{}
+	status := &stderrCap{cap: stderrCapSize}
+	cmd.Stderr = status
+	if err := cmd.Run(); err != nil {
+		log.Warn().Err(err).Str("detail", strings.TrimSpace(status.buf.String())).Msg("Failed to clean up canceled file publication")
 	}
 }
 
@@ -183,111 +195,139 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 	// No-op for the absolute path SanitizePath produces; it is the sanitizer shape CodeQL recognizes.
 	path = filepath.Clean("/" + path)
-	if os.Geteuid() == 0 && (sysProcAttr == nil || sysProcAttr.Credential == nil || sysProcAttr.Credential.Uid == 0) {
-		parent, err := os.Stat(filepath.Dir(path))
-		if err == nil && parent.Mode()&os.ModeSticky != 0 && parent.Mode().Perm()&0022 != 0 {
-			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-			if err == nil {
-				_, writeErr := io.Copy(f, src)
-				closeErr := f.Close()
-				if err := errors.Join(writeErr, closeErr); err != nil {
-					_ = os.Remove(path)
-					return err
-				}
-				return nil
-			}
-			if !allowOverwrite || !errors.Is(err, os.ErrExist) {
-				return err
-			}
-			// A root-owned regular entry cannot be replaced by another account in this parent.
-			info, err := os.Lstat(path)
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm()&0022 != 0 {
-				return fmt.Errorf("root transfer requires a root-owned regular file: %s", path)
-			}
-			if info.Sys().(*syscall.Stat_t).Nlink != 1 {
-				return fmt.Errorf("root transfer requires a file with one link: %s", path)
-			}
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if sysProcAttr == nil {
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, transferOpenFlags(allowOverwrite), 0644)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(f, src)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			_ = os.Remove(path) // drop partial write so retry isn't blocked by AllowOverwrite=false
+		status := &stderrCap{cap: stderrCapSize}
+		err := transferio.WriteFile(ctx, path, temporaryWriteName(filepath.Base(path)), allowOverwrite, src, transferProgress(ctx), status)
+		if msg := strings.TrimSpace(status.buf.String()); msg != "" {
+			log.Warn().Str("detail", msg).Msg("File publication reported a warning")
 		}
 		return err
 	}
-	parentDir := filepath.Dir(path)
-	createdRoot := firstMissingAncestor(parentDir)
-	// Only a target this call created may be removed on failure, and only under the
-	// requester's own permissions, never as root--see removeAsRequester and the script's own rm -f.
-	_, targetStatErr := os.Lstat(path)
-	createdTarget := os.IsNotExist(targetStatErr)
-	script := fmt.Sprintf("mkdir -p %s && tee %s > /dev/null", utils.Quote(parentDir), utils.Quote(path))
-	if createdTarget {
-		script = fmt.Sprintf("mkdir -p %s && { tee %s > /dev/null || { rm -f %s; exit 1; }; }",
-			utils.Quote(parentDir), utils.Quote(path), utils.Quote(path))
+	return writeFileAsRequester(ctx, path, src, sysProcAttr, allowOverwrite)
+}
+
+func temporaryWriteName(base string) string {
+	suffix := ".alpamon-" + rand.Text()
+	// Leave room for the prefix and suffix without splitting a UTF-8 rune.
+	end := min(len(base), 254-len(suffix))
+	for end > 0 && end < len(base) && !utf8.RuneStart(base[end]) {
+		end--
 	}
-	// Create parents as the requesting user to preserve filesystem permissions.
-	cmd := fileHelperCommand(ctx, "/bin/sh", "-c", script)
-	cmd.SysProcAttr = sysProcAttr
-	env, err := fileHelperEnvironment(sysProcAttr)
+	return "." + base[:end] + suffix
+}
+
+func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr *syscall.SysProcAttr, overwrite bool) error {
+	parent := filepath.Dir(path)
+	createdRoot := firstMissingAncestor(parent)
+	executable, err := utils.SelfExecPath()
+	if err != nil {
+		return fmt.Errorf("failed to locate the alpamon binary: %w", err)
+	}
+	temporary := temporaryWriteName(filepath.Base(path))
+	reader, commit, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	cmd.Env = env
-	// Wrap src to preserve its read error even if a subsequent broken-pipe write
-	// overwrites it before cmd.Wait collects the goroutine result.
-	erc := &errCapReader{r: src}
-	cmd.Stdin = erc
-	// capture tee stderr so failures surface a real message, not "exit status 1"
-	errW := &stderrCap{cap: stderrCapSize}
-	cmd.Stderr = errW
-	runErr := cmd.Run()
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = commit.Close() }()
 
-	if runErr != nil {
-		// erc.err alone does not prove tee opened path: a tee that cannot open a pre-existing
-		// file still drains stdin to EOF and exits nonzero, so a source read failure can arrive
-		// with the target untouched. Only remove it when this call created it, and--same as the
-		// rm -f in the script above--under the requester's own permissions, not root's.
-		if erc.err != nil && createdTarget {
-			if fi, statErr := os.Lstat(path); statErr == nil && !fi.IsDir() {
-				removeAsRequester(ctx, path, sysProcAttr)
-			}
-		}
-		removeCreatedDirsAsRequester(ctx, parentDir, createdRoot, sysProcAttr)
-		var details []string
-		if msg := strings.TrimSpace(errW.buf.String()); msg != "" {
-			details = append(details, msg)
-		}
-		if erc.err != nil && erc.err != runErr {
-			details = append(details, erc.err.Error())
-		}
-		if len(details) > 0 {
-			return fmt.Errorf("%w: %s", runErr, strings.Join(details, "; "))
-		}
-		return runErr
+	cmd := fileHelperCommand(ctx, executable, transferio.WriteWorkerCommand, path, temporary, strconv.FormatBool(overwrite))
+	cmd.SysProcAttr = attr
+	cmd.Env = []string{}
+	cmd.ExtraFiles = []*os.File{reader}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
 	}
-	if erc.err != nil {
-		return fmt.Errorf("failed to read source: %w", erc.err)
+	defer func() { _ = stdin.Close() }()
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
 	}
-	return nil
+	defer func() { _ = ready.Close() }()
+	stderr := &stderrCap{cap: stderrCapSize}
+	cmd.Stderr = stderr
+	const cancelGrace = time.Second
+	cmd.Cancel = func() error {
+		_ = commit.Close()
+		_ = stdin.Close()
+		if pipe, ok := ready.(*os.File); ok {
+			_ = pipe.SetReadDeadline(time.Now().Add(cancelGrace))
+		}
+		return nil
+	}
+	cmd.WaitDelay = cancelGrace
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = reader.Close()
+
+	var token [1]byte
+	_, readyErr := io.ReadFull(ready, token[:])
+	staged := readyErr == nil && token[0] == transferio.WriteWorkerStaged
+	prepared := staged || readyErr == nil && token[0] == transferio.WriteWorkerInPlace
+	source := &errCapReader{r: src}
+	var copyErr error
+	if prepared {
+		// Pipe writes track progress to within one pipe buffer.
+		copyErr = copyTransfer(ctx, stdin, source)
+	}
+	_ = stdin.Close()
+	committed := false
+	if staged && copyErr == nil && ctx.Err() == nil {
+		_, copyErr = commit.Write(token[:])
+		committed = copyErr == nil
+	}
+	if !committed {
+		_ = commit.Close()
+	}
+	// A copy-based publication can still make progress after the body closes.
+	_, _ = io.Copy(io.Discard, transferio.Reader(context.Background(), ready, transferProgress(ctx)))
+	_ = ready.Close()
+	runErr := cmd.Wait()
+
+	identity, msg := transferio.WriteWorkerStatus(stderr.buf.String())
+	msg = strings.TrimSpace(msg)
+	if runErr == nil && msg != "" {
+		log.Warn().Str("detail", msg).Msg("File write worker reported a warning")
+	}
+	if runErr == nil && prepared && copyErr == nil && ctx.Err() == nil {
+		return nil
+	}
+	// A normal exit runs worker cleanup. After a signal, also try removing
+	// the acknowledged temporary name under the requester's credentials.
+	if staged && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+		if identity != "" {
+			recoverCopyAsRequester(ctx, executable, path, identity, attr)
+		}
+		removeTemporaryAsRequester(ctx, filepath.Join(parent, temporary), attr)
+	}
+	removeCreatedDirsAsRequester(ctx, parent, createdRoot, attr)
+	var exit *exec.ExitError
+	if errors.As(runErr, &exit) {
+		switch exit.ExitCode() {
+		case transferio.WriteWorkerExistsExitCode:
+			return os.ErrExist
+		case transferio.WriteWorkerDeniedExitCode:
+			runErr = os.ErrPermission
+		}
+	}
+	if msg != "" && runErr != nil {
+		runErr = fmt.Errorf("%w: %s", runErr, msg)
+	}
+	if !prepared && runErr == nil {
+		runErr = fmt.Errorf("file write worker did not report a destination")
+	}
+	if source.err != nil && source.err != copyErr {
+		copyErr = errors.Join(copyErr, source.err)
+	}
+	return errors.Join(ctx.Err(), copyErr, runErr)
 }
 
-// fileHelperEnvironment pins PATH to the system directories, so the mkdir, tee and rm
-// that file helper scripts call by name resolve only there.
+// fileHelperEnvironment resolves helper commands by name only in system directories.
 func fileHelperEnvironment(attr *syscall.SysProcAttr) ([]string, error) {
 	env, err := utils.ProcessChildEnvironment(attr)
 	for i, entry := range env {

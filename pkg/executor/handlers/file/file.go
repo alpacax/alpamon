@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/user"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -25,6 +27,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
+
+var fileHTTPClient = utils.NewHTTPClient
 
 // FileHandler handles file transfer commands
 type FileHandler struct {
@@ -85,32 +89,35 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 	ctx, cancel := common.WithHandlerTimeout(ctx, common.FileTimeout)
 	defer cancel()
 
+	if cmd == common.Upload.String() || cmd == common.Download.String() {
+		watchdog, stop := newIdleWatchdog(ctx, fileIdleTimeout)
+		defer stop()
+		ctx = watchdog
+	}
+
 	var code int
 	var message string
+	var err error
 
 	switch cmd {
 	case common.Upload.String():
 		code, message = h.handleUpload(ctx, args)
-		h.statFileTransfer(code, download, message, args)
+		h.statFileTransfer(ctx, code, download, message, args)
 	case common.Download.String():
-		var err error
 		code, message, err = h.handleDownload(ctx, args)
-		if err != nil {
-			if common.IsTimeout(ctx) {
-				return common.TimeoutError(common.FileTimeout)
-			}
-			return code, message, err
-		}
 	case common.Rm.String():
 		code, message = h.handleRm(args)
 	default:
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
 	}
 
+	if context.Cause(ctx) == errFileIdle {
+		return common.TimeoutError(fileIdleTimeout)
+	}
 	if common.IsTimeout(ctx) {
 		return common.TimeoutError(common.FileTimeout)
 	}
-	return code, message, nil
+	return code, message, err
 }
 
 // Validate checks if the arguments are valid for the command
@@ -198,7 +205,7 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 
 	// fileUpload owns src.Close() so a non-zero exit from the demoted-cat
 	// reader (cmdReadCloser) can be propagated through the upload pipeline.
-	statusCode, err := h.fileUpload(args, src, size, filepath.Base(name), recursive)
+	statusCode, err := h.fileUpload(ctx, args, src, size, filepath.Base(name), recursive)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to upload file")
 		return 1, err.Error()
@@ -231,13 +238,16 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 			return 1, err.Error(), nil
 		}
 		code, message = h.fileDownload(ctx, args, sysProcAttr)
-		h.statFileTransfer(code, upload, message, args)
+		h.statFileTransfer(ctx, code, upload, message, args)
 	} else {
 		// Each file entry may target a different user/group, so demote
 		// per file to get the correct sysProcAttr and home directory
 		// for that entry. Reusing the outer args.Username's demotion
 		// would mix up ownership and containment roots on Unix.
 		for _, file := range args.Files {
+			if ctx.Err() != nil {
+				return 1, "", ctx.Err()
+			}
 			cmdArgs := &common.CommandArgs{
 				Username:       file.Username,
 				Groupname:      file.Groupname,
@@ -254,11 +264,11 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 				log.Error().Err(err).Str("username", cmdArgs.Username).Msg("Failed to demote user.")
 				code = 1
 				message = err.Error()
-				h.statFileTransfer(code, upload, message, cmdArgs)
+				h.statFileTransfer(ctx, code, upload, message, cmdArgs)
 				continue
 			}
 			code, message = h.fileDownload(ctx, cmdArgs, sysProcAttr)
-			h.statFileTransfer(code, upload, message, cmdArgs)
+			h.statFileTransfer(ctx, code, upload, message, cmdArgs)
 		}
 	}
 
@@ -271,6 +281,9 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 
 // fileDownload handles single file download
 func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs, sysProcAttr *syscall.SysProcAttr) (int, string) {
+	if err := ctx.Err(); err != nil {
+		return 1, err.Error()
+	}
 	src, err := h.getFileData(ctx, args)
 	if err != nil {
 		return 1, err.Error()
@@ -517,14 +530,26 @@ func (h *FileHandler) makeArchive(ctx context.Context, paths []string, bulk, rec
 //   - Multipart path: hands ownership to buildMultipartStream's producer goroutine
 //     (it Close()s src and propagates non-nil errors via pw.CloseWithError).
 //   - Pre-handoff failures: closes src directly so it never leaks.
-func (h *FileHandler) fileUpload(args *common.CommandArgs, src io.ReadCloser, size int64, fileName string, recursive bool) (int, error) {
+func (h *FileHandler) fileUpload(ctx context.Context, args *common.CommandArgs, src io.ReadCloser, size int64, fileName string, recursive bool) (int, error) {
+	if w, ok := ctx.Value(idleWatchdogKey{}).(*idleWatchdog); ok {
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			// Body reads can finish before the transport reports writing the request.
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					w.stop()
+				}
+			},
+		})
+	}
+	progress := transferProgress(ctx)
+	source := transferio.ReadCloser(ctx, src, progress)
 	if args.UseBlob {
 		// Strip Closer so http.Client.Do can't close src before us—we own
 		// the close so the demoted-cat reader's non-zero exit (EACCES/ENOENT)
 		// surfaces via Close(), and *os.File on Windows is not double-closed
 		// (returns os.ErrClosed on the second Close, which would otherwise be
 		// reported as a failed upload even though the PUT succeeded).
-		_, code, err := utils.Put(args.Content, io.NopCloser(src), size, 0)
+		_, code, err := utils.Put(ctx, args.Content, io.NopCloser(source), size)
 		if cerr := src.Close(); err == nil && cerr != nil {
 			return code, cerr
 		}
@@ -536,14 +561,14 @@ func (h *FileHandler) fileUpload(args *common.CommandArgs, src io.ReadCloser, si
 		return 0, errors.New("API session not available")
 	}
 
-	body, contentType, contentLength, err := buildMultipartStream(src, fileName, recursive, size)
+	body, contentType, contentLength, err := buildMultipartStream(source, fileName, recursive, size)
 	if err != nil {
 		_ = src.Close()
 		return 0, err
 	}
 	defer func() { _ = body.Close() }()
 
-	_, code, err := h.apiSession.MultipartRequest(args.Content, body, contentType, contentLength, fileUploadTimeout)
+	_, code, err := h.apiSession.MultipartRequest(ctx, args.Content, trackMultipartBody(ctx, body, progress), contentType, contentLength)
 	return code, err
 }
 
@@ -587,7 +612,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	}
 
 	// lgtm[go/request-forgery]: Intentional - Admin-specified URL for file content
-	client := utils.NewHTTPClient()
+	client := fileHTTPClient()
 	client.CheckRedirect = utils.ServerOnlyAuthorization(parsedServerURL)
 	resp, err := client.Do(req) // lgtm[go/request-forgery]
 	if err != nil {
@@ -618,12 +643,15 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 }
 
 // statFileTransfer reports the file transfer status
-func (h *FileHandler) statFileTransfer(code int, transferType transferType, message string, args *common.CommandArgs) {
+func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferType transferType, message string, args *common.CommandArgs) {
 	if scheduler.Rqueue == nil {
 		log.Warn().Msg("Request queue not initialized, skipping stat")
 		return
 	}
 
+	if cause := context.Cause(ctx); cause == errFileIdle {
+		code, message = common.TimeoutExitCode, cause.Error()
+	}
 	statURL := fmt.Sprint(args.URL + "stat/")
 	isSuccess := code == 0
 
@@ -648,11 +676,4 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 
 func (l *limitedReadCloser) Close() error {
 	return l.rc.Close()
-}
-
-func transferOpenFlags(overwrite bool) int {
-	if overwrite {
-		return os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	return os.O_WRONLY | os.O_CREATE | os.O_EXCL
 }

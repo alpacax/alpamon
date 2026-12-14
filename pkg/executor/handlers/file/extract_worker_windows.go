@@ -15,9 +15,9 @@ import (
 // extractZipAs extracts in-process. Windows has no privilege demotion here, so
 // the agent's own rights apply and access control rests on Alpacon RBAC and
 // server-side path restrictions alone.
-func extractZipAs(_ context.Context, srcPath, destDir string, _ *syscall.SysProcAttr) error {
+func extractZipAs(ctx context.Context, srcPath, destDir string, _ *syscall.SysProcAttr) error {
 	var status bytes.Buffer
-	if utils.RunExtractWorker(srcPath, destDir, &status) != 0 {
+	if utils.RunExtractWorker(ctx, srcPath, destDir, &status, transferProgress(ctx)) != 0 {
 		if msg := strings.TrimSpace(status.String()); msg != "" {
 			return errors.New(msg)
 		}

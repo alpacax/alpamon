@@ -82,7 +82,7 @@ func TestArchiveWorkerResult_SurvivesATreeWithManyUnreadablePaths(t *testing.T) 
 	// unparseable JSON, and the download fails even though the archive is
 	// complete: exactly the all-or-nothing failure the skipping exists to avoid.
 	status := &stderrCap{cap: stderrCapSize}
-	require.Zero(t, utils.RunArchiveWorker(bytes.NewReader(request), io.Discard, status))
+	require.Zero(t, utils.RunArchiveWorker(t.Context(), bytes.NewReader(request), io.Discard, status, nil))
 
 	report, err := archiveWorkerResult(status.buf.String(), nil)
 
@@ -132,7 +132,7 @@ func TestMakeArchive_ReportsWhatItCouldNotRead(t *testing.T) {
 		t.Skip("root reads a 0000 directory whatever its mode says")
 	}
 
-	// CreateZip resolves the listed root before walking, so the paths it
+	// The archive builder resolves the listed root before walking, so the paths it
 	// reports are resolved too. On darwin t.TempDir() sits under /var, which is
 	// a link to /private/var, and an unresolved expectation would never match.
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -198,7 +198,7 @@ func TestArchiveWorkerResult_SurvivesLongSkippedPaths(t *testing.T) {
 	require.NoError(t, err)
 
 	status := &stderrCap{cap: stderrCapSize}
-	require.Zero(t, utils.RunArchiveWorker(bytes.NewReader(request), io.Discard, status))
+	require.Zero(t, utils.RunArchiveWorker(t.Context(), bytes.NewReader(request), io.Discard, status, nil))
 	require.Less(t, status.buf.Len(), stderrCapSize, "status was truncated by the buffer")
 
 	report, err := archiveWorkerResult(status.buf.String(), nil)

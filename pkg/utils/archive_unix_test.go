@@ -4,15 +4,96 @@ package utils
 
 import (
 	"archive/zip"
+	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
+
+func TestUnzipRejectsDanglingDestination(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "dangling")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), link))
+	for _, path := range []string{link, filepath.Join(link, "child")} {
+		assert.ErrorContains(t, UnzipReader(&zip.Reader{}, path), "destination is a dangling symlink")
+	}
+}
+
+func TestUnzipDirectoryModeNearPathLimit(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	for unix.PathMax-3-len(parent) > 200 {
+		parent = filepath.Join(parent, strings.Repeat("d", 100))
+		require.NoError(t, os.Mkdir(parent, 0700))
+	}
+	dest := filepath.Join(parent, strings.Repeat("x", unix.PathMax-3-len(parent)))
+	require.NoError(t, UnzipReader(&zip.Reader{}, dest))
+	assert.DirExists(t, dest)
+}
+
+func TestUnzipCancelPreservesUnprocessedLink(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "entries.zip")
+	writeEntryZip(t, zipPath, []zipEntry{
+		{name: "first", body: "target", mode: os.ModeSymlink | 0777},
+		{name: "second", body: "target", mode: os.ModeSymlink | 0777},
+	})
+	dest := filepath.Join(dir, "output")
+	require.NoError(t, os.Mkdir(dest, 0700))
+	link := filepath.Join(dest, "second")
+	target := filepath.Join(dir, "preserved")
+	require.NoError(t, os.Symlink(target, link))
+	r, err := zip.OpenReader(zipPath)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.RegisterDecompressor(zip.Store, func(src io.Reader) io.ReadCloser {
+		cancel()
+		return io.NopCloser(src)
+	})
+
+	assert.ErrorIs(t, unzipReader(ctx, &r.Reader, dest, nil), context.Canceled)
+	got, err := os.Readlink(link)
+	require.NoError(t, err)
+	assert.Equal(t, target, got)
+}
+
+func TestExtractCanceledDirectoryMode(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "entries.zip")
+	writeEntryZip(t, zipPath, []zipEntry{
+		{name: "tree/", mode: os.ModeDir | 0755},
+		{name: "tree/branch/file", body: "payload"},
+	})
+	dest := filepath.Join(dir, "output")
+	r, err := zip.OpenReader(zipPath)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	err = unzipReader(ctx, &r.Reader, dest, func(n int) {
+		if n > 0 {
+			cancel()
+		}
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	for _, path := range []string{dest, filepath.Join(dest, "tree"), filepath.Join(dest, "tree", "branch")} {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0700), info.Mode().Perm(), path)
+	}
+}
 
 func TestCreateZip_IrregularEntriesAreSkipped(t *testing.T) {
 	// Short base directory: a unix socket path must fit in sun_path (104
@@ -79,7 +160,7 @@ func TestCreateZip_ListedIrregularPathIsSkipped(t *testing.T) {
 	// The shape a multi-select produces, and the only one that reaches this
 	// branch: several paths listed at once, one of them irregular. A lone
 	// FIFO is streamed without an archive and never gets here.
-	skipped, err := CreateZip(dest, []string{file, fifo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{file, fifo}, true, nil)
 	require.NoError(t, err)
 
 	r, err := zip.OpenReader(dest)
@@ -115,7 +196,7 @@ func TestCreateZip_UnreadableEntriesAreSkipped(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
 
 	dest := filepath.Join(dir, "out.zip")
-	skipped, err := CreateZip(dest, []string{demo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{demo}, true, nil)
 	require.NoError(t, err)
 
 	r, err := zip.OpenReader(dest)
@@ -157,7 +238,7 @@ func TestCreateZip_NothingArchivedIsAnError(t *testing.T) {
 	dest := filepath.Join(dir, "out.zip")
 	// Skipping every path leaves an archive holding nothing, and the caller
 	// keys off the exit code, so success here would read as a finished download.
-	skipped, err := CreateZip(dest, []string{demo}, true)
+	skipped, err := CreateZipWithProgress(t.Context(), dest, []string{demo}, true, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, os.ErrPermission)
 	require.Len(t, skipped, 1)

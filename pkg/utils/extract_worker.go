@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -25,18 +26,22 @@ import (
 // failure to status, and returns the process exit code. A source that is not a
 // readable archive is not a failure: nothing is extracted, the source is left
 // alone, and the download stands.
-func RunExtractWorker(srcPath, destDir string, status io.Writer) int {
-	src := OpenIfZip(srcPath, filepath.Ext(srcPath))
-	if src == nil {
-		return 0
+// Progress counts bytes read or written. A zero count marks a file boundary.
+func RunExtractWorker(ctx context.Context, srcPath, destDir string, status io.Writer, progress func(int)) int {
+	var err error
+	if ctx.Err() == nil {
+		src := openIfZip(ctx, srcPath, filepath.Ext(srcPath), progress)
+		if src != nil {
+			err = unzipFile(ctx, src, destDir, progress)
+			// Close before unlinking. Windows opens without FILE_SHARE_DELETE.
+			_ = src.Close()
+		} else if ctx.Err() == nil {
+			return 0
+		}
 	}
-
-	err := UnzipFile(src, destDir)
-	// Closed here rather than on a defer, because the unlink below has to come
-	// after it. Go opens without FILE_SHARE_DELETE, so on Windows a remove runs
-	// into a sharing violation while the handle is still open, and the error is
-	// discarded, which would leave the source behind on every extraction.
-	_ = src.Close()
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		// An OS error embeds the raw path where the %q around it never
 		// reaches, so the escape lands on the whole text.

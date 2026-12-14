@@ -16,6 +16,6 @@ func TestPlatformCommands(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		assert.Empty(t, names)
 	} else {
-		assert.Equal(t, []string{"tunnel-daemon", "file-entrypoint"}, names)
+		assert.Equal(t, []string{"tunnel-daemon", "file-write", "file-entrypoint"}, names)
 	}
 }

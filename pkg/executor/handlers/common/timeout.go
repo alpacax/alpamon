@@ -14,7 +14,7 @@ const (
 	ShellTimeout      = 30 * time.Minute
 	UpgradeTimeout    = 30 * time.Minute
 	SystemCmdTimeout  = 60 * time.Second
-	FileTimeout       = 10 * time.Minute
+	FileTimeout       = time.Hour
 	FirewallTimeout   = 2 * time.Minute
 	UserTimeout       = 2 * time.Minute
 	UserDeleteTimeout = 5 * time.Minute

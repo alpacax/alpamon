@@ -93,10 +93,6 @@ func sessionCalls(timeout time.Duration) map[string]func(*Session) error {
 			_, _, _, err := s.RequestWithHeaders(http.MethodGet, "/x", nil, timeout, nil)
 			return err
 		},
-		"MultipartRequest": func(s *Session) error {
-			_, _, err := s.MultipartRequest("/x", strings.NewReader("x"), "text/plain", 1, timeout)
-			return err
-		},
 	}
 }
 

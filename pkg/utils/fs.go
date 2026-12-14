@@ -2,11 +2,14 @@ package utils
 
 import (
 	"archive/zip"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 )
 
 // nonZipExt contains file extensions that are zip-like but shouldn't be auto-unzipped
@@ -238,6 +241,10 @@ func FileExists(path string) bool {
 // the user reached some other way, and the file is then treated as not a zip,
 // so nothing is extracted.
 func OpenIfZip(path, ext string) *os.File {
+	return openIfZip(context.Background(), path, ext, nil)
+}
+
+func openIfZip(ctx context.Context, path, ext string, progress func(int)) *os.File {
 	if _, found := nonZipExt[strings.ToLower(ext)]; found {
 		return nil
 	}
@@ -250,7 +257,7 @@ func OpenIfZip(path, ext string) *os.File {
 		_ = f.Close()
 		return nil
 	}
-	if _, err := zip.NewReader(f, info.Size()); err != nil {
+	if _, err := zip.NewReader(transferio.ReaderAt(ctx, f, progress), info.Size()); err != nil {
 		_ = f.Close()
 		return nil
 	}
