@@ -463,7 +463,7 @@ func TestSetupUserDataFilesGivesWhatItCreatesToTheOwner(t *testing.T) {
 
 	require.NoError(t, setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), owner))
 
-	require.NoError(t, owner.err)
+	assert.Empty(t, owner.errs)
 
 	want := [2]uint32{uint32(uid), uint32(gid)}
 	for _, rel := range []string{"data", filepath.Join("data", userDataUserDir),
@@ -483,10 +483,16 @@ func TestSetupUserDataFilesWritesTheConfigWhenTheChownIsRefused(t *testing.T) {
 	err := setupUserDataFiles(t.Context(), home, "data", []byte("c"), []byte("s"), owner)
 
 	require.NoError(t, err)
-	assert.ErrorIs(t, owner.err, unix.EPERM)
-	for _, rel := range []string{userDataUserDir, userDataConfigFile, filepath.Join(userDataUserDir, userDataSettingsFile)} {
-		assert.ErrorContains(t, owner.err, filepath.Join(home, "data", rel), "every refusal is kept for the warning")
+	var refused []string
+	for _, e := range owner.errs {
+		var pe *os.PathError
+		require.ErrorAs(t, e, &pe)
+		assert.ErrorIs(t, pe, unix.EPERM)
+		refused = append(refused, pe.Path)
 	}
+	dir := filepath.Join(home, "data")
+	assert.ElementsMatch(t, []string{dir, filepath.Join(dir, userDataUserDir), filepath.Join(dir, userDataConfigFile),
+		filepath.Join(dir, userDataUserDir, userDataSettingsFile)}, refused, "every refusal is kept for the warning")
 	data, err := os.ReadFile(filepath.Join(home, "data", userDataUserDir, userDataSettingsFile))
 	require.NoError(t, err)
 	assert.Equal(t, "s", string(data))

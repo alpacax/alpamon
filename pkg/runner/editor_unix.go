@@ -52,13 +52,13 @@ const (
 
 func tempPrefix(name string) string { return "." + name + "." }
 
-// chown gives fd to o, recording a refusal in o.err; a nil o leaves fd alone.
+// chown gives fd to o, recording a refusal in o.errs; a nil o leaves fd alone.
 func (o *userDataOwner) chown(fd int, path string) {
 	if o == nil {
 		return
 	}
 	if err := unix.Fchown(fd, o.uid, o.gid); err != nil {
-		o.err = errors.Join(o.err, &os.PathError{Op: "chown", Path: path, Err: err})
+		o.errs = append(o.errs, &os.PathError{Op: "chown", Path: path, Err: err})
 	}
 }
 

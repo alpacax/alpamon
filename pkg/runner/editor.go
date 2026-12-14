@@ -987,13 +987,13 @@ func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) 
 	// and User/settings.json (VS Code editor settings).
 	if err := setupUserDataFiles(ctx, homeDir, cfg.UserDataDirName, []byte(cfg.ToConfigYAML()), settingsData, owner); err != nil {
 		if owner != nil {
-			err = errors.Join(err, owner.err)
+			err = errors.Join(append([]error{err}, owner.errs...)...)
 		}
 		return "", fmt.Errorf("failed to set up user data dir: %w", err)
 	}
 
 	if owner != nil {
-		if err := errors.Join(owner.err, chownUserDataDir(ctx, userDataDir, owner.uid, owner.gid)); err != nil {
+		if err := errors.Join(append(owner.errs, chownUserDataDir(ctx, userDataDir, owner.uid, owner.gid))...); err != nil {
 			log.Warn().Err(err).Msg("Failed to change ownership of user data dir.")
 		}
 	}
@@ -1002,11 +1002,11 @@ func setupUserDataDir(ctx context.Context, homeDir, username, groupname string) 
 	return userDataDir, nil
 }
 
-// userDataOwner is who setupUserDataFiles hands what it creates to. A refused chown lands in err
+// userDataOwner is who setupUserDataFiles hands what it creates to. A refused chown lands in errs
 // rather than failing the setup: on an all_squash NFS home the session can use the files anyway.
 type userDataOwner struct {
 	uid, gid int
-	err      error
+	errs     []error
 }
 
 // lookupOwner resolves username, and groupname or else username's primary group, to ids.
