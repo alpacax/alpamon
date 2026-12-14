@@ -1037,7 +1037,6 @@ func lookupOwner(username, groupname string) (uid, gid int, err error) {
 	return uid, gid, nil
 }
 
-// chownUserDataDir changes ownership of the user data directory and its contents.
 func chownUserDataDir(ctx context.Context, userDataDir string, uid, gid int) error {
 	// -1: a hard link the user planted in the tree may name a file outside it.
 	_, err := utils.ChownDirRecursive(ctx, userDataDir, uid, gid, -1)
