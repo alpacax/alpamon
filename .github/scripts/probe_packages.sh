@@ -3,18 +3,28 @@ set -euo pipefail
 
 if [[ ${1:-} != container ]]; then
   script=$(realpath "$0")
-  key_dir=$(dirname "$script")/../package-keys
-  case "$CHANNEL" in stable|latest|dev) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
-  APT_SHA256=$(awk -v file="$CHANNEL.gpg" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
-  RPM_SHA256=$(awk -v file="$CHANNEL.asc" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  script_dir=$(dirname "$script")
+  key_dir=$script_dir/../package-keys
+  probe_config=$(cd "$script_dir" && python3 -B -c '
+import sys
+from mirror_packages import CHANNELS
+
+config = CHANNELS.get(sys.argv[1])
+if config is None:
+    sys.exit("Invalid package channel")
+print(config.package, config.prefix, *config.key_files)
+' "$CHANNEL")
+  read -r PACKAGE PREFIX apt_key_file rpm_key_file <<< "$probe_config"
+  APT_SHA256=$(awk -v file="$apt_key_file" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
+  RPM_SHA256=$(awk -v file="$rpm_key_file" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
   if [[ ! "$APT_SHA256" =~ ^[a-f0-9]{64}$ || ! "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
     printf 'Expected 64 lowercase hex digits for each %s key SHA-256, got APT=%q and RPM=%q\n' \
       "$CHANNEL" "$APT_SHA256" "$RPM_SHA256" >&2
     exit 1
   fi
-  APT_KEY=$(base64 -w0 "$key_dir/$CHANNEL.gpg")
-  RPM_KEY=$(base64 -w0 "$key_dir/$CHANNEL.asc")
-  export APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
+  APT_KEY=$(base64 -w0 "$key_dir/$apt_key_file")
+  RPM_KEY=$(base64 -w0 "$key_dir/$rpm_key_file")
+  export PACKAGE PREFIX APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
   hosts=(packagecloud.io github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
   args=()
   for host in "${hosts[@]}"; do
@@ -24,7 +34,7 @@ if [[ ${1:-} != container ]]; then
     local mode=$1 status=0 log
     log=$(mktemp)
     docker run --rm --entrypoint /bin/bash "${args[@]}" \
-      -e IMAGE -e FAMILY -e CHANNEL -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
+      -e IMAGE -e FAMILY -e PACKAGE -e PREFIX -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
       -e RELEASE_VERSION -e DEB_VERSION -e RPM_VERSION \
       -v "$script:/probe.sh:ro" "$IMAGE" /probe.sh container "$mode" | tee "$log" || status=$?
     {
@@ -50,7 +60,6 @@ fi
 mode=$2
 origin=https://packages.alpacax.com
 export LC_ALL=C
-readonly PACKAGE=alpamon
 
 record() {
   printf 'RESULT: %s\n' "$*"
@@ -66,7 +75,7 @@ assert_packagecloud_blocked() {
 }
 
 apt_versions() {
-  apt-cache madison "$1" | awk -F'|' -v origin="$origin/apt/$CHANNEL" '
+  apt-cache madison "$1" | awk -F'|' -v origin="$origin/apt/$PREFIX" '
     {sub(/^ */, "", $3); split($3, source, " "); sub(/\/$/, "", source[1])}
     source[1] == origin {gsub(/ /, "", $2); print $2}
   '
@@ -83,11 +92,11 @@ apt_install() {
   apt-get update
   apt-get install -y ca-certificates curl systemd
   assert_packagecloud_blocked
-  curl -fsS "$origin/apt/$CHANNEL/alpacax-archive-keyring.gpg" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
+  curl -fsS "$origin/apt/$PREFIX/alpacax-archive-keyring.gpg" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
   install -d -m 0755 /usr/share/keyrings &&
     echo "$APT_KEY" | base64 -d > /usr/share/keyrings/alpacax-archive-keyring.gpg &&
     echo "$APT_SHA256  /usr/share/keyrings/alpacax-archive-keyring.gpg" | sha256sum -c - &&
-    echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] $origin/apt/$CHANNEL/ any main" > /etc/apt/sources.list.d/alpamon.list &&
+    echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] $origin/apt/$PREFIX/ any main" > "/etc/apt/sources.list.d/$PACKAGE.list" &&
     apt-get update || return 1
   if [[ "$mode" == tamper ]]; then
     tamper_apt
@@ -116,7 +125,7 @@ apt_install() {
     exit 1
   fi
   assert_binary "$installed"
-  if [[ "$mode" == by-name ]]; then
+  if [[ "$mode" == by-name && "$PACKAGE" == alpamon ]]; then
     if [[ -n $(apt_versions alpamon-pam) ]]; then
       if [[ $(dpkg-query -W -f='${db:Status-Status}' alpamon-pam 2>/dev/null) == installed ]]; then
         record 'PAM installed as a recommendation'
@@ -130,7 +139,7 @@ apt_install() {
       record 'PAM not yet published'
     fi
     if [[ ${IMAGE%%@*} == ubuntu:24.04 && $(dpkg --print-architecture) == amd64 ]]; then
-      local i386_index="$origin/apt/$CHANNEL/dists/any/main/binary-i386/Packages"
+      local i386_index="$origin/apt/$PREFIX/dists/any/main/binary-i386/Packages"
       # APT can skip downloads for indexes whose signed size is zero.
       if dpkg --add-architecture i386 &&
         apt-get --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/alpamon.list \
@@ -163,22 +172,23 @@ rpm_install() {
     "$manager" -y install ca-certificates curl
   fi
   assert_packagecloud_blocked
-  curl -fsS "$origin/yum/$CHANNEL/RPM-GPG-KEY-alpacax" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
+  curl -fsS "$origin/yum/$PREFIX/RPM-GPG-KEY-alpacax" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
   install -d -m 0755 /etc/pki/rpm-gpg &&
     echo "$RPM_KEY" | base64 -d > /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
     echo "$RPM_SHA256  /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax" | sha256sum -c - &&
     rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
-    printf '[alpamon]\nname=Alpamon\nbaseurl=https://packages.alpacax.com/yum/%s/%s\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax\n' "$CHANNEL" "$basearch" > "$pkgdir/alpamon.repo" || return 1
+    printf '[%s]\nname=%s\nbaseurl=https://packages.alpacax.com/yum/%s/%s\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax\n' \
+      "$PACKAGE" "${PACKAGE^}" "$PREFIX" "$basearch" > "$pkgdir/$PACKAGE.repo" || return 1
   if [[ "$FAMILY" == suse ]]; then
-    printf 'autorefresh=1\ntype=rpm-md\npkg_gpgcheck=0\n' >> "$pkgdir/alpamon.repo"
-    zypper --non-interactive refresh alpamon
+    printf 'autorefresh=1\ntype=rpm-md\npkg_gpgcheck=0\n' >> "$pkgdir/$PACKAGE.repo"
+    zypper --non-interactive refresh "$PACKAGE"
   fi
   if [[ "$mode" == tamper ]]; then
     tamper_rpm "$manager" "$pkgdir"
     return
   fi
   if [[ "$FAMILY" == suse ]]; then
-    native=$(zypper --non-interactive search -s -r alpamon -x "$PACKAGE" |
+    native=$(zypper --non-interactive search -s -r "$PACKAGE" -x "$PACKAGE" |
       awk -F'|' -v package="$PACKAGE" '$2 == " " package " " {gsub(/ /,"",$4); print $4}')
     candidate=${native%%$'\n'*}
   else
@@ -205,7 +215,7 @@ rpm_install() {
     exit 1
   fi
   assert_binary "${installed%-1}"
-  if [[ "$mode" == by-name ]]; then
+  if [[ "$mode" == by-name && "$PACKAGE" == alpamon ]]; then
     if [[ "$FAMILY" == suse ]]; then
       native=$(zypper --non-interactive search -s -r alpamon -x alpamon-pam || true)
     else
@@ -230,7 +240,7 @@ rpm_versions() {
   if [[ "$manager" == yum ]]; then
     available=available
   fi
-  "$manager" -y --disablerepo='*' --enablerepo=alpamon list "$@" "$available" "$package" |
+  "$manager" -y --disablerepo='*' "--enablerepo=$PACKAGE" list "$@" "$available" "$package" |
     awk -v package="$package" '$1 == package ".x86_64" || $1 == package ".aarch64" {sub(/^0:/,"",$2); print $2}'
 }
 
@@ -250,10 +260,19 @@ assert_binary() {
     expected=${expected//\~/-}
     expected=${expected//_/-}
   fi
-  actual=$(alpamon --version)
-  if [[ "$actual" != "$expected" && "$actual" != "v$expected" ]]; then
-    printf 'Expected %s --version to report %q or %q, got %q\n' "$PACKAGE" "$expected" "v$expected" "$actual" >&2
-    exit 1
+  if [[ "$PACKAGE" == alpacon ]]; then
+    # Older CLI releases lack the --version flag. The package manager checked the version.
+    local help
+    if ! help=$(ALPACON_OUTPUT=json alpacon --help 2>&1); then
+      printf '%s\n' "$help" >&2
+      return 1
+    fi
+  else
+    actual=$(alpamon --version)
+    if [[ "$actual" != "$expected" && "$actual" != "v$expected" ]]; then
+      printf 'Expected %s --version to report %q or %q, got %q\n' "$PACKAGE" "$expected" "v$expected" "$actual" >&2
+      exit 1
+    fi
   fi
   record "Installed $PACKAGE $expected"
 }
@@ -263,8 +282,8 @@ tamper_apt() {
   arch=$(dpkg --print-architecture)
   base="$mirror/dists/any"
   install -d -m 0755 "$base/main/binary-$arch" /tmp/apt-before /tmp/apt-after
-  curl -fsS "$origin/apt/$CHANNEL/dists/any/InRelease" -o "$base/InRelease"
-  curl -fsS "$origin/apt/$CHANNEL/dists/any/main/binary-$arch/Packages.gz" -o "$base/main/binary-$arch/Packages.gz"
+  curl -fsS "$origin/apt/$PREFIX/dists/any/InRelease" -o "$base/InRelease"
+  curl -fsS "$origin/apt/$PREFIX/dists/any/main/binary-$arch/Packages.gz" -o "$base/main/binary-$arch/Packages.gz"
   hash=$(sha256sum "$base/main/binary-$arch/Packages.gz" | cut -d' ' -f1)
   install -D -m 0644 "$base/main/binary-$arch/Packages.gz" "$base/main/binary-$arch/by-hash/SHA256/$hash"
   echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] file:$mirror any main" > /tmp/apt-test.list
@@ -288,7 +307,7 @@ tamper_apt() {
 tamper_rpm() {
   local manager=$1 pkgdir=$2 arch repo file offset current replacement=0
   arch=$(rpm --eval '%{_arch}')
-  repo="$origin/yum/$CHANNEL/$arch"
+  repo="$origin/yum/$PREFIX/$arch"
   install -d -m 0755 /tmp/rpm-test/repodata
   curl -fsS "$repo/repodata/repomd.xml" -o /tmp/rpm-test/repodata/repomd.xml
   curl -fsS "$repo/repodata/repomd.xml.asc" -o /tmp/rpm-test/repodata/repomd.xml.asc
@@ -299,15 +318,15 @@ tamper_rpm() {
     fi
     curl -fsS "$repo/$file" -o "/tmp/rpm-test/$file"
   done < <(sed -n 's|.*<location href="\([^"]*\)".*|\1|p' /tmp/rpm-test/repodata/repomd.xml)
-  sed 's|^baseurl=.*|baseurl=file:///tmp/rpm-test/|; s/^\[alpamon\]/[alpamon-tamper]/' \
-    "$pkgdir/alpamon.repo" > "$pkgdir/alpamon-tamper.repo"
+  sed "s|^baseurl=.*|baseurl=file:///tmp/rpm-test/|; s/^\[$PACKAGE\]/[$PACKAGE-tamper]/" \
+    "$pkgdir/$PACKAGE.repo" > "$pkgdir/$PACKAGE-tamper.repo"
   local before after
   if [[ "$FAMILY" == suse ]]; then
-    before=(zypper --non-interactive refresh -f alpamon-tamper)
+    before=(zypper --non-interactive refresh -f "$PACKAGE-tamper")
     after=("${before[@]}")
   else
-    local options=("$manager" -y --disablerepo='*' --enablerepo=alpamon-tamper
-      --setopt=alpamon-tamper.skip_if_unavailable=false)
+    local options=("$manager" -y --disablerepo='*' "--enablerepo=$PACKAGE-tamper"
+      "--setopt=$PACKAGE-tamper.skip_if_unavailable=false")
     before=("${options[@]}" --setopt=cachedir=/tmp/rpm-before makecache)
     after=("${options[@]}" --setopt=cachedir=/tmp/rpm-after makecache)
   fi
