@@ -41,7 +41,7 @@ type FtpClient struct {
 	commandChan      chan []byte
 	responseChan     chan []byte
 	writeTimeout     time.Duration
-	execute          func(command FtpCommand, data FtpData) (CommandResult, error)
+	execute          func(ctx context.Context, command FtpCommand, data FtpData) (CommandResult, error)
 }
 
 func NewFtpClient(data FtpConfigData) *FtpClient {
@@ -203,7 +203,7 @@ func (fc *FtpClient) handleCommands(ctx context.Context, cancel context.CancelFu
 				Success: true,
 			}
 
-			data, err := fc.execute(content.Command, content.Data)
+			data, err := fc.execute(ctx, content.Command, content.Data)
 			if err != nil {
 				result.Success = false
 				result.Data, result.Code = GetFtpErrorCode(content.Command, data)
@@ -272,7 +272,7 @@ func (fc *FtpClient) close() {
 	os.Exit(1)
 }
 
-func (fc *FtpClient) handleFtpCommand(command FtpCommand, data FtpData) (CommandResult, error) {
+func (fc *FtpClient) handleFtpCommand(ctx context.Context, command FtpCommand, data FtpData) (CommandResult, error) {
 	switch command {
 	case List:
 		return fc.list(data.Path, data.Depth, data.ShowHidden)
@@ -293,7 +293,7 @@ func (fc *FtpClient) handleFtpCommand(command FtpCommand, data FtpData) (Command
 	case Chmod:
 		return fc.chmod(data.Path, data.Mode, data.Recursive)
 	case Chown:
-		return fc.chown(data.Path, data.Username, data.Groupname, data.Recursive)
+		return fc.chown(ctx, data.Path, data.Username, data.Groupname, data.Recursive)
 	default:
 		return CommandResult{}, fmt.Errorf("unknown FTP command: %s", command)
 	}
@@ -766,7 +766,7 @@ func sessionLinkOwner() int {
 	return -1
 }
 
-func (fc *FtpClient) chown(path, username, groupname string, recursive bool) (CommandResult, error) {
+func (fc *FtpClient) chown(ctx context.Context, path, username, groupname string, recursive bool) (CommandResult, error) {
 	if runtime.GOOS == "windows" {
 		msg := fmt.Sprintf("chown is %s. Windows uses SID-based ownership instead of UID/GID.", ErrNotSupported)
 		return CommandResult{Message: msg}, fmt.Errorf("%s", msg)
@@ -794,7 +794,7 @@ func (fc *FtpClient) chown(path, username, groupname string, recursive bool) (Co
 	msg := ""
 	if recursive {
 		var skipped int
-		skipped, err = utils.ChownRecursive(path, uid, gid, sessionLinkOwner())
+		skipped, err = utils.ChownRecursive(ctx, path, uid, gid, sessionLinkOwner())
 		msg = " recursively"
 		if skipped > 0 {
 			msg += fmt.Sprintf(", leaving %d hard-linked file(s) unchanged", skipped)
