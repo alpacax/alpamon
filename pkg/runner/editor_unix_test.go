@@ -481,13 +481,14 @@ func TestSetupUserDataDirOwnsTheConfigWhenTheWalkFails(t *testing.T) {
 	other := filepath.Join(dataDir, "other")
 	require.NoError(t, os.WriteFile(other, nil, 0600))
 	uid, gid := movableIDs(t, other)
+	beforeOther := fileOwner(t, other) // root may create files with a nonzero gid
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // fails the walk before it re-owns anything
 
 	_, err := setupUserDataDir(ctx, home, "nobody", "")
 
 	require.NoError(t, err)
-	assert.Equal(t, [2]uint32{0, 0}, fileOwner(t, other), "the walk must have failed")
+	assert.Equal(t, beforeOther, fileOwner(t, other), "the walk must have failed")
 	want := [2]uint32{uint32(uid), uint32(gid)}
 	for _, rel := range []string{".", userDataUserDir, userDataConfigFile, filepath.Join(userDataUserDir, userDataSettingsFile)} {
 		assert.Equal(t, want, fileOwner(t, filepath.Join(dataDir, rel)), rel)
