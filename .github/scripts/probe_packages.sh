@@ -30,7 +30,7 @@ print(config.package, config.prefix, *config.key_files, *config.published_key_fi
   for host in "${hosts[@]}"; do
     args+=(--add-host "$host:0.0.0.0")
   done
-  if [[ "$PACKAGE" == alpacon ]]; then
+  if [[ "$PACKAGE" != alpamon ]]; then
     args+=(-v "$key_dir:/package-keys:ro")
   fi
   run_probe() {
@@ -193,6 +193,10 @@ rpm_install() {
     tamper_rpm "$manager" "$pkgdir"
     return
   fi
+  # Plugin postinstall scripts require systemctl even in a container.
+  if [[ "$PACKAGE" == alpamon-* ]] && ! command -v systemctl >/dev/null; then
+    install_rpm systemd
+  fi
   if [[ "$FAMILY" == suse ]]; then
     native=$(zypper --non-interactive search -s -r "$PACKAGE" -x "$PACKAGE" |
       awk -F'|' -v package="$PACKAGE" '$2 == " " package " " {gsub(/ /,"",$4); print $4}')
@@ -273,6 +277,9 @@ assert_binary() {
       printf '%s\n' "$help" >&2
       return 1
     fi
+  elif [[ "$PACKAGE" == alpamon-* ]]; then
+    # Plugins expose --help but no --version flag.
+    "/usr/local/bin/$PACKAGE" --help >/dev/null
   else
     actual=$(alpamon --version)
     if [[ "$actual" != "$expected" && "$actual" != "v$expected" ]]; then
@@ -361,7 +368,7 @@ tamper_rpm() {
   record 'RPM client refused the modified repomd.xml signature'
 }
 
-if [[ "$PACKAGE" == alpacon ]]; then
+if [[ "$PACKAGE" != alpamon ]]; then
   alpamon_apt_key=/usr/share/keyrings/alpacax-archive-keyring.gpg
   alpamon_rpm_key=/etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax
   install -D -m 0644 /package-keys/stable.gpg "$alpamon_apt_key"
@@ -375,6 +382,6 @@ case "$FAMILY" in
   *) exit 1 ;;
 esac
 
-if [[ "$PACKAGE" == alpacon ]]; then
+if [[ "$PACKAGE" != alpamon ]]; then
   sha256sum -c <<< "$alpamon_key_hashes"
 fi

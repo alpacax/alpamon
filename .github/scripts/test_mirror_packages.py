@@ -41,6 +41,31 @@ class MirrorPackagesTest(unittest.TestCase):
                 release_repository = "alpacax/alpacon-cli" if channel == "cli" else "alpacax/alpamon"
                 self.assertEqual(release_repository, config.release_checksums.repository)
 
+    def test_plugin_channels_use_their_own_package_and_signing_key(self):
+        expected = {
+            "cert-authority": ("alpamon-cert-authority", "59F66BEED352623BF300876191D19EC1B70C73D0"),
+            "dns": ("alpamon-dns-plugin", "8D37343CD51E03B9587319A632D4C8E5ECE3725B"),
+            "proxy": ("alpamon-proxy-plugin", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21"),
+            "repository": ("alpamon-repository-plugin", "1E803D5DC79232237AAB9E53C28257CD0DF2BBA0"),
+        }
+        sums = {name: sha for sha, name in (
+            line.split() for line in (mirror.KEYS / "SHA256SUMS").read_text().splitlines()
+        )}
+        for channel, (package, fingerprint) in expected.items():
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temp:
+                config = mirror.CHANNELS[channel]
+                self.assertEqual(f"alpacax/{package}", config.repository)
+                self.assertEqual(package, config.package)
+                self.assertEqual(channel, config.prefix)
+                self.assertEqual(fingerprint, config.fingerprint)
+                self.assertEqual((f"{channel}.gpg", f"{channel}.asc"), config.key_files)
+                self.assertEqual((f"{package}-archive-keyring.gpg", f"RPM-GPG-KEY-{package}"),
+                                 config.published_key_files)
+                self.assertIsNone(config.release_checksums)
+                with patch.object(mirror, "fetch", return_value=mirror.KEYS / f"{channel}.asc"):
+                    for key in mirror.keyring(config, channel, Path(temp)):
+                        self.assertEqual(sums[key.name], mirror.digest(key))
+
     def test_cli_key_names_are_distinct_from_alpamon(self):
         # The probe uses the published basenames for the local key files too.
         cli_keys = mirror.CHANNELS["cli"].published_key_files

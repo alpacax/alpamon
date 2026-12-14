@@ -33,9 +33,9 @@ on:
         description: Packagecloud channel to mirror
         type: choice
         required: true
-        options: [stable, latest, dev, cli]
+        options: [stable, latest, dev, cli, cert-authority, dns, proxy, repository]
       tag:
-        description: Release tag to verify (required for cli, optional for Alpamon)
+        description: Release tag to verify (required for cli, optional for Alpamon and plugins)
         type: string
         required: false
 
@@ -526,7 +526,7 @@ jobs:
         id: request
         run: |
           set -euo pipefail
-          case "$CHANNEL" in stable|latest|dev|cli) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
+          case "$CHANNEL" in stable|latest|dev|cli|cert-authority|dns|proxy|repository) ;; *) echo 'Invalid package channel'; exit 1 ;; esac
           if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$CHANNEL" == dev ]]
           else
