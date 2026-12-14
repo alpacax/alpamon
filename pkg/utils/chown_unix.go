@@ -23,8 +23,9 @@ var (
 	errTooWide   = errors.New("too many subdirectories waiting to be walked")
 )
 
-// maxPendingBytes caps the names of subdirectories listed but not yet walked, so a tree
-// with millions of them fails the walk instead of exhausting the agent's memory.
+// maxPendingBytes caps the names of subdirectories listed but not yet walked, so a tree with
+// millions of them fails the walk instead of exhausting the agent's memory. An archive walk is
+// exempt: account deletion retries it on the same tree, so failing there would never finish.
 var maxPendingBytes = 16 << 20
 
 const stringHeader = 16 // what a string costs beside its bytes
@@ -220,7 +221,7 @@ func (w *chownWalk) enterDir(ctx context.Context, fd int, name string) error {
 		if isDir {
 			frame.pending += len(name) + stringHeader
 			w.pending += len(name) + stringHeader
-			if w.pending > maxPendingBytes {
+			if !w.archive && w.pending > maxPendingBytes {
 				entryFailed = true
 				return fmt.Errorf("walk %s: %w", w.path(""), errTooWide)
 			}

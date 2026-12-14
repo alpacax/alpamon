@@ -93,3 +93,21 @@ exec "$3" -test.run '^TestChownArchiveRefusesBindMount$' -test.v`,
 		t.Skipf("mount test skipped in namespace: %s", output)
 	}
 }
+
+// Account deletion retries an archive walk on the same tree, so the budget must not stop it.
+func TestChownArchive_WalksPastTheSubdirectoryBudget(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a", "b", "c"} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, d), 0o755))
+	}
+	uid, gid := newOwnerFor(t, root)
+	withPendingBudget(t, 1)
+	fd := openChownArchiveTestRoot(t, root)
+
+	_, err := ChownArchive(context.Background(), fd, root, uid, gid, -1)
+
+	require.NoError(t, err)
+	for _, d := range []string{"a", "b", "c"} {
+		assertOwner(t, filepath.Join(root, d), uid, gid)
+	}
+}
