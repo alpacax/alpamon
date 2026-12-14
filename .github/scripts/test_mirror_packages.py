@@ -41,6 +41,14 @@ class MirrorPackagesTest(unittest.TestCase):
                 release_repository = "alpacax/alpacon-cli" if channel == "cli" else "alpacax/alpamon"
                 self.assertEqual(release_repository, config.release_checksums.repository)
 
+    def test_cli_key_names_are_distinct_from_alpamon(self):
+        # The probe uses the published basenames for the local key files too.
+        cli_keys = mirror.CHANNELS["cli"].published_key_files
+        self.assertEqual(("alpacon-archive-keyring.gpg", "RPM-GPG-KEY-alpacon"), cli_keys)
+        for channel in ("stable", "latest", "dev"):
+            with self.subTest(channel=channel):
+                self.assertTrue(set(cli_keys).isdisjoint(mirror.CHANNELS[channel].published_key_files))
+
     def test_rejects_unknown_channel_before_fetching(self):
         with (patch.dict(os.environ, {"CHANNEL": "unknown"}, clear=True),
               patch.object(mirror, "fetch") as fetch):

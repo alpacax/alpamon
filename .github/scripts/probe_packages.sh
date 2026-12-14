@@ -12,9 +12,9 @@ from mirror_packages import CHANNELS
 config = CHANNELS.get(sys.argv[1])
 if config is None:
     sys.exit("Invalid package channel")
-print(config.package, config.prefix, *config.key_files)
+print(config.package, config.prefix, *config.key_files, *config.published_key_files)
 ' "$CHANNEL")
-  read -r PACKAGE PREFIX apt_key_file rpm_key_file <<< "$probe_config"
+  read -r PACKAGE PREFIX apt_key_file rpm_key_file APT_KEY_NAME RPM_KEY_NAME <<< "$probe_config"
   APT_SHA256=$(awk -v file="$apt_key_file" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
   RPM_SHA256=$(awk -v file="$rpm_key_file" '$2 == file {print $1}' "$key_dir/SHA256SUMS")
   if [[ ! "$APT_SHA256" =~ ^[a-f0-9]{64}$ || ! "$RPM_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
@@ -24,17 +24,21 @@ print(config.package, config.prefix, *config.key_files)
   fi
   APT_KEY=$(base64 -w0 "$key_dir/$apt_key_file")
   RPM_KEY=$(base64 -w0 "$key_dir/$rpm_key_file")
-  export PACKAGE PREFIX APT_KEY APT_SHA256 RPM_KEY RPM_SHA256
+  export PACKAGE PREFIX APT_KEY APT_KEY_NAME APT_SHA256 RPM_KEY RPM_KEY_NAME RPM_SHA256
   hosts=(packagecloud.io github.com api.github.com objects.githubusercontent.com release-assets.githubusercontent.com)
   args=()
   for host in "${hosts[@]}"; do
     args+=(--add-host "$host:0.0.0.0")
   done
+  if [[ "$PACKAGE" == alpacon ]]; then
+    args+=(-v "$key_dir:/package-keys:ro")
+  fi
   run_probe() {
     local mode=$1 status=0 log
     log=$(mktemp)
     docker run --rm --entrypoint /bin/bash "${args[@]}" \
-      -e IMAGE -e FAMILY -e PACKAGE -e PREFIX -e APT_KEY -e APT_SHA256 -e RPM_KEY -e RPM_SHA256 \
+      -e IMAGE -e FAMILY -e PACKAGE -e PREFIX -e APT_KEY -e APT_KEY_NAME -e APT_SHA256 \
+      -e RPM_KEY -e RPM_KEY_NAME -e RPM_SHA256 \
       -e RELEASE_VERSION -e DEB_VERSION -e RPM_VERSION \
       -v "$script:/probe.sh:ro" "$IMAGE" /probe.sh container "$mode" | tee "$log" || status=$?
     {
@@ -60,6 +64,8 @@ fi
 mode=$2
 origin=https://packages.alpacax.com
 export LC_ALL=C
+apt_key_path=/usr/share/keyrings/$APT_KEY_NAME
+rpm_key_path=/etc/pki/rpm-gpg/$RPM_KEY_NAME
 
 record() {
   printf 'RESULT: %s\n' "$*"
@@ -92,11 +98,11 @@ apt_install() {
   apt-get update
   apt-get install -y ca-certificates curl systemd
   assert_packagecloud_blocked
-  curl -fsS "$origin/apt/$PREFIX/alpacax-archive-keyring.gpg" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
+  curl -fsS "$origin/apt/$PREFIX/$APT_KEY_NAME" | sha256sum -c <(printf '%s  -\n' "$APT_SHA256")
   install -d -m 0755 /usr/share/keyrings &&
-    echo "$APT_KEY" | base64 -d > /usr/share/keyrings/alpacax-archive-keyring.gpg &&
-    echo "$APT_SHA256  /usr/share/keyrings/alpacax-archive-keyring.gpg" | sha256sum -c - &&
-    echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] $origin/apt/$PREFIX/ any main" > "/etc/apt/sources.list.d/$PACKAGE.list" &&
+    echo "$APT_KEY" | base64 -d > "$apt_key_path" &&
+    echo "$APT_SHA256  $apt_key_path" | sha256sum -c - &&
+    echo "deb [signed-by=$apt_key_path] $origin/apt/$PREFIX/ any main" > "/etc/apt/sources.list.d/$PACKAGE.list" &&
     apt-get update || return 1
   if [[ "$mode" == tamper ]]; then
     tamper_apt
@@ -172,13 +178,13 @@ rpm_install() {
     "$manager" -y install ca-certificates curl
   fi
   assert_packagecloud_blocked
-  curl -fsS "$origin/yum/$PREFIX/RPM-GPG-KEY-alpacax" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
+  curl -fsS "$origin/yum/$PREFIX/$RPM_KEY_NAME" | sha256sum -c <(printf '%s  -\n' "$RPM_SHA256")
   install -d -m 0755 /etc/pki/rpm-gpg &&
-    echo "$RPM_KEY" | base64 -d > /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
-    echo "$RPM_SHA256  /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax" | sha256sum -c - &&
-    rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax &&
-    printf '[%s]\nname=%s\nbaseurl=https://packages.alpacax.com/yum/%s/%s\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax\n' \
-      "$PACKAGE" "${PACKAGE^}" "$PREFIX" "$basearch" > "$pkgdir/$PACKAGE.repo" || return 1
+    echo "$RPM_KEY" | base64 -d > "$rpm_key_path" &&
+    echo "$RPM_SHA256  $rpm_key_path" | sha256sum -c - &&
+    rpm --import "$rpm_key_path" &&
+    printf '[%s]\nname=%s\nbaseurl=https://packages.alpacax.com/yum/%s/%s\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file://%s\n' \
+      "$PACKAGE" "${PACKAGE^}" "$PREFIX" "$basearch" "$rpm_key_path" > "$pkgdir/$PACKAGE.repo" || return 1
   if [[ "$FAMILY" == suse ]]; then
     printf 'autorefresh=1\ntype=rpm-md\npkg_gpgcheck=0\n' >> "$pkgdir/$PACKAGE.repo"
     zypper --non-interactive refresh "$PACKAGE"
@@ -286,7 +292,7 @@ tamper_apt() {
   curl -fsS "$origin/apt/$PREFIX/dists/any/main/binary-$arch/Packages.gz" -o "$base/main/binary-$arch/Packages.gz"
   hash=$(sha256sum "$base/main/binary-$arch/Packages.gz" | cut -d' ' -f1)
   install -D -m 0644 "$base/main/binary-$arch/Packages.gz" "$base/main/binary-$arch/by-hash/SHA256/$hash"
-  echo "deb [signed-by=/usr/share/keyrings/alpacax-archive-keyring.gpg] file:$mirror any main" > /tmp/apt-test.list
+  echo "deb [signed-by=$apt_key_path] file:$mirror any main" > /tmp/apt-test.list
   local options=(-o Dir::Etc::sourcelist=/tmp/apt-test.list -o Dir::Etc::sourceparts=-)
   apt-get "${options[@]}" -o Dir::State::lists=/tmp/apt-before update
   if ! offset=$(LC_ALL=C grep -abo 'Origin: packagecloud.io' "$base/InRelease" | cut -d: -f1) ||
@@ -355,8 +361,20 @@ tamper_rpm() {
   record 'RPM client refused the modified repomd.xml signature'
 }
 
+if [[ "$PACKAGE" == alpacon ]]; then
+  alpamon_apt_key=/usr/share/keyrings/alpacax-archive-keyring.gpg
+  alpamon_rpm_key=/etc/pki/rpm-gpg/RPM-GPG-KEY-alpacax
+  install -D -m 0644 /package-keys/stable.gpg "$alpamon_apt_key"
+  install -D -m 0644 /package-keys/stable.asc "$alpamon_rpm_key"
+  alpamon_key_hashes=$(sha256sum "$alpamon_apt_key" "$alpamon_rpm_key")
+fi
+
 case "$FAMILY" in
   apt) apt_install ;;
   rpm|suse) rpm_install ;;
   *) exit 1 ;;
 esac
+
+if [[ "$PACKAGE" == alpacon ]]; then
+  sha256sum -c <<< "$alpamon_key_hashes"
+fi

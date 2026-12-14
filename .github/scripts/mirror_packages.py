@@ -33,6 +33,7 @@ class Channel:
     prefix: str
     fingerprint: str
     key_files: tuple[str, str]
+    published_key_files: tuple[str, str]
     package: str
     release_checksums: ReleaseChecksums | None = None
 
@@ -40,15 +41,17 @@ class Channel:
 ALPAMON_CHECKSUMS = ReleaseChecksums(
     "alpacax/alpamon", "alpamon_{version}_linux_{arch}.deb", "alpamon-{version}-1.linux.{arch}.rpm",
 )
+ALPAMON_PUBLISHED_KEYS = ("alpacax-archive-keyring.gpg", "RPM-GPG-KEY-alpacax")
 CHANNELS = {
     "stable": Channel("alpacax/alpamon", "stable", "45EEEFC6B61A4E5D6470FEB11AB4A4C1C4261A52",
-                      ("stable.gpg", "stable.asc"), "alpamon", ALPAMON_CHECKSUMS),
+                      ("stable.gpg", "stable.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
     "latest": Channel("alpacax/alpamon-latest", "latest", "92211134CC9DB56E46A46401EBD7E931E557DF3F",
-                      ("latest.gpg", "latest.asc"), "alpamon", ALPAMON_CHECKSUMS),
+                      ("latest.gpg", "latest.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
     "dev": Channel("alpacax/alpamon-dev", "dev", "470EC599EE6D4B1B789370A012AB73ADDAA0DBA6",
-                   ("dev.gpg", "dev.asc"), "alpamon", ALPAMON_CHECKSUMS),
+                   ("dev.gpg", "dev.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
     "cli": Channel("alpacax/alpacon", "cli", "64BDECB415582080CBA4406BC81B3F848E825C4F",
-                   ("cli.gpg", "cli.asc"), "alpacon", ReleaseChecksums(
+                   ("cli.gpg", "cli.asc"), ("alpacon-archive-keyring.gpg", "RPM-GPG-KEY-alpacon"),
+                   "alpacon", ReleaseChecksums(
                        "alpacax/alpacon-cli", "alpacon_{version}_linux_{arch}.deb", "alpacon_{version}_linux_{arch}.rpm",
                    )),
 }
@@ -610,6 +613,7 @@ def mirror():
         raise ValueError("Missing mirror storage configuration")
     source = f"https://packagecloud.io/{config.repository}"
     prefix = config.prefix
+    apt_key, rpm_key = config.published_key_files
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         root = Path(temp)
         binary, armored = keyring(config, channel, root)
@@ -635,8 +639,8 @@ def mirror():
                     bucket.put(key, path, immutable=True, attempts=3)
                 for key, path in snapshot.index_data.items():
                     bucket.put(key, path, immutable=True, attempts=3)
-                bucket.put(f"apt/{prefix}/alpacax-archive-keyring.gpg", binary)
-                bucket.put(f"yum/{prefix}/RPM-GPG-KEY-alpacax", armored)
+                bucket.put(f"apt/{prefix}/{apt_key}", binary)
+                bucket.put(f"yum/{prefix}/{rpm_key}", armored)
                 inrelease = f"apt/{prefix}/dists/any/InRelease"
                 for key, path in snapshot.indexes.items():
                     if key.rsplit("/", 1)[-1] not in SIGNED_ROOTS:
