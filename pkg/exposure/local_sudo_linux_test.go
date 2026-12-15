@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,52 +34,64 @@ func sudoFiles() mapSource {
 	}
 }
 
+const (
+	onlyGrant      = "only the Alpacon grant"
+	hostGrant      = "possible host grant"
+	externalSource = "possible external policy or account source"
+)
+
+func checkLocalGrant(t *testing.T, src sudoSource, status, want string) {
+	t.Helper()
+	only, reason := localSudoGrant(src, "1001", status)
+	assert.Equal(t, want, reason)
+	assert.Equal(t, want == onlyGrant, only)
+}
+
 func TestLocalSudoPolicy(t *testing.T) {
 	const suse = "Defaults targetpw # stock\nALL   ALL=(ALL) ALL # stock\n"
 	for _, tc := range []struct {
 		name, policy string
-		only         bool
+		reason       string
 	}{
-		{"package only", "", true},
-		{"unrelated", "bob ALL=(ALL) ALL", true},
-		{"other user list", "bob,carol ALL=(ALL) ALL", true},
-		{"user", "alice ALL=(ALL) ALL", false},
-		{"other host and runas", "alice remote=(backup) /usr/bin/id", false},
-		{"case", "Alice ALL=(ALL) ALL", false},
-		{"group", "%users ALL=(ALL) ALL", false},
-		{"second package group", "%alpacon ALL=(ALL) ALL", false},
-		{"user list", "bob, alice ALL=(ALL) ALL", false},
-		{"all", "ALL ALL=(ALL) ALL", false},
-		{"nopasswd", "alice ALL=(ALL) NOPASSWD: /usr/bin/id", false},
-		{"alias", "User_Alias OPS = alice, bob\nOPS ALL=(ALL) ALL", false},
-		{"netgroup", "+ops ALL=(ALL) ALL", false},
-		{"negation", "ALL,!alice ALL=(ALL) ALL", false},
-		{"numeric", "#1001 ALL=(ALL) ALL", false},
-		{"numeric group", "%#42 ALL=(ALL) ALL", false},
-		{"invalid", "not a rule", false},
-		{"malformed defaults", "Defaults not a valid setting", false},
-		{"unrecognized include", `#include"/etc/local"`, false},
-		{"dangling continuation", "bob ALL=(ALL) ALL\\", false},
-		{"invalid defaults", "Defaults = ", false},
-		{"bad include", "#include /etc/missing", false},
-		{"bad include directory", "@includedir /etc/missing", false},
-		{"recursive include", "@include /etc/sudoers", false},
-		{"stock target password", suse, true},
-		{"host target password off", suse + "Defaults !targetpw", false},
-		{"group target password off", suse + "Defaults:%alpacon !targetpw", false},
-		{"user target password off", suse + "Defaults:alice !targetpw", false},
-		{"other target password off", suse + "Defaults:bob !targetpw", true},
-		{"host passwordless", "Defaults targetpw\nALL ALL=(ALL) NOPASSWD: ALL", false},
-		{"additional grant", suse + "alice ALL=(ALL) /usr/bin/id", false},
-		{"duplicate grant", suse + "ALL ALL=(ALL) ALL", false},
-		{"line limit", strings.Repeat("a", maxLineBytes+1), false},
+		{"package only", "", onlyGrant},
+		{"unrelated", "bob ALL=(ALL) ALL", onlyGrant},
+		{"other user list", "bob,carol ALL=(ALL) ALL", onlyGrant},
+		{"user", "alice ALL=(ALL) ALL", hostGrant},
+		{"other host and runas", "alice remote=(backup) /usr/bin/id", hostGrant},
+		{"case", "Alice ALL=(ALL) ALL", hostGrant},
+		{"group", "%users ALL=(ALL) ALL", hostGrant},
+		{"second package group", "%alpacon ALL=(ALL) ALL", hostGrant},
+		{"user list", "bob, alice ALL=(ALL) ALL", hostGrant},
+		{"all", "ALL ALL=(ALL) ALL", "host grants sudo to all users"},
+		{"nopasswd", "alice ALL=(ALL) NOPASSWD: /usr/bin/id", hostGrant},
+		{"alias", "User_Alias OPS = alice, bob\nOPS ALL=(ALL) ALL", "unresolved sudoers subjects"},
+		{"netgroup", "+ops ALL=(ALL) ALL", "unresolved sudoers subjects"},
+		{"negation", "ALL,!alice ALL=(ALL) ALL", "unresolved sudoers subjects"},
+		{"numeric", "#1001 ALL=(ALL) ALL", "unresolved sudoers subjects"},
+		{"numeric group", "%#42 ALL=(ALL) ALL", "unresolved sudoers subjects"},
+		{"invalid", "not a rule", "malformed sudoers rule"},
+		{"malformed defaults", "Defaults not a valid setting", "custom sudo defaults"},
+		{"unrecognized include", `#include"/etc/local"`, "incomplete sudoers files"},
+		{"dangling continuation", "bob ALL=(ALL) ALL\\", "incomplete sudoers files"},
+		{"invalid defaults", "Defaults = ", "custom sudo defaults"},
+		{"bad include", "#include /etc/missing", "incomplete sudoers files"},
+		{"bad include directory", "@includedir /etc/missing", "incomplete sudoers files"},
+		{"recursive include", "@include /etc/sudoers", "incomplete sudoers files"},
+		{"stock target password", suse, onlyGrant},
+		{"host target password off", suse + "Defaults !targetpw", "custom sudo defaults"},
+		{"group target password off", suse + "Defaults:%alpacon !targetpw", "custom authentication defaults"},
+		{"user target password off", suse + "Defaults:alice !targetpw", "custom authentication defaults"},
+		{"other target password off", suse + "Defaults:bob !targetpw", onlyGrant},
+		{"host passwordless", "Defaults targetpw\nALL ALL=(ALL) NOPASSWD: ALL", hostGrant},
+		{"additional grant", suse + "alice ALL=(ALL) /usr/bin/id", hostGrant},
+		{"duplicate grant", suse + "ALL ALL=(ALL) ALL", hostGrant},
+		{"line limit", strings.Repeat("a", maxLineBytes+1), "incomplete sudoers files"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := sudoFiles()
+			m.files["/usr/lib/os-release"] = "ID=opensuse-leap\n"
 			m.files[sudoersPath] += tc.policy + "\n"
-			only, reason := localSudoGrant(m, "1001", localStatus)
-			assert.Equal(t, tc.only, only, reason)
-			assert.NotEmpty(t, reason)
+			checkLocalGrant(t, m, localStatus, tc.reason)
 		})
 	}
 }
@@ -101,8 +114,11 @@ func TestLocalSudoSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := sudoFiles()
 			m.files["/etc/nsswitch.conf"] = tc.source
-			only, reason := localSudoGrant(m, "1001", localStatus)
-			assert.Equal(t, tc.only, only, reason)
+			if tc.only {
+				checkLocalGrant(t, m, localStatus, onlyGrant)
+			} else {
+				checkLocalGrant(t, m, localStatus, externalSource)
+			}
 		})
 	}
 	for _, p := range []string{"/etc/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/etc/sssd/conf.d"} {
@@ -111,8 +127,7 @@ func TestLocalSudoSources(t *testing.T) {
 			m.files["/etc/nsswitch.conf"] = withSSS
 			m.status[p] = statusUnreadable
 			m.dirs[p] = []string{"domain.conf"}
-			only, _ := localSudoGrant(m, "1001", localStatus)
-			assert.False(t, only)
+			checkLocalGrant(t, m, localStatus, externalSource)
 		})
 	}
 }
@@ -120,65 +135,76 @@ func TestLocalSudoSources(t *testing.T) {
 func TestLocalSudoIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name, groups, status string
-		only                 bool
+		reason               string
 	}{
-		{"primary", "alpacon:x:100:\n", strings.Replace(localStatus, "100 42", "100", 1), true},
-		{"supplementary", "alpacon:x:42:alice\nusers:x:100:\n", localStatus, true},
-		{"other member", "alpacon:x:45:bob\n", localStatus, false},
-		{"supplementary admin", "alpacon:x:42:alice\nsudo:x:27:alice\n", localStatus, false},
-		{"primary admin", "alpacon:x:42:alice\nsudo:x:100:\n", localStatus, false},
-		{"other admin group", "alpacon:x:42:alice\nusers:x:100:\nsudo:x:27:\n", localStatus, true},
-		{"retained process group", "alpacon:x:42:alice\nsudo:x:27:\n", strings.Replace(localStatus, "100 42", "100 42 27", 1), false},
-		{"missing groups", "alpacon:x:42:alice\n", "Uid: 1001 0 0 0\n", false},
-		{"different uid", "alpacon:x:42:alice\n", strings.Replace(localStatus, "1001", "1002", 1), false},
-		{"bad group", "alpacon:x:42:alice\ninvalid\n", localStatus, false},
+		{"primary", "alpacon:x:100:\n", strings.Replace(localStatus, "100 42", "100", 1), onlyGrant},
+		{"supplementary", "alpacon:x:42:alice\nusers:x:100:\n", localStatus, onlyGrant},
+		{"other member", "alpacon:x:45:bob\nother:x:42:alice\nusers:x:100:\n", localStatus, SudoNonMember},
+		{"supplementary admin", "alpacon:x:42:alice\nusers:x:100:\nsudo:x:27:alice\n", localStatus, hostGrant},
+		{"primary admin", "alpacon:x:42:alice\nsudo:x:100:\n", localStatus, hostGrant},
+		{"other admin group", "alpacon:x:42:alice\nusers:x:100:\nsudo:x:27:\n", localStatus, onlyGrant},
+		{"retained process group", "alpacon:x:42:alice\nusers:x:100:\nsudo:x:27:\n", strings.Replace(localStatus, "100 42", "100 42 27", 1), hostGrant},
+		{"missing groups", "alpacon:x:42:alice\nusers:x:100:\n", "Uid: 1001 0 0 0\n", "unconfirmed invoking account"},
+		{"different uid", "alpacon:x:42:alice\nusers:x:100:\n", strings.Replace(localStatus, "1001", "1002", 1), "unconfirmed invoking account"},
+		{"bad group", "alpacon:x:42:alice\nusers:x:100:\ninvalid\n", localStatus, "incomplete local accounts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := sudoFiles()
 			m.files["/etc/group"] = tc.groups
-			only, reason := localSudoGrant(m, "1001", tc.status)
-			assert.Equal(t, tc.only, only, reason)
+			checkLocalGrant(t, m, tc.status, tc.reason)
 		})
+	}
+}
+
+func unreadableReason(path string) string {
+	switch path {
+	case "/etc/passwd", "/etc/group":
+		return "incomplete local account files"
+	case nsswitchPath:
+		return externalSource
+	case sudoConfPath:
+		return "unreadable sudo configuration"
+	default:
+		return "incomplete sudoers files"
 	}
 }
 
 func TestLocalSudoFreshPolicy(t *testing.T) {
 	m := sudoFiles()
-	check := func(want bool) {
+	check := func(want string) {
 		t.Helper()
-		only, reason := localSudoGrant(m, "1001", localStatus)
-		require.Equal(t, want, only, reason)
+		checkLocalGrant(t, m, localStatus, want)
 	}
 	for _, fragment := range []string{packageGrant, packageTimeout + packageGrant, packageTimeout + packageTarget + packageGrant, packageTimeout + packageTarget + packageNoninteractive + packageGrant} {
 		m.files[packagePath] = fragment
-		check(true)
+		check(onlyGrant)
 		m.files[packagePath] += "# edited\n"
-		check(false)
+		check("missing or edited Alpacon fragment")
 		m.files[packagePath] = fragment
 	}
 	m.dirs["/etc/sudoers.d"] = append(m.dirs["/etc/sudoers.d"], "local")
 	m.files["/etc/sudoers.d/local"] = "#include ../policy\n"
-	check(false)
+	check("incomplete sudoers files")
 	m.files["/etc/sudoers.d/local"] = "#include /etc/policy\n"
 	m.files["/etc/policy"] = "bob ALL=(ALL) ALL\n"
-	check(true)
+	check(onlyGrant)
 	m.files["/etc/policy"] = "alice ALL=(ALL) ALL\n"
-	check(false)
+	check(hostGrant)
 	m.files["/etc/policy"] = ""
-	check(true)
+	check(onlyGrant)
 	for _, p := range []string{"/etc/policy", packagePath, sudoersPath, sudoConfPath, "/etc/passwd", "/etc/group", "/etc/nsswitch.conf"} {
 		m.status[p] = statusUnreadable
-		check(false)
+		check(unreadableReason(p))
 		delete(m.status, p)
 	}
 	m.files[sudoersRSPath] = ""
-	check(false)
+	check("possible alternate sudoers file")
 	delete(m.files, sudoersRSPath)
 	m.files[sudoConfPath] = "Plugin sudoers_policy sudoers.so sudoers_file=/etc/other\n"
-	check(false)
+	check("custom sudo configuration")
 	delete(m.files, sudoConfPath)
 	m.files[sudoersPath] = "root ALL=(ALL) ALL\n"
-	check(false)
+	check("missing or edited Alpacon fragment")
 }
 
 type accountFilesOnly struct {
@@ -192,9 +218,8 @@ func (m accountFilesOnly) load(ctx context.Context, p string) loaded {
 }
 func TestLocalSudoNonmemberSkipsPolicy(t *testing.T) {
 	m := sudoFiles()
-	m.files["/etc/group"] = "other:x:42:alice\n"
-	only, _ := localSudoGrant(accountFilesOnly{m, t}, "1001", localStatus)
-	assert.False(t, only)
+	m.files["/etc/group"] = "other:x:42:alice\nusers:x:100:\n"
+	checkLocalGrant(t, accountFilesOnly{m, t}, localStatus, SudoNonMember)
 }
 
 func TestLocalSudoRocky(t *testing.T) {
@@ -202,24 +227,19 @@ func TestLocalSudoRocky(t *testing.T) {
 	m.files["/etc/nsswitch.conf"] = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
 	m.files[sudoersPath] = "Defaults match_group_by_gid\nDefaults always_query_group_plugin\n%wheel ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n"
 	m.files[sudoConfPath] = "Plugin sudoers_policy sudoers.so\nPlugin sudoers_io sudoers.so\nPlugin sudoers_audit sudoers.so\nSet disable_coredump false\n"
-	only, reason := localSudoGrant(m, "1001", localStatus)
-	assert.True(t, only, reason)
+	checkLocalGrant(t, m, localStatus, onlyGrant)
 	delete(m.files, sudoConfPath)
-	only, reason = localSudoGrant(m, "1001", localStatus)
-	assert.True(t, only, reason)
+	checkLocalGrant(t, m, localStatus, onlyGrant)
 	m.files["/etc/group"] += "wheel:x:10:alice\n"
-	only, _ = localSudoGrant(m, "1001", localStatus)
-	assert.False(t, only)
+	checkLocalGrant(t, m, localStatus, hostGrant)
 }
 
 func TestLocalSudoGroupSource(t *testing.T) {
 	for _, source := range []string{"static", "dynamic", "adaptive"} {
 		m := sudoFiles()
 		m.files[sudoConfPath] = "Set group_source " + source + "\n"
-		only, reason := localSudoGrant(m, "1001", localStatus)
-		assert.True(t, only, reason)
-		only, _ = localSudoGrant(m, "1001", strings.Replace(localStatus, "100 42", "100 42 27", 1))
-		assert.False(t, only)
+		checkLocalGrant(t, m, localStatus, onlyGrant)
+		checkLocalGrant(t, m, strings.Replace(localStatus, "100 42", "100 42 27", 1), hostGrant)
 	}
 }
 
@@ -232,8 +252,7 @@ func TestLocalSudoConfiguredSource(t *testing.T) {
 		m := sudoFiles()
 		m.files["/etc/nsswitch.conf"] += "sudoers: files " + tc.source + "\n"
 		m.files[tc.path] = "configured"
-		only, _ := localSudoGrant(m, "1001", localStatus)
-		assert.False(t, only)
+		checkLocalGrant(t, m, localStatus, externalSource)
 	}
 }
 
@@ -249,8 +268,7 @@ func TestLocalSudoUnresolvedGroups(t *testing.T) {
 				m.files["/etc/passwd"] = tc.passwd
 			}
 			m.files[sudoersPath] += "%hostadmins ALL=(ALL) ALL\n"
-			only, _ := localSudoGrant(m, "1001", tc.status)
-			assert.False(t, only)
+			checkLocalGrant(t, m, tc.status, "unresolved account or process group")
 		})
 	}
 }
@@ -264,8 +282,7 @@ func TestLocalSudoSystemdMembership(t *testing.T) {
 			if dir == "/run/systemd/userdb" {
 				m.dirs[dir] = []string{"io.example.Directory"}
 			}
-			only, _ := localSudoGrant(m, "1001", localStatus)
-			assert.False(t, only)
+			checkLocalGrant(t, m, localStatus, externalSource)
 		})
 	}
 }
@@ -289,8 +306,11 @@ func TestLocalSudoNSSActions(t *testing.T) {
 			m := sudoFiles()
 			m.files["/etc/nsswitch.conf"] = "passwd: files\ngroup: " + tc.group + "\n"
 			m.files["/etc/sssd/sssd.conf"] = "configured"
-			only, reason := localSudoGrant(m, "1001", localStatus)
-			assert.Equal(t, tc.only, only, reason)
+			if tc.only {
+				checkLocalGrant(t, m, localStatus, onlyGrant)
+			} else {
+				checkLocalGrant(t, m, localStatus, externalSource)
+			}
 		})
 	}
 }
@@ -325,14 +345,19 @@ func TestLocalSudoHardenedPolicy(t *testing.T) {
 		t.Run(tc.line, func(t *testing.T) {
 			m := sudoFiles()
 			m.files[sudoersPath] += tc.line + "\n"
-			only, reason := localSudoGrant(m, "1001", localStatus)
-			assert.Equal(t, tc.only, only, reason)
+			switch {
+			case tc.only:
+				checkLocalGrant(t, m, localStatus, onlyGrant)
+			case strings.HasPrefix(tc.line, "Defaults"):
+				checkLocalGrant(t, m, localStatus, "custom sudo defaults")
+			default:
+				checkLocalGrant(t, m, localStatus, hostGrant)
+			}
 		})
 	}
 	m := sudoFiles()
 	m.files[sudoersPath] = "#includedir /etc/sudoers.d/\n"
-	only, reason := localSudoGrant(m, "1001", localStatus)
-	assert.True(t, only, reason)
+	checkLocalGrant(t, m, localStatus, onlyGrant)
 }
 
 func TestOnlyAlpaconSudoGrantPeer(t *testing.T) {
@@ -350,15 +375,14 @@ func TestOnlyAlpaconSudoGrantFilesystem(t *testing.T) {
 		require.NoError(t, os.WriteFile(name, []byte(data), 0644))
 	}
 	src := sudoSystemFiles{systemFiles{readerFor(t, root, nil)}}
-	check := func(want bool) {
+	check := func(want string) {
 		t.Helper()
-		only, reason := localSudoGrant(src, "1001", localStatus)
-		assert.Equal(t, want, only, reason)
+		checkLocalGrant(t, src, localStatus, want)
 	}
-	check(true)
+	check(onlyGrant)
 	for _, mode := range []os.FileMode{0664, 0646} {
 		require.NoError(t, os.Chmod(filepath.Join(root, sudoersPath), mode))
-		check(false)
+		check("incomplete sudoers files")
 	}
 	require.NoError(t, os.Chmod(filepath.Join(root, sudoersPath), 0644))
 	ns := filepath.Join(root, "etc/nsswitch.conf")
@@ -366,12 +390,12 @@ func TestOnlyAlpaconSudoGrantFilesystem(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(root, "etc/authselect"), 0755))
 	require.NoError(t, os.Rename(ns, filepath.Join(root, target)))
 	require.NoError(t, os.Symlink(target, ns))
-	check(true)
+	check(onlyGrant)
 	require.NoError(t, os.Chmod(filepath.Join(root, target), 0664))
-	check(false)
+	check(externalSource)
 	require.NoError(t, os.Remove(ns))
 	require.NoError(t, os.Symlink("/etc/group", ns))
-	check(false)
+	check(externalSource)
 }
 
 func TestLocalSudoTumbleweed(t *testing.T) {
@@ -382,36 +406,33 @@ func TestLocalSudoTumbleweed(t *testing.T) {
 	delete(m.files, sudoersPath)
 	m.files["/usr/etc/sudoers"] = "Defaults!/usr/sbin/visudo env_keep += \"EDITOR VISUAL\"\nDefaults targetpw\nALL ALL=(ALL) ALL\n@includedir /usr/etc/sudoers.d\n@includedir /etc/sudoers.d\n"
 	m.dirs["/usr/etc/sudoers.d"] = []string{}
-	check := func(want bool) {
+	check := func(want string) {
 		t.Helper()
-		only, reason := localSudoGrant(m, "1001", localStatus)
-		assert.Equal(t, want, only, reason)
+		checkLocalGrant(t, m, localStatus, want)
 	}
-	check(true)
+	check(onlyGrant)
 	m.files[sudoersPath] = localPolicy + "alice ALL=(ALL) ALL\n"
-	check(false)
+	check(hostGrant)
 	delete(m.files, sudoersPath)
 	for _, path := range []string{sudoersPath, sudoConfPath, "/etc/nsswitch.conf"} {
 		m.status[path] = statusUnreadable
-		check(false)
+		check(unreadableReason(path))
 		delete(m.status, path)
 	}
 	m.files["/usr/etc/sudo.conf"] = "Plugin custom_policy custom.so"
-	check(false)
+	check("custom sudo configuration")
 	delete(m.files, "/usr/etc/sudo.conf")
 	m.dirs["/usr/etc/sudoers.d"] = []string{"host"}
 	m.files["/usr/etc/sudoers.d/host"] = "alice ALL=(ALL) ALL"
-	check(false)
+	check(hostGrant)
 }
 
 func TestLocalSudoSystemdBuiltins(t *testing.T) {
 	m := sudoFiles()
 	m.dirs["/run/systemd/userdb"] = []string{"io.systemd.DynamicUser", "io.systemd.NameServiceSwitch", "io.systemd.Multiplexer", "io.systemd.DropIn"}
-	only, reason := localSudoGrant(m, "1001", localStatus)
-	assert.True(t, only, reason)
+	checkLocalGrant(t, m, localStatus, onlyGrant)
 	m.dirs["/etc/userdb"] = []string{"alice:hostadmins.membership"}
-	only, _ = localSudoGrant(m, "1001", localStatus)
-	assert.False(t, only)
+	checkLocalGrant(t, m, localStatus, externalSource)
 }
 
 func TestLocalSudoVendorIncludeBase(t *testing.T) {
@@ -421,6 +442,85 @@ func TestLocalSudoVendorIncludeBase(t *testing.T) {
 	m.files["/usr/etc/sudoers"] = localPolicy + "@include local-policy\n"
 	m.files["/etc/local-policy"] = "root ALL=(ALL) ALL\n"
 	m.files["/usr/etc/local-policy"] = "alice ALL=(ALL) ALL\n"
-	only, _ := localSudoGrant(m, "1001", localStatus)
-	assert.False(t, only)
+	checkLocalGrant(t, m, localStatus, hostGrant)
+}
+
+func TestLocalSudoStockPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		release string
+		suse    bool
+	}{
+		{"ID=ubuntu", false},
+		{"ID=rocky\nID_LIKE=\"rhel fedora\"", false},
+		{"ID=opensuse-leap", true},
+		{"ID=\"opensuse-tumbleweed\"", true},
+		{"ID=sles", true},
+		{"ID=custom\nID_LIKE='linux suse'", true},
+		{"ID=custom\nID_LIKE=opensuse", true},
+		{"ID=custom\nID_LIKE=nosuse", false},
+		{"ID=custom\nID_LIKE=\"suse", false},
+		{"", false},
+	} {
+		t.Run(tc.release, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoersPath] += "Defaults targetpw\nALL ALL=(ALL) ALL\n"
+			if tc.release != "" {
+				m.files["/etc/os-release"] = tc.release
+			}
+			want := "host grants sudo to all users"
+			if tc.suse {
+				want = onlyGrant
+			}
+			checkLocalGrant(t, m, localStatus, want)
+			m.files["/usr/lib/os-release"] = "ID=sles\n"
+			m.status["/etc/os-release"] = statusUnreadable
+			checkLocalGrant(t, m, localStatus, "host grants sudo to all users")
+		})
+	}
+}
+
+func TestLocalSudoPolicyOptions(t *testing.T) {
+	for i, tc := range []struct {
+		groups, policy, reason string
+	}{
+		{"Alpacon", "", onlyGrant},
+		{"Alpacon", "Defaults !case_insensitive_group", SudoNonMember},
+		{"Alpacon", "Defaults !case_insensitive_group,case_insensitive_group", onlyGrant},
+		{"Alpacon", "%users ALL=(ALL) ALL", hostGrant},
+		{"alpacon", "%users ALL=(ALL) ALL\nDefaults use_pty,!case_insensitive_group", onlyGrant},
+		{"alpacon", "%Users ALL=(ALL) ALL\nDefaults !case_insensitive_group", hostGrant},
+		{"alpacon", "%users ALL=(ALL) ALL\nDefaults case_insensitive_group", hostGrant},
+		{"alpacon", "Defaults:alice !case_insensitive_group", "custom sudo defaults"},
+		{"alpacon", "Defaults case_insensitive_group=invalid", "custom sudo defaults"},
+		{"alpacon", "Defaults:%USERS !targetpw\nDefaults !case_insensitive_group", onlyGrant},
+		{"alpacon", "Defaults:%USERS !targetpw", "custom authentication defaults"},
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			m := sudoFiles()
+			m.files["/etc/group"] = tc.groups + ":x:42:alice\nUsers:x:100:\n"
+			m.files[sudoersPath] += tc.policy + "\n"
+			checkLocalGrant(t, m, localStatus, tc.reason)
+		})
+	}
+}
+
+func TestLocalSudoReleaseFiles(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/lib"), 0755))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "etc"), 0755))
+	vendor := filepath.Join(root, vendorReleasePath)
+	local := filepath.Join(root, osReleasePath)
+	require.NoError(t, os.WriteFile(vendor, []byte("ID=opensuse-leap\n"), 0644))
+	src := sudoSystemFiles{systemFiles{readerFor(t, root, nil)}}
+	assert.True(t, localSudoPaths(src).suse)
+	for _, target := range []string{"../usr/lib/os-release", vendorReleasePath} {
+		require.NoError(t, os.Symlink(target, local))
+		assert.True(t, localSudoPaths(src).suse)
+		require.NoError(t, os.Remove(local))
+	}
+	require.NoError(t, os.WriteFile(local, []byte("ID=ubuntu\n"), 0644))
+	assert.False(t, localSudoPaths(src).suse)
+	require.NoError(t, os.Remove(local))
+	require.NoError(t, os.Symlink("/other", local))
+	assert.False(t, localSudoPaths(src).suse)
 }

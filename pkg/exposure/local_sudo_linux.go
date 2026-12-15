@@ -34,14 +34,19 @@ func OnlyAlpaconSudoGrant(pid int, uid string) (bool, string) {
 }
 
 type sudoAccount struct {
-	name   string
-	groups map[string]bool
+	name       string
+	groups     map[string]bool
+	foldGroups bool
 }
 
 func (a sudoAccount) matches(users []sudoUser) bool {
 	for _, u := range users {
 		if u.group {
-			if a.groups[strings.ToLower(u.name)] {
+			name := u.name
+			if a.foldGroups {
+				name = strings.ToLower(name)
+			}
+			if a.groups[name] {
 				return true
 			}
 		} else if u.name == "ALL" || strings.EqualFold(u.name, a.name) {
@@ -144,8 +149,8 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 	for _, group := range groups.groups {
 		if gids[group.gid] {
 			resolved[group.gid] = true
-			a.groups[strings.ToLower(group.name)] = true
-			if group.name == "alpacon" {
+			a.groups[group.name] = true
+			if strings.EqualFold(group.name, "alpacon") {
 				member = true
 			}
 		}
@@ -251,25 +256,47 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 	default:
 		return false, "missing or edited Alpacon fragment"
 	}
-	// On SUSE the stock rule requires the target password. Only exclude
-	// that exact pair when the package itself supplies the override.
-	target, stock := false, false
+	a.foldGroups = true
+	target := false
 	for _, ln := range r.lines {
-		if ln.source == packagePath {
+		if ln.source == packagePath || !strings.HasPrefix(ln.text, "Defaults") {
 			continue
 		}
 		text := strings.Join(strings.Fields(ln.text), " ")
 		switch {
 		case text == "Defaults targetpw":
 			target = true
-		case text == "ALL ALL=(ALL) ALL" && !stock:
-			stock = true
-		case strings.HasPrefix(text, "Defaults:") && len(strings.Fields(text)) == 2 && strings.HasSuffix(text, " !targetpw"):
+		case strings.HasPrefix(text, "Defaults:") && strings.Count(text, " ") == 1 && strings.HasSuffix(text, " !targetpw"):
 			r.defaults(ln.text)
-		case strings.HasPrefix(text, "Defaults"):
-			if !harmlessSudoDefaults(text) {
+			if len(r.pol.global) != 0 {
+				return false, "unresolved sudoers policy"
+			}
+		default:
+			if !a.applyDefaults(text) {
 				return false, "custom sudo defaults"
 			}
+		}
+	}
+	if a.foldGroups {
+		names := make(map[string]bool, len(a.groups))
+		for name := range a.groups {
+			names[strings.ToLower(name)] = true
+		}
+		a.groups = names
+	}
+	if !a.groups["alpacon"] {
+		return false, SudoNonMember
+	}
+	// SUSE's stock rule requires the target password without the package override.
+	stock := false
+	for _, ln := range r.lines {
+		if ln.source == packagePath || strings.HasPrefix(ln.text, "Defaults") {
+			continue
+		}
+		text := strings.Join(strings.Fields(ln.text), " ")
+		switch {
+		case text == "ALL ALL=(ALL) ALL" && !stock:
+			stock = true
 		case strings.HasPrefix(text, "Host_Alias "), strings.HasPrefix(text, "Cmnd_Alias "), strings.HasPrefix(text, "Cmd_Alias "):
 			// These aliases cannot put a user into the subject list.
 			fields := strings.SplitN(text, " ", 2)
@@ -305,7 +332,7 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 			return false, "unresolved sudoers policy"
 		}
 	}
-	if stock && (!target || !strings.Contains(files.fragment, packageTarget)) {
+	if stock && (!paths.suse || !target || !strings.Contains(files.fragment, packageTarget)) {
 		return false, "host grants sudo to all users"
 	}
 	for _, reason := range r.pol.userReasons {
@@ -316,9 +343,7 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 	return true, "only the Alpacon grant"
 }
 
-// A scoped setting is harmless only if the setting itself is harmless.
-// Reject the entire line on any unknown or authentication-related option.
-func harmlessSudoDefaults(text string) bool {
+func (a *sudoAccount) applyDefaults(text string) bool {
 	binding, options, ok := strings.Cut(strings.TrimPrefix(text, "Defaults"), " ")
 	if !ok || (binding != "" && (len(binding) < 2 || !strings.ContainsRune(":@!>", rune(binding[0])))) {
 		return false
@@ -328,7 +353,8 @@ func harmlessSudoDefaults(text string) bool {
 		return false
 	}
 	for _, setting := range splitOnComma(toks) {
-		if len(setting) > 0 && setting[0].kind == tNot {
+		negated := len(setting) > 0 && setting[0].kind == tNot
+		if negated {
 			setting = setting[1:]
 		}
 		if len(setting) == 0 || setting[0].kind != tWord || setting[0].quoted || setting[0].escaped {
@@ -345,6 +371,11 @@ func harmlessSudoDefaults(text string) bool {
 			}
 		}
 		switch name {
+		case "case_insensitive_group":
+			if binding != "" || len(setting) != 1 || setting[0].text != name {
+				return false
+			}
+			a.foldGroups = !negated
 		case "logfile", "log_input", "log_output", "log_passwords", "log_allowed", "log_denied", "log_exit_status",
 			"log_host", "log_year", "loglinelen", "log_servers", "log_server_timeout", "log_server_keepalive",
 			"log_server_verify", "log_server_cabundle", "log_server_peer_cert", "log_server_peer_key", "log_format",

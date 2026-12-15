@@ -253,6 +253,7 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 		uid      string
 		owner    string
 		retired  bool
+		keptSID  bool
 		path     string
 		ownerKey string
 		ownerID  string
@@ -260,6 +261,7 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 		{name: "retired command", group: service, uid: "1000", owner: TrackerKindCommand, retired: true},
 		{name: "live command", group: service, uid: "1000", owner: TrackerKindCommand, path: "/api/sudo/approval/", ownerKey: "command_id", ownerID: "command"},
 		{name: "live Websh", group: service, uid: "1000", owner: TrackerKindWebsh, path: "/api/websh/sessions/" + holdTestSession + "/sudo-approval/", ownerKey: "session_id", ownerID: holdTestSession},
+		{name: "su keeps Websh SID", keptSID: true, group: "/user.slice", uid: "1001", owner: TrackerKindWebsh, path: "/api/websh/sessions/" + holdTestSession + "/sudo-approval/", ownerKey: "session_id", ownerID: holdTestSession},
 		{name: "local user", group: "/user.slice", uid: "1000"},
 		{name: "root in the agent cgroup", group: service, uid: "0"},
 	} {
@@ -279,7 +281,10 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 				}
 				req := holdTestRequest("900", false)
 				sid := holdTestPPID
-				if tc.owner != TrackerKindWebsh {
+				if tc.keptSID {
+					req.PPID = 810
+					am.pidToSessionMap[holdTestPPID].Username = "other"
+				} else if tc.owner != TrackerKindWebsh {
 					req.PPID = 1
 				} else {
 					sid = req.PID

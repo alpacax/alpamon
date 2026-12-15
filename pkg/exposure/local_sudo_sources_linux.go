@@ -7,15 +7,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const nsswitchPath = "/etc/nsswitch.conf"
+const (
+	nsswitchPath      = "/etc/nsswitch.conf"
+	osReleasePath     = "/etc/os-release"
+	vendorReleasePath = "/usr/lib/os-release"
+)
 
-// Authselect installs a root-owned link to one fixed configuration file.
-// Leave the general reader's no-follow rule intact for all other paths.
+// Keep the general no-follow rule outside the two standard root-owned links.
 type sudoSystemFiles struct{ systemFiles }
 
 func (s sudoSystemFiles) load(ctx context.Context, name string) loaded {
 	l := s.systemFiles.load(ctx, name)
-	if name != nsswitchPath || l.status != statusRejected {
+	if (name != nsswitchPath && name != osReleasePath) || l.status != statusRejected {
 		return l
 	}
 	dir, base, dirs, _, ok := s.f.walkDirs(name, ownerRule{system: true}, false)
@@ -37,10 +40,19 @@ func (s sudoSystemFiles) load(ctx context.Context, name string) loaded {
 	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK || s.f.mapOwner(name, st.Uid) != 0 {
 		return l
 	}
-	const target = "/etc/authselect/nsswitch.conf"
-	var buf [len(target) + 1]byte
+	const authselect = "/etc/authselect/nsswitch.conf"
+	var buf [len(authselect) + 1]byte
 	n, err := unix.Readlinkat(fd, "", buf[:])
-	if err != nil || n != len(target) || string(buf[:n]) != target {
+	if err != nil {
+		return l
+	}
+	target := string(buf[:n])
+	if name == osReleasePath {
+		if target != vendorReleasePath && target != "../usr/lib/os-release" {
+			return l
+		}
+		target = vendorReleasePath
+	} else if target != authselect {
 		return l
 	}
 	data, parents := s.f.readContext(ctx, target, ownerRule{system: true})
@@ -54,26 +66,51 @@ func (s sudoSystemFiles) load(ctx context.Context, name string) loaded {
 
 type sudoPaths struct {
 	nss, conf, policy string
+	suse              bool
 }
 
 // Use the actual vendor path as the base for relative includes. An unreadable
 // administrator file must never be mistaken for an absent one.
 func localSudoPaths(src sudoSource) sudoPaths {
-	paths := sudoPaths{nsswitchPath, sudoConfPath, sudoersPath}
-	release := src.load(context.Background(), "/usr/lib/os-release")
+	paths := sudoPaths{nss: nsswitchPath, conf: sudoConfPath, policy: sudoersPath}
+	ctx := context.Background()
+	release := src.load(ctx, osReleasePath)
+	if release.status == statusAbsent {
+		release = src.load(ctx, vendorReleasePath)
+	}
 	if !trustedFile(release) {
 		return paths
 	}
+	var id, like string
 	for line := range strings.SplitSeq(string(release.data), "\n") {
-		if line != `ID="opensuse-tumbleweed"` && line != "ID=opensuse-tumbleweed" {
+		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found || (key != "ID" && key != "ID_LIKE") {
 			continue
 		}
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		if strings.ContainsAny(value, "\"'\\") {
+			return paths
+		}
+		if key == "ID" {
+			id = value
+		} else {
+			like = value
+		}
+	}
+	for _, family := range append(strings.Fields(like), id) {
+		switch family {
+		case "suse", "sles", "sled", "sles_sap", "opensuse", "opensuse-leap", "opensuse-tumbleweed":
+			paths.suse = true
+		}
+	}
+	if id == "opensuse-tumbleweed" {
 		for _, p := range []*string{&paths.nss, &paths.conf, &paths.policy} {
 			if src.absent(*p) {
 				*p = "/usr" + *p
 			}
 		}
-		break
 	}
 	return paths
 }

@@ -111,7 +111,7 @@ The alpamon service must be running with the socket at `/var/run/alpamon/auth.so
 
 ### Where to run sudo
 
-Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve it. After `su`, or inside tmux, screen or another process that has left the tracked session, the package grant no longer applies on its own. You need a host grant. If Alpamon still recognizes a managed process but cannot match it to a session, it refuses the request.
+Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve it. A plain `su` can keep the tracked session ID. In that case, Alpacon still decides the request. A process that leaves the tracked session needs a host grant for sudo. This can happen with `su -`, tmux or screen. If Alpamon still recognizes a managed process but cannot match it to a session, it refuses the request.
 
 For a direct login, Alpamon refuses sudo when it can confirm that the unmodified `/etc/sudoers.d/alpacon` rule is the account's only grant. Even a limited host grant leaves the full package rule in effect.
 
