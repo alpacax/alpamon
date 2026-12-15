@@ -64,24 +64,25 @@ func (s sudoSystemFiles) load(ctx context.Context, name string) loaded {
 	return data
 }
 
-type sudoPaths struct {
-	nss, conf, policy string
-	suse              bool
+// Keep relative includes anchored to the file we read. Only a missing
+// administrator file allows the vendor copy to take its place.
+func localSudoPath(src sudoSource, path string) string {
+	if src.absent(path) && !src.absent("/usr"+path) {
+		return "/usr" + path
+	}
+	return path
 }
 
-// Use the actual vendor path as the base for relative includes. An unreadable
-// administrator file must never be mistaken for an absent one.
-func localSudoPaths(src sudoSource) sudoPaths {
-	paths := sudoPaths{nss: nsswitchPath, conf: sudoConfPath, policy: sudoersPath}
+func suseHost(src sudoSource) bool {
 	ctx := context.Background()
 	release := src.load(ctx, osReleasePath)
 	if release.status == statusAbsent {
 		release = src.load(ctx, vendorReleasePath)
 	}
 	if !trustedFile(release) {
-		return paths
+		return false
 	}
-	var id, like string
+	ids := map[string]string{}
 	for line := range strings.SplitSeq(string(release.data), "\n") {
 		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
 		if !found || (key != "ID" && key != "ID_LIKE") {
@@ -91,28 +92,20 @@ func localSudoPaths(src sudoSource) sudoPaths {
 			value = value[1 : len(value)-1]
 		}
 		if strings.ContainsAny(value, "\"'\\") {
-			return paths
+			return false
 		}
-		if key == "ID" {
-			id = value
-		} else {
-			like = value
+		if _, duplicate := ids[key]; duplicate {
+			return false
 		}
+		ids[key] = value
 	}
-	for _, family := range append(strings.Fields(like), id) {
+	for _, family := range append(strings.Fields(ids["ID_LIKE"]), ids["ID"]) {
 		switch family {
 		case "suse", "sles", "sled", "sles_sap", "opensuse", "opensuse-leap", "opensuse-tumbleweed":
-			paths.suse = true
+			return true
 		}
 	}
-	if id == "opensuse-tumbleweed" {
-		for _, p := range []*string{&paths.nss, &paths.conf, &paths.policy} {
-			if src.absent(*p) {
-				*p = "/usr" + *p
-			}
-		}
-	}
-	return paths
+	return false
 }
 
 // Keep every listed source even when an NSS action could stop the search.
@@ -158,9 +151,9 @@ func nssServices(text string) ([]string, bool) {
 	return services, true
 }
 
-func localSudoSources(src sudoSource, nss string) bool {
+func localSudoSources(src sudoSource) bool {
 	ctx := context.Background()
-	ns := src.load(ctx, nss)
+	ns := src.load(ctx, localSudoPath(src, nsswitchPath))
 	if !trustedFile(ns) {
 		return false
 	}

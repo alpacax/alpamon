@@ -34,19 +34,14 @@ func OnlyAlpaconSudoGrant(pid int, uid string) (bool, string) {
 }
 
 type sudoAccount struct {
-	name       string
-	groups     map[string]bool
-	foldGroups bool
+	name   string
+	groups map[string]bool
 }
 
 func (a sudoAccount) matches(users []sudoUser) bool {
 	for _, u := range users {
 		if u.group {
-			name := u.name
-			if a.foldGroups {
-				name = strings.ToLower(name)
-			}
-			if a.groups[name] {
+			if a.groups[strings.ToLower(u.name)] {
 				return true
 			}
 		} else if u.name == "ALL" || strings.EqualFold(u.name, a.name) {
@@ -145,27 +140,22 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 		}
 	}
 	resolved := map[uint32]bool{}
-	member := false
 	for _, group := range groups.groups {
 		if gids[group.gid] {
 			resolved[group.gid] = true
-			a.groups[group.name] = true
-			if strings.EqualFold(group.name, "alpacon") {
-				member = true
-			}
+			a.groups[strings.ToLower(group.name)] = true
 		}
 	}
-	if !member {
+	if !a.groups["alpacon"] {
 		return false, SudoNonMember
 	}
 	if len(resolved) != len(gids) {
 		return false, "unresolved account or process group"
 	}
-	paths := localSudoPaths(src)
-	if !localSudoSources(src, paths.nss) {
+	if !localSudoSources(src) {
 		return false, "possible external policy or account source"
 	}
-	return a.onlyPackageGrant(src, paths)
+	return a.onlyPackageGrant(src)
 }
 
 // Capture the exact fragment reached during include expansion. The reporting
@@ -219,12 +209,12 @@ func (p *localPolicyFiles) list(ctx context.Context, name string) ([]string, loa
 	return names, l
 }
 
-func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, string) {
+func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 	ctx := context.Background()
 	if !src.absent(sudoersRSPath) {
 		return false, "possible alternate sudoers file"
 	}
-	conf := src.load(ctx, paths.conf)
+	conf := src.load(ctx, localSudoPath(src, sudoConfPath))
 	if conf.status != statusAbsent {
 		if !trustedFile(conf) {
 			return false, "unreadable sudo configuration"
@@ -245,7 +235,7 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 	}
 	files := &localPolicyFiles{systemSource: src}
 	r := sudoReader{allowDirSlash: true, src: files, pol: &sudoPolicy{global: reasonSet{}}, walker: includeWalker{src: files}}
-	r.file(paths.policy, 0, true)
+	r.file(localSudoPath(src, sudoersPath), 0, true)
 	if files.incomplete || len(r.pol.global) != 0 {
 		return false, "incomplete sudoers files"
 	}
@@ -256,45 +246,23 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 	default:
 		return false, "missing or edited Alpacon fragment"
 	}
-	a.foldGroups = true
-	target := false
+	// Recognize the stock SUSE password policy as a whole. Leave custom
+	// authentication settings to sudo.
+	target, stock := false, false
 	for _, ln := range r.lines {
-		if ln.source == packagePath || !strings.HasPrefix(ln.text, "Defaults") {
+		if ln.source == packagePath {
 			continue
 		}
 		text := strings.Join(strings.Fields(ln.text), " ")
 		switch {
-		case text == "Defaults targetpw":
+		case text == "Defaults targetpw" && !target:
 			target = true
-		case strings.HasPrefix(text, "Defaults:") && strings.Count(text, " ") == 1 && strings.HasSuffix(text, " !targetpw"):
-			r.defaults(ln.text)
-			if len(r.pol.global) != 0 {
-				return false, "unresolved sudoers policy"
-			}
-		default:
-			if !a.applyDefaults(text) {
+		case strings.Contains(text, "targetpw"), strings.Contains(text, "rootpw"), strings.Contains(text, "runaspw"):
+			return false, "custom sudo defaults"
+		case strings.HasPrefix(text, "Defaults"):
+			if strings.Contains(text, "case_insensitive_group") || !knownSudoDefaults(text) {
 				return false, "custom sudo defaults"
 			}
-		}
-	}
-	if a.foldGroups {
-		names := make(map[string]bool, len(a.groups))
-		for name := range a.groups {
-			names[strings.ToLower(name)] = true
-		}
-		a.groups = names
-	}
-	if !a.groups["alpacon"] {
-		return false, SudoNonMember
-	}
-	// SUSE's stock rule requires the target password without the package override.
-	stock := false
-	for _, ln := range r.lines {
-		if ln.source == packagePath || strings.HasPrefix(ln.text, "Defaults") {
-			continue
-		}
-		text := strings.Join(strings.Fields(ln.text), " ")
-		switch {
 		case text == "ALL ALL=(ALL) ALL" && !stock:
 			stock = true
 		case strings.HasPrefix(text, "Host_Alias "), strings.HasPrefix(text, "Cmnd_Alias "), strings.HasPrefix(text, "Cmd_Alias "):
@@ -332,18 +300,16 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, st
 			return false, "unresolved sudoers policy"
 		}
 	}
-	if stock && (!paths.suse || !target || !strings.Contains(files.fragment, packageTarget)) {
+	if stock && (!target || !strings.Contains(files.fragment, packageTarget) || !suseHost(src)) {
 		return false, "host grants sudo to all users"
 	}
-	for _, reason := range r.pol.userReasons {
-		if a.matches(reason.users) {
-			return false, "custom authentication defaults"
-		}
+	if target && !stock {
+		return false, "custom sudo defaults"
 	}
 	return true, "only the Alpacon grant"
 }
 
-func (a *sudoAccount) applyDefaults(text string) bool {
+func knownSudoDefaults(text string) bool {
 	binding, options, ok := strings.Cut(strings.TrimPrefix(text, "Defaults"), " ")
 	if !ok || (binding != "" && (len(binding) < 2 || !strings.ContainsRune(":@!>", rune(binding[0])))) {
 		return false
@@ -353,8 +319,7 @@ func (a *sudoAccount) applyDefaults(text string) bool {
 		return false
 	}
 	for _, setting := range splitOnComma(toks) {
-		negated := len(setting) > 0 && setting[0].kind == tNot
-		if negated {
+		if len(setting) > 0 && setting[0].kind == tNot {
 			setting = setting[1:]
 		}
 		if len(setting) == 0 || setting[0].kind != tWord || setting[0].quoted || setting[0].escaped {
@@ -371,11 +336,6 @@ func (a *sudoAccount) applyDefaults(text string) bool {
 			}
 		}
 		switch name {
-		case "case_insensitive_group":
-			if binding != "" || len(setting) != 1 || setting[0].text != name {
-				return false
-			}
-			a.foldGroups = !negated
 		case "logfile", "log_input", "log_output", "log_passwords", "log_allowed", "log_denied", "log_exit_status",
 			"log_host", "log_year", "loglinelen", "log_servers", "log_server_timeout", "log_server_keepalive",
 			"log_server_verify", "log_server_cabundle", "log_server_peer_cert", "log_server_peer_key", "log_format",

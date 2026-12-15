@@ -79,9 +79,15 @@ func TestLocalSudoPolicy(t *testing.T) {
 		{"recursive include", "@include /etc/sudoers", "incomplete sudoers files"},
 		{"stock target password", suse, onlyGrant},
 		{"host target password off", suse + "Defaults !targetpw", "custom sudo defaults"},
-		{"group target password off", suse + "Defaults:%alpacon !targetpw", "custom authentication defaults"},
-		{"user target password off", suse + "Defaults:alice !targetpw", "custom authentication defaults"},
-		{"other target password off", suse + "Defaults:bob !targetpw", onlyGrant},
+		{"group target password off", suse + "Defaults:%alpacon !targetpw", "custom sudo defaults"},
+		{"user target password off", suse + "Defaults:alice !targetpw", "custom sudo defaults"},
+		{"other target password off", suse + "Defaults:bob !targetpw", "custom sudo defaults"},
+		{"duplicate default", suse + "Defaults targetpw", "custom sudo defaults"},
+		{"combined default", suse + "Defaults env_reset,targetpw", "custom sudo defaults"},
+		{"separate setting", suse + "Defaults:%wheel rootpw", "custom sudo defaults"},
+		{"additional setting", suse + "Defaults:other !runaspw", "custom sudo defaults"},
+		{"custom prompt", suse + "Defaults passprompt=targetpw", "custom sudo defaults"},
+		{"standalone setting", "Defaults targetpw", "custom sudo defaults"},
 		{"host passwordless", "Defaults targetpw\nALL ALL=(ALL) NOPASSWD: ALL", hostGrant},
 		{"additional grant", suse + "alice ALL=(ALL) /usr/bin/id", hostGrant},
 		{"duplicate grant", suse + "ALL ALL=(ALL) ALL", hostGrant},
@@ -411,6 +417,8 @@ func TestLocalSudoTumbleweed(t *testing.T) {
 		checkLocalGrant(t, m, localStatus, want)
 	}
 	check(onlyGrant)
+	m.files[osReleasePath] = "ID=custom\nID_LIKE=opensuse-tumbleweed"
+	check(onlyGrant)
 	m.files[sudoersPath] = localPolicy + "alice ALL=(ALL) ALL\n"
 	check(hostGrant)
 	delete(m.files, sudoersPath)
@@ -421,10 +429,22 @@ func TestLocalSudoTumbleweed(t *testing.T) {
 	}
 	m.files["/usr/etc/sudo.conf"] = "Plugin custom_policy custom.so"
 	check("custom sudo configuration")
+	m.files[sudoConfPath] = ""
+	check(onlyGrant)
 	delete(m.files, "/usr/etc/sudo.conf")
 	m.dirs["/usr/etc/sudoers.d"] = []string{"host"}
 	m.files["/usr/etc/sudoers.d/host"] = "alice ALL=(ALL) ALL"
 	check(hostGrant)
+}
+
+func TestLocalSudoVendorConfig(t *testing.T) {
+	m := sudoFiles()
+	m.files[osReleasePath] = "ID=custom\nID_LIKE=opensuse-tumbleweed"
+	m.files[vendorReleasePath] = "ID=opensuse-tumbleweed"
+	m.files["/usr/etc/sudo.conf"] = "Plugin custom_policy custom.so"
+	checkLocalGrant(t, m, localStatus, "custom sudo configuration")
+	m.status[osReleasePath] = statusUnreadable
+	checkLocalGrant(t, m, localStatus, "custom sudo configuration")
 }
 
 func TestLocalSudoSystemdBuiltins(t *testing.T) {
@@ -437,7 +457,6 @@ func TestLocalSudoSystemdBuiltins(t *testing.T) {
 
 func TestLocalSudoVendorIncludeBase(t *testing.T) {
 	m := sudoFiles()
-	m.files["/usr/lib/os-release"] = "ID=opensuse-tumbleweed\n"
 	delete(m.files, sudoersPath)
 	m.files["/usr/etc/sudoers"] = localPolicy + "@include local-policy\n"
 	m.files["/etc/local-policy"] = "root ALL=(ALL) ALL\n"
@@ -455,6 +474,8 @@ func TestLocalSudoStockPolicy(t *testing.T) {
 		{"ID=opensuse-leap", true},
 		{"ID=\"opensuse-tumbleweed\"", true},
 		{"ID=sles", true},
+		{"ID=custom\nID=sles", false},
+		{"ID_LIKE=suse\nID_LIKE=suse", false},
 		{"ID=custom\nID_LIKE='linux suse'", true},
 		{"ID=custom\nID_LIKE=opensuse", true},
 		{"ID=custom\nID_LIKE=nosuse", false},
@@ -484,21 +505,29 @@ func TestLocalSudoPolicyOptions(t *testing.T) {
 		groups, policy, reason string
 	}{
 		{"Alpacon", "", onlyGrant},
-		{"Alpacon", "Defaults !case_insensitive_group", SudoNonMember},
-		{"Alpacon", "Defaults !case_insensitive_group,case_insensitive_group", onlyGrant},
 		{"Alpacon", "%users ALL=(ALL) ALL", hostGrant},
-		{"alpacon", "%users ALL=(ALL) ALL\nDefaults use_pty,!case_insensitive_group", onlyGrant},
+		{"Alpacon", "Defaults !case_insensitive_group", "custom sudo defaults"},
+		{"Alpacon", "Defaults !case_insensitive_group,case_insensitive_group", "custom sudo defaults"},
+		{"alpacon", "%users ALL=(ALL) ALL\nDefaults use_pty,!case_insensitive_group", hostGrant},
 		{"alpacon", "%Users ALL=(ALL) ALL\nDefaults !case_insensitive_group", hostGrant},
 		{"alpacon", "%users ALL=(ALL) ALL\nDefaults case_insensitive_group", hostGrant},
+		{"alpacon", "Defaults use_pty,!case_insensitive_group", "custom sudo defaults"},
+		{"alpacon", "Defaults case_insensitive_group", "custom sudo defaults"},
+		{"alpacon", "Defaults:alice env_keep += \"case_insensitive_group\"", "custom sudo defaults"},
 		{"alpacon", "Defaults:alice !case_insensitive_group", "custom sudo defaults"},
 		{"alpacon", "Defaults case_insensitive_group=invalid", "custom sudo defaults"},
-		{"alpacon", "Defaults:%USERS !targetpw\nDefaults !case_insensitive_group", onlyGrant},
-		{"alpacon", "Defaults:%USERS !targetpw", "custom authentication defaults"},
+		{"alpacon", "Defaults:%USERS !targetpw", "custom sudo defaults"},
+		{"alpacon", "Defaults targetpw", "custom sudo defaults"},
+		{"alpacon", "Defaults:%USERS !targetpw\nDefaults !case_insensitive_group", "custom sudo defaults"},
+		{"alpacon", "Defaults !case_insensitive_group\nDefaults:%USERS !targetpw", "custom sudo defaults"},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			m := sudoFiles()
+			m.files[osReleasePath] = "ID=opensuse-leap"
+			m.files[sudoersPath] += "Defaults targetpw\nALL ALL=(ALL) ALL\n"
 			m.files["/etc/group"] = tc.groups + ":x:42:alice\nUsers:x:100:\n"
-			m.files[sudoersPath] += tc.policy + "\n"
+			m.files[sudoersPath] += "@include /etc/local-policy\n"
+			m.files["/etc/local-policy"] = tc.policy + "\n"
 			checkLocalGrant(t, m, localStatus, tc.reason)
 		})
 	}
@@ -512,15 +541,15 @@ func TestLocalSudoReleaseFiles(t *testing.T) {
 	local := filepath.Join(root, osReleasePath)
 	require.NoError(t, os.WriteFile(vendor, []byte("ID=opensuse-leap\n"), 0644))
 	src := sudoSystemFiles{systemFiles{readerFor(t, root, nil)}}
-	assert.True(t, localSudoPaths(src).suse)
+	assert.True(t, suseHost(src))
 	for _, target := range []string{"../usr/lib/os-release", vendorReleasePath} {
 		require.NoError(t, os.Symlink(target, local))
-		assert.True(t, localSudoPaths(src).suse)
+		assert.True(t, suseHost(src))
 		require.NoError(t, os.Remove(local))
 	}
 	require.NoError(t, os.WriteFile(local, []byte("ID=ubuntu\n"), 0644))
-	assert.False(t, localSudoPaths(src).suse)
+	assert.False(t, suseHost(src))
 	require.NoError(t, os.Remove(local))
 	require.NoError(t, os.Symlink("/other", local))
-	assert.False(t, localSudoPaths(src).suse)
+	assert.False(t, suseHost(src))
 }
