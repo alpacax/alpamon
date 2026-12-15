@@ -28,6 +28,7 @@ var errExpandedSize = errors.New("ZIP expanded size exceeds the extraction limit
 type transferExtraction struct {
 	source    os.FileInfo
 	remaining uint64
+	overwrite bool
 }
 
 type budgetReader struct {
@@ -46,6 +47,10 @@ func (r budgetReader) Read(p []byte) (int, error) {
 	}
 	*r.remaining -= uint64(n)
 	return n, err
+}
+
+func (x *transferExtraction) exclusive() bool {
+	return x != nil && !x.overwrite
 }
 
 func (x *transferExtraction) reader(rc io.Reader) io.Reader {
@@ -215,6 +220,11 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		return err
 	}
 
+	// Lstat cannot see collisions between entries in the same ZIP.
+	var members map[string]bool
+	if x.exclusive() {
+		members = make(map[string]bool, len(r.File))
+	}
 	for _, f := range r.File {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -229,6 +239,17 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		if path == root {
 			continue
 		}
+		if x.exclusive() {
+			key := filepath.Clean(f.Name)
+			if runtime.GOOS == "windows" {
+				key = strings.ToUpper(key)
+			}
+			isDir := f.FileInfo().IsDir()
+			if dir, ok := members[key]; ok && (!dir || !isDir) {
+				return fmt.Errorf("duplicate ZIP entry %q: %w", f.Name, os.ErrExist)
+			}
+			members[key] = isDir
+		}
 		if err := extractionDirs(nil).mkdirAllInside(root, filepath.Dir(path), f.Name); err != nil {
 			return err
 		}
@@ -241,6 +262,23 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		}
 		if os.SameFile(fi, x.source) {
 			return fmt.Errorf("ZIP entry %q names the source archive", f.Name)
+		}
+		if x.exclusive() && (!fi.IsDir() || !f.FileInfo().IsDir()) {
+			return fmt.Errorf("ZIP entry %q already exists: %w", f.Name, os.ErrExist)
+		}
+	}
+	// A file can also claim a directory implied by another member. Check
+	// after indexing all names so the order of the two entries cannot matter.
+	for name := range members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for i := 0; i < len(name); i++ {
+			if name[i] == os.PathSeparator {
+				if dir, ok := members[name[:i]]; ok && !dir {
+					return fmt.Errorf("duplicate ZIP entry %q: %w", name[:i], os.ErrExist)
+				}
+			}
 		}
 	}
 	return nil

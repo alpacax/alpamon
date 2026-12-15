@@ -46,7 +46,10 @@ const (
 	symlinkAttempts = 3
 )
 
-var errNotRegular = errors.New("not a regular file")
+var (
+	errNotRegular  = errors.New("not a regular file")
+	errLinkSkipped = errors.New("symlink creation unsupported")
+)
 
 // SkippedEntry is a path left out of the archive, with the reason it was left
 // out. Everything else was archived.
@@ -559,7 +562,9 @@ func (x *transferExtraction) extract(ctx context.Context, r *zip.Reader, destDir
 			if err := dirs.mkdirAllInside(root, fpath, f.Name); err != nil {
 				return err
 			}
-			dirs.record(fpath, f)
+			if !x.exclusive() || dirs[fpath].created {
+				dirs.record(fpath, f)
+			}
 			continue
 		}
 
@@ -588,9 +593,13 @@ func (x *transferExtraction) extract(ctx context.Context, r *zip.Reader, destDir
 			break
 		}
 		if err := x.extractSymlink(link.file, root, link.path, dirs); err != nil {
+			if errors.Is(err, errLinkSkipped) {
+				continue
+			}
 			failed = err
 			break
 		}
+		links[processed] = link
 		processed++
 	}
 	// Links already on disk were validated against an archive that was not
@@ -823,7 +832,23 @@ func (x *transferExtraction) extractSymlink(f *zip.File, root, fpath string, dir
 		return fmt.Errorf("illegal link target in zip: %q -> %q", f.Name, target)
 	}
 
-	if err := createSymlink(target, fpath); err != nil {
+	if x.exclusive() {
+		err = os.Symlink(target, fpath)
+		if symlinkUnsupported(err) {
+			// A host without link privileges may report that before it
+			// reports a name occupied since preflight.
+			if _, statErr := os.Lstat(fpath); statErr == nil {
+				err = os.ErrExist
+			} else if os.IsNotExist(statErr) {
+				return errLinkSkipped
+			} else {
+				err = statErr
+			}
+		}
+	} else {
+		err = createSymlink(target, fpath)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to restore link %q: %w", f.Name, err)
 	}
 	return nil
@@ -927,17 +952,21 @@ func isAbsTarget(target string) bool {
 	return strings.HasPrefix(filepath.ToSlash(target), "/") || filepath.IsAbs(target)
 }
 
-// extractFile is the mirror of addFileToZip.
-func (x *transferExtraction) extractFile(ctx context.Context, f *zip.File, fpath string, progress func(int)) error {
-	// A link sitting at the path is the one component mkdirAllInside does not
-	// cover. createFile refuses to write through one, so it is cleared first
-	// rather than followed.
-	if fi, err := os.Lstat(fpath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if err := os.Remove(fpath); err != nil && !os.IsNotExist(err) {
-			return err
+func (x *transferExtraction) openOutput(path string, mode os.FileMode) (*os.File, error) {
+	if x.exclusive() {
+		return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollow, mode)
+	}
+	// Replacement clears an existing link without writing through it.
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, err
 		}
 	}
+	return createFile(path, mode)
+}
 
+// extractFile is the mirror of addFileToZip.
+func (x *transferExtraction) extractFile(ctx context.Context, f *zip.File, fpath string, progress func(int)) error {
 	// Perm only: extraction runs as root on a normal install, so setuid, setgid
 	// or sticky off an entry would land on a root-owned file. newZipEntry drops
 	// the same bits on the way in.
@@ -948,7 +977,7 @@ func (x *transferExtraction) extractFile(ctx context.Context, f *zip.File, fpath
 		// entry; umask still applies.
 		mode = 0666
 	}
-	outFile, err := createFile(fpath, mode)
+	outFile, err := x.openOutput(fpath, mode)
 	if err != nil {
 		return err
 	}

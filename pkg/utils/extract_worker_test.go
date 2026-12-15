@@ -224,3 +224,87 @@ func TestTransferZipSourceHardLink(t *testing.T) {
 	assert.Contains(t, status.String(), "source archive")
 	assert.FileExists(t, src)
 }
+
+func TestTransferZipNoOverwrite(t *testing.T) {
+	for _, link := range []bool{false, true} {
+		src, dest := newZipFixture(t, []zipEntry{
+			{name: "sub/first", body: "new"},
+			{name: "existing", body: "new", isLink: link},
+		})
+		target := filepath.Join(dest, "existing")
+		require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
+		var status bytes.Buffer
+		assert.Equal(t, 1, RunExtractWorker(t.Context(), src, dest, &status, nil))
+		assert.Contains(t, status.String(), "already exists")
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, "original", string(got))
+		_, err = os.Lstat(filepath.Join(dest, "sub"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.FileExists(t, src)
+	}
+}
+
+func TestTransferZipExplicitReplace(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: "item", body: "new"}})
+	target := filepath.Join(dest, "item")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0600))
+	var status bytes.Buffer
+	require.Zero(t, RunExtractWorkerWithOverwrite(t.Context(), src, dest, &status, nil, true), status.String())
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(got))
+	_, err = os.Stat(src)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestTransferZipSourceWithOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "archive.zip")
+	writeEntryZip(t, src, []zipEntry{{name: "archive.zip", body: "new"}})
+	before, err := os.ReadFile(src)
+	require.NoError(t, err)
+	var status bytes.Buffer
+	assert.Equal(t, 1, RunExtractWorkerWithOverwrite(t.Context(), src, dir, &status, nil, true))
+	assert.Contains(t, status.String(), "source archive")
+	got, err := os.ReadFile(src)
+	require.NoError(t, err)
+	assert.Equal(t, before, got)
+}
+
+func TestTransferZipDuplicate(t *testing.T) {
+	for _, names := range [][2]string{{"item", "item"}, {"item", "item/child"}, {"item/child", "item"}} {
+		src, dest := newZipFixture(t, []zipEntry{{name: names[0], body: "one"}, {name: names[1], body: "two"}})
+		var status bytes.Buffer
+		require.Equal(t, 1, RunExtractWorker(t.Context(), src, dest, &status, nil))
+		assert.Contains(t, status.String(), "duplicate")
+		entries, err := os.ReadDir(dest)
+		require.NoError(t, err)
+		assert.Empty(t, entries, names)
+	}
+}
+
+func TestTransferZipConcurrentCreate(t *testing.T) {
+	for _, link := range []bool{false, true} {
+		src, dest := newZipFixture(t, []zipEntry{{name: "first", body: "data"}, {name: "second", body: "first", isLink: link}})
+		target := filepath.Join(dest, "second")
+		var status bytes.Buffer
+		created := false
+		code := RunExtractWorker(t.Context(), src, dest, &status, func(n int) {
+			if n != 0 || created {
+				return
+			}
+			// The first file is complete, so this creation follows preflight.
+			require.NoError(t, os.WriteFile(target, []byte("other writer"), 0600))
+			created = true
+		})
+		require.True(t, created)
+		assert.Equal(t, 1, code, status.String())
+		if link {
+			assert.Contains(t, status.String(), `failed to restore link "second":`)
+		}
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, "other writer", string(got))
+	}
+}

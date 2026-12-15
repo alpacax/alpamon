@@ -331,7 +331,7 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		// requesting user. Deciding here whether the file is an archive would
 		// mean opening it as the agent, and the directories above it are the
 		// user's to swap, so that decision belongs to the worker too.
-		if err := extractZipAs(ctx, args.Path, filepath.Dir(args.Path), sysProcAttr); err != nil {
+		if err := extractZipAs(ctx, args.Path, filepath.Dir(args.Path), sysProcAttr, args.AllowOverwrite); err != nil {
 			log.Error().Err(err).Msg("Failed to unzip file.")
 			return 1, err.Error()
 		}
