@@ -2,6 +2,7 @@ package file
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +13,13 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -572,4 +578,43 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsTransferFailedStat(t *testing.T) {
+	path, want := utils.ToWirePath(t.TempDir())+"/file/", "invalid Windows transfer path"
+	if runtime.GOOS != "windows" {
+		path, want = "bad\x00path", "null byte"
+	}
+	synctest.Test(t, func(t *testing.T) {
+		previous, queue := config.GlobalSettings, scheduler.Rqueue
+		t.Cleanup(func() { config.GlobalSettings, scheduler.Rqueue = previous, queue })
+		config.GlobalSettings = config.Settings{HTTPThreads: 1}
+		var stats []commandStat
+		client := &http.Client{Transport: transferRoundTripper(func(req *http.Request) (*http.Response, error) {
+			defer func() { _ = req.Body.Close() }()
+			if req.URL.Path != "/transfer/stat/" {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}
+			assert.Equal(t, http.MethodPost, req.Method)
+			var stat commandStat
+			if err := json.NewDecoder(req.Body).Decode(&stat); err != nil {
+				return nil, err
+			}
+			stats = append(stats, stat)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		reporters := scheduler.StartReporters(&scheduler.Session{BaseURL: "https://example.test", Client: client}, agent.NewContextManager())
+		defer func() { require.NoError(t, reporters.Shutdown(time.Second)) }()
+		h := NewFileHandler(nil, nil)
+		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
+		args := &common.CommandArgs{Files: []common.File{{Path: path, URL: "/transfer/", Type: "text", Content: "data"}}}
+		code, _, err := h.Execute(t.Context(), common.Download.String(), args)
+		require.NoError(t, err)
+		assert.Equal(t, 1, code)
+		synctest.Wait()
+		require.Len(t, stats, 1)
+		assert.False(t, stats[0].Success)
+		assert.Equal(t, upload, stats[0].Type)
+		assert.Contains(t, stats[0].Message, want)
+	})
 }

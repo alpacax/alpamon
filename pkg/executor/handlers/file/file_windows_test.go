@@ -94,7 +94,7 @@ func TestFileHandler_parsePaths_Windows_SystemRoot(t *testing.T) {
 
 // TestFileHandler_parsePaths_Windows_RejectsUnsafeShapes is the security
 // hardening regression guard. After #311 removed home containment,
-// SanitizePath is the only path-shape gate; these inputs would otherwise
+// the path checks run before resolution and I/O; these inputs would otherwise
 // reach the OS open call running as SYSTEM. parsePaths must reject:
 //   - UNC paths (would authenticate to attacker SMB server, NTLM relay)
 //   - Local device namespace (raw disk read via \\.\PHYSICALDRIVE0)
@@ -188,4 +188,35 @@ func TestFileHandler_fileDownload_Windows_RejectsUnsafeShapes(t *testing.T) {
 			require.NotEqual(t, 0, code, "fileDownload(%q) expected non-zero code, msg=%q", tc.path, msg)
 		})
 	}
+}
+
+func TestWindowsTransferSources(t *testing.T) {
+	h := NewFileHandler(nil, nil)
+	dir := t.TempDir()
+	wire := utils.ToWirePath(dir)
+	paths, bulk, recursive, err := h.parsePaths(t.Context(), dir, []string{wire + "/"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{dir}, paths)
+	assert.False(t, bulk)
+	assert.True(t, recursive)
+	for _, suffix := range []string{"//", "/../x", `\..\x`, "/NUL.txt", "/a./b", "/a /b", "/a:stream", "/PROGRA~1"} {
+		got, _, _, err := h.parsePaths(t.Context(), dir, []string{wire, wire + suffix}, nil)
+		assert.Error(t, err, suffix)
+		assert.Nil(t, got)
+	}
+}
+
+func TestWindowsTransferDestinations(t *testing.T) {
+	h := NewFileHandler(nil, nil)
+	dir := t.TempDir()
+	wire := utils.ToWirePath(dir)
+	for _, suffix := range []string{"/file/", "/./file", "/dir/../file", `/dir\..\file`, "/a./file", "/.. ./file", "/a:stream", "/COM1.txt", "/PROGRA~1"} {
+		args := &common.CommandArgs{Path: wire + suffix, Type: "text", Content: "data"}
+		code, msg := h.fileDownload(t.Context(), args, nil)
+		assert.Equal(t, 1, code, suffix)
+		assert.Contains(t, msg, "invalid Windows transfer path")
+	}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }
