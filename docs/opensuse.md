@@ -32,7 +32,11 @@ Leap keeps that file at `/etc/sudoers`; Tumbleweed ships it as `/usr/etc/sudoers
 
 Accounts Alpacon provisions get `sudo` from `alpamon-pam` (see PAM module below), not from `wheel`. The package's install script writes `/etc/sudoers.d/alpacon`, which lets `alpacon` group members pass the sudoers check and, with its `Defaults:%alpacon !targetpw` line, has them authenticate as themselves, so SUSE's `targetpw` default does not reach them. The same script adds `pam_alpamon.so` to `/etc/pam.d/sudo` and the approval plugin to `/etc/sudo.conf`, so installing the package is the whole prerequisite—Alpacon accounts need no other sudoers change.
 
-In Websh and command sessions, the Alpacon server decides each invocation. For a direct login, Alpamon refuses requests when `block_local_sudo` is on or when it can confirm that the package supplies the account's only grant. The stock `ALL ALL=(ALL) ALL` rule with `Defaults targetpw` does not count as an independent grant when the package supplies the password override. If the host turns off `targetpw` for that account, the rule counts.
+Run `sudo` directly in the Websh shell or Alpacon command for Alpacon approval. After `su`, or in tmux, screen or another process that has left the tracked session, you need a host grant. The package grant alone no longer applies. Alpamon refuses requests that it still identifies as managed but cannot match to an active session.
+
+On Leap and Tumbleweed, Alpamon refuses direct sudo requests when the package supplies the account's only possible grant. On Tumbleweed it uses the vendor copy of each configuration file under `/usr/etc` if the corresponding file in `/etc` is absent. An unreadable file or unresolved group leaves the host decision in place. With `block_local_sudo` enabled, Alpamon refuses every local sudo request it receives.
+
+The stock `ALL ALL=(ALL) ALL` rule with `Defaults targetpw` does not count as an independent grant when the package supplies the password override. If the host turns off `targetpw` for that account, the rule counts.
 
 When the server creates an account for a direct global admin, it can add the account to an existing `wheel` group if **Use sudo with MFA** is off or the identity provider is not Auth0. Group updates on Alpamon 2.8.8 and later preserve that membership. A host rule for `%wheel` then counts as a separate grant. Even a command-specific host grant leaves the broad package rule in effect. Alpacon creates accounts without a password, so a local password prompt still requires someone to set one.
 
