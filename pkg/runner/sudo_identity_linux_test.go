@@ -233,7 +233,7 @@ func TestSudoWithUnreadableCgroupUsesConfirmedRootIdentity(t *testing.T) {
 				var check IsAlpconResponse
 				exchange("check_user", &check)
 				assert.False(t, check.IsAlpconUser)
-				assert.Equal(t, tc.unmatched, check.UnmatchedSession)
+				assert.Equal(t, tc.blocked || tc.unmatched, check.UnmatchedSession)
 				var approval SudoApprovalResponse
 				exchange("sudo_approval", &approval)
 				assert.Equal(t, !tc.blocked && !tc.unmatched, approval.Approved)
@@ -463,7 +463,7 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 						if tc.newMatch != "" {
 							assert.Empty(t, posts)
 							wantDenial := tc.grouped && tc.uid != "0"
-							assert.Equal(t, wantDenial, result.check.UnmatchedSession)
+							assert.Equal(t, blockLocal || wantDenial, result.check.UnmatchedSession)
 							assert.Equal(t, release.allow && !wantDenial, result.allow)
 							return result
 						}
@@ -535,6 +535,8 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 						})
 					})
 					if tc.newMatch == "" || !tc.grouped {
+						// A blocked local check now stops PAM before password fallback.
+						release.check.UnmatchedSession = blockLocal && !found
 						assert.Equal(t, release, current)
 					}
 				})
@@ -586,7 +588,7 @@ func TestSudoOldKernelHiddenLivePeerMatchesRelease(t *testing.T) {
 								var check IsAlpconResponse
 								require.NoError(t, json.NewDecoder(start("check_user")).Decode(&check))
 								assert.Equal(t, wantOwner != nil, check.IsAlpconUser)
-								assert.False(t, check.UnmatchedSession)
+								assert.Equal(t, block && wantOwner == nil, check.UnmatchedSession)
 							}
 							before := len(server.recorded())
 							conn := start("sudo_approval")

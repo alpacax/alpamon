@@ -687,8 +687,8 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		identity, session, managed, _, abandoned := am.selectSudoRequestFor(requestCtx, isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID, true)
 		if am.sudoStopped {
 			am.mu.Unlock()
-			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity, false)))
+			owner, blockLocal := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
+			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || blockLocal || am.retiredCommandGroup(identity, false)))
 			return
 		}
 		if abandoned {
@@ -704,7 +704,7 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if !matched && managed {
 			observed = am.sudoObservationOwnerLocked(identity, session)
 		}
-		unmatched := session == nil && managed
+		unmatched := session == nil && (managed || am.blockLocalSudo)
 		am.mu.Unlock()
 		if positive {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, session, true)
