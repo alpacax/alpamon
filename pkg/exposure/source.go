@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// SudoNonMember identifies a local account outside the package group.
+const SudoNonMember = "outside the alpacon group"
+
 // loaded is the outcome of reading one source through the secure reader.
 // data is set only when status is read and the content is usable: a file
 // that hit a cap or changed during the read comes back with no data.

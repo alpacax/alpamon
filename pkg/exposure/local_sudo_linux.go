@@ -30,7 +30,7 @@ func OnlyAlpaconSudoGrant(pid int, uid string) (bool, string) {
 	if err != nil {
 		return false, "cannot read process groups"
 	}
-	return localSudoGrant(systemFiles{f}, uid, string(status))
+	return localSudoGrant(sudoSystemFiles{systemFiles{f}}, uid, string(status))
 }
 
 type sudoAccount struct {
@@ -139,9 +139,11 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 			gids[group.gid] = true
 		}
 	}
+	resolved := map[uint32]bool{}
 	member := false
 	for _, group := range groups.groups {
 		if gids[group.gid] {
+			resolved[group.gid] = true
 			a.groups[strings.ToLower(group.name)] = true
 			if group.name == "alpacon" {
 				member = true
@@ -149,87 +151,16 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 		}
 	}
 	if !member {
-		return false, "outside the alpacon group"
+		return false, SudoNonMember
 	}
-	if !localSudoSources(src) {
+	if len(resolved) != len(gids) {
+		return false, "unresolved account or process group"
+	}
+	paths := localSudoPaths(src)
+	if !localSudoSources(src, paths.nss) {
 		return false, "possible external policy or account source"
 	}
-	return a.onlyPackageGrant(src)
-}
-
-func localSudoSources(src sudoSource) bool {
-	ctx := context.Background()
-	ns := src.load(ctx, "/etc/nsswitch.conf")
-	if !trustedFile(ns) {
-		return false
-	}
-	seen := map[string]bool{}
-	sss, ldap := false, false
-	for line := range strings.SplitSeq(string(ns.data), "\n") {
-		line, _, _ = strings.Cut(line, "#")
-		if strings.Contains(line, "\\") {
-			return false
-		}
-		k, v, _ := strings.Cut(line, ":")
-		key := strings.ToLower(strings.TrimSpace(k))
-		switch key {
-		case "passwd", "group", "initgroups", "sudoers":
-			if seen[key] {
-				return false
-			}
-			seen[key] = true
-			files := false
-			for _, source := range strings.Fields(v) {
-				switch source {
-				case "files":
-					files = true
-				case "compat":
-					if key == "sudoers" {
-						return false
-					}
-					files = true
-				case "systemd":
-					if key == "sudoers" {
-						return false
-					}
-				case "ldap":
-					if key != "sudoers" {
-						return false
-					}
-					ldap = true
-				case "sss":
-					sss = true
-				default:
-					return false
-				}
-			}
-			if !files {
-				return false
-			}
-		}
-	}
-	if !seen["passwd"] || !seen["group"] {
-		return false
-	}
-	if ldap {
-		for _, p := range []string{"/etc/sudo-ldap.conf", "/etc/ldap.conf", "/etc/openldap/ldap.conf", "/etc/ldap/ldap.conf"} {
-			if !src.absent(p) {
-				return false
-			}
-		}
-	}
-	if sss {
-		for _, p := range []string{"/etc/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss"} {
-			if !src.absent(p) {
-				return false
-			}
-		}
-		names, l := src.list(ctx, "/etc/sssd/conf.d")
-		if !l.complete() || len(names) != 0 {
-			return false
-		}
-	}
-	return true
+	return a.onlyPackageGrant(src, paths)
 }
 
 // Capture the exact fragment reached during include expansion. The reporting
@@ -262,7 +193,7 @@ func (p *localPolicyFiles) load(ctx context.Context, name string) loaded {
 				p.incomplete = true
 			}
 		}
-		if !strings.HasPrefix(line, "#") && strings.Contains(line, "\\") {
+		if !strings.HasPrefix(line, "#") && strings.Contains(strings.ReplaceAll(line, `\=`, ""), "\\") {
 			p.incomplete = true
 		}
 	}
@@ -283,12 +214,12 @@ func (p *localPolicyFiles) list(ctx context.Context, name string) ([]string, loa
 	return names, l
 }
 
-func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
+func (a sudoAccount) onlyPackageGrant(src sudoSource, paths sudoPaths) (bool, string) {
 	ctx := context.Background()
 	if !src.absent(sudoersRSPath) {
 		return false, "possible alternate sudoers file"
 	}
-	conf := src.load(ctx, sudoConfPath)
+	conf := src.load(ctx, paths.conf)
 	if conf.status != statusAbsent {
 		if !trustedFile(conf) {
 			return false, "unreadable sudo configuration"
@@ -308,8 +239,8 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 		}
 	}
 	files := &localPolicyFiles{systemSource: src}
-	r := sudoReader{src: files, pol: &sudoPolicy{global: reasonSet{}}, walker: includeWalker{src: files}}
-	r.file(sudoersPath, 0, true)
+	r := sudoReader{allowDirSlash: true, src: files, pol: &sudoPolicy{global: reasonSet{}}, walker: includeWalker{src: files}}
+	r.file(paths.policy, 0, true)
 	if files.incomplete || len(r.pol.global) != 0 {
 		return false, "incomplete sudoers files"
 	}
@@ -333,16 +264,42 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 			target = true
 		case text == "ALL ALL=(ALL) ALL" && !stock:
 			stock = true
-		case strings.HasPrefix(text, "Defaults:") && strings.HasSuffix(text, " !targetpw"):
+		case strings.HasPrefix(text, "Defaults:") && len(strings.Fields(text)) == 2 && strings.HasSuffix(text, " !targetpw"):
 			r.defaults(ln.text)
 		case strings.HasPrefix(text, "Defaults"):
-			if !stockSudoDefault(text) {
+			if !harmlessSudoDefaults(text) {
 				return false, "custom sudo defaults"
 			}
+		case strings.HasPrefix(text, "Host_Alias "), strings.HasPrefix(text, "Cmnd_Alias "), strings.HasPrefix(text, "Cmd_Alias "):
+			// These aliases cannot put a user into the subject list.
+			fields := strings.SplitN(text, " ", 2)
+			name, items, ok := strings.Cut(fields[1], "=")
+			if !ok || !isAliasName(strings.TrimSpace(name)) || strings.TrimSpace(items) == "" {
+				return false, "malformed sudoers alias"
+			}
 		default:
-			// Unresolved aliases, netgroups and negation leave the decision to sudo.
-			// Never discard a grant based on its host, runas or command restrictions.
-			r.spec(ln)
+			// Only a definite mismatch on the user list can rule out a grant.
+			// Host, runas and command restrictions never narrow the set here.
+			tokens, ok := tokenizeSudo(ln.text)
+			if !ok {
+				return false, "unresolved sudoers rule"
+			}
+			users, rest, ok := r.specUsers(tokens)
+			if !ok || len(users) == 0 {
+				return false, "unresolved sudoers subjects"
+			}
+			if a.matches(users) {
+				return false, "possible host grant"
+			}
+			groups, ok := splitHostGroups(rest)
+			if !ok || len(groups) == 0 {
+				return false, "malformed sudoers rule"
+			}
+			for _, group := range groups {
+				if len(group.cmnds) == 0 {
+					return false, "missing sudoers command"
+				}
+			}
 		}
 		if len(r.pol.global) != 0 {
 			return false, "unresolved sudoers policy"
@@ -356,39 +313,54 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 			return false, "custom authentication defaults"
 		}
 	}
-	for _, rule := range r.pol.rules {
-		if rule.unsupported {
-			return false, "unsupported sudoers rule"
-		}
-		if a.matches(rule.users) {
-			return false, "possible host grant"
-		}
-	}
 	return true, "only the Alpacon grant"
 }
 
-// Allow the distribution defaults that leave the set of users unchanged.
-// match_group_by_gid is covered by looking up both sets of group IDs.
-func stockSudoDefault(text string) bool {
-	switch text {
-	case "Defaults env_reset", "Defaults use_pty", "Defaults mail_badpass",
-		"Defaults !visiblepw", "Defaults always_set_home", "Defaults !insults",
-		"Defaults match_group_by_gid", "Defaults always_query_group_plugin":
-		return true
+// A scoped setting is harmless only if the setting itself is harmless.
+// Reject the entire line on any unknown or authentication-related option.
+func harmlessSudoDefaults(text string) bool {
+	binding, options, ok := strings.Cut(strings.TrimPrefix(text, "Defaults"), " ")
+	if !ok || (binding != "" && (len(binding) < 2 || !strings.ContainsRune(":@!>", rune(binding[0])))) {
+		return false
 	}
-	name, value, ok := strings.Cut(text, "=")
+	toks, ok := tokenizeSudo(options)
 	if !ok {
 		return false
 	}
-	value = strings.TrimSpace(value)
-	switch strings.TrimSpace(name) {
-	case "Defaults secure_path":
-		if strings.HasPrefix(value, "/") {
-			return !strings.ContainsAny(value, " ,")
+	for _, setting := range splitOnComma(toks) {
+		if len(setting) > 0 && setting[0].kind == tNot {
+			setting = setting[1:]
 		}
-	case "Defaults env_keep", "Defaults env_keep +":
-	default:
-		return false
+		if len(setting) == 0 || setting[0].kind != tWord || setting[0].quoted || setting[0].escaped {
+			return false
+		}
+		name := strings.TrimRight(setting[0].text, "+-")
+		if len(setting) > 1 {
+			args := setting[1:]
+			if args[0].text == "+" || args[0].text == "-" {
+				args = args[1:]
+			}
+			if len(args) < 2 || args[0].kind != tEq {
+				return false
+			}
+		}
+		switch name {
+		case "logfile", "log_input", "log_output", "log_passwords", "log_allowed", "log_denied", "log_exit_status",
+			"log_host", "log_year", "loglinelen", "log_servers", "log_server_timeout", "log_server_keepalive",
+			"log_server_verify", "log_server_cabundle", "log_server_peer_cert", "log_server_peer_key", "log_format",
+			"iolog_dir", "iolog_file", "iolog_flush", "iolog_group", "iolog_mode", "iolog_user", "compress_io",
+			"syslog", "syslog_goodpri", "syslog_badpri", "syslog_maxlen",
+			"lecture", "lecture_file", "lecture_status_dir", "use_pty", "requiretty", "tty_tickets",
+			"passwd_tries", "passwd_timeout", "passprompt", "passprompt_override",
+			"timestamp_timeout", "timestamp_type", "timestampdir", "timestampowner", "secure_path",
+			"env_reset", "env_editor", "env_check", "env_delete", "env_keep", "env_file", "restricted_env_file",
+			"mail_always", "mail_all_cmnds", "mail_badpass", "mail_no_host", "mail_no_perms", "mail_no_user",
+			"mailerpath", "mailerflags", "mailfrom", "mailto", "mailsub", "visiblepw", "always_set_home",
+			"set_home", "insults", "badpass_message", "pwfeedback", "umask", "umask_override",
+			"match_group_by_gid", "always_query_group_plugin":
+		default:
+			return false
+		}
 	}
-	return len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' && strings.Count(value, `"`) == 2
+	return true
 }

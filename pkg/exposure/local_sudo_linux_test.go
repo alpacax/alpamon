@@ -2,6 +2,8 @@ package exposure
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -120,12 +122,12 @@ func TestLocalSudoIdentity(t *testing.T) {
 		name, groups, status string
 		only                 bool
 	}{
-		{"primary", "alpacon:x:100:\n", localStatus, true},
-		{"supplementary", "alpacon:x:42:alice\n", localStatus, true},
+		{"primary", "alpacon:x:100:\n", strings.Replace(localStatus, "100 42", "100", 1), true},
+		{"supplementary", "alpacon:x:42:alice\nusers:x:100:\n", localStatus, true},
 		{"other member", "alpacon:x:45:bob\n", localStatus, false},
 		{"supplementary admin", "alpacon:x:42:alice\nsudo:x:27:alice\n", localStatus, false},
 		{"primary admin", "alpacon:x:42:alice\nsudo:x:100:\n", localStatus, false},
-		{"other admin group", "alpacon:x:42:alice\nsudo:x:27:\n", localStatus, true},
+		{"other admin group", "alpacon:x:42:alice\nusers:x:100:\nsudo:x:27:\n", localStatus, true},
 		{"retained process group", "alpacon:x:42:alice\nsudo:x:27:\n", strings.Replace(localStatus, "100 42", "100 42 27", 1), false},
 		{"missing groups", "alpacon:x:42:alice\n", "Uid: 1001 0 0 0\n", false},
 		{"different uid", "alpacon:x:42:alice\n", strings.Replace(localStatus, "1001", "1002", 1), false},
@@ -233,4 +235,192 @@ func TestLocalSudoConfiguredSource(t *testing.T) {
 		only, _ := localSudoGrant(m, "1001", localStatus)
 		assert.False(t, only)
 	}
+}
+
+func TestLocalSudoUnresolvedGroups(t *testing.T) {
+	for _, tc := range []struct{ name, status, passwd string }{
+		{"process supplementary", localStatus[:len(localStatus)-1] + " 4001\n", ""},
+		{"process primary", strings.Replace(localStatus, "Gid:\t100", "Gid:\t4001", 1), ""},
+		{"account primary", localStatus, "alice:x:1001:4001::/home/alice:/bin/bash\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sudoFiles()
+			if tc.passwd != "" {
+				m.files["/etc/passwd"] = tc.passwd
+			}
+			m.files[sudoersPath] += "%hostadmins ALL=(ALL) ALL\n"
+			only, _ := localSudoGrant(m, "1001", tc.status)
+			assert.False(t, only)
+		})
+	}
+}
+
+func TestLocalSudoSystemdMembership(t *testing.T) {
+	for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
+		t.Run(dir, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoersPath] += "%hostadmins ALL=(ALL) ALL\n"
+			m.dirs[dir] = []string{"alice:hostadmins.membership"}
+			if dir == "/run/systemd/userdb" {
+				m.dirs[dir] = []string{"io.example.Directory"}
+			}
+			only, _ := localSudoGrant(m, "1001", localStatus)
+			assert.False(t, only)
+		})
+	}
+}
+
+func TestLocalSudoNSSActions(t *testing.T) {
+	for _, tc := range []struct {
+		group string
+		only  bool
+	}{
+		{"files [SUCCESS=merge] systemd", true},
+		{"files [NOTFOUND=continue UNAVAIL=return] systemd", true},
+		{"files [!UNAVAIL=return] systemd", true},
+		{"files [SUCCESS=merge] ldap", false},
+		{"files [SUCCESS=merge] sss", false},
+		{"files [SUCCESS=unknown] systemd", false},
+		{"files [SUCCESS=merge systemd", false},
+		{"files [SUCCESS=merge]", false},
+		{"[SUCCESS=merge] files", false},
+	} {
+		t.Run(tc.group, func(t *testing.T) {
+			m := sudoFiles()
+			m.files["/etc/nsswitch.conf"] = "passwd: files\ngroup: " + tc.group + "\n"
+			m.files["/etc/sssd/sssd.conf"] = "configured"
+			only, reason := localSudoGrant(m, "1001", localStatus)
+			assert.Equal(t, tc.only, only, reason)
+		})
+	}
+}
+
+func TestLocalSudoHardenedPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		only bool
+	}{
+		{"Defaults logfile=\"/var/log/sudo.log\"", true},
+		{"Defaults log_input,log_output,!log_passwords", true},
+		{"Defaults use_pty, requiretty, lecture=always,passwd_tries=3", true},
+		{"Defaults timestamp_timeout=5, timestamp_type=tty,passwd_timeout=1", true},
+		{"Defaults:%sudo env_keep += \"LANG LC_*\", mail_badpass", true},
+		{"Defaults env_delete += \"FOO BAR\", secure_path=/usr/bin:/bin", true},
+		{"Defaults log_servers=\"server:1234\",log_year,mail_always", true},
+		{"Defaults log_unknown_flag", false},
+		{"Defaults log_input,!authenticate", false},
+		{"Defaults env_reset, rootpw", false},
+		{"Defaults runaspw", false},
+		{"Defaults sudoers_locale=C", false},
+		{"Defaults group_plugin=custom.so", false},
+		{"Host_Alias SERVERS = web, db", true},
+		{"Cmnd_Alias SHOW = /bin/cat, /usr/bin/less", true},
+		{"Host_Alias SERVERS = web\nCmnd_Alias SHOW = /bin/cat\nbob SERVERS=(root) SHOW", true},
+		{"alice SERVERS=(root) SHOW", false},
+		{"bob ALL=(root) /usr/bin/env VAR=value", true},
+		{"bob ALL=(root) /usr/bin/env VAR\\=value", true},
+		{"alice ALL=(root) /usr/bin/env VAR=value", false},
+		{"bob,alice ALL=(root) /usr/bin/env VAR=value", false},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoersPath] += tc.line + "\n"
+			only, reason := localSudoGrant(m, "1001", localStatus)
+			assert.Equal(t, tc.only, only, reason)
+		})
+	}
+	m := sudoFiles()
+	m.files[sudoersPath] = "#includedir /etc/sudoers.d/\n"
+	only, reason := localSudoGrant(m, "1001", localStatus)
+	assert.True(t, only, reason)
+}
+
+func TestOnlyAlpaconSudoGrantPeer(t *testing.T) {
+	// Exercise the actual procfs reader with a mismatched identity.
+	only, reason := OnlyAlpaconSudoGrant(os.Getpid(), "4294967295")
+	assert.False(t, only)
+	assert.Equal(t, "unconfirmed invoking account", reason)
+}
+
+func TestOnlyAlpaconSudoGrantFilesystem(t *testing.T) {
+	root := t.TempDir()
+	for path, data := range sudoFiles().files {
+		name := filepath.Join(root, path)
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+		require.NoError(t, os.WriteFile(name, []byte(data), 0644))
+	}
+	src := sudoSystemFiles{systemFiles{readerFor(t, root, nil)}}
+	check := func(want bool) {
+		t.Helper()
+		only, reason := localSudoGrant(src, "1001", localStatus)
+		assert.Equal(t, want, only, reason)
+	}
+	check(true)
+	for _, mode := range []os.FileMode{0664, 0646} {
+		require.NoError(t, os.Chmod(filepath.Join(root, sudoersPath), mode))
+		check(false)
+	}
+	require.NoError(t, os.Chmod(filepath.Join(root, sudoersPath), 0644))
+	ns := filepath.Join(root, "etc/nsswitch.conf")
+	target := "/etc/authselect/nsswitch.conf"
+	require.NoError(t, os.Mkdir(filepath.Join(root, "etc/authselect"), 0755))
+	require.NoError(t, os.Rename(ns, filepath.Join(root, target)))
+	require.NoError(t, os.Symlink(target, ns))
+	check(true)
+	require.NoError(t, os.Chmod(filepath.Join(root, target), 0664))
+	check(false)
+	require.NoError(t, os.Remove(ns))
+	require.NoError(t, os.Symlink("/etc/group", ns))
+	check(false)
+}
+
+func TestLocalSudoTumbleweed(t *testing.T) {
+	m := sudoFiles()
+	m.files["/usr/lib/os-release"] = "ID=\"opensuse-tumbleweed\"\n"
+	m.files["/usr/etc/nsswitch.conf"] = "passwd: compat systemd\ngroup: compat [SUCCESS=merge] systemd\n"
+	delete(m.files, "/etc/nsswitch.conf")
+	delete(m.files, sudoersPath)
+	m.files["/usr/etc/sudoers"] = "Defaults!/usr/sbin/visudo env_keep += \"EDITOR VISUAL\"\nDefaults targetpw\nALL ALL=(ALL) ALL\n@includedir /usr/etc/sudoers.d\n@includedir /etc/sudoers.d\n"
+	m.dirs["/usr/etc/sudoers.d"] = []string{}
+	check := func(want bool) {
+		t.Helper()
+		only, reason := localSudoGrant(m, "1001", localStatus)
+		assert.Equal(t, want, only, reason)
+	}
+	check(true)
+	m.files[sudoersPath] = localPolicy + "alice ALL=(ALL) ALL\n"
+	check(false)
+	delete(m.files, sudoersPath)
+	for _, path := range []string{sudoersPath, sudoConfPath, "/etc/nsswitch.conf"} {
+		m.status[path] = statusUnreadable
+		check(false)
+		delete(m.status, path)
+	}
+	m.files["/usr/etc/sudo.conf"] = "Plugin custom_policy custom.so"
+	check(false)
+	delete(m.files, "/usr/etc/sudo.conf")
+	m.dirs["/usr/etc/sudoers.d"] = []string{"host"}
+	m.files["/usr/etc/sudoers.d/host"] = "alice ALL=(ALL) ALL"
+	check(false)
+}
+
+func TestLocalSudoSystemdBuiltins(t *testing.T) {
+	m := sudoFiles()
+	m.dirs["/run/systemd/userdb"] = []string{"io.systemd.DynamicUser", "io.systemd.NameServiceSwitch", "io.systemd.Multiplexer", "io.systemd.DropIn"}
+	only, reason := localSudoGrant(m, "1001", localStatus)
+	assert.True(t, only, reason)
+	m.dirs["/etc/userdb"] = []string{"alice:hostadmins.membership"}
+	only, _ = localSudoGrant(m, "1001", localStatus)
+	assert.False(t, only)
+}
+
+func TestLocalSudoVendorIncludeBase(t *testing.T) {
+	m := sudoFiles()
+	m.files["/usr/lib/os-release"] = "ID=opensuse-tumbleweed\n"
+	delete(m.files, sudoersPath)
+	m.files["/usr/etc/sudoers"] = localPolicy + "@include local-policy\n"
+	m.files["/etc/local-policy"] = "root ALL=(ALL) ALL\n"
+	m.files["/usr/etc/local-policy"] = "alice ALL=(ALL) ALL\n"
+	only, _ := localSudoGrant(m, "1001", localStatus)
+	assert.False(t, only)
 }
