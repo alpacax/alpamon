@@ -647,8 +647,9 @@ func TestLocalSudoGrantDecision(t *testing.T) {
 						onlyAlpaconGrant: func(peer int, uid string) (bool, string) {
 							assert.Equal(t, 900, peer)
 							assert.Equal(t, "1001", uid)
-							am.mu.Lock()
-							am.mu.Unlock()
+							if assert.True(t, am.mu.TryLock(), "read local policy outside the session lock") {
+								am.mu.Unlock()
+							}
 							calls++
 							return only, "fixture"
 						},
