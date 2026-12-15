@@ -102,6 +102,40 @@ func TestLocalSudoPolicy(t *testing.T) {
 	}
 }
 
+func TestLocalSudoPolicyLines(t *testing.T) {
+	for i, tc := range []struct{ line, reason string }{
+		{"bob ALL=(root) /usr/local/bin/rootpw-check", onlyGrant},
+		{"alice ALL=(root) /usr/local/bin/rootpw-check", hostGrant},
+		{"targetpw_admin ALL=(root) /usr/bin/id", onlyGrant},
+		{"Cmnd_Alias REPORT = /usr/local/bin/runaspw-report", onlyGrant},
+		{"bob ALL=(root) /usr/bin/echo case_insensitive_group", onlyGrant},
+		{"Defaults rootpw", "custom sudo defaults"},
+		{"Defaults:bob rootpw", "custom sudo defaults"},
+		{"Defaults passprompt=\"Enter rootpw here\"", "custom sudo defaults"},
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoersPath] += tc.line + "\n"
+			checkLocalGrant(t, m, localStatus, tc.reason)
+		})
+	}
+}
+
+func TestLocalSudoIncludedDefaults(t *testing.T) {
+	const path = "/etc/local-policy"
+	m := sudoFiles()
+	m.files[sudoersPath] += "@include " + path + "\n"
+	m.files[path] = "Defaults rootpw\n"
+	checkLocalGrant(t, m, localStatus, "custom sudo defaults")
+
+	m.files[path] = "Defaults:bob passprompt=\"Enter password\", \\\nrootpw\n"
+	files := &localPolicyFiles{systemSource: m}
+	r := sudoReader{src: files, pol: &sudoPolicy{global: reasonSet{}}, walker: includeWalker{src: files}}
+	r.file(path, 0, true)
+	assert.Equal(t, []sudoLine{{source: path, text: "Defaults:bob passprompt=\"Enter password\", rootpw"}}, r.lines)
+	checkLocalGrant(t, m, localStatus, "incomplete sudoers files")
+}
+
 func TestLocalSudoSources(t *testing.T) {
 	const withSSS = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
 	for _, tc := range []struct {

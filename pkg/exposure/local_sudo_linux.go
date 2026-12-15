@@ -257,10 +257,8 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 		switch {
 		case text == "Defaults targetpw" && !target:
 			target = true
-		case strings.Contains(text, "targetpw"), strings.Contains(text, "rootpw"), strings.Contains(text, "runaspw"):
-			return false, "custom sudo defaults"
 		case strings.HasPrefix(text, "Defaults"):
-			if strings.Contains(text, "case_insensitive_group") || !knownSudoDefaults(text) {
+			if !knownSudoDefaults(text) {
 				return false, "custom sudo defaults"
 			}
 		case text == "ALL ALL=(ALL) ALL" && !stock:
@@ -310,6 +308,10 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 }
 
 func knownSudoDefaults(text string) bool {
+	if strings.Contains(text, "targetpw") || strings.Contains(text, "rootpw") ||
+		strings.Contains(text, "runaspw") || strings.Contains(text, "case_insensitive_group") {
+		return false
+	}
 	binding, options, ok := strings.Cut(strings.TrimPrefix(text, "Defaults"), " ")
 	if !ok || (binding != "" && (len(binding) < 2 || !strings.ContainsRune(":@!>", rune(binding[0])))) {
 		return false
