@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -462,6 +463,70 @@ start_alpamon_process
 			data, err = os.ReadFile(filepath.Join(dir, "plugin-vars"))
 			require.NoError(t, err)
 			assert.Empty(t, strings.TrimSpace(string(data)))
+		})
+	}
+}
+
+func TestNeedrestartDefersOnlyAlpamonDuringWebshUpgrade(t *testing.T) {
+	const service = "0::/system.slice/alpamon.service"
+	const websh = service + "/alpamon-command-example"
+	config, err := os.ReadFile("../configs/needrestart.conf")
+	require.NoError(t, err)
+	rule := strings.NewReplacer("/proc/self/cgroup", "cgroup", "/usr/bin/systemctl", "./systemctl").Replace(string(config))
+	const check = `
+for my $unit ("alpamon.service", "other.service") {
+    my $restart = 1;
+    for my $pattern (keys %{$nrconf{override_rc}}) {
+        $restart = $nrconf{override_rc}{$pattern} if $unit =~ /$pattern/;
+    }
+    print "$unit=$restart\n";
+}`
+	for _, tc := range []struct {
+		name, group, mode, timer, input string
+		siteRule, deferAgent            bool
+	}{
+		{"Websh", websh, "u", "waiting", "terminal", false, true},
+		{"redirected stdin", websh, "u", "waiting", "redirected", false, false},
+		{"PTY stdin without a controlling terminal", websh, "u", "waiting", "inherited", false, false},
+		{"site requires restart", websh, "u", "waiting", "terminal", true, false},
+		{"external apt", "0::/user.slice/session.scope", "u", "waiting", "terminal", false, false},
+		{"agent command", websh, "u", "waiting", "detached", false, false},
+		{"timer failed", websh, "u", "failed", "terminal", false, false},
+		{"timer elapsed", websh, "u", "elapsed", "terminal", false, false},
+		{"manual scan", websh, "", "waiting", "terminal", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "cgroup"), []byte(tc.group+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho "+tc.timer+"\n"), 0o700))
+			setup := "use strict; our %nrconf; our $opt_m = shift;\n"
+			if tc.siteRule {
+				setup += `$nrconf{override_rc}{qr(^alpamon\.service$)} = 1;`
+			}
+			cmd := exec.CommandContext(t.Context(), "perl", "-e", setup+rule+check, tc.mode)
+			cmd.Dir = dir
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if tc.input != "detached" {
+				master, tty, err := pty.Open()
+				require.NoError(t, err)
+				defer func() { _ = master.Close() }()
+				defer func() { _ = tty.Close() }()
+				if tc.input == "terminal" || tc.input == "redirected" {
+					cmd.ExtraFiles = []*os.File{tty}
+					cmd.SysProcAttr.Setctty = true
+					cmd.SysProcAttr.Ctty = 3
+				}
+				if tc.input == "terminal" || tc.input == "inherited" {
+					cmd.Stdin = tty
+				}
+			}
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			want := "alpamon.service=1\nother.service=1\n"
+			if tc.deferAgent {
+				want = "alpamon.service=0\nother.service=1\n"
+			}
+			assert.Equal(t, want, string(out))
 		})
 	}
 }
