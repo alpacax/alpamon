@@ -784,8 +784,10 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 				sudoApprovalReq.SessionID, sudoApprovalReq.CommandID = owner.SessionID, ""
 			}
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
-		case managed || blockLocal || am.retiredCommandGroup(identity, false) || identity.onlyPackageSudo():
+		case managed || blockLocal || am.retiredCommandGroup(identity, false):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
+		case identity.onlyPackageSudo():
+			sendPackageSudoDenial(unixConn, sudoApprovalReq)
 		default:
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
 		}
@@ -807,9 +809,13 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 		am.rememberSudoObservation(sudoApprovalReq.PID, identity, observed, false)
 		sudoApprovalReq.IsAlpconUser = managed
 
-		if managed || blockLocalSudo || identity.onlyPackageSudo() {
+		if managed || blockLocalSudo {
 			log.Debug().Msgf("Local sudo blocked by policy: %s for user %s", sudoApprovalReq.RequestID, sudoApprovalReq.Username)
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
+			return
+		}
+		if identity.onlyPackageSudo() {
+			sendPackageSudoDenial(unixConn, sudoApprovalReq)
 			return
 		}
 
@@ -1087,10 +1093,20 @@ func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname s
 // errorCode is the machine-readable code the client shows; empty omits the key,
 // which is how every response alpamon decided on looked before codes existed.
 func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalRequest, approved bool, reason, errorCode string) {
-	response := sudoApprovalResponse(req, approved, reason, errorCode)
+	writeLocalSudoResponse(conn, sudoApprovalResponse(req, approved, reason, errorCode))
+}
 
+func sendPackageSudoDenial(conn net.Conn, req SudoApprovalRequest) {
+	const reason = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
+	response := sudoApprovalResponse(req, false, reason, "")
+	// The approval plugin displays the hint and reserves error_code for machine-readable codes.
+	response.Hint = reason
+	writeLocalSudoResponse(conn, response)
+}
+
+func writeLocalSudoResponse(conn net.Conn, response SudoApprovalResponse) {
 	if err := writeSudoApprovalFrame(conn, response, time.Time{}); err != nil {
-		logSudoResponseWriteError(err, req.RequestID)
+		logSudoResponseWriteError(err, response.RequestID)
 	}
 }
 

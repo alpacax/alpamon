@@ -634,6 +634,15 @@ func TestSudoOldKernelHiddenLivePeerMatchesRelease(t *testing.T) {
 	}
 }
 
+func assertPackageSudoDenial(t *testing.T, approval SudoApprovalResponse) {
+	t.Helper()
+	const message = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
+	assert.False(t, approval.Approved)
+	assert.Equal(t, message, approval.Reason)
+	assert.Equal(t, message, approval.Hint)
+	assert.Empty(t, approval.ErrorCode)
+}
+
 func TestLocalSudoGrantDecision(t *testing.T) {
 	for _, stopped := range []bool{false, true} {
 		t.Run("stopped="+strconv.FormatBool(stopped), func(t *testing.T) {
@@ -677,10 +686,18 @@ func TestLocalSudoGrantDecision(t *testing.T) {
 					exchange("sudo_approval", &approval)
 					assert.Equal(t, !only, approval.Approved)
 					if only {
-						assert.Equal(t, "No Authority", approval.Reason)
+						assertPackageSudoDenial(t, approval)
+					} else {
+						assert.Empty(t, approval.Hint)
 					}
 				}
+				only = true
 				am.UpdateBlockLocalSudo(true)
+				var denial SudoApprovalResponse
+				exchange("sudo_approval", &denial)
+				assert.False(t, denial.Approved)
+				assert.Equal(t, "No Authority", denial.Reason)
+				assert.Empty(t, denial.Hint)
 				var blocked IsAlpconResponse
 				exchange("check_user", &blocked)
 				assert.True(t, blocked.UnmatchedSession)
@@ -768,8 +785,11 @@ func TestSudoDetachedWebshDescendant(t *testing.T) {
 				var approval SudoApprovalResponse
 				exchange("sudo_approval", &approval)
 				assert.Equal(t, tc.allow, approval.Approved)
-				if !tc.allow {
+				if tc.group == service {
 					assert.Equal(t, "No Authority", approval.Reason)
+					assert.Empty(t, approval.Hint)
+				} else if !tc.allow {
+					assertPackageSudoDenial(t, approval)
 				}
 				assert.Empty(t, srv.recorded())
 				if tc.group == service {
