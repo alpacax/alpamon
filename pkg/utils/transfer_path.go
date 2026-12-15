@@ -57,17 +57,20 @@ func windowsTransferPath(p string, hostRead bool) (string, error) {
 		p = strings.TrimSuffix(p, "/")
 		components = strings.TrimSuffix(components, "/")
 	}
-	if !validWindowsComponents(components) {
+	if !validWindowsComponents(components, false) {
 		return "", errWindowsPath
 	}
 	return p, nil
 }
 
-func validWindowsComponents(name string) bool {
+func validWindowsComponents(name string, allowDot bool) bool {
 	if !utf8.ValidString(name) || hasControlBytes(name) || strings.ContainsAny(name, `\:<>|"?*`) {
 		return false
 	}
 	for part := range strings.SplitSeq(name, "/") {
+		if allowDot && part == "." {
+			continue
+		}
 		if part == "" || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || windowsAlias.MatchString(part) {
 			return false
 		}

@@ -1,8 +1,10 @@
 package utils
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,4 +148,79 @@ func TestRunExtractWorker_StopsAfterCancellation(t *testing.T) {
 	assert.Less(t, info.Size(), int64(len(first)))
 	_, err = os.Stat(filepath.Join(dest, "b.txt"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestTransferZipSource(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.zip")
+	writeEntryZip(t, src, []zipEntry{{name: "first", body: "one"}, {name: "source.zip", body: "two"}})
+	before, err := os.ReadFile(src)
+	require.NoError(t, err)
+	var status bytes.Buffer
+	assert.Equal(t, 1, RunExtractWorker(t.Context(), src, dir, &status, nil))
+	assert.Contains(t, status.String(), "source archive")
+	got, err := os.ReadFile(src)
+	require.NoError(t, err)
+	assert.Equal(t, before, got)
+	_, err = os.Lstat(filepath.Join(dir, "first"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestTransferZipDeclaredSize(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "large.zip")
+	f, err := os.Create(src)
+	require.NoError(t, err)
+	w := zip.NewWriter(f)
+	_, err = w.CreateRaw(&zip.FileHeader{Name: "large", UncompressedSize64: 50<<30 + 1})
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	require.NoError(t, f.Close())
+
+	var status bytes.Buffer
+	require.Equal(t, 1, RunExtractWorker(t.Context(), src, dir, &status, nil))
+	assert.Contains(t, status.String(), "expanded size")
+	_, err = os.Lstat(filepath.Join(dir, "large"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.FileExists(t, src)
+}
+
+func TestTransferZipLimits(t *testing.T) {
+	assert.Equal(t, 1_000_000, maxTransferZipEntries)
+	assert.Equal(t, uint64(50<<30), uint64(maxTransferZipBytes))
+	files := []*zip.File{{}, {}, {}}
+	files[0].SetMode(os.ModeDir | 0755)
+	files[1].UncompressedSize64 = 3
+	files[2].SetMode(os.ModeSymlink | 0777)
+	files[2].UncompressedSize64 = 2
+	assert.NoError(t, checkZipLimits(t.Context(), files, 3, 5, 5))
+	assert.ErrorContains(t, checkZipLimits(t.Context(), files, 2, 5, 5), "entries")
+	assert.ErrorIs(t, checkZipLimits(t.Context(), files, 3, 4, 5), errExpandedSize)
+	assert.ErrorContains(t, checkZipLimits(t.Context(), files, 3, 5, 4), "free space")
+	files[2].UncompressedSize64 = ^uint64(0)
+	assert.ErrorIs(t, checkZipLimits(t.Context(), files, 3, 5, 5), errExpandedSize)
+
+	for _, extra := range []string{"", "x"} {
+		policy := &transferExtraction{remaining: 5}
+		var dst bytes.Buffer
+		_, err := io.Copy(&dst, policy.reader(strings.NewReader("abc")))
+		require.NoError(t, err)
+		_, err = io.Copy(&dst, policy.reader(strings.NewReader("de"+extra)))
+		if extra == "" {
+			assert.NoError(t, err)
+		} else {
+			assert.ErrorIs(t, err, errExpandedSize)
+		}
+		assert.Equal(t, "abcde", dst.String())
+		assert.Zero(t, policy.remaining)
+	}
+}
+
+func TestTransferZipSourceHardLink(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: "alias", body: "x"}})
+	require.NoError(t, os.Link(src, filepath.Join(dest, "alias")))
+	var status bytes.Buffer
+	require.Equal(t, 1, RunExtractWorker(t.Context(), src, dest, &status, nil))
+	assert.Contains(t, status.String(), "source archive")
+	assert.FileExists(t, src)
 }
