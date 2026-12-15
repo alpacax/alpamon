@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -471,7 +472,7 @@ func TestNeedrestartDefersOnlyAlpamonDuringWebshUpgrade(t *testing.T) {
 	const websh = service + "/alpamon-command-example"
 	config, err := os.ReadFile("../configs/needrestart.conf")
 	require.NoError(t, err)
-	rule := strings.NewReplacer("/proc/self/cgroup", "cgroup", "/dev/tty", "tty", "/usr/bin/systemctl", "./systemctl").Replace(string(config))
+	rule := strings.NewReplacer("/proc/self/cgroup", "cgroup", "/usr/bin/systemctl", "./systemctl").Replace(string(config))
 	const check = `
 for my $unit ("alpamon.service", "other.service") {
     my $restart = 1;
@@ -481,23 +482,21 @@ for my $unit ("alpamon.service", "other.service") {
     print "$unit=$restart\n";
 }`
 	for _, tc := range []struct {
-		name, group, mode, timer  string
-		tty, siteRule, deferAgent bool
+		name, group, mode, timer, input string
+		siteRule, deferAgent            bool
 	}{
-		{"Websh", websh, "u", "waiting", true, false, true},
-		{"site requires restart", websh, "u", "waiting", true, true, false},
-		{"external apt", "0::/user.slice/session.scope", "u", "waiting", true, false, false},
-		{"agent command", websh, "u", "waiting", false, false, false},
-		{"timer failed", websh, "u", "failed", true, false, false},
-		{"timer elapsed", websh, "u", "elapsed", true, false, false},
-		{"manual scan", websh, "", "waiting", true, false, false},
+		{"Websh", websh, "u", "waiting", "terminal", false, true},
+		{"redirected stdin", websh, "u", "waiting", "redirected", false, false},
+		{"site requires restart", websh, "u", "waiting", "terminal", true, false},
+		{"external apt", "0::/user.slice/session.scope", "u", "waiting", "terminal", false, false},
+		{"agent command", websh, "u", "waiting", "detached", false, false},
+		{"timer failed", websh, "u", "failed", "terminal", false, false},
+		{"timer elapsed", websh, "u", "elapsed", "terminal", false, false},
+		{"manual scan", websh, "", "waiting", "terminal", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "cgroup"), []byte(tc.group+"\n"), 0o600))
-			if tc.tty {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "tty"), nil, 0o600))
-			}
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho "+tc.timer+"\n"), 0o700))
 			setup := "use strict; our %nrconf; our $opt_m = shift;\n"
 			if tc.siteRule {
@@ -505,6 +504,19 @@ for my $unit ("alpamon.service", "other.service") {
 			}
 			cmd := exec.CommandContext(t.Context(), "perl", "-e", setup+rule+check, tc.mode)
 			cmd.Dir = dir
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if tc.input != "detached" {
+				master, tty, err := pty.Open()
+				require.NoError(t, err)
+				defer func() { _ = master.Close() }()
+				defer func() { _ = tty.Close() }()
+				cmd.ExtraFiles = []*os.File{tty}
+				cmd.SysProcAttr.Setctty = true
+				cmd.SysProcAttr.Ctty = 3
+				if tc.input == "terminal" {
+					cmd.Stdin = tty
+				}
+			}
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", out)
 			want := "alpamon.service=1\nother.service=1\n"
