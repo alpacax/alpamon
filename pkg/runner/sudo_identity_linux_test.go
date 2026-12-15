@@ -536,8 +536,9 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 					})
 					if tc.newMatch == "" || !tc.grouped {
 						// A blocked local check now stops PAM before password fallback.
-						release.check.UnmatchedSession = blockLocal && !found
-						assert.Equal(t, release, current)
+						want := release
+						want.check.UnmatchedSession = blockLocal && !found
+						assert.Equal(t, want, current)
 					}
 				})
 			})
@@ -623,4 +624,79 @@ func TestSudoOldKernelHiddenLivePeerMatchesRelease(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestLocalSudoGrantDecision(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run("stopped="+strconv.FormatBool(stopped), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				am.sudoStopped = stopped
+				only := true
+				calls := 0
+				resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+						start:  func(int) (uint64, bool) { return 42, false },
+						sid:    func(int) (int, bool) { return pid, true },
+						parent: func(int) (int, bool) { return 1, true },
+						group:  func(int) string { return "" },
+						uid:    func(int) string { return "1001" },
+						onlyAlpaconGrant: func(peer int, uid string) (bool, string) {
+							assert.Equal(t, 900, peer)
+							assert.Equal(t, "1001", uid)
+							am.mu.Lock()
+							am.mu.Unlock()
+							calls++
+							return only, "fixture"
+						},
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					req := SudoApprovalRequest{Type: kind, PID: 900, PPID: 1, RequestID: "900", Username: "root"}
+					require.NoError(t, json.NewEncoder(client).Encode(req))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				for _, only = range []bool{true, false} {
+					var check IsAlpconResponse
+					exchange("check_user", &check)
+					assert.False(t, check.IsAlpconUser)
+					assert.Equal(t, only, check.UnmatchedSession)
+					var approval SudoApprovalResponse
+					exchange("sudo_approval", &approval)
+					assert.Equal(t, !only, approval.Approved)
+					if only {
+						assert.Equal(t, "No Authority", approval.Reason)
+					}
+				}
+				am.UpdateBlockLocalSudo(true)
+				var blocked IsAlpconResponse
+				exchange("check_user", &blocked)
+				assert.True(t, blocked.UnmatchedSession)
+				am.AddPIDSessionMapping(900, &SessionInfo{Kind: TrackerKindWebsh, SessionID: holdTestSession, Username: "other"})
+				var tracked IsAlpconResponse
+				exchange("check_user", &tracked)
+				assert.True(t, tracked.IsAlpconUser)
+				assert.False(t, tracked.UnmatchedSession)
+				assert.Equal(t, 4, calls)
+			})
+		})
+	}
+}
+
+func TestLocalSudoRequiresStablePeer(t *testing.T) {
+	live := true
+	checks := 0
+	id := sudoIdentity{pid: 900, processUID: "1001", validate: func() bool { return live },
+		process: sudoProcessView{onlyAlpaconGrant: func(int, string) (bool, string) {
+			checks++
+			live = false
+			return true, "fixture"
+		}}}
+	assert.False(t, id.onlyPackageSudo())
+	assert.Equal(t, 1, checks)
+	assert.False(t, id.onlyPackageSudo())
+	assert.Equal(t, 1, checks)
 }
