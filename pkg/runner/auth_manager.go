@@ -29,6 +29,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/exposure"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog"
@@ -1449,7 +1450,11 @@ func (id sudoIdentity) onlyPackageSudo() bool {
 	if only && !id.validate() {
 		only, reason = false, "peer changed during policy read"
 	}
-	log.Info().Str("uid", id.processUID).Str("reason", reason).Bool("denied", only).Msg("Local sudo policy")
+	level := zerolog.InfoLevel
+	if reason == exposure.SudoNonMember {
+		level = zerolog.DebugLevel
+	}
+	log.WithLevel(level).Str("uid", id.processUID).Str("reason", reason).Bool("denied", only).Msg("Local sudo policy")
 	return only
 }
 

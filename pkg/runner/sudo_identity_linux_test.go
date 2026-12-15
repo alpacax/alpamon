@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -699,4 +702,101 @@ func TestLocalSudoRequiresStablePeer(t *testing.T) {
 	assert.Equal(t, 1, checks)
 	assert.False(t, id.onlyPackageSudo())
 	assert.Equal(t, 1, checks)
+}
+
+func TestSudoDetachedWebshDescendant(t *testing.T) {
+	const service = "/system.slice/alpamon.service"
+	for _, tc := range []struct {
+		name, service, group string
+		hostGrant, allow     bool
+	}{
+		{"su in a user slice", service, "/user.slice/user-1001.slice", false, false},
+		{"su with host grant", service, "/user.slice/user-1001.slice", true, true},
+		{"new session without group evidence", "", "", false, false},
+		{"new session with host grant", "", "", true, true},
+		{"new session in the service", service, service, false, false},
+		{"service evidence still refuses a host grant", service, service, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := &fakeAlpacon{approvalBody: "{}"}
+				am := newHoldTestManager(t, srv)
+				am.systemdGroup = tc.service
+				am.pidToSessionMap[holdTestPPID].groupPath = service
+				const parent = 810
+				req := holdTestRequest("900", false)
+				req.PPID = parent
+				reads := 0
+				resolve := func(pid, ppid int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, ppid, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+						unified: tc.service != "",
+						start:   func(int) (uint64, bool) { return 42, false },
+						sid:     func(int) (int, bool) { return parent, true },
+						parent: func(p int) (int, bool) {
+							switch p {
+							case pid:
+								return parent, true
+							case parent:
+								return holdTestPPID, true
+							}
+							return 1, true
+						},
+						group:            func(int) string { return tc.group },
+						uid:              func(int) string { return "1001" },
+						onlyAlpaconGrant: func(int, string) (bool, string) { reads++; return !tc.hostGrant, "fixture" },
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					request := req
+					request.Type = kind
+					require.NoError(t, json.NewEncoder(client).Encode(request))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				var check IsAlpconResponse
+				exchange("check_user", &check)
+				assert.False(t, check.IsAlpconUser)
+				assert.Equal(t, !tc.allow, check.UnmatchedSession)
+				var approval SudoApprovalResponse
+				exchange("sudo_approval", &approval)
+				assert.Equal(t, tc.allow, approval.Approved)
+				if !tc.allow {
+					assert.Equal(t, "No Authority", approval.Reason)
+				}
+				assert.Empty(t, srv.recorded())
+				if tc.group == service {
+					assert.Zero(t, reads)
+				} else {
+					assert.Equal(t, 2, reads)
+				}
+			})
+		})
+	}
+}
+
+func TestLocalSudoLogLevel(t *testing.T) {
+	var logs bytes.Buffer
+	old := log.Logger
+	log.Logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = old })
+	for _, tc := range []struct {
+		reason, level string
+		deny          bool
+	}{
+		{"outside the alpacon group", "debug", false},
+		{"possible host grant", "info", false},
+		{"incomplete sudoers files", "info", false},
+		{"only the Alpacon grant", "info", true},
+	} {
+		logs.Reset()
+		id := sudoIdentity{pid: 900, processUID: "1001", validate: func() bool { return true },
+			process: sudoProcessView{onlyAlpaconGrant: func(int, string) (bool, string) { return tc.deny, tc.reason }}}
+		assert.Equal(t, tc.deny, id.onlyPackageSudo())
+		var line map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &line))
+		assert.Equal(t, tc.level, line["level"])
+		assert.Equal(t, tc.reason, line["reason"])
+	}
 }
