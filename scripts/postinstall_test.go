@@ -487,6 +487,7 @@ for my $unit ("alpamon.service", "other.service") {
 	}{
 		{"Websh", websh, "u", "waiting", "terminal", false, true},
 		{"redirected stdin", websh, "u", "waiting", "redirected", false, false},
+		{"PTY stdin without a controlling terminal", websh, "u", "waiting", "inherited", false, false},
 		{"site requires restart", websh, "u", "waiting", "terminal", true, false},
 		{"external apt", "0::/user.slice/session.scope", "u", "waiting", "terminal", false, false},
 		{"agent command", websh, "u", "waiting", "detached", false, false},
@@ -510,10 +511,12 @@ for my $unit ("alpamon.service", "other.service") {
 				require.NoError(t, err)
 				defer func() { _ = master.Close() }()
 				defer func() { _ = tty.Close() }()
-				cmd.ExtraFiles = []*os.File{tty}
-				cmd.SysProcAttr.Setctty = true
-				cmd.SysProcAttr.Ctty = 3
-				if tc.input == "terminal" {
+				if tc.input == "terminal" || tc.input == "redirected" {
+					cmd.ExtraFiles = []*os.File{tty}
+					cmd.SysProcAttr.Setctty = true
+					cmd.SysProcAttr.Ctty = 3
+				}
+				if tc.input == "terminal" || tc.input == "inherited" {
 					cmd.Stdin = tty
 				}
 			}
