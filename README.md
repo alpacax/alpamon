@@ -115,6 +115,8 @@ Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve
 
 For a direct login, Alpamon refuses sudo when it can confirm that the unmodified `/etc/sudoers.d/alpacon` rule is the account's only grant. Even a limited host grant leaves the full package rule in effect.
 
+If Alpamon refuses sudo because you have only the package grant, retry in Websh or run an Alpacon command. The approval plugin displays a link to [Troubleshoot sudo](https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/). If PAM refuses the request first, the message depends on your installed version of `alpamon-pam`.
+
 The check covers the stock local policies tested on Ubuntu 22.04, 24.04 and 26.04, Rocky Linux 9, Fedora 45, openSUSE Leap 15.6 and Tumbleweed. Alpamon recognizes Fedora's standard authselect link. For `nsswitch.conf`, `sudo.conf` and `sudoers`, it uses the vendor copy in `/usr/etc` only when the corresponding file is absent from `/etc`. Unreadable files, unresolved groups, edited package rules, custom authentication or group comparison settings and unsupported syntax leave the existing local decision in place. The same applies when a configured NSS source such as SSSD or LDAP could grant access, or when systemd user records or additional providers could supply group memberships.
 
 With `block_local_sudo` enabled, Alpamon refuses all local sudo requests it receives. On PAM-only hosts, a matching `NOPASSWD` rule can skip authentication and send no request. Outage behavior depends on the installed PAM module and approval plugin.

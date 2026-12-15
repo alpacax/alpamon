@@ -639,7 +639,8 @@ func assertPackageSudoDenial(t *testing.T, approval SudoApprovalResponse) {
 	const message = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
 	assert.False(t, approval.Approved)
 	assert.Equal(t, message, approval.Reason)
-	assert.Equal(t, message, approval.Hint)
+	assert.Equal(t, message+". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/", approval.Hint)
+	assert.LessOrEqual(t, len(approval.Hint), 256)
 	assert.Empty(t, approval.ErrorCode)
 }
 

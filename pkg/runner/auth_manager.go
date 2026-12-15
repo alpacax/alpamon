@@ -1100,7 +1100,7 @@ func sendPackageSudoDenial(conn net.Conn, req SudoApprovalRequest) {
 	const reason = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
 	response := sudoApprovalResponse(req, false, reason, "")
 	// The approval plugin displays the hint and reserves error_code for machine-readable codes.
-	response.Hint = reason
+	response.Hint = reason + ". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/"
 	writeLocalSudoResponse(conn, response)
 }
 
