@@ -12,12 +12,58 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 )
 
+const ownershipAttribute = "trusted.alpamon.command"
+
+// Keep unmarked directories recognizable from creation through deferred cleanup.
+var unmarked sync.Map
+
+var groupWarning sync.Once
+
 type groupKey struct{}
 
-const ownershipAttribute = "trusted.alpamon.command"
+func warnGroup() {
+	groupWarning.Do(func() {
+		log.Warn().Msg("Alpamon could not track a command cgroup. Sudo checks may be incomplete after session close or agent restart.")
+	})
+}
+
+// Owns reports whether a path belongs to one of our launch groups, even
+// when the agent's own parent has changed since the group was created.
+func Owns(group string) bool {
+	return ownsGroup("/sys/fs/cgroup", group, ownershipAttribute)
+}
+
+func ownsGroup(root, group, attribute string) bool {
+	if !filepath.IsAbs(group) || filepath.Clean(group) != group {
+		return false
+	}
+	for path := group; path != "/"; path = filepath.Dir(path) {
+		if !strings.HasPrefix(filepath.Base(path), prefix) {
+			continue
+		}
+		dir := filepath.Join(root, path)
+		if _, ok := unmarked.Load(dir); ok {
+			return true
+		}
+		if hasMarker(dir, attribute) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMarker(dir, attribute string) bool {
+	var marker [1]byte
+	n, err := unix.Lgetxattr(dir, attribute, marker[:])
+	if err != nil && !errors.Is(err, unix.ENODATA) && !errors.Is(err, os.ErrNotExist) {
+		warnGroup()
+	}
+	return err == nil && n == 1 && marker[0] == 1
+}
 
 func RealUID(pid int) string {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
@@ -40,7 +86,10 @@ func RealUID(pid int) string {
 var retired sync.Map
 
 func retire(dir string) {
-	if err := os.Remove(dir); errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOTEMPTY) {
+	if err := os.Remove(dir); err == nil || os.IsNotExist(err) {
+		unmarked.Delete(dir)
+		retired.Delete(dir)
+	} else if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOTEMPTY) {
 		retired.Store(dir, struct{}{})
 	}
 }
@@ -59,6 +108,7 @@ func Unsupported(cmd *exec.Cmd, err error) bool {
 	}
 	switch errno {
 	case syscall.E2BIG, syscall.ENOSYS, syscall.EINVAL, syscall.EOPNOTSUPP, syscall.EPERM, syscall.EACCES, syscall.EBUSY, syscall.ENOENT:
+		warnGroup()
 		cmd.SysProcAttr.UseCgroupFD = false
 		cmd.SysProcAttr.CgroupFD = 0
 		return true
@@ -96,27 +146,31 @@ func prepare(ctx context.Context, parent, root, attribute string, mkdir func(str
 	}
 	base := filepath.Join(root, parent)
 	if _, err := os.Stat(filepath.Join(base, "cgroup.controllers")); err != nil {
+		warnGroup()
 		return ctx, "", func() {}
 	}
 	retired.Range(func(key, value any) bool {
-		if err := os.Remove(key.(string)); err == nil || os.IsNotExist(err) {
-			retired.Delete(key)
-		}
+		retire(key.(string))
 		return true
 	})
 	dir, err := mkdir(base, prefix+rand.Text()+"-")
 	if err != nil {
+		warnGroup()
 		return ctx, "", func() {}
 	}
 	file, err := os.Open(dir)
 	if err != nil {
+		warnGroup()
 		_ = os.Remove(dir)
 		return ctx, "", func() {}
 	}
 	// A privileged marker distinguishes our groups from similarly named siblings after restart.
 	// Without a marker, cleanup after restart skips this group. The live owner
 	// can still place the command and retire its directory on completion.
-	_ = unix.Fsetxattr(int(file.Fd()), attribute, []byte{1}, unix.XATTR_CREATE)
+	if err := unix.Fsetxattr(int(file.Fd()), attribute, []byte{1}, unix.XATTR_CREATE); err != nil {
+		unmarked.Store(dir, struct{}{})
+		warnGroup()
+	}
 	return context.WithValue(ctx, groupKey{}, file), filepath.Join(parent, filepath.Base(dir)), func() { _ = file.Close(); retire(dir) }
 }
 
@@ -147,8 +201,7 @@ func cleanupEmpty(base, attribute string) {
 			continue
 		}
 		dir := filepath.Join(base, entry.Name())
-		var marker [1]byte
-		if n, err := unix.Lgetxattr(dir, attribute, marker[:]); err == nil && n == 1 && marker[0] == 1 {
+		if hasMarker(dir, attribute) {
 			// The cgroup filesystem rejects rmdir while any processes or child groups remain.
 			_ = unix.Rmdir(dir)
 		}

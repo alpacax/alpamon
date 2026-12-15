@@ -235,6 +235,7 @@ type AuthManager struct {
 	policyMu          sync.Mutex
 	policyDirty       bool
 	systemdGroup      string
+	systemdPID1       bool
 	blockLocalSudo    bool
 	detectLocalAccess bool
 	// outbox holds non-Alpacon access events until the server has them. Set
@@ -288,6 +289,7 @@ func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *A
 			pidToSessionMap: make(map[int]*SessionInfo),
 			session:         session,
 			peerCreds:       peerCredentials,
+			systemdPID1:     utils.SystemdPID1(),
 		}
 		if group := commandgroup.Path(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
 			authManager.systemdGroup = group
@@ -688,7 +690,8 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if am.sudoStopped {
 			am.mu.Unlock()
 			owner, _ := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
-			am.sendSudoCheck(reply, isAlpconReq, owner, owner == nil && (managed || am.retiredCommandGroup(identity, false)))
+			unmatched := owner == nil && (managed || am.retiredCommandGroup(identity, false) || am.ownsSudoGroup(identity))
+			am.sendSudoCheck(reply, isAlpconReq, owner, unmatched)
 			return
 		}
 		if abandoned {
@@ -704,13 +707,13 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		if !matched && managed {
 			observed = am.sudoObservationOwnerLocked(identity, session)
 		}
-		unmatched := session == nil && managed
 		am.mu.Unlock()
 		if positive {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, session, true)
 		} else if observed != nil {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
 		}
+		unmatched := !matched && (managed || am.ownsSudoGroup(identity))
 		am.sendSudoCheck(reply, isAlpconReq, session, unmatched)
 
 	case "sudo_approval":
@@ -770,6 +773,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	if am.sudoStopped {
 		am.mu.Unlock()
 		owner, blockLocal := am.releaseAuthOwner(sudoApprovalReq.PID, sudoApprovalReq.PPID, binding, resolve, releaseSID)
+		managed = managed || owner == nil && am.ownsSudoGroup(identity)
 		sudoApprovalReq.IsAlpconUser = owner != nil || managed
 		switch {
 		case owner != nil:
@@ -801,6 +805,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 		// No tracked session owns this request.
 		am.mu.Unlock()
 		am.rememberSudoObservation(sudoApprovalReq.PID, identity, observed, false)
+		managed = managed || am.ownsSudoGroup(identity)
 		sudoApprovalReq.IsAlpconUser = managed
 
 		if managed || blockLocalSudo {
@@ -1246,6 +1251,16 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 	return am.selectSudoRequestFor(ctx, pid, parent, binding, resolve, releaseSID, false)
 }
 
+// ownsSudoGroup runs outside mu for requests without a live route. A group
+// can require a refusal, but cannot supply an approval route.
+func (am *AuthManager) ownsSudoGroup(id sudoIdentity) bool {
+	if !am.systemdPID1 || !id.process.unified || id.processUID == "" || id.processUID == "0" ||
+		id.invalid || id.releaseFallback || id.group == "" || id.validateGroup == nil || id.process.ownsGroup == nil {
+		return false
+	}
+	return id.process.ownsGroup(id.group) && id.validateGroup(id.group)
+}
+
 func (am *AuthManager) retiredCommandGroup(id sudoIdentity, hasLiveOwner bool) bool {
 	if am.systemdGroup == "" || id.processUID == "0" {
 		return false
@@ -1448,22 +1463,24 @@ func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {
 		}
 	}
 	return observeSudoIdentity(pid, parent, binding, sudoProcessView{
-		unified: sudoUnifiedHierarchy(),
-		start:   sudoProcessStart,
-		sid:     sessionID,
-		parent:  parentPID,
-		group:   commandgroup.Path,
-		uid:     sudoProcessUID,
+		unified:   sudoUnifiedHierarchy(),
+		start:     sudoProcessStart,
+		sid:       sessionID,
+		parent:    parentPID,
+		group:     commandgroup.Path,
+		ownsGroup: commandgroup.Owns,
+		uid:       sudoProcessUID,
 	})
 }
 
 type sudoProcessView struct {
-	unified bool
-	start   func(int) (uint64, bool)
-	sid     func(int) (int, bool)
-	parent  func(int) (int, bool)
-	group   func(int) string
-	uid     func(int) string
+	ownsGroup func(string) bool
+	unified   bool
+	start     func(int) (uint64, bool)
+	sid       func(int) (int, bool)
+	parent    func(int) (int, bool)
+	group     func(int) string
+	uid       func(int) string
 }
 
 func observeSudoIdentity(pid, parent int, binding sudoPeerBinding, process sudoProcessView) sudoIdentity {

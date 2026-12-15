@@ -27,6 +27,11 @@ func detectSystemd() bool {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return false
 	}
+	return SystemdPID1()
+}
+
+// SystemdPID1 checks the init process independently of systemctl availability.
+func SystemdPID1() bool {
 	// Only Linux uses /proc/1/comm to verify PID 1 is systemd.
 	// Other platforms (macOS, etc.) always return false even if
 	// systemctl happens to be in PATH (e.g., via Homebrew).
