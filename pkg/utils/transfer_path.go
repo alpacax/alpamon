@@ -11,7 +11,7 @@ import (
 
 var (
 	errWindowsPath = errors.New("invalid argument: invalid Windows transfer path")
-	windowsAlias   = regexp.MustCompile(`(?i)^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)|~[0-9]+(?:\.|$)`)
+	windowsAlias   = regexp.MustCompile(`(?i)^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)[ ]*(?:\.|$)|~[0-9]+(?:\.|$)`)
 )
 
 // TransferPath checks the original spelling before a join or home expansion
