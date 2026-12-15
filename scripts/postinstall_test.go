@@ -465,3 +465,53 @@ start_alpamon_process
 		})
 	}
 }
+
+func TestNeedrestartDefersOnlyAlpamonDuringWebshUpgrade(t *testing.T) {
+	const service = "0::/system.slice/alpamon.service"
+	const websh = service + "/alpamon-command-example"
+	config, err := os.ReadFile("../configs/needrestart.conf")
+	require.NoError(t, err)
+	rule := strings.NewReplacer("/proc/self/cgroup", "cgroup", "/dev/tty", "tty", "/usr/bin/systemctl", "./systemctl").Replace(string(config))
+	const check = `
+for my $unit ("alpamon.service", "other.service") {
+    my $restart = 1;
+    for my $pattern (keys %{$nrconf{override_rc}}) {
+        $restart = $nrconf{override_rc}{$pattern} if $unit =~ /$pattern/;
+    }
+    print "$unit=$restart\n";
+}`
+	for _, tc := range []struct {
+		name, group, mode, timer  string
+		tty, siteRule, deferAgent bool
+	}{
+		{"Websh", websh, "u", "waiting", true, false, true},
+		{"site requires restart", websh, "u", "waiting", true, true, false},
+		{"external apt", "0::/user.slice/session.scope", "u", "waiting", true, false, false},
+		{"agent command", websh, "u", "waiting", false, false, false},
+		{"timer failed", websh, "u", "failed", true, false, false},
+		{"timer elapsed", websh, "u", "elapsed", true, false, false},
+		{"manual scan", websh, "", "waiting", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "cgroup"), []byte(tc.group+"\n"), 0o600))
+			if tc.tty {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "tty"), nil, 0o600))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho "+tc.timer+"\n"), 0o700))
+			setup := "use strict; our %nrconf; our $opt_m = shift;\n"
+			if tc.siteRule {
+				setup += `$nrconf{override_rc}{qr(^alpamon\.service$)} = 1;`
+			}
+			cmd := exec.CommandContext(t.Context(), "perl", "-e", setup+rule+check, tc.mode)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			want := "alpamon.service=1\nother.service=1\n"
+			if tc.deferAgent {
+				want = "alpamon.service=0\nother.service=1\n"
+			}
+			assert.Equal(t, want, string(out))
+		})
+	}
+}

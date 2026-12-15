@@ -131,6 +131,11 @@ nfpms:
       - src: "configs/{{ .ProjectName }}-restart.timer"
         dst: "/lib/systemd/system/{{ .ProjectName }}-restart.timer"
 
+      - src: "configs/needrestart.conf"
+        dst: "/etc/needrestart/conf.d/zz-alpamon.conf"
+        packager: deb
+        type: config
+
     scripts:
       postinstall: "scripts/postinstall.sh"
       preremove: "scripts/preremove.sh"
