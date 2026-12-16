@@ -14,6 +14,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -234,17 +237,43 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		return err
 	}
 
-	return x.checkMembers(ctx, r, root, x.exclusive() && zipNamesFoldCase(dir))
+	var names zipNamePolicy
+	if x.exclusive() {
+		names = zipVolumeNames(dir)
+	}
+	return x.checkMembers(ctx, r, root, names)
 }
 
-func (x *transferExtraction) checkMembers(ctx context.Context, r *zip.Reader, root string, foldCase bool) error {
+type zipNamePolicy struct {
+	foldCase  bool
+	normalize bool
+}
+
+var zipCaseFolder = cases.Fold()
+
+// Use the volume's comparison rules only for the index. Keep the original
+// spelling for filesystem operations and error messages.
+func (p zipNamePolicy) key(name string) string {
+	key := filepath.Clean(name)
+	if p.normalize {
+		key = norm.NFD.String(key)
+		if p.foldCase {
+			key = norm.NFD.String(zipCaseFolder.String(key))
+		}
+	} else if p.foldCase {
+		key = strings.ToUpper(key)
+	}
+	return key
+}
+
+func (x *transferExtraction) checkMembers(ctx context.Context, r *zip.Reader, root string, names zipNamePolicy) error {
 	// Lstat cannot see collisions between entries in the same ZIP.
-	var members map[string]bool
+	var members map[string]int
 	if x.exclusive() {
-		members = make(map[string]bool, len(r.File))
+		members = make(map[string]int, len(r.File))
 	}
 	host := localOutput(x)
-	for _, f := range r.File {
+	for index, f := range r.File {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -259,15 +288,11 @@ func (x *transferExtraction) checkMembers(ctx context.Context, r *zip.Reader, ro
 			continue
 		}
 		if x.exclusive() {
-			key := filepath.Clean(f.Name)
-			if foldCase {
-				key = strings.ToUpper(key)
-			}
-			isDir := f.FileInfo().IsDir()
-			if dir, ok := members[key]; ok && (!dir || !isDir) {
+			key := names.key(f.Name)
+			if prev, ok := members[key]; ok && (!r.File[prev].FileInfo().IsDir() || !f.FileInfo().IsDir()) {
 				return fmt.Errorf("duplicate ZIP entry %q: %w", f.Name, os.ErrExist)
 			}
-			members[key] = isDir
+			members[key] = index
 		}
 		if err := host.mkdirAllInside(nil, root, filepath.Dir(path), f.Name); err != nil {
 			return err
@@ -294,8 +319,8 @@ func (x *transferExtraction) checkMembers(ctx context.Context, r *zip.Reader, ro
 		}
 		for i := 0; i < len(name); i++ {
 			if name[i] == os.PathSeparator {
-				if dir, ok := members[name[:i]]; ok && !dir {
-					return fmt.Errorf("duplicate ZIP entry %q: %w", name[:i], os.ErrExist)
+				if parent, ok := members[name[:i]]; ok && !r.File[parent].FileInfo().IsDir() {
+					return fmt.Errorf("duplicate ZIP entry %q: %w", r.File[parent].Name, os.ErrExist)
 				}
 			}
 		}

@@ -44,8 +44,35 @@ func TestTransferZipCasePolicy(t *testing.T) {
 			{FileHeader: zip.FileHeader{Name: "Item"}},
 			{FileHeader: zip.FileHeader{Name: other}},
 		}}
-		assert.ErrorIs(t, x.checkMembers(t.Context(), r, dir, true), os.ErrExist)
-		assert.NoError(t, x.checkMembers(t.Context(), r, dir, false))
+		assert.ErrorIs(t, x.checkMembers(t.Context(), r, dir, zipNamePolicy{foldCase: true}), os.ErrExist)
+		assert.NoError(t, x.checkMembers(t.Context(), r, dir, zipNamePolicy{}))
+	}
+}
+
+func TestTransferZipMemberNames(t *testing.T) {
+	dir := t.TempDir()
+	x := &transferExtraction{}
+	insensitive := zipNamePolicy{normalize: true, foldCase: true}
+	sensitive := zipNamePolicy{normalize: true}
+	assert.Equal(t, sensitive.key("Résumé"), sensitive.key("Re\u0301sume\u0301"))
+	assert.NotEqual(t, sensitive.key("Résumé"), sensitive.key("résumé"))
+	assert.NotEqual(t, zipNamePolicy{foldCase: true}.key("Résumé"), zipNamePolicy{foldCase: true}.key("Re\u0301sume\u0301"))
+	for _, tc := range []struct{ first, second, reported string }{
+		{"Résumé", "RE\u0301SUME\u0301", "RE\u0301SUME\u0301"},
+		{"Résumé", "re\u0301sume\u0301/chapter", "Résumé"},
+		{"re\u0301sume\u0301/chapter", "Résumé", "Résumé"},
+		{"Résumé/one", "RE\u0301SUME\u0301/one", "RE\u0301SUME\u0301/one"},
+	} {
+		r := &zip.Reader{File: []*zip.File{
+			{FileHeader: zip.FileHeader{Name: tc.first}},
+			{FileHeader: zip.FileHeader{Name: tc.second}},
+		}}
+		err := x.checkMembers(t.Context(), r, dir, insensitive)
+		assert.ErrorIs(t, err, os.ErrExist)
+		assert.ErrorContains(t, err, tc.reported)
+		assert.NoError(t, x.checkMembers(t.Context(), r, dir, sensitive))
+		assert.Equal(t, tc.first, r.File[0].Name)
+		assert.Equal(t, tc.second, r.File[1].Name)
 	}
 }
 

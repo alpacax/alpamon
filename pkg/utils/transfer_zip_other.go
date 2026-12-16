@@ -4,4 +4,6 @@ package utils
 
 import "runtime"
 
-func zipNamesFoldCase(string) bool { return runtime.GOOS == "windows" }
+func zipVolumeNames(string) zipNamePolicy {
+	return zipNamePolicy{foldCase: runtime.GOOS == "windows"}
+}
