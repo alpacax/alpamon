@@ -20,6 +20,18 @@ func (m mapSource) absent(path string) bool {
 	return m.load(context.Background(), path).status == statusAbsent
 }
 
+func (m mapSource) sssdDirClear(path string, _ passwdEntry, names ...string) bool {
+	if len(names) == 0 {
+		return len(m.dirs[path]) == 0 && m.status[path] == ""
+	}
+	for _, name := range names {
+		if !m.absent(filepath.Join(path, name)) {
+			return false
+		}
+	}
+	return true
+}
+
 func sudoFiles() mapSource {
 	return mapSource{
 		files: map[string]string{
@@ -190,6 +202,108 @@ func TestLocalSudoSources(t *testing.T) {
 			checkLocalGrant(t, m, localStatus, externalSource)
 		})
 	}
+}
+
+func TestSSSDCacheDirectory(t *testing.T) {
+	const cache = "/var/lib/sss/mc"
+	service := passwdEntry{uid: 997, gid: 996}
+	assert.True(t, trustedSSSDDir(cache, 0, 0, 0775, service))
+	assert.True(t, trustedSSSDDir(cache, 997, 996, 0775, service))
+	assert.False(t, trustedSSSDDir(cache, 997, 995, 0775, service))
+	assert.False(t, trustedSSSDDir(cache, 997, 996, 0777, service))
+	assert.False(t, trustedSSSDDir("/var/lib/sss/pipes", 997, 996, 0775, service))
+	assert.False(t, trustedSSSDDir("/etc/sssd", 0, 0, 0775, service))
+}
+
+func TestLocalSudoSSSD(t *testing.T) {
+	const withSSS = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
+	forBothWalks(t, func(t *testing.T) {
+		root := t.TempDir()
+		owners := map[string]uint32{
+			"/etc/sssd": 997, "/etc/sssd/conf.d": 997,
+			"/var/lib/sss/pipes": 997, "/var/lib/sss/mc": 997,
+		}
+		for dir := range owners {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0755))
+		}
+		write := func(path, data string) {
+			t.Helper()
+			name := filepath.Join(root, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+			require.NoError(t, os.WriteFile(name, []byte(data), 0644))
+		}
+		m := sudoFiles()
+		m.files[nsswitchPath] = withSSS
+		m.files["/etc/passwd"] += "sssd:x:997:996:SSSD:/:/sbin/nologin\n"
+		for path, data := range m.files {
+			write(path, data)
+		}
+		src := sudoSystemFiles{systemFiles{readerFor(t, root, owners)}}
+		check := func(want string) {
+			t.Helper()
+			checkLocalGrant(t, src, localStatus, want)
+		}
+		chmod := func(path string, mode os.FileMode) {
+			t.Helper()
+			require.NoError(t, os.Chmod(filepath.Join(root, path), mode))
+		}
+
+		for _, dir := range []string{"/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/pipes"} {
+			for _, tc := range []struct {
+				mode os.FileMode
+				want string
+			}{{0711, onlyGrant}, {0750, onlyGrant}, {0770, externalSource}, {0702, externalSource}} {
+				chmod(dir, tc.mode)
+				check(tc.want)
+			}
+			chmod(dir, 0755)
+		}
+		chmod("/etc/sssd", 0700)
+		chmod("/etc/sssd/conf.d", 0711)
+		check(onlyGrant)
+		for _, path := range []string{
+			"/etc/sssd/sssd.conf", "/etc/sssd/conf.d/domain.conf", "/etc/sssd/conf.d/.tmp",
+			"/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss", "/var/lib/sss/mc/initgroups",
+		} {
+			write(path, "")
+			check(externalSource)
+			assert.Equal(t, statusRejected, src.load(context.Background(), path).status)
+			require.NoError(t, os.Remove(filepath.Join(root, path)))
+			check(onlyGrant)
+		}
+
+		write(sudoersPath, localPolicy+"alice ALL=(ALL) ALL\n")
+		check(hostGrant)
+		write(sudoersPath, localPolicy)
+		write(nsswitchPath, localNSS+"sudoers: sss\n")
+		check(externalSource)
+		write(nsswitchPath, withSSS)
+
+		owners["/var/lib"] = 997
+		check(externalSource)
+		delete(owners, "/var/lib")
+		owners["/etc/sssd"] = 998
+		check(externalSource)
+		owners["/etc/sssd"] = 997
+		pw := m.files["/etc/passwd"]
+		write("/etc/passwd", pw+"other:x:997:996::/:/sbin/nologin\n")
+		check(externalSource)
+		write("/etc/passwd", strings.Replace(pw, ":997:", ":1000:", 1))
+		for dir := range owners {
+			owners[dir] = 1000
+		}
+		check(externalSource)
+
+		clear(owners)
+		check(onlyGrant)
+		config := filepath.Join(root, "etc/sssd")
+		require.NoError(t, os.Symlink("missing", filepath.Join(config, "sssd.conf")))
+		check(externalSource)
+		require.NoError(t, os.Remove(filepath.Join(config, "sssd.conf")))
+		require.NoError(t, os.Rename(config, config+".real"))
+		require.NoError(t, os.Symlink("sssd.real", config))
+		check(externalSource)
+	})
 }
 
 func TestLocalSudoIdentity(t *testing.T) {

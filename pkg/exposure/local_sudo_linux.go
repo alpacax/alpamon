@@ -100,6 +100,7 @@ func trustedFile(l loaded) bool {
 type sudoSource interface {
 	systemSource
 	absent(path string) bool
+	sssdDirClear(path string, service passwdEntry, names ...string) bool
 }
 
 func (s systemFiles) absent(path string) bool {
@@ -152,7 +153,7 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 	if len(resolved) != len(gids) {
 		return false, "unresolved account or process group"
 	}
-	if !localSudoSources(src) {
+	if !localSudoSources(src, passwd.entries) {
 		return false, "possible external policy or account source"
 	}
 	return a.onlyPackageGrant(src)

@@ -2,6 +2,9 @@ package exposure
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -151,7 +154,7 @@ func nssServices(text string) ([]string, bool) {
 	return services, true
 }
 
-func localSudoSources(src sudoSource) bool {
+func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 	ctx := context.Background()
 	ns := src.load(ctx, localSudoPath(src, nsswitchPath))
 	if !trustedFile(ns) {
@@ -241,13 +244,92 @@ func localSudoSources(src sudoSource) bool {
 		}
 	}
 	if sss {
-		for _, p := range []string{"/etc/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss"} {
-			if !src.absent(p) {
-				return false
-			}
+		service := sssdAccount(accounts)
+		return src.sssdDirClear("/etc/sssd", service, "sssd.conf") &&
+			src.sssdDirClear("/etc/sssd/conf.d", service) &&
+			src.sssdDirClear("/var/lib/sss/pipes", service, "sudo", "nss") &&
+			src.sssdDirClear("/var/lib/sss/mc", service)
+	}
+	return true
+}
+
+// Use the same local account snapshot as the invoking user. A zero value
+// permits only root-owned directories.
+func sssdAccount(accounts []passwdEntry) passwdEntry {
+	var service passwdEntry
+	for _, a := range accounts {
+		if a.name == "sssd" && a.uid > 0 && a.uid < 1000 {
+			service = a
 		}
-		names, l := src.list(ctx, "/etc/sssd/conf.d")
-		if !l.complete() || len(names) != 0 {
+	}
+	for _, a := range accounts {
+		if a.uid == service.uid && a.name != "sssd" {
+			return passwdEntry{}
+		}
+	}
+	return service
+}
+
+func trustedSSSDDir(path string, uid, gid, mode uint32, service passwdEntry) bool {
+	switch path {
+	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes", "/var/lib/sss/mc":
+		if uid != 0 && uid != service.uid {
+			return false
+		}
+	default:
+		return uid == 0 && mode&0022 == 0
+	}
+	if mode&0022 == 0 {
+		return true
+	}
+	// The packaged NSS memory cache uses 0775 with root or the service
+	// group. Even without a socket, a nonempty cache can supply groups.
+	return path == "/var/lib/sss/mc" && mode&0777 == 0775 &&
+		((uid == 0 && gid == 0) || (uid != 0 && gid == service.gid))
+}
+
+// Check only for missing entries or, without names, an empty directory.
+// Never follow links or use service ownership to read file contents.
+func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ...string) bool {
+	f := s.f
+	if !validPath(path) || f.mapOwner("/", f.root.Uid) != 0 || f.root.Mode&0022 != 0 {
+		return false
+	}
+	dir := f.rootFD
+	defer func() {
+		if dir != f.rootFD {
+			_ = unix.Close(dir)
+		}
+	}()
+	prefix := ""
+	for part := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
+		fd, st, err := f.openDirectory(dir, part)
+		if err != nil {
+			return errors.Is(err, unix.ENOENT)
+		}
+		if dir != f.rootFD {
+			_ = unix.Close(dir)
+		}
+		dir = fd
+		prefix += "/" + part
+		uid := f.mapOwner(prefix, st.Uid)
+		if !trustedSSSDDir(prefix, uid, st.Gid, st.Mode, service) {
+			return false
+		}
+	}
+	if len(names) == 0 {
+		fd, err := f.openAt(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY)
+		if err != nil {
+			return false
+		}
+		d := os.NewFile(uintptr(fd), path)
+		defer func() { _ = d.Close() }()
+		entries, err := d.Readdirnames(1)
+		return len(entries) == 0 && errors.Is(err, io.EOF)
+	}
+	for _, name := range names {
+		var st unix.Stat_t
+		if !errors.Is(unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
 			return false
 		}
 	}
