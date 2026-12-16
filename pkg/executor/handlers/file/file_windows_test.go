@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -27,8 +28,8 @@ import (
 // guard. After the fix, parsePaths must return the sanitized absolute path
 // without error.
 func TestFileHandler_parsePaths_Windows_OutsideHome(t *testing.T) {
-	homeDir := t.TempDir()
-	outsideDir := t.TempDir() // separate TempDir, not under homeDir
+	homeDir := testutil.CanonicalTempDir(t)
+	outsideDir := testutil.CanonicalTempDir(t) // separate TempDir, not under homeDir
 	outsideFile := filepath.Join(outsideDir, "external.txt")
 	require.NoError(t, os.WriteFile(outsideFile, []byte("data"), 0644))
 
@@ -44,7 +45,7 @@ func TestFileHandler_parsePaths_Windows_OutsideHome(t *testing.T) {
 // TestFileHandler_parsePaths_Windows_InsideHome is the regression guard:
 // the common case (path inside home) must keep working after the fix.
 func TestFileHandler_parsePaths_Windows_InsideHome(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := testutil.CanonicalTempDir(t)
 	insideFile := filepath.Join(homeDir, "inside.txt")
 	require.NoError(t, os.WriteFile(insideFile, []byte("data"), 0644))
 
@@ -59,7 +60,7 @@ func TestFileHandler_parsePaths_Windows_InsideHome(t *testing.T) {
 // TestFileHandler_parsePaths_Windows_Tilde verifies that the `~` shortcut
 // still expands to the supplied home directory on Windows.
 func TestFileHandler_parsePaths_Windows_Tilde(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := testutil.CanonicalTempDir(t)
 	target := filepath.Join(homeDir, "tilde.txt")
 	require.NoError(t, os.WriteFile(target, []byte("data"), 0644))
 
@@ -84,7 +85,7 @@ func TestFileHandler_parsePaths_Windows_SystemRoot(t *testing.T) {
 		t.Skipf("system hosts file not accessible: %v", err)
 	}
 
-	homeDir := t.TempDir()
+	homeDir := testutil.CanonicalTempDir(t)
 	handler := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 	paths, _, _, err := handler.parsePaths(t.Context(), homeDir, []string{hostsPath}, nil)
 	require.NoError(t, err, "parsePaths failed for system path %q", hostsPath)
@@ -101,7 +102,7 @@ func TestFileHandler_parsePaths_Windows_SystemRoot(t *testing.T) {
 //   - Extended-length namespace (\\?\..., canonicalization bypass)
 //   - Embedded null bytes (logging vs OS truncation mismatch)
 func TestFileHandler_parsePaths_Windows_RejectsUnsafeShapes(t *testing.T) {
-	homeDir := t.TempDir()
+	homeDir := testutil.CanonicalTempDir(t)
 	handler := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 
 	rejected := []struct {
@@ -132,7 +133,7 @@ func TestFileHandler_parsePaths_Windows_RejectsUnsafeShapes(t *testing.T) {
 // still fail due to OS-level permissions in the wild, but the agent-side
 // containment is no longer the blocker).
 func TestFileHandler_fileDownload_Windows_OutsideHome(t *testing.T) {
-	destDir := t.TempDir()
+	destDir := testutil.CanonicalTempDir(t)
 	destPath := filepath.Join(destDir, "out.txt")
 	wireDestPath := utils.ToWirePath(destPath)
 
@@ -192,7 +193,7 @@ func TestFileHandler_fileDownload_Windows_RejectsUnsafeShapes(t *testing.T) {
 
 func TestWindowsTransferSources(t *testing.T) {
 	h := NewFileHandler(nil, nil)
-	dir := t.TempDir()
+	dir := testutil.CanonicalTempDir(t)
 	wire := utils.ToWirePath(dir)
 	paths, bulk, recursive, err := h.parsePaths(t.Context(), dir, []string{wire + "/"}, nil)
 	require.NoError(t, err)
@@ -208,7 +209,7 @@ func TestWindowsTransferSources(t *testing.T) {
 
 func TestWindowsTransferDestinations(t *testing.T) {
 	h := NewFileHandler(nil, nil)
-	dir := t.TempDir()
+	dir := testutil.CanonicalTempDir(t)
 	wire := utils.ToWirePath(dir)
 	for _, suffix := range []string{"/file/", "/./file", "/dir/../file", `/dir\..\file`, "/a./file", "/.. ./file", "/a:stream", "/COM1.txt", "/PROGRA~1"} {
 		args := &common.CommandArgs{Path: wire + suffix, Type: "text", Content: "data"}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +33,7 @@ func TestTransferExtractPolicy(t *testing.T) {
 		{"bulk keep", true, false}, {"bulk replace", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := testutil.CanonicalTempDir(t)
 			target := filepath.Join(dir, "member")
 			require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
 			path := utils.ToWirePath(filepath.Join(dir, "payload.zip"))

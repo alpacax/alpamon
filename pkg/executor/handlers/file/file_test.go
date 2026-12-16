@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -564,7 +565,7 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 				require.NoError(t, err)
 				return &utils.DemoteResult{User: usr}, nil
 			}
-			missing := filepath.Join(t.TempDir(), "missing-file")
+			missing := filepath.Join(testutil.CanonicalTempDir(t), "missing-file")
 			args := &common.CommandArgs{Username: "member", Groupname: tt.groupname, Paths: []string{missing}}
 			code, output := h.handleUpload(context.Background(), args)
 			assert.Equal(t, 1, code)
@@ -581,7 +582,7 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 }
 
 func TestWindowsTransferFailedStat(t *testing.T) {
-	path, want := utils.ToWirePath(t.TempDir())+"/file/", "invalid Windows transfer path"
+	path, want := utils.ToWirePath(testutil.CanonicalTempDir(t))+"/file/", "invalid Windows transfer path"
 	if runtime.GOOS != "windows" {
 		path, want = "bad\x00path", "null byte"
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/logger"
 	"github.com/gorilla/websocket"
@@ -43,7 +44,7 @@ func newTLSFtpClient(t *testing.T, srv *httptest.Server, data FtpConfigData) *Ft
 
 	data.URL = "wss" + strings.TrimPrefix(srv.URL, "https") + "/ws/ftp/"
 	data.ServerURL = srv.URL
-	data.HomeDirectory = t.TempDir()
+	data.HomeDirectory = testutil.CanonicalTempDir(t)
 	data.Logger = logger.NewFtpLogger()
 	fc := NewFtpClient(data)
 	require.NotNil(t, fc)
@@ -97,7 +98,7 @@ func TestNewFtpClient_RefusesACAWithNoCertificate(t *testing.T) {
 	fc := NewFtpClient(FtpConfigData{
 		URL:           "wss://console.invalid/ws/ftp/",
 		ServerURL:     "https://console.invalid",
-		HomeDirectory: t.TempDir(),
+		HomeDirectory: testutil.CanonicalTempDir(t),
 		Logger:        logger.NewFtpLogger(),
 		CaCertPEM:     []byte("not a certificate"),
 	})
@@ -158,7 +159,7 @@ func TestFtpDialerUsesConfiguredProxyWithoutEnvironment(t *testing.T) {
 		http.Error(w, "proxy reached", http.StatusBadGateway)
 	}))
 	defer proxy.Close()
-	fc := NewFtpClient(FtpConfigData{URL: "wss://console.invalid/ws/ftp/", ServerURL: "https://console.invalid", HomeDirectory: t.TempDir(), Logger: logger.NewFtpLogger(), Connection: FtpConnectionConfig{ProxyURL: strings.Replace(proxy.URL, "://", "://user:pass@", 1)}})
+	fc := NewFtpClient(FtpConfigData{URL: "wss://console.invalid/ws/ftp/", ServerURL: "https://console.invalid", HomeDirectory: testutil.CanonicalTempDir(t), Logger: logger.NewFtpLogger(), Connection: FtpConnectionConfig{ProxyURL: strings.Replace(proxy.URL, "://", "://user:pass@", 1)}})
 	require.NotNil(t, fc)
 	require.Error(t, fc.connect())
 	assert.Nil(t, fc.proxy, "the proxy, which carries credentials, must not outlive the dial")
@@ -202,7 +203,7 @@ func TestFtpDialerPreviousAgentUsesEnvironment(t *testing.T) {
 		require.NoError(t, err, "%s", output)
 		return
 	}
-	fc := NewFtpClient(FtpConfigData{URL: "wss://console.invalid/ws/ftp/", HomeDirectory: t.TempDir(), Logger: logger.NewFtpLogger(), Connection: FtpConnectionConfig{UseEnvironment: true}})
+	fc := NewFtpClient(FtpConfigData{URL: "wss://console.invalid/ws/ftp/", HomeDirectory: testutil.CanonicalTempDir(t), Logger: logger.NewFtpLogger(), Connection: FtpConnectionConfig{UseEnvironment: true}})
 	require.NotNil(t, fc)
 	require.NotNil(t, fc.proxy)
 	req, err := http.NewRequest(http.MethodGet, "https://console.invalid/ws/ftp/", nil)
