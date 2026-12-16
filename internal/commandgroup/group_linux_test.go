@@ -115,6 +115,15 @@ func TestCommandGroupAtNamespaceRoot(t *testing.T) {
 	assert.False(t, ContainsCommandGroup("/agent", "/agent2/alpamon-command-x"))
 }
 
+func TestOwnsRememberedGroup(t *testing.T) {
+	const group = "/agent/alpamon-command-fixture"
+	dir := filepath.Join("/sys/fs/cgroup", group)
+	unmarked.Store(dir, struct{}{})
+	t.Cleanup(func() { unmarked.Delete(dir) })
+	assert.True(t, Owns(group))
+	assert.True(t, Owns(group+"/worker"))
+}
+
 func TestCommandGroupMarker(t *testing.T) {
 	root := t.TempDir()
 	const attribute = "user.alpamon.test"
@@ -151,7 +160,8 @@ func TestGroupWithoutMarkerDuringCleanup(t *testing.T) {
 	assert.False(t, ownsGroup(root, group, ""))
 }
 
-func TestGroupStartFallback(t *testing.T) {
+func captureGroupWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
 	var output bytes.Buffer
 	logger := log.Logger
 	log.Logger = zerolog.New(&output)
@@ -160,6 +170,20 @@ func TestGroupStartFallback(t *testing.T) {
 		log.Logger = logger
 		groupWarning = sync.Once{}
 	})
+	return &output
+}
+
+func TestLegacyGroupStartupWarning(t *testing.T) {
+	output := captureGroupWarnings(t)
+	parent := unifiedPath("1:name=systemd:/system.slice/alpamon.service\n")
+	cleanupForParent(parent)
+	cleanupForParent(parent)
+	assert.Equal(t, 1, bytes.Count(output.Bytes(), []byte(`"level":"warn"`)))
+	assert.Contains(t, output.String(), "cgroup v2")
+}
+
+func TestGroupStartFallback(t *testing.T) {
+	output := captureGroupWarnings(t)
 	for _, failure := range []syscall.Errno{syscall.EPERM, syscall.EIO} {
 		root := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(root, "cgroup.controllers"), nil, 0600))

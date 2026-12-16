@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net"
 	"os"
@@ -283,14 +284,18 @@ var (
 	authManagerOnce sync.Once
 )
 
+func newAuthManager(session *scheduler.Session, root fs.FS) *AuthManager {
+	return &AuthManager{
+		pidToSessionMap: make(map[int]*SessionInfo),
+		session:         session,
+		peerCreds:       peerCredentials,
+		systemdPID1:     utils.SystemdBooted(root),
+	}
+}
+
 func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *AuthManager {
 	authManagerOnce.Do(func() {
-		authManager = &AuthManager{
-			pidToSessionMap: make(map[int]*SessionInfo),
-			session:         session,
-			peerCreds:       peerCredentials,
-			systemdPID1:     utils.SystemdPID1(),
-		}
+		authManager = newAuthManager(session, os.DirFS("/"))
 		if group := commandgroup.Path(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
 			authManager.systemdGroup = group
 		}

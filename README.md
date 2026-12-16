@@ -111,9 +111,15 @@ The alpamon service must be running with the socket at `/var/run/alpamon/auth.so
 
 ### Where to run sudo
 
-Run `sudo` in the Websh shell or Alpacon command that started your work. Alpacon decides requests that still match that session, including after a plain `su` that keeps the session ID. If Alpamon recognizes a managed process but cannot match it to a live session, it refuses sudo even when the host would allow it. This can happen in tmux or screen. Retry in a fresh Websh session or Alpacon command.
+Run `sudo` in the Websh shell or Alpacon command that started your work. Alpacon decides requests that still match that session, including after a plain `su` that keeps the session ID. A process that moves to a separate login session outside the managed group, as can happen with `su -`, follows the host's own sudo rules.
 
-On Linux with systemd as PID 1 and cgroup v2, Alpamon can recognize non-root processes that remain in a marked command or Websh cgroup after the session closes or Alpamon restarts. This also applies to manual starts and renamed units. If Alpamon cannot mark the group, it remembers the group only until it is removed or Alpamon restarts. A tracking failure logs one warning per agent run and does not prevent a command or Websh session from starting.
+If Alpamon recognizes a managed process but cannot match it to a live session, it refuses sudo even when the host would allow it. This can happen in tmux or screen. Retry in a fresh Websh session or Alpacon command.
+
+On Linux hosts booted with systemd and using cgroup v2, Alpamon can recognize non-root processes that remain in a marked command or Websh cgroup after the session closes or Alpamon restarts. This also applies when Alpamon runs manually or under a renamed unit. A daemon you start by hand from Websh as a regular user loses sudo when the session ends if it stays in that group. Run long-lived daemons in their own systemd units.
+
+If Alpamon cannot mark a group, it remembers the group only until it is removed or Alpamon restarts. If cgroup v2 is unavailable or tracking fails, Alpamon logs one warning per run. Commands and Websh sessions can still start.
+
+With `block_local_sudo` enabled, Alpamon refuses all local sudo requests it receives.
 
 On PAM-only hosts, a matching `NOPASSWD` rule or a valid cached timestamp can skip authentication and send no request. Outage behavior depends on the installed PAM module and approval plugin.
 

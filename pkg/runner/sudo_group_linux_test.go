@@ -2,11 +2,16 @@ package runner
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net"
+	"os"
 	"os/exec"
+	"reflect"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 
+	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,6 +62,21 @@ func (p ownershipPeer) checkLocal(t *testing.T, am *AuthManager, deny bool) {
 	p.exchange(t, am, "check_user", &check)
 	assert.False(t, check.IsAlpconUser)
 	assert.Equal(t, deny, check.UnmatchedSession)
+}
+
+func TestSudoGroupWiring(t *testing.T) {
+	root := fstest.MapFS{
+		"proc/1/comm":        {Data: []byte("systemd\n")},
+		"run/systemd/system": {Mode: fs.ModeDir},
+	}
+	am := newAuthManager(nil, root)
+	assert.True(t, am.systemdPID1)
+	delete(root, "run/systemd/system")
+	assert.False(t, newAuthManager(nil, root).systemdPID1)
+
+	id := sudoIdentityFor(os.Getpid(), os.Getppid(), sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }})
+	require.NotNil(t, id.process.ownsGroup)
+	assert.Equal(t, reflect.ValueOf(commandgroup.Owns).Pointer(), reflect.ValueOf(id.process.ownsGroup).Pointer())
 }
 
 func TestOwnershipReleaseMatrix(t *testing.T) {

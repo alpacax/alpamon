@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,29 @@ func TestDetectSystemd_Darwin(t *testing.T) {
 		t.Skip("skipping darwin-specific test")
 	}
 	// On macOS, detectSystemd should always return false
-	assert.False(t, detectSystemd(), "detectSystemd() should return false on darwin")
+	assert.False(t, detectSystemd(os.DirFS("/")), "detectSystemd() should return false on darwin")
+}
+
+func TestSystemdBooted(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux init detection")
+	}
+	root := fstest.MapFS{"proc/1/comm": {Data: []byte("systemd\n")}}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "systemctl"), nil, 0700))
+	assert.True(t, detectSystemd(root))
+	assert.False(t, SystemdBooted(root))
+	root["run/systemd/system"] = &fstest.MapFile{}
+	assert.False(t, SystemdBooted(root))
+	root["run/systemd/system"].Mode = os.ModeDir
+	t.Setenv("PATH", t.TempDir())
+	assert.False(t, detectSystemd(root))
+	assert.True(t, SystemdBooted(root))
+	root["proc/1/comm"].Data = []byte("init\n")
+	assert.False(t, SystemdBooted(root))
+	delete(root, "proc/1/comm")
+	assert.False(t, SystemdBooted(root))
 }
 
 func TestEnsureDirectoriesWithRoot(t *testing.T) {

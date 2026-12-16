@@ -187,12 +187,18 @@ func Configure(ctx context.Context, cmd *exec.Cmd) {
 func CleanupEmpty() { cleanupAtStartup() }
 
 var cleanupAtStartup = sync.OnceFunc(func() {
-	parent := Path(os.Getpid())
+	cleanupForParent(Path(os.Getpid()))
+})
+
+func cleanupForParent(parent string) {
 	if parent == "" {
+		groupWarning.Do(func() {
+			log.Warn().Msg("No cgroup v2 path is available. Alpamon cannot track sudo requests by command or Websh cgroup.")
+		})
 		return
 	}
 	cleanupEmpty(filepath.Join("/sys/fs/cgroup", parent), ownershipAttribute)
-})
+}
 
 func cleanupEmpty(base, attribute string) {
 	entries, _ := os.ReadDir(base)
