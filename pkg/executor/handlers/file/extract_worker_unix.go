@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,10 +30,10 @@ const extractWorkerCommand = "extract"
 // srcPath is passed rather than an open descriptor on purpose: opening it here
 // would make the agent resolve a path the requesting user controls, and
 // O_NOFOLLOW only covers the final component.
-func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *syscall.SysProcAttr) error {
+func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *syscall.SysProcAttr, overwrite bool) error {
 	if sysProcAttr == nil {
 		var status bytes.Buffer
-		if utils.RunExtractWorker(ctx, srcPath, destDir, &status, transferProgress(ctx)) != 0 {
+		if utils.RunExtractWorkerWithOverwrite(ctx, srcPath, destDir, &status, transferProgress(ctx), overwrite) != 0 {
 			return extractFailure(status.String())
 		}
 		return nil
@@ -43,7 +44,7 @@ func extractZipAs(ctx context.Context, srcPath, destDir string, sysProcAttr *sys
 		return fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, executable, extractWorkerCommand, srcPath, destDir)
+	cmd := exec.CommandContext(ctx, executable, extractWorkerCommand, srcPath, destDir, strconv.FormatBool(overwrite))
 	cmd.SysProcAttr = sysProcAttr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Second

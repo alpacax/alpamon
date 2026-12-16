@@ -50,7 +50,11 @@ func NewFtpClient(data FtpConfigData) *FtpClient {
 		"User-Agent": {utils.GetUserAgent("alpamon")},
 	}
 
-	homeDir := utils.FromWirePath(data.HomeDirectory)
+	homeDir, err := utils.TransferPath(data.HomeDirectory, false)
+	if err != nil {
+		data.Logger.Debug().Msg("Refusing to open WebFTP session with invalid home directory.")
+		return nil
+	}
 	if runtime.GOOS == "windows" && homeDir == "" {
 		// On Windows alpamon runs as SYSTEM with no privilege demotion,
 		// so an empty home directory would let relative paths resolve
@@ -307,7 +311,13 @@ func (fc *FtpClient) parsePath(path string) (string, error) {
 		return "", fmt.Errorf("invalid argument: path contains null byte")
 	}
 
-	path = utils.FromWirePath(path)
+	if path != "" {
+		native, err := utils.TransferPath(path, false)
+		if err != nil {
+			return "", err
+		}
+		path = native
+	}
 
 	if strings.HasPrefix(path, "~") {
 		path = strings.Replace(path, "~", fc.workingDirectory, 1)

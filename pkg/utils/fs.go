@@ -241,32 +241,34 @@ func FileExists(path string) bool {
 // the user reached some other way, and the file is then treated as not a zip,
 // so nothing is extracted.
 func OpenIfZip(path, ext string) *os.File {
-	return openIfZip(context.Background(), path, ext, nil)
+	f, _, _, _ := openIfZip(context.Background(), path, ext, nil, 0)
+	return f
 }
 
-func openIfZip(ctx context.Context, path, ext string, progress func(int)) *os.File {
+// Only transfers set an entry limit. A refusal must reach the worker as an
+// error so it cannot report the archive as an ordinary successful download.
+func openIfZip(ctx context.Context, path, ext string, progress func(int), entryLimit uint64) (*os.File, *zip.Reader, os.FileInfo, error) {
 	if _, found := nonZipExt[strings.ToLower(ext)]; found {
-		return nil
+		return nil, nil, nil, nil
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|noFollow, 0)
 	if err != nil {
-		return nil
+		return nil, nil, nil, nil
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil
+		return nil, nil, nil, nil
 	}
-	if _, err := zip.NewReader(transferio.ReaderAt(ctx, f, progress), info.Size()); err != nil {
+	input := transferio.ReaderAt(ctx, f, progress)
+	if entryLimit > 0 && zipEntriesExceed(input, info.Size(), entryLimit) {
 		_ = f.Close()
-		return nil
+		return nil, nil, nil, fmt.Errorf("ZIP exceeds the limit of %d entries", entryLimit)
 	}
-	// zip.NewReader reads through ReadAt, which leaves the offset alone, but
-	// the worker reads the descriptor from the start and should not depend on
-	// that detail holding.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	reader, err := zip.NewReader(input, info.Size())
+	if err != nil {
 		_ = f.Close()
-		return nil
+		return nil, nil, nil, nil
 	}
-	return f
+	return f, reader, info, nil
 }

@@ -7,10 +7,21 @@ package testutil
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// CanonicalTempDir returns a directory suitable for a transfer path. On
+// Windows, TempDir can include an 8.3 alias for the runner's user directory.
+func CanonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
 
 // AssertGone fails unless path is absent, which os.Stat reports as
 // os.ErrNotExist. assert.NoFileExists is the shorter spelling but it treats a

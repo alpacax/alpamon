@@ -28,13 +28,21 @@ import (
 // alone, and the download stands.
 // Progress counts bytes read or written. A zero count marks a file boundary.
 func RunExtractWorker(ctx context.Context, srcPath, destDir string, status io.Writer, progress func(int)) int {
+	return RunExtractWorkerWithOverwrite(ctx, srcPath, destDir, status, progress, false)
+}
+
+// RunExtractWorkerWithOverwrite applies the transfer's overwrite choice to each ZIP entry.
+func RunExtractWorkerWithOverwrite(ctx context.Context, srcPath, destDir string, status io.Writer, progress func(int), overwrite bool) int {
 	var err error
 	if ctx.Err() == nil {
-		src := openIfZip(ctx, srcPath, filepath.Ext(srcPath), progress)
+		src, reader, info, openErr := openIfZip(ctx, srcPath, filepath.Ext(srcPath), progress, maxTransferZipEntries)
 		if src != nil {
-			err = unzipFile(ctx, src, destDir, progress)
+			policy := &transferExtraction{source: info, remaining: maxTransferZipBytes, overwrite: overwrite}
+			err = policy.extract(ctx, reader, destDir, progress)
 			// Close before unlinking. Windows opens without FILE_SHARE_DELETE.
 			_ = src.Close()
+		} else if openErr != nil {
+			err = openErr
 		} else if ctx.Err() == nil {
 			return 0
 		}

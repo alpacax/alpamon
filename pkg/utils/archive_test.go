@@ -1088,7 +1088,7 @@ func TestRecheckLinks_OffenderLeftOnDiskOutranksTheOnesRemoved(t *testing.T) {
 	require.NoError(t, os.Chmod(filepath.Join(root, "ro"), 0500))
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "ro"), 0700) })
 
-	rejected, left := recheckLinks(root, []deferredEntry{
+	rejected, left := localOutput(nil).recheckLinks(root, []deferredEntry{
 		{file: &zip.File{FileHeader: zip.FileHeader{Name: "gone"}}, path: filepath.Join(root, "gone")},
 		{file: &zip.File{FileHeader: zip.FileHeader{Name: "ro/stuck"}}, path: filepath.Join(root, "ro", "stuck")},
 	})
