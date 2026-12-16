@@ -308,10 +308,6 @@ func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
 }
 
 func knownSudoDefaults(text string) bool {
-	if strings.Contains(text, "targetpw") || strings.Contains(text, "rootpw") ||
-		strings.Contains(text, "runaspw") || strings.Contains(text, "case_insensitive_group") {
-		return false
-	}
 	binding, options, ok := strings.Cut(strings.TrimPrefix(text, "Defaults"), " ")
 	if !ok || (binding != "" && (len(binding) < 2 || !strings.ContainsRune(":@!>", rune(binding[0])))) {
 		return false

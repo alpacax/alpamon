@@ -86,7 +86,7 @@ func TestLocalSudoPolicy(t *testing.T) {
 		{"combined default", suse + "Defaults env_reset,targetpw", "custom sudo defaults"},
 		{"separate setting", suse + "Defaults:%wheel rootpw", "custom sudo defaults"},
 		{"additional setting", suse + "Defaults:other !runaspw", "custom sudo defaults"},
-		{"custom prompt", suse + "Defaults passprompt=targetpw", "custom sudo defaults"},
+		{"custom prompt", suse + "Defaults passprompt=targetpw", onlyGrant},
 		{"standalone setting", "Defaults targetpw", "custom sudo defaults"},
 		{"host passwordless", "Defaults targetpw\nALL ALL=(ALL) NOPASSWD: ALL", hostGrant},
 		{"additional grant", suse + "alice ALL=(ALL) /usr/bin/id", hostGrant},
@@ -111,12 +111,32 @@ func TestLocalSudoPolicyLines(t *testing.T) {
 		{"bob ALL=(root) /usr/bin/echo case_insensitive_group", onlyGrant},
 		{"Defaults rootpw", "custom sudo defaults"},
 		{"Defaults:bob rootpw", "custom sudo defaults"},
-		{"Defaults passprompt=\"Enter rootpw here\"", "custom sudo defaults"},
+		{"Defaults passprompt=\"Enter rootpw here\"", onlyGrant},
+		{"Defaults:targetpw_admin use_pty", onlyGrant},
+		{"Defaults!/usr/local/bin/rootpw-check use_pty\nbob ALL=(root) /usr/local/bin/rootpw-check", onlyGrant},
+		{"Defaults!/usr/local/bin/rootpw-check use_pty\nalice ALL=(root) /usr/local/bin/rootpw-check", hostGrant},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			m := sudoFiles()
 			m.files[sudoersPath] += tc.line + "\n"
 			checkLocalGrant(t, m, localStatus, tc.reason)
+		})
+	}
+}
+
+func TestLocalSudoDefaultsSettings(t *testing.T) {
+	for _, name := range []string{"targetpw", "rootpw", "runaspw", "case_insensitive_group"} {
+		t.Run(name, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoersPath] += "@include /etc/local-policy\n"
+			for _, binding := range []string{"", ":alice", "@host", "!/usr/bin/id", ">root"} {
+				for _, prefix := range []string{"", "!", "use_pty,", "use_pty,!"} {
+					line := "Defaults" + binding + " " + prefix + name
+					assert.False(t, knownSudoDefaults(line), line)
+					m.files["/etc/local-policy"] = line + "\n"
+					checkLocalGrant(t, m, localStatus, "custom sudo defaults")
+				}
+			}
 		})
 	}
 }
@@ -547,7 +567,7 @@ func TestLocalSudoPolicyOptions(t *testing.T) {
 		{"alpacon", "%users ALL=(ALL) ALL\nDefaults case_insensitive_group", hostGrant},
 		{"alpacon", "Defaults use_pty,!case_insensitive_group", "custom sudo defaults"},
 		{"alpacon", "Defaults case_insensitive_group", "custom sudo defaults"},
-		{"alpacon", "Defaults:alice env_keep += \"case_insensitive_group\"", "custom sudo defaults"},
+		{"alpacon", "Defaults:alice env_keep += \"case_insensitive_group\"", onlyGrant},
 		{"alpacon", "Defaults:alice !case_insensitive_group", "custom sudo defaults"},
 		{"alpacon", "Defaults case_insensitive_group=invalid", "custom sudo defaults"},
 		{"alpacon", "Defaults:%USERS !targetpw", "custom sudo defaults"},
