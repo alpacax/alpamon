@@ -27,6 +27,14 @@ func TestTransferZipWindowsNames(t *testing.T) {
 	}
 }
 
+func TestTransferZipWindowsDirectories(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: `empty\`}, {name: `d\`}, {name: `d\file`, body: "data"}})
+	var status bytes.Buffer
+	require.Zero(t, RunExtractWorker(t.Context(), src, dest, &status, nil), status.String())
+	assert.DirExists(t, filepath.Join(dest, "empty"))
+	assert.FileExists(t, filepath.Join(dest, "d", "file"))
+}
+
 func TestTransferZipJunction(t *testing.T) {
 	src, dest := newZipFixture(t, []zipEntry{{name: "first", body: "data"}, {name: "alias/file", body: "new"}})
 	require.NoError(t, os.Mkdir(filepath.Join(dest, "target"), 0700))
@@ -39,6 +47,36 @@ func TestTransferZipJunction(t *testing.T) {
 	for _, name := range []string{"first", "target/file"} {
 		_, err := os.Lstat(filepath.Join(dest, name))
 		assert.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
+func TestTransferZipOutputDirectory(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "dest")
+		other := filepath.Join(dir, "other")
+		require.NoError(t, os.Mkdir(other, 0700))
+		require.NoError(t, os.Mkdir(dest, 0700))
+		root, err := os.OpenRoot(dest)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = root.Close() })
+		out := rootedOutput(&transferExtraction{overwrite: overwrite}, root)
+		require.NoError(t, out.mkdirAllInside(make(extractionDirs), ".", "child", "child"))
+		require.NoError(t, os.Remove(filepath.Join(dest, "child")))
+		cmd := exec.CommandContext(t.Context(), "cmd.exe", "/d", "/c", "mklink", "/j", "child", `..\other`)
+		cmd.Dir = dest
+		log, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(log))
+		f, err := out.openOutput(filepath.Join("child", "file"), 0600)
+		if f != nil {
+			_ = f.Close()
+		}
+		assert.Error(t, err)
+		assert.Error(t, out.symlink("file", filepath.Join("child", "link")))
+		for _, name := range []string{"file", "link"} {
+			_, err = os.Lstat(filepath.Join(other, name))
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		}
 	}
 }
 

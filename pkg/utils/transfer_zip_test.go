@@ -27,6 +27,28 @@ func TestTransferZipWindowsGrammar(t *testing.T) {
 	}
 }
 
+func TestWindowsZipDirectoryMarker(t *testing.T) {
+	entry := &zip.File{FileHeader: zip.FileHeader{Name: `d\`}}
+	require.True(t, prepareWindowsMember(entry))
+	assert.True(t, entry.FileInfo().IsDir())
+	entry.Name = `file\`
+	entry.UncompressedSize64 = 1
+	assert.False(t, prepareWindowsMember(entry))
+}
+
+func TestTransferZipCasePolicy(t *testing.T) {
+	dir := t.TempDir()
+	x := &transferExtraction{}
+	for _, other := range []string{"item", "item/file"} {
+		r := &zip.Reader{File: []*zip.File{
+			{FileHeader: zip.FileHeader{Name: "Item"}},
+			{FileHeader: zip.FileHeader{Name: other}},
+		}}
+		assert.ErrorIs(t, x.checkMembers(t.Context(), r, dir, true), os.ErrExist)
+		assert.NoError(t, x.checkMembers(t.Context(), r, dir, false))
+	}
+}
+
 func TestTransferZipMemberSpellings(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"./a.txt", "a.txt"},

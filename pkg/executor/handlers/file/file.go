@@ -235,6 +235,7 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 		sysProcAttr, _, err := h.demoteWithHomeDir(args.Username, args.Groupname, true, args.HomeDirectory)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to demote user.")
+			h.statFileTransfer(ctx, 1, upload, err.Error(), args)
 			return 1, err.Error(), nil
 		}
 		code, message = h.fileDownload(ctx, args, sysProcAttr)

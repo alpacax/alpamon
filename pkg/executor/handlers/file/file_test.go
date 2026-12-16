@@ -586,6 +586,23 @@ func TestWindowsTransferFailedStat(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		path, want = "bad\x00path", "null byte"
 	}
+	args := &common.CommandArgs{Files: []common.File{{Path: path, URL: "/transfer/", Type: "text", Content: "data"}}}
+	checkFailedTransferStat(t, args, nil, want)
+}
+
+func TestSingleDownloadFailedStat(t *testing.T) {
+	args := &common.CommandArgs{Path: "file", URL: "/transfer/", HomeDirectory: "/C:/dir/../home"}
+	var demoteErr error
+	want := "invalid Windows transfer path"
+	if runtime.GOOS != "windows" {
+		want = "invalid account"
+		demoteErr = errors.New(want)
+	}
+	checkFailedTransferStat(t, args, demoteErr, want)
+}
+
+func checkFailedTransferStat(t *testing.T, args *common.CommandArgs, demoteErr error, want string) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		previous, queue := config.GlobalSettings, scheduler.Rqueue
 		t.Cleanup(func() { config.GlobalSettings, scheduler.Rqueue = previous, queue })
@@ -607,8 +624,7 @@ func TestWindowsTransferFailedStat(t *testing.T) {
 		reporters := scheduler.StartReporters(&scheduler.Session{BaseURL: "https://example.test", Client: client}, agent.NewContextManager())
 		defer func() { require.NoError(t, reporters.Shutdown(time.Second)) }()
 		h := NewFileHandler(nil, nil)
-		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
-		args := &common.CommandArgs{Files: []common.File{{Path: path, URL: "/transfer/", Type: "text", Content: "data"}}}
+		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, demoteErr }
 		code, _, err := h.Execute(t.Context(), common.Download.String(), args)
 		require.NoError(t, err)
 		assert.Equal(t, 1, code)

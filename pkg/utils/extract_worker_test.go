@@ -308,3 +308,30 @@ func TestTransferZipConcurrentCreate(t *testing.T) {
 		assert.Equal(t, "other writer", string(got))
 	}
 }
+
+func TestTransferZipReplacementIdentity(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: "item", body: "new"}})
+	before, err := os.ReadFile(src)
+	require.NoError(t, err)
+	info, err := os.Stat(src)
+	require.NoError(t, err)
+	reader, err := zip.NewReader(bytes.NewReader(before), int64(len(before)))
+	require.NoError(t, err)
+	x := &transferExtraction{source: info, overwrite: true, remaining: maxTransferZipBytes}
+	require.NoError(t, x.preflight(t.Context(), reader, dest))
+	path := filepath.Join(dest, "item")
+	require.NoError(t, os.Link(src, path))
+	root, err := os.OpenRoot(dest)
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+	for out, name := range map[*extractionOutput]string{localOutput(x): path, rootedOutput(x, root): "item"} {
+		f, err := out.openOutput(name, 0600)
+		if f != nil {
+			_ = f.Close()
+		}
+		assert.ErrorContains(t, err, "source archive")
+	}
+	got, err := os.ReadFile(src)
+	require.NoError(t, err)
+	assert.Equal(t, before, got)
+}

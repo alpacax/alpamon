@@ -198,6 +198,20 @@ func validWindowsZipName(name string) bool {
 	return validWindowsComponents(strings.TrimSuffix(name, "/"), true)
 }
 
+func prepareWindowsMember(f *zip.File) bool {
+	if !validWindowsZipName(f.Name) {
+		return false
+	}
+	// archive/zip recognizes a trailing slash as a directory marker.
+	if strings.HasSuffix(f.Name, `\`) {
+		if f.UncompressedSize64 != 0 {
+			return false
+		}
+		f.Name = strings.TrimSuffix(f.Name, `\`) + "/"
+	}
+	return true
+}
+
 func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root string) error {
 	// The worker normally extracts beside the archive. If the caller supplies
 	// a new directory, check its volume before making the directory.
@@ -220,16 +234,21 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		return err
 	}
 
+	return x.checkMembers(ctx, r, root, x.exclusive() && zipNamesFoldCase(dir))
+}
+
+func (x *transferExtraction) checkMembers(ctx context.Context, r *zip.Reader, root string, foldCase bool) error {
 	// Lstat cannot see collisions between entries in the same ZIP.
 	var members map[string]bool
 	if x.exclusive() {
 		members = make(map[string]bool, len(r.File))
 	}
+	host := localOutput(x)
 	for _, f := range r.File {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if runtime.GOOS == "windows" && !validWindowsZipName(f.Name) {
+		if runtime.GOOS == "windows" && !prepareWindowsMember(f) {
 			return fmt.Errorf("illegal file path in zip: %q", f.Name)
 		}
 		path, err := zipEntryPath(root, f)
@@ -241,7 +260,7 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		}
 		if x.exclusive() {
 			key := filepath.Clean(f.Name)
-			if runtime.GOOS == "windows" {
+			if foldCase {
 				key = strings.ToUpper(key)
 			}
 			isDir := f.FileInfo().IsDir()
@@ -250,7 +269,7 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 			}
 			members[key] = isDir
 		}
-		if err := extractionDirs(nil).mkdirAllInside(root, filepath.Dir(path), f.Name); err != nil {
+		if err := host.mkdirAllInside(nil, root, filepath.Dir(path), f.Name); err != nil {
 			return err
 		}
 		fi, err := os.Lstat(path)
