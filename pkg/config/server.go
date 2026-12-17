@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -74,29 +76,72 @@ func ReadServer(path string) (*ServerConfig, error) {
 }
 
 // ReadSSL reads the [ssl] section (verify, ca_cert) from path. Best-effort: a
-// missing file/section/key yields the secure default verify=true and no CA, so
+// missing or invalid verify key defaults to true independently of ca_cert, so
 // callers can use it as a sane TLS baseline. Recovery paths (unregister,
 // register --force) use it so the DELETE to a server speaks that server's own
 // TLS settings rather than whatever flags the current invocation defaulted to.
 func ReadSSL(path string) (verify bool, caCert string) {
-	verify = true
 	f, err := ini.Load(path)
 	if err != nil {
-		return verify, ""
+		return true, ""
 	}
+	verify, _, caCert = readSSL(f)
+	return verify, caCert
+}
+
+func readSSL(f *ini.File) (verify, explicit bool, caCert string) {
+	verify = true
 	section, err := f.GetSection("ssl")
 	if err != nil {
-		return verify, ""
+		return true, false, ""
 	}
 	if k, err := section.GetKey("verify"); err == nil {
 		if b, perr := k.Bool(); perr == nil {
-			verify = b
+			verify, explicit = b, true
 		}
 	}
 	if k, err := section.GetKey("ca_cert"); err == nil {
 		caCert = strings.TrimSpace(k.String())
 	}
-	return verify, caCert
+	return verify, explicit, caCert
+}
+
+// UpgradeTLS reads the file the next start would use. An empty server URL
+// means the upgrade does not change the host's verification policy.
+func (s Settings) UpgradeTLS() (path, serverURL, caCert string, err error) {
+	path = s.ConfigPath
+	if len(s.configFiles) != 0 {
+		path = firstConfigFile(s.configFiles)
+		if path == "" {
+			return s.ConfigPath, "", "", errors.New("no configuration file")
+		}
+	} else if path == "" {
+		// Library callers without a file-backed configuration.
+		return "", "", "", nil
+	}
+	f, err := ini.Load(path)
+	if err != nil {
+		return path, "", "", err
+	}
+	_, explicit, caCert := readSSL(f)
+	if explicit {
+		return path, "", "", nil
+	}
+	u, err := url.Parse(f.Section("server").Key("url").String())
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return path, "", "", errors.New("invalid server URL")
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return path, "", "", errors.New("invalid server port")
+		}
+	}
+	if u.Scheme == "http" {
+		return path, "", "", nil
+	}
+	// The probe needs only the origin. Keep userinfo, path and query out of both requests.
+	origin := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	return path, origin.String(), caCert, nil
 }
 
 // RenderConf produces the alpamon.conf body for the given server identity and

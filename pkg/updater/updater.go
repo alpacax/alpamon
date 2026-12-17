@@ -100,6 +100,9 @@ func ReleaseSelfUpdateLatch() {
 // SelfUpdate downloads the requested binary from the package host,
 // verifies its checksum, and replaces the current binary.
 func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
+	if err := CheckUpgradeTLS(ctx); err != nil {
+		return err
+	}
 	if !AcquireUpgradeLatch() {
 		return ErrSelfUpdateInProgress
 	}

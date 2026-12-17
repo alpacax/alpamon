@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -54,6 +55,40 @@ func TestReadServer_Errors(t *testing.T) {
 func TestReadServer_NonexistentFile(t *testing.T) {
 	_, err := ReadServer(filepath.Join(t.TempDir(), "does-not-exist.conf"))
 	assert.Error(t, err)
+}
+
+func TestReadSSLParity(t *testing.T) {
+	level := zerolog.GlobalLevel()
+	t.Cleanup(func() { zerolog.SetGlobalLevel(level) })
+	bundle := filepath.Join(t.TempDir(), "bundle.pem")
+	require.NoError(t, os.WriteFile(bundle, nil, 0600))
+	for _, tc := range []struct {
+		value            string
+		verify, explicit bool
+	}{
+		{"", true, false}, {"verify =", true, false}, {"verify = typo", true, false},
+		{"verify = true", true, true}, {"verify = on", true, true},
+		{"verify = false", false, true}, {"verify = 0", false, true},
+		{"verify = true\nverify = off", false, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			path := writeServerConf(t, "[server]\nurl = https://localhost\nid = test\nkey = test\n[ssl]\nca_cert = "+bundle+"\n"+tc.value)
+			verify, ca := ReadSSL(path)
+			assert.Equal(t, tc.verify, verify)
+			assert.Equal(t, bundle, ca)
+			settings := LoadConfig([]string{path}, "/ws", "/control")
+			assert.Equal(t, tc.explicit && verify, settings.SSLVerify)
+			selected, server, roots, err := settings.UpgradeTLS()
+			require.NoError(t, err)
+			assert.Equal(t, path, selected)
+			if tc.explicit {
+				assert.Empty(t, server)
+			} else {
+				assert.Equal(t, "https://localhost", server)
+				assert.Equal(t, ca, roots)
+			}
+		})
+	}
 }
 
 func TestRenderConf_RoundTripsThroughReadServer(t *testing.T) {

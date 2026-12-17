@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -163,9 +162,7 @@ func (pc *PtyClient) initializeSession(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		Proxy:            utils.WebsocketProxy,
 		HandshakeTimeout: handshakeTimeout,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-		},
+		TLSClientConfig:  websocketTLSConfig(),
 	}
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
 	pc.conn, _, err = bounded.DialContext(ctx, sanitizedURL, pc.requestHeader)

@@ -33,17 +33,24 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 	}
 	report.ToVersion = strings.TrimPrefix(tag, "v")
 
+	current := sameVersion(version.Version, tag)
+	if !current {
+		if err := updater.CheckUpgradeTLS(ctx); err != nil {
+			return h.failPinned(report, err, "")
+		}
+	}
+
 	// Before the already-at-target shortcut: a request for the version just
 	// installed must not claim success while that attempt is still pending.
 	if err := updater.CheckNoPending(h.serviceManager, h.now()); err != nil {
 		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
 	}
 
-	if sameVersion(version.Version, tag) {
+	if current {
 		report.Outcome = updater.OutcomeSucceeded
 		report.Detail = "already running the target version"
 		updater.SendReport(h.apiSession, report)
-		return 0, fmt.Sprintf("Already running %s.", tag), nil
+		return 0, withTLSNotice(ctx, fmt.Sprintf("Already running %s.", tag)), nil
 	}
 
 	log.Info().Str("target", tag).Str("attempt_id", target.AttemptID).Msg("Pinned upgrade requested.")
@@ -80,6 +87,11 @@ func (h *SystemHandler) failPinned(report updater.Report, err error, output stri
 		report.Detail = err.Error()
 	}
 	updater.SendReport(h.apiSession, report)
+
+	var refusal *updater.TLSPreflightError
+	if errors.As(err, &refusal) {
+		return 1, refusal.Error(), err
+	}
 
 	msg := fmt.Sprintf("Upgrade to %s failed (%s): %v", report.ToVersion, report.ErrorClass, err)
 	if output = strings.TrimRight(output, "\n"); output != "" {

@@ -56,24 +56,31 @@ func transport() *http.Transport {
 // read or holds no PEM certificate, it returns the error with a transport that trusts no CA.
 // It honors HTTPS_PROXY, HTTP_PROXY and NO_PROXY; with none of them set it dials directly.
 func NewTransport() (*http.Transport, error) {
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-	}
-	var err error
-	if config.GlobalSettings.CaCert != "" {
-		tlsConfig.RootCAs = x509.NewCertPool()
-		var caCert []byte
-		if caCert, err = os.ReadFile(config.GlobalSettings.CaCert); err == nil && !tlsConfig.RootCAs.AppendCertsFromPEM(caCert) {
-			err = errors.New("no PEM certificate found in the CA file")
-		}
-	}
-
+	tlsConfig, err := NewTLSConfig(config.GlobalSettings.SSLVerify, config.GlobalSettings.CaCert)
 	return &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		TLSClientConfig:     tlsConfig,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
 		IdleConnTimeout:     idleConnTimeout,
 	}, err
+}
+
+// NewTLSConfig replaces system roots when a bundle is configured. A failed
+// load leaves an empty pool so even a caller retaining the config fails closed.
+func NewTLSConfig(verify bool, caCert string) (*tls.Config, error) {
+	cfg := &tls.Config{InsecureSkipVerify: !verify}
+	if !verify || caCert == "" {
+		return cfg, nil
+	}
+	cfg.RootCAs = x509.NewCertPool()
+	data, err := os.ReadFile(caCert)
+	if err != nil {
+		return cfg, err
+	}
+	if !cfg.RootCAs.AppendCertsFromPEM(data) {
+		return cfg, errors.New("no PEM certificate found in the CA file")
+	}
+	return cfg, nil
 }
 
 // WithoutKeepAlives returns a copy of rt that opens a fresh connection per request.

@@ -81,6 +81,14 @@ func isAuthRejection(err error) bool {
 	}
 }
 
+func websocketTLSConfig() *tls.Config {
+	cfg, err := utils.NewTLSConfig(config.GlobalSettings.SSLVerify, config.GlobalSettings.CaCert)
+	if err != nil {
+		log.Error().Msg("Failed to load the WebSocket CA certificate.")
+	}
+	return cfg
+}
+
 // dialWebsocket opens one connection to url. A handshake the server answered
 // and rejected comes back as a *handshakeError, so the caller can tell a
 // refused credential from an unreachable server. Only the status is kept:
@@ -94,9 +102,7 @@ func dialWebsocket(ctx context.Context, url string, header http.Header) (*websoc
 		Proxy:            utils.WebsocketProxy,
 		NetDialContext:   (&net.Dialer{Control: setTCPUserTimeout}).DialContext,
 		HandshakeTimeout: handshakeTimeout,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-		},
+		TLSClientConfig:  websocketTLSConfig(),
 	}
 
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
