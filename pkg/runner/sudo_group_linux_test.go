@@ -19,7 +19,7 @@ import (
 type ownershipPeer struct {
 	group, uid  string
 	sid, parent int
-	owns        func(string) bool
+	owner       func(string) string
 }
 
 func (p ownershipPeer) exchange(t *testing.T, am *AuthManager, kind string, response any) {
@@ -32,7 +32,7 @@ func (p ownershipPeer) exchange(t *testing.T, am *AuthManager, kind string, resp
 			parent:    func(i int) (int, bool) { return parent, i == pid },
 			group:     func(int) string { return p.group },
 			uid:       func(int) string { return p.uid },
-			ownsGroup: p.owns,
+			ownerPath: p.owner,
 		})
 	}
 	client, agent := net.Pipe()
@@ -64,6 +64,15 @@ func (p ownershipPeer) checkLocal(t *testing.T, am *AuthManager, deny bool) {
 	assert.Equal(t, deny, check.UnmatchedSession)
 }
 
+func testGroupOwner(group string) func(string) string {
+	return func(path string) string {
+		if inSudoCommandGroup(path, group) {
+			return group
+		}
+		return ""
+	}
+}
+
 func TestSudoGroupWiring(t *testing.T) {
 	root := fstest.MapFS{
 		"proc/1/comm":        {Data: []byte("systemd\n")},
@@ -75,8 +84,8 @@ func TestSudoGroupWiring(t *testing.T) {
 	assert.False(t, newAuthManager(nil, root).systemdPID1)
 
 	id := sudoIdentityFor(os.Getpid(), os.Getppid(), sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }})
-	require.NotNil(t, id.process.ownsGroup)
-	assert.Equal(t, reflect.ValueOf(commandgroup.Owns).Pointer(), reflect.ValueOf(id.process.ownsGroup).Pointer())
+	require.NotNil(t, id.process.ownerPath)
+	assert.Equal(t, reflect.ValueOf(commandgroup.Owner).Pointer(), reflect.ValueOf(id.process.ownerPath).Pointer())
 }
 
 func TestOwnershipReleaseMatrix(t *testing.T) {
@@ -103,11 +112,12 @@ func TestOwnershipReleaseMatrix(t *testing.T) {
 						owner.SessionID = holdTestSession
 					}
 					am.pidToSessionMap[owner.PID] = owner
-					peer := ownershipPeer{group: group, uid: "1000", sid: 900, parent: 1, owns: func(path string) bool {
+					peer := ownershipPeer{group: group, uid: "1000", sid: 900, parent: 1, owner: func(path string) string {
 						if assert.True(t, am.mu.TryLock()) {
 							am.mu.Unlock()
 						}
-						return inSudoCommandGroup(path, group)
+						assert.True(t, inSudoCommandGroup(path, group))
+						return group
 					}}
 					if phase == "checked-restart" {
 						before := peer
@@ -144,12 +154,13 @@ func TestSudoGroupScope(t *testing.T) {
 		{"SSH after daemon restart without systemd", "1000", group, false, false},
 		{"different unit", "1000", "/system.slice/other.service", true, false},
 		{"unplaced", "1000", "/user.slice", true, false},
-		{"unknown uid", "", group, true, false},
+		{"unknown uid", "", group, true, true},
+		{"other unit without uid", "", "/system.slice/other.service", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			am := newTestAuthManager()
 			am.systemdPID1 = tc.systemd
-			peer := ownershipPeer{uid: tc.uid, group: tc.path, sid: 900, parent: 1, owns: func(path string) bool { return path == group }}
+			peer := ownershipPeer{uid: tc.uid, group: tc.path, sid: 900, parent: 1, owner: testGroupOwner(group)}
 			peer.checkLocal(t, am, tc.deny)
 			am.sudoStopped = true
 			peer.checkLocal(t, am, tc.deny)
@@ -160,19 +171,31 @@ func TestSudoGroupScope(t *testing.T) {
 func TestSudoGroupRechecksMembership(t *testing.T) {
 	am := newTestAuthManager()
 	am.systemdPID1 = true
-	group := "/alpamon-command-test"
+	const group = "/alpamon-command-test"
+	current := group + "/a"
+	next := group + "/b"
+	start := uint64(42)
 	id := observeSudoIdentity(900, 1, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
 		unified: true,
-		start:   func(int) (uint64, bool) { return 42, false },
+		start:   func(int) (uint64, bool) { return start, false },
 		sid:     func(int) (int, bool) { return 900, true },
 		parent:  func(int) (int, bool) { return 1, true },
 		uid:     func(int) string { return "1000" },
-		group:   func(int) string { return group },
-		ownsGroup: func(string) bool {
-			group = "/system.slice/other.service"
-			return true
+		group:   func(int) string { return current },
+		ownerPath: func(path string) string {
+			current = next
+			assert.Equal(t, group+"/a", path)
+			return group
 		},
 	})
+	assert.True(t, am.ownsSudoGroup(id))
+	next = "/system.slice/other.service"
+	assert.False(t, am.ownsSudoGroup(id))
+	next = group + "2/worker"
+	assert.False(t, am.ownsSudoGroup(id))
+	next = group
+	assert.True(t, am.ownsSudoGroup(id))
+	start++
 	assert.False(t, am.ownsSudoGroup(id))
 }
 
@@ -192,7 +215,7 @@ func TestSudoGroupKeepsLiveRoutes(t *testing.T) {
 				am.systemdPID1 = true
 				owner := am.pidToSessionMap[holdTestPPID]
 				owner.groupPath, owner.processStart = "/alpamon-command-test", 42
-				peer := ownershipPeer{uid: "1000", group: owner.groupPath, sid: tc.sid, parent: tc.parent, owns: func(string) bool { t.Error("unexpected group read"); return true }}
+				peer := ownershipPeer{uid: "1000", group: owner.groupPath, sid: tc.sid, parent: tc.parent, owner: func(string) string { t.Error("unexpected group read"); return "" }}
 				var check IsAlpconResponse
 				peer.exchange(t, am, "check_user", &check)
 				assert.True(t, check.IsAlpconUser)
@@ -220,7 +243,7 @@ func TestSudoGroupDuringTerminalClose(t *testing.T) {
 		_, found := am.LookupPID(cmd.Process.Pid)
 		require.False(t, found)
 		require.False(t, cleaned)
-		peer := ownershipPeer{uid: "1000", sid: 900, parent: 1, group: owner.groupPath, owns: func(path string) bool { return path == owner.groupPath }}
+		peer := ownershipPeer{uid: "1000", sid: 900, parent: 1, group: owner.groupPath, owner: testGroupOwner(owner.groupPath)}
 		peer.checkLocal(t, am, true)
 	}
 	pc.close()

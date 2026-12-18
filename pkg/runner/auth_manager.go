@@ -1259,11 +1259,12 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 // ownsSudoGroup runs outside mu for requests without a live route. A group
 // can require a refusal, but cannot supply an approval route.
 func (am *AuthManager) ownsSudoGroup(id sudoIdentity) bool {
-	if !am.systemdPID1 || !id.process.unified || id.processUID == "" || id.processUID == "0" ||
-		id.invalid || id.releaseFallback || id.group == "" || id.validateGroup == nil || id.process.ownsGroup == nil {
+	if !am.systemdPID1 || !id.process.unified || id.processUID == "0" ||
+		id.invalid || id.releaseFallback || id.group == "" || id.validateGroup == nil || id.process.ownerPath == nil {
 		return false
 	}
-	return id.process.ownsGroup(id.group) && id.validateGroup(id.group)
+	owner := id.process.ownerPath(id.group)
+	return owner != "" && id.validateGroup(owner)
 }
 
 func (am *AuthManager) retiredCommandGroup(id sudoIdentity, hasLiveOwner bool) bool {
@@ -1473,13 +1474,13 @@ func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {
 		sid:       sessionID,
 		parent:    parentPID,
 		group:     commandgroup.Path,
-		ownsGroup: commandgroup.Owns,
+		ownerPath: commandgroup.Owner,
 		uid:       sudoProcessUID,
 	})
 }
 
 type sudoProcessView struct {
-	ownsGroup func(string) bool
+	ownerPath func(string) string
 	unified   bool
 	start     func(int) (uint64, bool)
 	sid       func(int) (int, bool)

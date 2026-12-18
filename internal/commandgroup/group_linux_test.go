@@ -120,8 +120,8 @@ func TestOwnsRememberedGroup(t *testing.T) {
 	dir := filepath.Join("/sys/fs/cgroup", group)
 	unmarked.Store(dir, struct{}{})
 	t.Cleanup(func() { unmarked.Delete(dir) })
-	assert.True(t, Owns(group))
-	assert.True(t, Owns(group+"/worker"))
+	assert.Equal(t, group, Owner(group))
+	assert.Equal(t, group, Owner(group+"/worker"))
 }
 
 func TestCommandGroupMarker(t *testing.T) {
@@ -130,16 +130,19 @@ func TestCommandGroupMarker(t *testing.T) {
 	const group = "/old/agent/alpamon-command-x"
 	dir := filepath.Join(root, group)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "worker", prefix+"nested"), 0700))
-	assert.False(t, ownsGroup(root, group, attribute))
+	assert.Empty(t, owner(root, group, attribute))
 	for _, value := range [][]byte{{0}, {1, 0}, {1}} {
 		require.NoError(t, unix.Setxattr(dir, attribute, value, 0))
-		want := len(value) == 1 && value[0] == 1
-		assert.Equal(t, want, ownsGroup(root, group, attribute))
-		assert.Equal(t, want, ownsGroup(root, group+"/worker/"+prefix+"nested", attribute))
+		want := ""
+		if len(value) == 1 && value[0] == 1 {
+			want = group
+		}
+		assert.Equal(t, want, owner(root, group, attribute))
+		assert.Equal(t, want, owner(root, group+"/worker/"+prefix+"nested", attribute))
 	}
-	assert.False(t, ownsGroup(root, group+"2", attribute))
-	assert.False(t, ownsGroup(root, group+"/../alpamon-command-x", attribute))
-	assert.False(t, ownsGroup(root, "old/agent/alpamon-command-x", attribute))
+	assert.Empty(t, owner(root, group+"2", attribute))
+	assert.Empty(t, owner(root, group+"/../alpamon-command-x", attribute))
+	assert.Empty(t, owner(root, "old/agent/alpamon-command-x", attribute))
 }
 
 func TestGroupWithoutMarkerDuringCleanup(t *testing.T) {
@@ -149,15 +152,15 @@ func TestGroupWithoutMarkerDuringCleanup(t *testing.T) {
 	require.NotEmpty(t, group)
 	child := filepath.Join(root, group, "worker")
 	require.NoError(t, os.Mkdir(child, 0700))
-	assert.True(t, ownsGroup(root, group, ""))
-	assert.True(t, ownsGroup(root, group+"/worker", ""))
-	assert.False(t, ownsGroup(root, group+"2", ""))
+	assert.Equal(t, group, owner(root, group, ""))
+	assert.Equal(t, group, owner(root, group+"/worker", ""))
+	assert.Empty(t, owner(root, group+"2", ""))
 	finish()
-	assert.True(t, ownsGroup(root, group, ""))
+	assert.Equal(t, group, owner(root, group, ""))
 	require.NoError(t, os.Remove(child))
 	_, _, cleanup := prepare(t.Context(), "/", root, "", os.MkdirTemp)
 	defer cleanup()
-	assert.False(t, ownsGroup(root, group, ""))
+	assert.Empty(t, owner(root, group, ""))
 }
 
 func captureGroupWarnings(t *testing.T) *bytes.Buffer {
@@ -183,12 +186,14 @@ func TestLegacyGroupStartupWarning(t *testing.T) {
 }
 
 func TestGroupStartFallback(t *testing.T) {
+	const attribute = "user.alpamon.test"
 	output := captureGroupWarnings(t)
-	for _, failure := range []syscall.Errno{syscall.EPERM, syscall.EIO} {
+	for _, failure := range []syscall.Errno{syscall.EIO, syscall.EPERM} {
 		root := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(root, "cgroup.controllers"), nil, 0600))
-		ctx, group, finish := prepare(t.Context(), "/", root, "", os.MkdirTemp)
+		ctx, group, finish := prepare(t.Context(), "/", root, attribute, os.MkdirTemp)
 		require.NotEmpty(t, group)
+		require.Empty(t, output.String())
 		fallback := false
 		ctx = WithGroupFallback(ctx, func() { fallback = true })
 		cmd := exec.CommandContext(ctx, "true")
@@ -211,7 +216,7 @@ func TestGroupStartFallback(t *testing.T) {
 			assert.Equal(t, 1, attempts)
 		}
 		finish()
-		assert.False(t, ownsGroup(root, group, ""))
+		assert.Empty(t, owner(root, group, attribute))
 	}
 	assert.Equal(t, 1, bytes.Count(output.Bytes(), []byte(`"level":"warn"`)))
 }

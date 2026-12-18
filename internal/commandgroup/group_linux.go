@@ -31,29 +31,25 @@ func warnGroup() {
 	})
 }
 
-// Owns reports whether a path belongs to one of our launch groups, even
-// when the agent's own parent has changed since the group was created.
-func Owns(group string) bool {
-	return ownsGroup("/sys/fs/cgroup", group, ownershipAttribute)
+// Owner returns the nearest owning launch group, or an empty string.
+func Owner(group string) string {
+	return owner("/sys/fs/cgroup", group, ownershipAttribute)
 }
 
-func ownsGroup(root, group, attribute string) bool {
+func owner(root, group, attribute string) string {
 	if !filepath.IsAbs(group) || filepath.Clean(group) != group {
-		return false
+		return ""
 	}
 	for path := group; path != "/"; path = filepath.Dir(path) {
 		if !strings.HasPrefix(filepath.Base(path), prefix) {
 			continue
 		}
 		dir := filepath.Join(root, path)
-		if _, ok := unmarked.Load(dir); ok {
-			return true
-		}
-		if hasMarker(dir, attribute) {
-			return true
+		if _, ok := unmarked.Load(dir); ok || hasMarker(dir, attribute) {
+			return path
 		}
 	}
-	return false
+	return ""
 }
 
 func hasMarker(dir, attribute string) bool {
