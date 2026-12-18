@@ -93,6 +93,10 @@ var listPartitions = disk.Partitions // swapped by tests for a fixture list
 // CommitAsync commits system information asynchronously
 // Uses ContextManager for coordinated lifecycle management
 func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agent.ContextManager) {
+	safego.Go("startup files host probe", func() {
+		filesHostReachable(ctxManager.Root(), session.BaseURL)
+	}, nil)
+
 	if commissioned {
 		// Use a goroutine with delayed execution for commissioned systems
 		safego.Go("delayed system sync", func() {
@@ -197,7 +201,11 @@ func CommitSystemInfo() {
 
 // commitAndNotify sends commit data to the server and posts a commit event.
 func commitAndNotify(data *commitData) {
-	scheduler.Rqueue.Put(commitURL, data, 80, time.Time{})
+	scheduler.Rqueue.Put(commitURL, scheduler.ReportBody(func(ctx context.Context, serverURL string) any {
+		body := *data
+		body.Capabilities = reportCapabilities(ctx, serverURL, data.Capabilities)
+		return &body
+	}), 80, time.Time{})
 	scheduler.Rqueue.Post(eventURL, fmt.Appendf(nil, `{
 		"reporter": "alpamon",
 		"record": "committed",
@@ -334,7 +342,12 @@ func syncServerData(session *scheduler.Session) {
 		log.Debug().Err(err).Msg("Failed to retrieve load average.")
 	}
 	entry := commitDefs["server"]
-	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), newServerData(loadAvg), 80, time.Time{})
+	data := newServerData(loadAvg)
+	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), scheduler.ReportBody(func(ctx context.Context, serverURL string) any {
+		body := *data
+		body.Capabilities = reportCapabilities(ctx, serverURL, data.Capabilities)
+		return &body
+	}), 80, time.Time{})
 }
 
 func newServerData(load float64) *ServerData {
