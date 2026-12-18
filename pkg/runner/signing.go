@@ -130,7 +130,7 @@ func (wc *WebsocketClient) verifyCommandSignature(cmd *protocol.Command) (verifi
 	return outcome, nil
 }
 
-// rejectCommand reports a refusal. An empty outcome is used for admission failures after verification.
+// Leave the outcome empty when the refusal is unrelated to signature verification.
 func (wc *WebsocketClient) rejectCommand(commandID string, reason string, outcome verificationOutcome) {
 	scheduler.Rqueue.Post(
 		fmt.Sprintf(eventCommandRejectURL, commandID),

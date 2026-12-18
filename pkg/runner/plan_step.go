@@ -128,6 +128,7 @@ func (wc *WebsocketClient) handlePlanStep(raw []byte) {
 	grant, err := signing.VerifyPlanStep(raw, wc.serverID,
 		planSignerEnvironment(), wc.keyManager.GetPublicKeyForKID)
 	if err != nil {
+		// An unverified grant cannot authorize nonce consumption or a response for its command ID.
 		log.Warn().Err(err).Msg("Refused plan_step.")
 		return
 	}

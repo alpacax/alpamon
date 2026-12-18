@@ -13,11 +13,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/planstep"
+	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/signing"
@@ -158,12 +162,14 @@ func verifyRotatedPlanGrant(t *testing.T, now int64) *signing.PlanStepGrant {
 }
 
 func TestPlanStepVerificationIsMandatoryInBothModes(t *testing.T) {
-	original := localPlanStepStore
-	t.Cleanup(func() { localPlanStepStore = original })
-	localPlanStepStore = func() *planstep.Store {
-		t.Error("an invalid grant reached durable admission")
-		return nil
-	}
+	previousStore, previousPrivileges := localPlanStepStore, planStepCanSetIdentity
+	previousSettings, previousQueue := config.GlobalSettings, scheduler.Rqueue
+	t.Cleanup(func() {
+		localPlanStepStore, planStepCanSetIdentity = previousStore, previousPrivileges
+		config.GlobalSettings, scheduler.Rqueue = previousSettings, previousQueue
+	})
+	planStepCanSetIdentity = func() bool { return true }
+	config.GlobalSettings = config.Settings{HTTPThreads: 1}
 
 	public, private, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
@@ -175,28 +181,91 @@ func TestPlanStepVerificationIsMandatoryInBothModes(t *testing.T) {
 
 	legacy := &protocol.Command{ID: "c1", Shell: "system", Line: "uptime"}
 	signCommand(t, legacy, "s1", private)
-	grant := "{}"
 	for _, mode := range []string{"monitor", "enforce"} {
-		wc := &WebsocketClient{
-			dispatcher:  &fakeDispatcher{},
-			serverID:    "s1",
-			signingMode: mode,
-			keyManager:  signing.NewKeyManager(server.URL, 3600, "", server.Client()),
-		}
-		for _, tc := range []struct{ name, signature string }{
-			{"unsigned", ""},
-			{"legacy signature from the active key", legacy.Signature},
-			{"signature from the wrong key", base64.StdEncoding.EncodeToString(ed25519.Sign(otherPrivate, []byte(grant)))},
-		} {
-			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				raw, err := json.Marshal(map[string]string{
-					"query": "plan_step", "key_id": "k1",
-					"grant": base64.StdEncoding.EncodeToString([]byte(grant)), "signature": tc.signature,
-				})
-				require.NoError(t, err)
-				assert.Equal(t, outcomeContinue, wc.commandRequestHandler(raw))
+		t.Run(mode, func(t *testing.T) {
+			grant := planStepDispatchGrant(time.Now().Unix())
+			store, _ := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonce.sqlite3"), 0)
+			var storeCalls, acks, finishes atomic.Int32
+			localPlanStepStore = func() *planstep.Store {
+				storeCalls.Add(1)
+				return store
+			}
+			drained := make(chan struct{}, 1)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/events/commands/c1/ack/":
+					acks.Add(1)
+				case "/api/events/commands/c1/fin/":
+					finishes.Add(1)
+				case "/test/report-barrier/":
+					drained <- struct{}{}
+				case "/api/events/events/":
+				default:
+					assert.Fail(t, "unexpected report", "%s", r.URL.Path)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(api.Close)
+			session := &scheduler.Session{BaseURL: api.URL, Client: api.Client()}
+			cm := agent.NewContextManager()
+			reporters := scheduler.StartReporters(session, cm)
+			workers := pool.NewPool(1, 2)
+			t.Cleanup(func() {
+				cm.Shutdown()
+				assert.NoError(t, workers.Shutdown(5*time.Second))
+				assert.NoError(t, reporters.Shutdown(5*time.Second))
 			})
-		}
+			registry := newWorkSessionRegistry(nil, nil)
+			tracked := registry.session(grant.WorkSessionID)
+			tracked.known, tracked.state, tracked.revision = true, workSessionActive, 7
+			wc := &WebsocketClient{
+				serverID: grant.ServerID, signingMode: mode,
+				keyManager: signing.NewKeyManager(server.URL, 3600, "", server.Client()),
+				apiSession: session, ctxManager: cm, pool: workers,
+				dispatcher: &fakeDispatcher{}, workSessions: registry,
+				planStepIdentity: func(string, string) (*syscall.SysProcAttr, error) {
+					return &syscall.SysProcAttr{}, nil
+				},
+			}
+			deliver := func(t *testing.T, raw []byte) {
+				t.Helper()
+				require.Equal(t, outcomeContinue, wc.commandRequestHandler(raw))
+				// Drain the single worker and reporter before asserting that nothing was sent.
+				require.NoError(t, workers.Submit(t.Context(), func() error {
+					scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{})
+					return nil
+				}))
+				select {
+				case <-drained:
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing report barrier")
+				}
+			}
+
+			rawGrant, err := json.Marshal(grant)
+			require.NoError(t, err)
+			for _, tc := range []struct{ name, signature string }{
+				{"unsigned", ""},
+				{"legacy signature from the active key", legacy.Signature},
+				{"signature from the wrong key", base64.StdEncoding.EncodeToString(ed25519.Sign(otherPrivate, rawGrant))},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					raw, err := json.Marshal(map[string]string{
+						"query": "plan_step", "key_id": grant.KeyID,
+						"grant": base64.StdEncoding.EncodeToString(rawGrant), "signature": tc.signature,
+					})
+					require.NoError(t, err)
+					deliver(t, raw)
+					assert.Zero(t, storeCalls.Load())
+					assert.Zero(t, acks.Load())
+					assert.Zero(t, finishes.Load())
+				})
+			}
+			deliver(t, signedPlanStepPayload(t, grant, private))
+			assert.EqualValues(t, 1, storeCalls.Load())
+			assert.EqualValues(t, 1, acks.Load())
+			assert.EqualValues(t, 1, finishes.Load())
+		})
 	}
 }
 

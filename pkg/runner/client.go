@@ -647,6 +647,9 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		wc.handlePlanStep(message)
 	case protocol.MessageTypeCommand:
 		if hasPlanStepFields(message) {
+			if msg.Command != nil && msg.Command.ID != "" {
+				wc.rejectCommand(msg.Command.ID, "plan_step operands on command envelope", "")
+			}
 			return outcomeContinue
 		}
 		if msg.Command == nil {

@@ -299,8 +299,9 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			registry := newWorkSessionRegistry(func(context.Context, string) (WorkSessionSnapshot, error) {
 				return WorkSessionSnapshot{State: tc.state, Revision: 7, ExpiresAt: time.Now().Add(5 * time.Minute)}, nil
 			}, nil)
-			const sessionID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-			tracked := registry.session(sessionID)
+			now := time.Now().Unix()
+			grant := planStepDispatchGrant(now)
+			tracked := registry.session(grant.WorkSessionID)
 			tracked.known, tracked.state, tracked.revision = true, tc.state, 7
 			identityEntered := make(chan struct{}, 1)
 			identityReady := make(chan struct{})
@@ -319,16 +320,6 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				},
 			}
 
-			now := time.Now().Unix()
-			grant := signing.PlanStepGrant{
-				Format: signing.PlanStepSignatureV1, CommandID: "c1", EnrollmentID: "e1",
-				Env: map[string]string{}, IssuedAt: now, ExpiresAt: now + 120,
-				KeyID: "k1", GroupName: "ops", Username: "operator",
-				Line: "/bin/true ignored", Shell: "system", ServerID: "s1", SignerEnvironment: "prod",
-				Nonce:      base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
-				PlanDigest: strings.Repeat("a", 64), WorkSessionID: sessionID,
-				WorkSessionRevision: "7", WorkSessionExpiresAt: now + 300,
-			}
 			if tc.file {
 				grant.Shell = "file"
 				data, err := json.Marshal(struct {
@@ -342,11 +333,13 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 			}
 			payload := signedPlanStepPayload(t, grant, private)
 			if tc.legacy {
-				raw := []byte(`{"query":"command","command":{"id":"c1","shell":"internal","line":"help","nonce":"x"}}`)
-				parsed, err := protocol.ParseMessage(raw)
-				require.NoError(t, err)
-				require.NotNil(t, parsed.Command)
-				wc.commandRequestHandler(raw)
+				for _, raw := range []string{
+					`{"query":"command","grant":"x"}`,
+					`{"query":"command","command":{"shell":"internal","nonce":"x"}}`,
+					`{"query":"command","command":{"id":"c1","shell":"internal","line":"help","nonce":"x"}}`,
+				} {
+					require.Equal(t, outcomeContinue, wc.commandRequestHandler([]byte(raw)))
+				}
 				require.NoError(t, workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }))
 				select {
 				case <-reportsDrained:
@@ -355,7 +348,12 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				}
 				assert.Zero(t, acks.Load())
 				assert.Empty(t, results)
-				assert.Empty(t, rejected)
+				require.Len(t, rejected, 1)
+				assert.Equal(t, "plan_step operands on command envelope", <-rejected)
+				var consumed int
+				require.NoError(t, db.QueryRow("SELECT count(*) FROM consumed").Scan(&consumed))
+				assert.Zero(t, consumed)
+				assert.Zero(t, dispatcher.starts.Load())
 				return
 			}
 			var releaseQueue func()
@@ -606,6 +604,18 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 				assert.EqualValues(t, 1, dispatcher.starts.Load())
 			})
 		})
+	}
+}
+
+func planStepDispatchGrant(now int64) signing.PlanStepGrant {
+	return signing.PlanStepGrant{
+		Format: signing.PlanStepSignatureV1, CommandID: "c1", EnrollmentID: "e1",
+		Env: map[string]string{}, IssuedAt: now, ExpiresAt: now + 120,
+		KeyID: "k1", GroupName: "ops", Username: "operator",
+		Line: "/bin/true ignored", Shell: "system", ServerID: "s1", SignerEnvironment: "prod",
+		Nonce:      base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
+		PlanDigest: strings.Repeat("a", 64), WorkSessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		WorkSessionRevision: "7", WorkSessionExpiresAt: now + 300,
 	}
 }
 
