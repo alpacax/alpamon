@@ -91,8 +91,20 @@ func TestFilesHostWithoutDNSRoot(t *testing.T) {
 	}
 }
 
+type filesHostLogBuffer struct {
+	bytes.Buffer
+	t *testing.T
+}
+
+func (b *filesHostLogBuffer) Write(p []byte) (int, error) {
+	if assert.True(b.t, lastFilesHostProbe.TryLock(), "debug write holds the probe mutex") {
+		lastFilesHostProbe.Unlock()
+	}
+	return b.Buffer.Write(p)
+}
+
 func TestFilesHostReachabilityLog(t *testing.T) {
-	var output bytes.Buffer
+	output := filesHostLogBuffer{t: t}
 	previous, level := log.Logger, zerolog.GlobalLevel()
 	log.Logger = zerolog.New(&output)
 	zerolog.SetGlobalLevel(zerolog.DebugLevel)

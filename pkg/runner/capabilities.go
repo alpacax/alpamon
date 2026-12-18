@@ -83,9 +83,10 @@ func filesHostReachable(ctx context.Context, serverURL string) bool {
 	}
 	reachable := errorClass == ""
 	lastFilesHostProbe.Lock()
-	defer lastFilesHostProbe.Unlock()
-	if lastFilesHostProbe.host != filesHost || lastFilesHostProbe.reachable != reachable {
-		lastFilesHostProbe.host, lastFilesHostProbe.reachable = filesHost, reachable
+	changed := lastFilesHostProbe.host != filesHost || lastFilesHostProbe.reachable != reachable
+	lastFilesHostProbe.host, lastFilesHostProbe.reachable = filesHost, reachable
+	lastFilesHostProbe.Unlock()
+	if changed {
 		log.Debug().Str("host", filesHost).Bool("reachable", reachable).Str("error_class", errorClass).
 			Msg("WebFTP files host reachability changed.")
 	}
