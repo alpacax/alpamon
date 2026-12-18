@@ -2,6 +2,7 @@ package updater
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -38,7 +40,7 @@ func TestSelfUpdateTLSRefusal(t *testing.T) {
 }
 
 func TestTLSRefusalKeepsPathOnOneLine(t *testing.T) {
-	err := &TLSPreflightError{path: "config\r\nfile", cause: "route unavailable"}
+	err := &TLSPreflightError{path: "config\r\nfile", cause: "invalid bundle"}
 	assert.Contains(t, err.Error(), `Add to [ssl] in config\r\nfile: verify = true`)
 }
 
@@ -70,6 +72,42 @@ func TestUpgradeTLSConfig(t *testing.T) {
 	assert.ErrorContains(t, CheckUpgradeTLS(t.Context()), "TLS check failed. configuration unreadable.")
 	require.NoError(t, os.Remove(path))
 	assert.ErrorContains(t, CheckUpgradeTLS(t.Context()), "TLS check failed. configuration unreadable.")
+}
+
+func TestUpgradeTLSBundleSize(t *testing.T) {
+	_, ca := testutil.LoopbackCertificate(t)
+	original := config.GlobalSettings
+	t.Cleanup(func() { config.GlobalSettings = original })
+	path := filepath.Join(t.TempDir(), "agent.conf")
+	require.NoError(t, os.WriteFile(path, []byte("[server]\nurl = https://127.0.0.1:1\n[ssl]\nca_cert = "+ca), 0600))
+	config.InitSettings(config.Settings{ConfigPath: path})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, os.Truncate(ca, 1<<20))
+	assert.ErrorContains(t, CheckUpgradeTLS(ctx), "route unavailable")
+	require.NoError(t, os.Truncate(ca, 1<<20+1))
+	assert.ErrorContains(t, CheckUpgradeTLS(ctx), "invalid bundle")
+}
+
+func TestUpgradeTLSDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	require.NoError(t, listener.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- probeRoutes(ctx, "https://"+listener.Addr().String(), &tls.Config{})
+	}()
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	n, err := io.Copy(io.Discard, conn)
+	require.Positive(t, n)
+	assert.NoError(t, err)
+	assert.Error(t, <-done)
 }
 
 // net/http caches the proxy environment, so each probe runs in a fresh process.

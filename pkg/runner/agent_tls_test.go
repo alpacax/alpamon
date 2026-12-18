@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
@@ -14,9 +15,28 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWebSocketCAErrors(t *testing.T) {
+	prev, logger := config.GlobalSettings, log.Logger
+	t.Cleanup(func() { config.GlobalSettings, log.Logger = prev, logger })
+	path := filepath.Join(t.TempDir(), "private-path.pem")
+	config.GlobalSettings = config.Settings{SSLVerify: true, CaCert: path}
+	for _, cause := range []string{"ca_cert not found", "no PEM certificates"} {
+		var buf bytes.Buffer
+		log.Logger = zerolog.New(&buf)
+		cfg := websocketTLSConfig()
+		assert.False(t, cfg.InsecureSkipVerify)
+		assert.NotNil(t, cfg.RootCAs)
+		assert.Contains(t, buf.String(), cause)
+		assert.NotContains(t, buf.String(), "private-path")
+		assert.NotContains(t, buf.String(), "private-content")
+		require.NoError(t, os.WriteFile(path, []byte("private-content"), 0600))
+	}
+}
 
 func TestPrivateCAAllRoutes(t *testing.T) {
 	level := zerolog.GlobalLevel()

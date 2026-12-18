@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/retry"
@@ -84,7 +85,14 @@ func isAuthRejection(err error) bool {
 func websocketTLSConfig() *tls.Config {
 	cfg, err := utils.NewTLSConfig(config.GlobalSettings.SSLVerify, config.GlobalSettings.CaCert)
 	if err != nil {
-		log.Error().Msg("Failed to load the WebSocket CA certificate.")
+		cause := "ca_cert unreadable"
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			cause = "ca_cert not found"
+		case errors.Is(err, utils.ErrNoPEMCertificates):
+			cause = "no PEM certificates"
+		}
+		log.Error().Str("cause", cause).Msg("Failed to load the WebSocket CA certificate.")
 	}
 	return cfg
 }

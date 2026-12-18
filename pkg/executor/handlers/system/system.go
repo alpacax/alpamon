@@ -242,12 +242,12 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 
 	// A package upgrade must not run in the middle of a pinned upgrade: take the upgrade latch and
 	// refuse while a pinned attempt is still pending. Self updates take the latch themselves.
+	var notice error
 	switch utils.PackageManager {
 	case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
-		if needAlpamon {
-			if err := updater.CheckUpgradeTLS(ctx); err != nil {
-				return 1, err.Error(), err
-			}
+		notice = updater.CheckUpgradeTLS(ctx)
+		if needAlpamon && notice != nil {
+			return 1, notice.Error(), notice
 		}
 		if latestVersion == "" && !stalePointer {
 			log.Warn().Msg("Could not read the Alpamon release pointer. Proceeding with the package manager.")
@@ -359,17 +359,18 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	if exitCode == 0 && needPam {
 		h.versionResolver.InvalidatePamCache()
 	}
-	if !needAlpamon {
-		output = withTLSNotice(ctx, output)
-	}
-	return exitCode, output, err
+	return exitCode, appendTLSNotice(output, notice), err
 }
 
 // An already-current agent can report a trust problem without failing a
 // no-op or blocking an independent PAM update.
 func withTLSNotice(ctx context.Context, output string) string {
-	if err := updater.CheckUpgradeTLS(ctx); err != nil {
-		return strings.TrimRight(output, "\n") + "\n" + err.Error()
+	return appendTLSNotice(output, updater.CheckUpgradeTLS(ctx))
+}
+
+func appendTLSNotice(output string, notice error) string {
+	if notice != nil {
+		return strings.TrimRight(output, "\n") + "\nA future Alpamon upgrade would report the following.\n" + notice.Error()
 	}
 	return output
 }
@@ -685,25 +686,25 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 		return 1, fmt.Sprintf("Platform '%s' (package manager %q) not supported.", utils.PlatformLike, utils.PackageManager), nil
 	}
 
-	latestVersion, _ := h.versionResolver.GetLatestVersion("")
-	needAlpamon := latestVersion == "" || !sameVersion(version.Version, latestVersion)
-	if needAlpamon {
-		if err := updater.CheckUpgradeTLS(ctx); err != nil {
-			return 1, err.Error(), err
+	if refusal := updater.CheckUpgradeTLS(ctx); refusal != nil {
+		latestVersion, _ := h.versionResolver.GetLatestVersion("")
+		if latestVersion == "" || !sameVersion(version.Version, latestVersion) {
+			return 1, refusal.Error(), refusal
 		}
+		// A repository can publish a package ahead of the release pointer.
+		return h.updateWithoutAlpamon(ctx, cmd, refusal)
 	}
+	return h.runSystemUpdate(ctx, cmd)
+}
 
+func (h *SystemHandler) runSystemUpdate(ctx context.Context, cmd string) (int, string, error) {
 	// A system-wide update covers every repo by definition, so a skipped repo
 	// means part of the update did not happen: 106 stays a failure here.
 	exitCode, output, err := retryWhileZypperLocked(ctx, func() (int, string, error) {
 		return h.Executor.RunAsUser(ctx, "root", "sh", "-c", cmd)
 	})
 	exitCode, err = normalizeZypperExit(exitCode, err, false)
-	output = withZypperHint(exitCode, output)
-	if !needAlpamon {
-		output = withTLSNotice(ctx, output)
-	}
-	return exitCode, output, err
+	return exitCode, withZypperHint(exitCode, output), err
 }
 
 // sameVersion reports whether two version strings name the same release, ignoring a leading

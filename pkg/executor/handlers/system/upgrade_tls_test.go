@@ -28,6 +28,10 @@ const tlsFailure = "Upgrade stopped before installation: TLS check failed. "
 func assertTLSRefusalLine(t *testing.T, output, cause, path string) {
 	t.Helper()
 	first, _, _ := strings.Cut(output, "\n")
+	if cause == "route unavailable" {
+		assert.Equal(t, tlsFailure+cause+". Retry, and check the network and proxy. See https://docs.alpacax.com/reference/agent-configuration/#tls-verification.", first)
+		return
+	}
 	assert.Equal(t, tlsFailure+cause+". Add to [ssl] in "+path+
 		": verify = true and ca_cert = /path/to/ca.pem. See https://docs.alpacax.com/reference/agent-configuration/#tls-verification.", first)
 }
@@ -146,7 +150,7 @@ func TestLegacyUpgradeTLSRefusal(t *testing.T) {
 				require.NoError(t, err)
 				assert.Zero(t, code)
 				assert.True(t, h.exec.Invoked("sh"))
-				result, notice, _ := strings.Cut(out, "\n")
+				result, notice, _ := strings.Cut(out, "\nAlpamon was excluded from this system update.\n")
 				assert.Equal(t, "Mock success", result)
 				assertTLSRefusalLine(t, notice, "invalid bundle", path)
 				return
@@ -223,6 +227,7 @@ func TestUpgradeTLSAlreadyCurrent(t *testing.T) {
 			require.NoError(t, err)
 			assert.Zero(t, code)
 			assert.Contains(t, out, tlsFailure+"invalid bundle.")
+			assert.Contains(t, out, "A future Alpamon upgrade would report the following.\n"+tlsFailure)
 			if tc.pinned {
 				assert.Equal(t, updater.OutcomeSucceeded, h.lastReport(t).Outcome)
 			}
@@ -233,6 +238,189 @@ func TestUpgradeTLSAlreadyCurrent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSystemUpdatePackageSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, manager, query, existing, hold, release, update string
+	}{
+		{"apt", utils.PkgApt, "apt-mark showhold", "alpamon", "apt-mark hold alpamon", "apt-mark unhold alpamon", "apt-get upgrade"},
+		{"zypper", utils.PkgZypper, "zypper --non-interactive locks", "1 | alpamon | package | (any)", "zypper --non-interactive al alpamon", "zypper --non-interactive rl alpamon", "zypper --non-interactive update"},
+		{"brew", utils.PkgBrew, "brew list --pinned", "alpamon", "brew pin alpamon", "brew unpin alpamon", "brew upgrade"},
+	} {
+		for _, scenario := range []string{"success", "failure", "already held", "hold failed", "release failed"} {
+			t.Run(tc.name+"/"+scenario, func(t *testing.T) {
+				h := newPinnedHarness(t, tc.manager)
+				h.versions.LatestVersion = "v2.4.0"
+				upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+				h.exec.SetResult("brew list --formula -1", 0, "alpamon\n", nil)
+				h.exec.SetResult(tc.query, 0, "alpamon-pam\n", nil)
+				switch scenario {
+				case "already held":
+					h.exec.SetResult(tc.query, 0, tc.existing+"\n", nil)
+				case "hold failed":
+					h.exec.SetResult(tc.hold, 1, "", errors.New("hold failed"))
+				case "release failed":
+					h.exec.SetResult(tc.release, 1, "", errors.New("release failed"))
+				}
+				exec := &updateRecorder{MockCommandExecutor: h.exec, fail: scenario == "failure"}
+				h.handler.Executor = exec
+				code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+				if scenario == "hold failed" {
+					assert.NotZero(t, code)
+					assert.Error(t, err)
+					assert.False(t, h.exec.Invoked("sh"))
+					return
+				}
+				if scenario == "failure" || scenario == "release failed" {
+					assert.NotZero(t, code)
+					assert.Error(t, err)
+				} else {
+					assert.Zero(t, code)
+					require.NoError(t, err)
+				}
+				assert.Contains(t, out, tlsFailure)
+				var actions []string
+				for _, c := range h.exec.GetExecutedCommands() {
+					cmd := strings.Join(append([]string{c.Name}, c.Args...), " ")
+					if c.Name == "sh" {
+						assert.Contains(t, cmd, tc.update)
+						actions = append(actions, "update")
+					} else if cmd == tc.hold || cmd == tc.release {
+						actions = append(actions, cmd)
+					}
+				}
+				if scenario == "already held" {
+					assert.Equal(t, []string{"update"}, actions)
+				} else {
+					assert.Equal(t, []string{tc.hold, "update", tc.release}, actions)
+				}
+			})
+		}
+	}
+	t.Run("yum", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgYum)
+		h.versions.LatestVersion = "v2.4.0"
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.Contains(t, out, tlsFailure)
+		assert.True(t, h.ran("sh", "-c", "yum update -y --exclude=alpamon"))
+	})
+	t.Run("repository-specific zypper lock", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgZypper)
+		setPackageManagerAndID(t, utils.PkgZypper, "opensuse-tumbleweed")
+		h.versions.LatestVersion = "2.4.0"
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		const prior = "1 | alpamon | package | old-repo\n2 | alpamon | patch | (any)\n"
+		h.exec.SetResult("zypper --non-interactive locks", 0, prior, nil)
+		h.handler.Executor = &updateRecorder{MockCommandExecutor: h.exec, locks: prior + "3 | alpamon | package | (any)\n"}
+		code, _, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.True(t, h.ran("zypper", "--non-interactive", "al", "alpamon"))
+		assert.True(t, h.ran("sh", "-c", "zypper --non-interactive refresh && zypper --non-interactive dup"))
+		assert.True(t, h.ran("zypper", "--non-interactive", "rl", "3"))
+		assert.False(t, h.ran("zypper", "--non-interactive", "rl", "alpamon"))
+	})
+	t.Run("canceled apt update", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		h.versions.LatestVersion = "v2.4.0"
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		exec := &updateRecorder{MockCommandExecutor: h.exec, cancel: cancel}
+		h.handler.Executor = exec
+		code, out, err := h.handler.Execute(ctx, common.Update.String(), &common.CommandArgs{})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.NotZero(t, code)
+		assert.Contains(t, out, tlsFailure)
+		assert.True(t, exec.cleanupActive)
+	})
+	t.Run("interrupted apt hold", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		h.versions.LatestVersion = "v2.4.0"
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		exec := &updateRecorder{MockCommandExecutor: h.exec, interruptHold: cancel}
+		h.handler.Executor = exec
+		code, _, err := h.handler.Execute(ctx, common.Update.String(), &common.CommandArgs{})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.NotZero(t, code)
+		assert.False(t, h.exec.Invoked("sh"))
+		assert.True(t, exec.cleanupActive)
+	})
+	t.Run("release fails after timeout", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		h.versions.LatestVersion = "v2.4.0"
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		h.exec.SetResult("apt-mark unhold alpamon", 1, "", errors.New("release failed"))
+		ctx, cancel := context.WithTimeout(t.Context(), 0)
+		defer cancel()
+		code, out, err := h.handler.Execute(ctx, common.Update.String(), &common.CommandArgs{})
+		assert.Error(t, err)
+		assert.Equal(t, 124, code)
+		assert.Contains(t, out, "Could not release the temporary Alpamon package hold.")
+		assert.Contains(t, out, tlsFailure)
+	})
+}
+
+type updateRecorder struct {
+	*common.MockCommandExecutor
+	fail          bool
+	locks         string
+	cancel        context.CancelFunc
+	interruptHold context.CancelFunc
+	cleanupActive bool
+}
+
+func (e *updateRecorder) RunAsUser(ctx context.Context, user, name string, args ...string) (int, string, error) {
+	code, out, err := e.MockCommandExecutor.RunAsUser(ctx, user, name, args...)
+	if e.interruptHold != nil && name == "apt-mark" && args[0] == "hold" {
+		e.SetResult("apt-mark showhold", 0, "alpamon\n", nil)
+		e.interruptHold()
+		return 1, "", ctx.Err()
+	}
+	if e.locks != "" && name == "zypper" && args[1] == "al" {
+		e.SetResult("zypper --non-interactive locks", 0, e.locks, nil)
+	}
+	if e.cancel != nil && name == "sh" {
+		e.cancel()
+		return 1, "canceled", ctx.Err()
+	}
+	if name == "apt-mark" && args[0] == "unhold" {
+		e.cleanupActive = ctx.Err() == nil
+	}
+	if e.fail && name == "sh" {
+		return 1, "update failed", errors.New("update failed")
+	}
+	return code, out, err
+}
+
+func TestPAMUpdateNotice(t *testing.T) {
+	h := newPinnedHarness(t, utils.PkgApt)
+	h.versions.LatestVersion = "v2.4.0"
+	h.versions.PamVersion = "2.1.0"
+	cert, ca := testutil.LoopbackCertificate(t)
+	var checked atomic.Bool
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if updater.AcquireUpgradeLatch() {
+			checked.Store(true)
+			updater.ReleaseSelfUpdateLatch()
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+	upgradeConfig(t, srv.URL, "ca_cert = "+ca)
+	code, _, err := h.upgrade(t, nil)
+	require.NoError(t, err)
+	assert.Zero(t, code)
+	assert.True(t, checked.Load())
+	assert.NotNil(t, findExecutedAptInstall(h.exec))
 }
 
 func TestUpgradeTLSExplicitFalse(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -68,17 +69,51 @@ func NewTransport() (*http.Transport, error) {
 // NewTLSConfig replaces system roots when a bundle is configured. A failed
 // load leaves an empty pool so even a caller retaining the config fails closed.
 func NewTLSConfig(verify bool, caCert string) (*tls.Config, error) {
-	cfg := &tls.Config{InsecureSkipVerify: !verify}
 	if !verify || caCert == "" {
-		return cfg, nil
+		return &tls.Config{InsecureSkipVerify: !verify}, nil
 	}
-	cfg.RootCAs = x509.NewCertPool()
-	data, err := os.ReadFile(caCert)
+	data, err := ReadCABundle(caCert, 0)
 	if err != nil {
-		return cfg, err
+		return &tls.Config{RootCAs: x509.NewCertPool()}, err
 	}
+	return NewTLSConfigFromPEM(data)
+}
+
+// ReadCABundle reads a regular file from one open handle. A zero limit
+// preserves the configured client bundle size.
+func ReadCABundle(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("CA bundle is not a regular file")
+	}
+	if limit == 0 {
+		limit = info.Size()
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("CA bundle exceeds size limit")
+	}
+	return data, nil
+}
+
+var ErrNoPEMCertificates = errors.New("no PEM certificate found in the CA file")
+
+// NewTLSConfigFromPEM verifies against only the supplied certificates.
+func NewTLSConfigFromPEM(data []byte) (*tls.Config, error) {
+	cfg := &tls.Config{RootCAs: x509.NewCertPool()}
 	if !cfg.RootCAs.AppendCertsFromPEM(data) {
-		return cfg, errors.New("no PEM certificate found in the CA file")
+		return cfg, ErrNoPEMCertificates
 	}
 	return cfg, nil
 }

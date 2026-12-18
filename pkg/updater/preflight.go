@@ -6,8 +6,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -27,9 +27,15 @@ type TLSPreflightError struct {
 
 func (e *TLSPreflightError) Error() string {
 	path := strings.NewReplacer("\r", `\r`, "\n", `\n`).Replace(e.path)
-	return fmt.Sprintf("Upgrade stopped before installation: TLS check failed. %s. "+
-		"Add to [ssl] in %s: verify = true and ca_cert = /path/to/ca.pem. "+
-		"See https://docs.alpacax.com/reference/agent-configuration/#tls-verification.", e.cause, path)
+	advice := fmt.Sprintf("Add to [ssl] in %s: verify = true and ca_cert = /path/to/ca.pem", path)
+	switch e.cause {
+	case "route unavailable":
+		advice = "Retry, and check the network and proxy"
+	case "configuration unreadable":
+		advice = "Check the configuration file and server URL in " + path
+	}
+	return fmt.Sprintf("Upgrade stopped before installation: TLS check failed. %s. %s. "+
+		"See https://docs.alpacax.com/reference/agent-configuration/#tls-verification.", e.cause, advice)
 }
 
 // CheckUpgradeTLS tests the next start's trust policy without using the
@@ -44,15 +50,16 @@ func CheckUpgradeTLS(ctx context.Context) error {
 	if server == "" {
 		return nil
 	}
+	cfg := &tls.Config{}
 	if ca != "" {
-		// A pipe or device can block the probe indefinitely on read.
-		if info, err := os.Stat(ca); err != nil || !info.Mode().IsRegular() {
+		data, err := utils.ReadCABundle(ca, 1<<20)
+		if err != nil {
 			return &TLSPreflightError{path, "invalid bundle"}
 		}
-	}
-	cfg, err := utils.NewTLSConfig(true, ca)
-	if err != nil {
-		return &TLSPreflightError{path, "invalid bundle"}
+		cfg, err = utils.NewTLSConfigFromPEM(data)
+		if err != nil {
+			return &TLSPreflightError{path, "invalid bundle"}
+		}
 	}
 	if err := probeRoutes(ctx, server, cfg); err != nil {
 		cause := "route unavailable"
@@ -75,7 +82,24 @@ func probeRoutes(ctx context.Context, origin string, cfg *tls.Config) error {
 	if err != nil {
 		return err
 	}
-	tr := http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg, DisableKeepAlives: true}
+	// The transport can finish dialing after the request returns. Bound
+	// the socket itself by the same deadline, including proxy negotiation.
+	deadline, _ := ctx.Deadline()
+	tr := http.Transport{
+		Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg, DisableKeepAlives: true,
+		TLSHandshakeTimeout: probeTimeout,
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{Deadline: deadline}).DialContext(dialCtx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if err := conn.SetDeadline(deadline); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		return err
