@@ -369,8 +369,12 @@ func TestWait(t *testing.T) {
 		distinct.PID, distinct.RequestID = 46, "46"
 		separate, _ := startPAMFrame(t, am, sudoArgsFrame(t, distinct, `,"args":["p","a","b"]`), nil)
 		synctest.Wait()
-		assert.Len(t, api.postsTo("/sudo-approval/"), 2, "the duplicate must not send another POST")
-		assert.Contains(t, separate.output(t), `"error_code":"`+sudoCodeAlreadyWaiting+`"`)
+		posts = api.postsTo("/sudo-approval/")
+		require.Len(t, posts, 3)
+		assert.Equal(t, []any{"p", "a", "b"}, posts[2].body["args"])
+		require.Equal(t, wantInterim, separate.interim(t))
+		require.NoError(t, separate.conn.Close())
+		<-separate.done
 
 		require.NoError(t, first.conn.Close())
 		<-first.done
@@ -381,13 +385,13 @@ func TestWait(t *testing.T) {
 		current, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a","b"]`), nil)
 		require.Equal(t, wantInterim, current.interim(t))
 		posts = api.postsTo("/sudo-approval/")
-		require.Len(t, posts, 3)
-		assert.Equal(t, []any{"p", "a", "b"}, posts[2].body["args"])
-		assert.Equal(t, "other", posts[2].body["runas_user"])
+		require.Len(t, posts, 4)
+		assert.Equal(t, []any{"p", "a", "b"}, posts[3].body["args"])
+		assert.Equal(t, "other", posts[3].body["runas_user"])
 		assert.Error(t, am.HandleSudoApprovalResponse(stale))
 
 		good := serverVerdict(req, true, "")
-		good.ApprovalNonce = posts[2].body["approval_nonce"].(string)
+		good.ApprovalNonce = posts[3].body["approval_nonce"].(string)
 		require.NoError(t, am.HandleSudoApprovalResponse(good))
 		good.ApprovalNonce = ""
 		assert.Equal(t, wantInterim+marshalResponse(t, good), current.output(t))
@@ -401,7 +405,7 @@ func TestWait(t *testing.T) {
 		<-stopped
 		synctest.Wait()
 		ends := api.postsTo("/wait-ended/")
-		require.Len(t, ends, 2)
+		require.Len(t, ends, 3)
 		for _, end := range ends {
 			assert.NotContains(t, end.body, "args")
 			assert.Equal(t, "p a b", end.body["command"])
@@ -409,7 +413,43 @@ func TestWait(t *testing.T) {
 	})
 }
 
-func TestWaitContinuesAfterPIDReuseWithDifferentArgumentBoundaries(t *testing.T) {
+func TestSameWaitWithMatchingOrMissingArguments(t *testing.T) {
+	const (
+		text = `,"command":"p a b"`
+		args = `,"args":["p","a b"]`
+	)
+	for _, tc := range []struct {
+		name, oldArgs, newArgs string
+	}{
+		{name: "same arguments", oldArgs: args, newArgs: args},
+		{name: "previous request has only text", newArgs: args},
+		{name: "new request has only text", oldArgs: args},
+		{name: "both requests have only text"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api := &fakeAlpacon{approvalBody: pendingBody(300)}
+				am := newHoldTestManager(t, api)
+				req := holdTestRequest("44", true)
+				old, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, text+tc.oldArgs), nil)
+				require.Equal(t, wantInterim, old.interim(t))
+
+				duplicate := holdTestRequest("45", true)
+				dup, _ := startPAMFrame(t, am, sudoArgsFrame(t, duplicate, text+tc.newArgs), nil)
+				assert.Contains(t, dup.output(t), `"error_code":"`+sudoCodeAlreadyWaiting+`"`)
+				require.Len(t, api.postsTo("/sudo-approval/"), 1)
+
+				current, _ := startPAMFrame(t, am, sudoArgsFrame(t, req, text+tc.newArgs), nil)
+				require.Equal(t, wantInterim, current.interim(t))
+				assert.Equal(t, wantInterim, old.output(t))
+				assert.Len(t, api.postsTo("/sudo-approval/"), 2)
+				assert.Empty(t, api.postsTo("/wait-ended/"))
+			})
+		})
+	}
+}
+
+func TestWaitEndsAfterPIDReuseWithDifferentArgumentBoundaries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := &fakeAlpacon{approvalBody: pendingBody(300)}
 		am := newHoldTestManager(t, api)
@@ -421,19 +461,20 @@ func TestWaitContinuesAfterPIDReuseWithDifferentArgumentBoundaries(t *testing.T)
 		current, socket := startPAMFrame(t, am, sudoArgsFrame(t, req, `,"args":["p","a","b"]`), nil)
 		require.Equal(t, wantInterim, current.interim(t))
 		assert.Equal(t, wantInterim, old.output(t))
-		assert.Empty(t, api.postsTo("/wait-ended/"))
+		posts := api.recorded()
+		require.Len(t, posts, 3)
+		assert.Equal(t, posts[0].path+holdTestRef+"/wait-ended/", posts[1].path)
+		assert.Equal(t, posts[0].path, posts[2].path)
 
 		verdict := serverVerdict(req, true, "")
 		assert.ErrorContains(t, am.HandleSudoApprovalResponse(verdict), "ended wait")
 		assert.Equal(t, 1, socket.writeCount(), "late verdict reached the successor")
 
-		posts := api.postsTo("/sudo-approval/")
-		require.Len(t, posts, 2)
-		verdict.ApprovalNonce = posts[1].body["approval_nonce"].(string)
+		verdict.ApprovalNonce = posts[2].body["approval_nonce"].(string)
 		require.NoError(t, am.HandleSudoApprovalResponse(verdict))
 		verdict.ApprovalNonce = ""
 		assert.Equal(t, wantInterim+marshalResponse(t, verdict), current.output(t))
-		assert.Empty(t, api.postsTo("/wait-ended/"))
+		assert.Len(t, api.postsTo("/wait-ended/"), 1)
 	})
 }
 

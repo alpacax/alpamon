@@ -841,19 +841,20 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	// or cleanup by id can ever reach two instances.
 	displaced := am.displaceRequestLocked(sudoApprovalReq.RequestID)
 
+	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
+	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
+	sudoRequest.argsHash = argsHash
+
 	// One wait per command is enough: a matching command already waiting for a
 	// decision is refused here, as the server would refuse it anyway.
-	if sudoApprovalReq.HoldCapable && am.liveHoldForLocked(sudoApprovalReq) {
+	if sudoApprovalReq.HoldCapable && am.liveHoldForLocked(sudoRequest) {
 		am.mu.Unlock()
-		am.releaseDisplaced(displaced, sudoApprovalReq)
+		am.releaseDisplaced(displaced, sudoRequest)
 		log.Info().Str("request_id", sudoApprovalReq.RequestID).Msg("sudo command already waits for approval; not forwarding")
 		am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Already waiting", sudoCodeAlreadyWaiting)
 		return
 	}
 
-	sudoApprovalReq.ApprovalNonce = hex.EncodeToString(nonce[:])
-	sudoRequest := newSudoRequest(unixConn, sudoApprovalReq)
-	sudoRequest.argsHash = argsHash
 	sudoRequest.owner = session
 	sudoRequest.posting = true
 	am.startSudoWriter(sudoRequest)
@@ -879,7 +880,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 	am.rememberSudoObservation(sudoApprovalReq.PID, identity, observed, false)
 	// Before this request's own post, so the old wait's end reaches the server
 	// first and cannot end the wait this request is about to start.
-	am.releaseDisplaced(displaced, sudoApprovalReq)
+	am.releaseDisplaced(displaced, sudoRequest)
 
 	log.Debug().
 		Str("request_id", sudoApprovalReq.RequestID).
@@ -2217,7 +2218,7 @@ func (am *AuthManager) displaceRequestLocked(requestID string) *SudoRequest {
 // server before it returns, so the caller can post newcomer's request after it,
 // unless newcomer is the same wait, which the server continues. Must run
 // without am.mu held.
-func (am *AuthManager) releaseDisplaced(old *SudoRequest, newcomer SudoApprovalRequest) {
+func (am *AuthManager) releaseDisplaced(old, newcomer *SudoRequest) {
 	if old == nil {
 		return
 	}
@@ -2232,15 +2233,18 @@ func (am *AuthManager) releaseDisplaced(old *SudoRequest, newcomer SudoApprovalR
 		old.writeMu.Unlock()
 		am.signalCompletion(old)
 	}
-	if old.hold != nil && !sameWait(old.Request, newcomer) {
+	if old.hold != nil && !sameWait(old, newcomer) {
 		am.postWaitEndedOnce(am.ctx, old.Request, old.hold)
 	}
 }
 
-// sameWait compares the fields the server uses to identify a wait.
-func sameWait(a, b SudoApprovalRequest) bool {
-	return a.SessionID == b.SessionID && a.CommandID == b.CommandID &&
-		a.Command == b.Command && a.RunasUser == b.RunasUser
+// Older PAM clients send only command text, so compare argument boundaries
+// only when both requests carry a validated list.
+func sameWait(a, b *SudoRequest) bool {
+	var missing [sha256.Size]byte
+	return a.Request.SessionID == b.Request.SessionID && a.Request.CommandID == b.Request.CommandID &&
+		a.Request.Command == b.Request.Command && a.Request.RunasUser == b.Request.RunasUser &&
+		(a.argsHash == missing || b.argsHash == missing || a.argsHash == b.argsHash)
 }
 
 // takePendingRequestsLocked detaches a session's pending requests. They are then

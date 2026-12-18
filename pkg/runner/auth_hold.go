@@ -547,10 +547,10 @@ func (am *AuthManager) postWaitEndedOnce(parent context.Context, req SudoApprova
 // already holds a request for the same command, requesting user and run-as
 // user. Waits across sessions are the server's to deduplicate, since two
 // Alpacon users may share one host account. Callers must hold am.mu.
-func (am *AuthManager) liveHoldForLocked(req SudoApprovalRequest) bool {
+func (am *AuthManager) liveHoldForLocked(req *SudoRequest) bool {
 	for _, session := range am.pidToSessionMap {
 		for _, other := range session.Requests {
-			if other.hold != nil && other.Request.Username == req.Username && sameWait(other.Request, req) {
+			if other.hold != nil && other.Request.Username == req.Request.Username && sameWait(other, req) {
 				return true
 			}
 		}
