@@ -3,6 +3,7 @@ package utils
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,7 +31,7 @@ func TestRunArchiveWorker_WritesZipAndReportsSkipped(t *testing.T) {
 	require.NoError(t, err)
 	var status bytes.Buffer
 
-	code := RunArchiveWorker(bytes.NewReader(req), f, &status)
+	code := RunArchiveWorker(t.Context(), bytes.NewReader(req), f, &status, nil)
 	require.NoError(t, f.Close())
 	require.Zero(t, code)
 
@@ -59,7 +60,7 @@ func TestRunArchiveWorker_WritesZipAndReportsSkipped(t *testing.T) {
 func TestRunArchiveWorker_ReportsAnUnreadableRequest(t *testing.T) {
 	var status bytes.Buffer
 
-	code := RunArchiveWorker(strings.NewReader("not json"), io.Discard, &status)
+	code := RunArchiveWorker(t.Context(), strings.NewReader("not json"), io.Discard, &status, nil)
 
 	assert.Equal(t, 1, code)
 	var resp ArchiveResponse
@@ -75,7 +76,7 @@ func TestRunArchiveWorker_ReportsAnArchiveThatHeldNothing(t *testing.T) {
 
 	// Every path skipped is the empty-archive case, and the exit code is what
 	// the parent keys off, so it must not read as a finished download.
-	code := RunArchiveWorker(bytes.NewReader(req), io.Discard, &status)
+	code := RunArchiveWorker(t.Context(), bytes.NewReader(req), io.Discard, &status, nil)
 
 	assert.Equal(t, 1, code)
 	var resp ArchiveResponse
@@ -152,9 +153,29 @@ func TestRunArchiveWorker_StatusCarriesNoRawControlByte(t *testing.T) {
 	require.NoError(t, err)
 	var status bytes.Buffer
 
-	code := RunArchiveWorker(bytes.NewReader(body), failWriter{}, &status)
+	code := RunArchiveWorker(t.Context(), bytes.NewReader(body), failWriter{}, &status, nil)
 
 	require.Equal(t, 1, code)
 	assert.NotContains(t, status.String(), "\x9b")
 	assert.Contains(t, status.String(), `\x9b`)
+}
+
+func TestCreateZipWithProgress_StopsAfterCancellation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source.txt")
+	require.NoError(t, os.WriteFile(src, []byte(strings.Repeat("x", 128<<10)), 0600))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var moved int
+
+	_, err := CreateZipWithProgress(ctx, filepath.Join(dir, "result.zip"), []string{src}, false, func(n int) {
+		moved += n
+		if n > 0 {
+			cancel()
+		}
+	})
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Positive(t, moved)
+	assert.Less(t, moved, 128<<10)
 }

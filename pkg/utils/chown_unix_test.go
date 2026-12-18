@@ -3,14 +3,19 @@
 package utils
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 const newOwnerID = 4242
@@ -107,7 +112,7 @@ func TestChownRecursive_ChownsEveryEntryInTheTree(t *testing.T) {
 	dirs := []string{root, filepath.Join(root, "a"), filepath.Join(root, "a", "b")}
 	uid, gid := newOwnerFor(t, root)
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	for _, p := range append(files, dirs...) {
@@ -120,7 +125,7 @@ func TestChownRecursive_ChownsAFileRoot(t *testing.T) {
 	require.NoError(t, os.WriteFile(f, []byte("x"), 0o644))
 	uid, gid := newOwnerFor(t, f)
 
-	_, err := ChownRecursive(f, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), f, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, f, uid, gid)
@@ -139,7 +144,7 @@ func TestChownRecursive_LeavesASymlinkRootAlone(t *testing.T) {
 			uid, gid := newOwnerFor(t, link)
 			outsideKept, victimKept, linkKept := assertUnchanged(t, outside), assertUnchanged(t, victim), assertUnchanged(t, link)
 
-			_, err := ChownRecursive(link, uid, gid, -1)
+			_, err := ChownRecursive(t.Context(), link, uid, gid, -1)
 
 			require.NoError(t, err)
 			outsideKept()
@@ -150,13 +155,13 @@ func TestChownRecursive_LeavesASymlinkRootAlone(t *testing.T) {
 }
 
 func TestChownRecursive_RejectsEmptyPath(t *testing.T) {
-	_, err := ChownRecursive("", 0, 0, -1)
+	_, err := ChownRecursive(t.Context(), "", 0, 0, -1)
 
 	assert.EqualError(t, err, "path must not be empty")
 }
 
 func TestChownRecursive_FailsOnAMissingPath(t *testing.T) {
-	_, err := ChownRecursive(filepath.Join(t.TempDir(), "missing"), 0, 0, -1)
+	_, err := ChownRecursive(t.Context(), filepath.Join(t.TempDir(), "missing"), 0, 0, -1)
 
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -165,7 +170,7 @@ func TestChownRecursive_FailsWhenAParentIsAFile(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
 
-	_, err := ChownRecursive(filepath.Join(file, "child"), os.Getuid(), os.Getgid(), -1)
+	_, err := ChownRecursive(t.Context(), filepath.Join(file, "child"), os.Getuid(), os.Getgid(), -1)
 
 	assert.ErrorIs(t, err, syscall.ENOTDIR)
 }
@@ -175,7 +180,7 @@ func TestChownRecursive_ChownsAFifoRootWithoutBlocking(t *testing.T) {
 	require.NoError(t, syscall.Mkfifo(fifo, 0o644))
 	uid, gid := newOwnerFor(t, fifo)
 
-	_, err := ChownRecursive(fifo, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), fifo, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, fifo, uid, gid)
@@ -188,7 +193,7 @@ func TestChownRecursive_DoesNotFollowAFileSymlinkOutOfTheTree(t *testing.T) {
 	uid, gid := newOwnerFor(t, root)
 	victimKept, linkKept := assertUnchanged(t, victim), assertUnchanged(t, link)
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	victimKept()
@@ -202,7 +207,7 @@ func TestChownRecursive_DoesNotDescendIntoADirectorySymlink(t *testing.T) {
 	uid, gid := newOwnerFor(t, root)
 	outsideKept, victimKept := assertUnchanged(t, outside), assertUnchanged(t, victim)
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	outsideKept()
@@ -227,7 +232,7 @@ func TestChownRecursive_ChownsATreeDeeperThanTheFdLimit(t *testing.T) {
 	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lowered))
 	t.Cleanup(func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &prev) })
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, leafDir, uid, gid)
@@ -237,20 +242,25 @@ func TestChownRecursive_ChownsATreeDeeperThanTheFdLimit(t *testing.T) {
 func TestChownRecursive_SkipsEntriesRemovedDuringTheWalk(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, "gone-dir"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "gone.txt"), []byte("x"), 0o644))
+	gone := filepath.Join(root, "gone.txt")
+	require.NoError(t, os.WriteFile(gone, []byte("x"), 0o644))
 	kept := filepath.Join(root, "kept.txt")
 	require.NoError(t, os.WriteFile(kept, []byte("x"), 0o644))
 	uid, gid := newOwnerFor(t, root)
-	afterListing(t, root, func() {
+	afterListing(t, root, func() { // directories are entered only once their parent is listed
 		require.NoError(t, os.Remove(filepath.Join(root, "gone-dir")))
-		require.NoError(t, os.Remove(filepath.Join(root, "gone.txt")))
 	})
+	beforeOpening(t, gone, func() { require.NoError(t, os.Remove(gone)) })
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, root, uid, gid)
 	assertOwner(t, kept, uid, gid)
+	for _, p := range []string{gone, filepath.Join(root, "gone-dir")} {
+		_, statErr := os.Stat(p)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "the race hook must have run for %s", p)
+	}
 }
 
 func TestChownRecursive_DoesNotFollowADirectorySwappedForASymlinkAfterListing(t *testing.T) {
@@ -262,7 +272,7 @@ func TestChownRecursive_DoesNotFollowADirectorySwappedForASymlinkAfterListing(t 
 		require.NoError(t, os.Symlink(outside, sub))
 	})
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	victimKept()
@@ -278,7 +288,7 @@ func TestChownRecursive_FailsClosedWhenADirectoryBecomesASymlinkBeforeItIsOpened
 		require.NoError(t, os.Symlink(outside, sub))
 	})
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	assert.ErrorContains(t, err, "open "+sub)
 	victimKept()
@@ -292,7 +302,7 @@ func TestChownRecursive_FailsClosedWhenADirectoryBecomesAFileBeforeItIsOpened(t 
 		require.NoError(t, os.WriteFile(sub, []byte("x"), 0o644))
 	})
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	assert.ErrorIs(t, err, syscall.ENOTDIR)
 	assert.ErrorContains(t, err, "open "+sub)
@@ -305,7 +315,7 @@ func TestChownRecursive_FailsClosedWhenADirectoryMovesOutOfTheTree(t *testing.T)
 		require.NoError(t, os.Rename(sub, filepath.Join(outside, "sub")))
 	})
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	assert.EqualError(t, err, root+" changed while walking")
 }
@@ -321,7 +331,7 @@ func TestChownRecursive_ClimbsBackWhenTheCurrentDirectoryIsRemoved(t *testing.T)
 		require.NoError(t, os.Remove(gone))
 	})
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, root, uid, gid)
@@ -345,7 +355,7 @@ func TestChownRecursive_ChownsAHardLinkOnlyWhenLinkOwnerOwnsIt(t *testing.T) {
 			fileUID, _ := ownerOf(t, victim)
 			victimKept := assertUnchanged(t, victim)
 
-			skipped, err := ChownRecursive(root, uid, gid, tc.linkOwner(fileUID))
+			skipped, err := ChownRecursive(t.Context(), root, uid, gid, tc.linkOwner(fileUID))
 
 			require.NoError(t, err)
 			assertOwner(t, root, uid, gid)
@@ -371,7 +381,7 @@ func TestChownRecursive_SkipsAFileSwappedForAHardLinkBeforeItIsOpened(t *testing
 		require.NoError(t, os.Link(victim, file))
 	})
 
-	skipped, err := ChownRecursive(root, uid, gid, fileUID+1)
+	skipped, err := ChownRecursive(t.Context(), root, uid, gid, fileUID+1)
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, skipped)
@@ -390,7 +400,7 @@ func TestChownRecursive_SkipsASocket(t *testing.T) {
 	uid, gid := newOwnerFor(t, root)
 	sockKept := assertUnchanged(t, sock)
 
-	_, err = ChownRecursive(root, uid, gid, -1)
+	_, err = ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, root, uid, gid)
@@ -403,7 +413,7 @@ func TestChownRecursive_ChownsAnUnreadableFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0o000))
 	uid, gid := newOwnerFor(t, root)
 
-	_, err := ChownRecursive(root, uid, gid, -1)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
 
 	require.NoError(t, err)
 	assertOwner(t, file, uid, gid)
@@ -417,7 +427,7 @@ func TestChownRecursive_LeavesAHardLinkedFileRootAloneUnlessLinkOwnerOwnsIt(t *t
 	fileUID, _ := ownerOf(t, victim)
 	victimKept := assertUnchanged(t, victim)
 
-	skipped, err := ChownRecursive(root, uid, gid, fileUID+1)
+	skipped, err := ChownRecursive(t.Context(), root, uid, gid, fileUID+1)
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, skipped)
@@ -438,8 +448,230 @@ func TestChownRecursive_FailsClosedWhenRootCannotOpenAFile(t *testing.T) {
 	fileKept := assertUnchanged(t, file)
 	t.Cleanup(func() { _ = os.Chown(root, 0, 0) }) // let TempDir remove it without CAP_DAC_OVERRIDE
 
-	_, err := ChownRecursive(root, newOwnerID, newOwnerID, -1)
+	_, err := ChownRecursive(t.Context(), root, newOwnerID, newOwnerID, -1)
 
 	assert.ErrorIs(t, err, syscall.EACCES)
 	fileKept()
+}
+
+func TestChownRecursive_ChownsEveryEntryAcrossReaddirBatches(t *testing.T) {
+	root := t.TempDir()
+	entries := make([]string, 2*readdirBatch+1)
+	for i := range entries {
+		entries[i] = filepath.Join(root, strconv.Itoa(i))
+		if i%2 == 0 {
+			require.NoError(t, os.Mkdir(entries[i], 0o755))
+		} else {
+			require.NoError(t, os.WriteFile(entries[i], nil, 0o644))
+		}
+	}
+	uid, gid := newOwnerFor(t, root)
+
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	require.NoError(t, err)
+	for _, e := range entries {
+		assertOwner(t, e, uid, gid)
+	}
+}
+
+// deepChain nests depth directories with long names under a new root, by fd so no path
+// gets near PATH_MAX, and returns the root.
+func deepChain(t *testing.T, depth int) string {
+	t.Helper()
+	root := t.TempDir()
+	name := strings.Repeat("d", 10) // 300 levels stay under PATH_MAX, which Linux CI enforces on mkdirat
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	require.NoError(t, err)
+	for range depth {
+		require.NoError(t, unix.Mkdirat(fd, name, 0o755))
+		next, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		require.NoError(t, err)
+		require.NoError(t, unix.Close(fd))
+		fd = next
+	}
+	require.NoError(t, unix.Close(fd))
+	return root
+}
+
+func allocatedByChown(t *testing.T, root string, uid, gid int) uint64 {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// A user can nest a chain deep enough that memory growing with the square of the depth
+// would exhaust the root agent, so doubling the depth must about double the allocation.
+func TestChownRecursive_AllocatesInProportionToDepth(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes directory reads allocate at random")
+	}
+	const depth = 150
+	shallow, deep := deepChain(t, depth), deepChain(t, 2*depth)
+	uid, gid := newOwnerFor(t, shallow)
+
+	small := allocatedByChown(t, shallow, uid, gid)
+	large := allocatedByChown(t, deep, uid, gid)
+
+	assert.Less(t, 2*large, 5*small, "allocated %d bytes at depth %d and %d at depth %d", small, depth, large, 2*depth) // 2x linear, 2.9x quadratic
+}
+
+func TestChownRecursive_StopsMidDirectoryOnCancel(t *testing.T) {
+	root := t.TempDir()
+	files := make([]string, readdirBatch+1)
+	for i := range files {
+		files[i] = filepath.Join(root, strconv.Itoa(i))
+		require.NoError(t, os.WriteFile(files[i], nil, 0o644))
+	}
+	uid, gid := newOwnerFor(t, root)
+	ctx, cancel := context.WithCancel(t.Context())
+	prev := beforeOpen
+	t.Cleanup(func() { beforeOpen = prev })
+	beforeOpen = func(string) { cancel() }
+
+	_, err := ChownRecursive(ctx, root, uid, gid, -1)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	changed := 0
+	for _, f := range files {
+		if u, g := ownerOf(t, f); u == uid && g == gid {
+			changed++
+		}
+	}
+	assert.Equal(t, 1, changed, "the cancel must land before the next entry, not after the directory")
+}
+
+func TestChownRecursive_StopsBeforeTheNextSubdirectoryOnCancel(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	require.NoError(t, os.Mkdir(a, 0o755))
+	require.NoError(t, os.Mkdir(b, 0o755))
+	uid, gid := newOwnerFor(t, root)
+	aKept, bKept := assertUnchanged(t, a), assertUnchanged(t, b)
+	ctx, cancel := context.WithCancel(t.Context())
+	afterListing(t, root, cancel)
+
+	_, err := ChownRecursive(ctx, root, uid, gid, -1)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assertOwner(t, root, uid, gid)
+	aKept()
+	bKept()
+}
+
+func withPendingBudget(t *testing.T, names int) {
+	t.Helper()
+	prev := maxPendingBytes
+	maxPendingBytes = names * (1 + stringHeader) // for one-letter names
+	t.Cleanup(func() { maxPendingBytes = prev })
+}
+
+func TestChownRecursive_FailsWhenMoreSubdirectoriesWaitThanTheBudget(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, os.Mkdir(filepath.Join(root, d), 0o755))
+	}
+	uid, gid := newOwnerFor(t, root)
+	withPendingBudget(t, 4)
+
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	assert.ErrorIs(t, err, errTooWide)
+}
+
+func TestChownRecursive_ReturnsTheBudgetOfADirectoryItLeaves(t *testing.T) {
+	root := t.TempDir()
+	var dirs []string
+	for _, d := range []string{"a", "b"} {
+		for _, sub := range []string{"x", "y"} {
+			dirs = append(dirs, filepath.Join(root, d, sub))
+			require.NoError(t, os.MkdirAll(filepath.Join(root, d, sub), 0o755))
+		}
+	}
+	uid, gid := newOwnerFor(t, root)
+	withPendingBudget(t, 4) // root's two and one child's two wait at once; all six never do
+
+	_, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	require.NoError(t, err)
+	for _, d := range dirs {
+		assertOwner(t, d, uid, gid)
+	}
+}
+
+func TestChownDirRecursive_RefusesARootThatIsNotADirectory(t *testing.T) {
+	dir, target := t.TempDir(), t.TempDir()
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(target, link))
+	uid, gid := newOwnerFor(t, file)
+	fileKept, targetKept := assertUnchanged(t, file), assertUnchanged(t, target)
+
+	_, fileErr := ChownDirRecursive(t.Context(), file, uid, gid, -1)
+	_, linkErr := ChownDirRecursive(t.Context(), link, uid, gid, -1)
+
+	assert.ErrorIs(t, fileErr, syscall.ENOTDIR)
+	assert.Error(t, linkErr) // ELOOP on Linux, ENOTDIR on macOS
+	fileKept()
+	targetKept()
+}
+
+func TestChownRecursive_StopsOnACancelledContextBeforeTouchingTheRoot(t *testing.T) {
+	root, sub, _, _ := treeWithVictim(t)
+	uid, gid := newOwnerFor(t, root)
+	rootKept, subKept := assertUnchanged(t, root), assertUnchanged(t, sub)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := ChownRecursive(ctx, root, uid, gid, -1)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	rootKept()
+	subKept()
+}
+
+func TestChownRecursive_ResolvesASymlinkedParent(t *testing.T) {
+	target := t.TempDir()
+	tree := filepath.Join(target, "tree")
+	require.NoError(t, os.Mkdir(tree, 0o755))
+	file := filepath.Join(tree, "f")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+	home := filepath.Join(t.TempDir(), "home")
+	require.NoError(t, os.Symlink(target, home))
+	uid, gid := newOwnerFor(t, tree)
+
+	_, err := ChownRecursive(t.Context(), filepath.Join(home, "tree"), uid, gid, -1)
+
+	require.NoError(t, err)
+	assertOwner(t, tree, uid, gid)
+	assertOwner(t, file, uid, gid)
+}
+
+func TestChownRecursive_EntersAFileSwappedForADirectoryBeforeItIsOpened(t *testing.T) {
+	root, sub, _, _ := treeWithVictim(t)
+	file := filepath.Join(sub, "file.txt")
+	inner := filepath.Join(file, "inner.txt")
+	uid, gid := newOwnerFor(t, root)
+	swapped := false
+	beforeOpening(t, file, func() { // runs again when the walk reopens it as a directory
+		if swapped {
+			return
+		}
+		swapped = true
+		require.NoError(t, os.Remove(file))
+		require.NoError(t, os.Mkdir(file, 0o755))
+		require.NoError(t, os.WriteFile(inner, []byte("x"), 0o644))
+	})
+
+	skipped, err := ChownRecursive(t.Context(), root, uid, gid, -1)
+
+	require.NoError(t, err)
+	assert.Zero(t, skipped, "a directory is not a hard-linked file")
+	assertOwner(t, file, uid, gid)
+	assertOwner(t, inner, uid, gid)
 }

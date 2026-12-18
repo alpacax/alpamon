@@ -2,6 +2,7 @@ package file
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +13,14 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
+	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -199,7 +206,7 @@ func TestFileUpload_UseBlob_OsFile_NoDoubleClose(t *testing.T) {
 	h := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 	args := &common.CommandArgs{UseBlob: true, Content: srv.URL}
 
-	code, err := h.fileUpload(args, f, 5, "blob.bin", false)
+	code, err := h.fileUpload(t.Context(), args, f, 5, "blob.bin", false)
 	require.NoError(t, err, "fileUpload want nil (regression of v2.1.6 double-close)")
 	assert.Equal(t, http.StatusOK, code, "fileUpload code")
 }
@@ -227,7 +234,7 @@ func TestFileUpload_UseBlob_CloseErrorPropagates(t *testing.T) {
 	h := NewFileHandler(common.NewMockCommandExecutor(t), nil)
 	args := &common.CommandArgs{UseBlob: true, Content: srv.URL}
 
-	_, err := h.fileUpload(args, er, 5, "blob.bin", false)
+	_, err := h.fileUpload(t.Context(), args, er, 5, "blob.bin", false)
 	require.ErrorIs(t, err, closeSentinel, "fileUpload err want chain containing sentinel")
 	assert.Equal(t, 1, er.closeCnt, "errReader.Close call count, want exactly 1 (double-close regression)")
 }
@@ -252,7 +259,7 @@ func TestFileUpload_UseBlob_PutErrorTakesPrecedence(t *testing.T) {
 	// in the window between listener close and the PUT attempt.
 	args := &common.CommandArgs{UseBlob: true, Content: "http://127.0.0.1:0/blob"}
 
-	_, err := h.fileUpload(args, er, 5, "blob.bin", false)
+	_, err := h.fileUpload(t.Context(), args, er, 5, "blob.bin", false)
 	require.Error(t, err, "fileUpload returned nil err, want PUT transport error")
 	assert.NotErrorIs(t, err, closeSentinel, "PUT transport error should take precedence over close error")
 }
@@ -558,7 +565,7 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 				require.NoError(t, err)
 				return &utils.DemoteResult{User: usr}, nil
 			}
-			missing := filepath.Join(t.TempDir(), "missing-file")
+			missing := filepath.Join(testutil.CanonicalTempDir(t), "missing-file")
 			args := &common.CommandArgs{Username: "member", Groupname: tt.groupname, Paths: []string{missing}}
 			code, output := h.handleUpload(context.Background(), args)
 			assert.Equal(t, 1, code)
@@ -572,4 +579,59 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsTransferFailedStat(t *testing.T) {
+	path, want := utils.ToWirePath(testutil.CanonicalTempDir(t))+"/file/", "invalid Windows transfer path"
+	if runtime.GOOS != "windows" {
+		path, want = "bad\x00path", "null byte"
+	}
+	args := &common.CommandArgs{Files: []common.File{{Path: path, URL: "/transfer/", Type: "text", Content: "data"}}}
+	checkFailedTransferStat(t, args, nil, want)
+}
+
+func TestSingleDownloadFailedStat(t *testing.T) {
+	args := &common.CommandArgs{Path: "file", URL: "/transfer/", HomeDirectory: "/C:/dir/../home"}
+	var demoteErr error
+	want := "invalid Windows transfer path"
+	if runtime.GOOS != "windows" {
+		want = "invalid account"
+		demoteErr = errors.New(want)
+	}
+	checkFailedTransferStat(t, args, demoteErr, want)
+}
+
+func checkFailedTransferStat(t *testing.T, args *common.CommandArgs, demoteErr error, want string) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		previous, queue := config.GlobalSettings, scheduler.Rqueue
+		t.Cleanup(func() { config.GlobalSettings, scheduler.Rqueue = previous, queue })
+		config.GlobalSettings = config.Settings{HTTPThreads: 1}
+		var stats []commandStat
+		client := &http.Client{Transport: transferRoundTripper(func(req *http.Request) (*http.Response, error) {
+			defer func() { _ = req.Body.Close() }()
+			if req.URL.Path != "/transfer/stat/" {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}
+			assert.Equal(t, http.MethodPost, req.Method)
+			var stat commandStat
+			if err := json.NewDecoder(req.Body).Decode(&stat); err != nil {
+				return nil, err
+			}
+			stats = append(stats, stat)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})}
+		reporters := scheduler.StartReporters(&scheduler.Session{BaseURL: "https://example.test", Client: client}, agent.NewContextManager())
+		defer func() { require.NoError(t, reporters.Shutdown(time.Second)) }()
+		h := NewFileHandler(nil, nil)
+		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, demoteErr }
+		code, _, err := h.Execute(t.Context(), common.Download.String(), args)
+		require.NoError(t, err)
+		assert.Equal(t, 1, code)
+		synctest.Wait()
+		require.Len(t, stats, 1)
+		assert.False(t, stats[0].Success)
+		assert.Equal(t, upload, stats[0].Type)
+		assert.Contains(t, stats[0].Message, want)
+	})
 }

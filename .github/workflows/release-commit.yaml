@@ -1,0 +1,34 @@
+name: Release commit
+
+# The release tag ruleset trusts the status that the alpacax-release-check-alpamon App,
+# installed on this repository only, writes on the last commit of each push to
+# main. Its key is in the release-status environment, which only main can use.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-commit:
+    name: Mark the release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-status
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_STATUS_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_STATUS_APP_KEY }}
+          permission-statuses: write
+      - name: Set the release-commit status
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -d '{"state":"success","context":"release-commit","description":"Pushed to main"}' \
+            -o /dev/null

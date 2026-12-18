@@ -331,7 +331,7 @@ func TestFtpReadLoopStaysResponsiveDuringLongCommand(t *testing.T) {
 	blocked := make(chan struct{})
 	release := make(chan struct{})
 	defer close(release)
-	fc.execute = func(command FtpCommand, data FtpData) (CommandResult, error) {
+	fc.execute = func(_ context.Context, command FtpCommand, data FtpData) (CommandResult, error) {
 		close(blocked)
 		<-release
 		return CommandResult{}, nil
@@ -449,10 +449,21 @@ func TestFtpChown_ReportsHardLinkedFilesLeftUnchanged(t *testing.T) {
 	root := hardLinkedTree(t)
 	fc := newTestFtpClient(root)
 
-	res, err := fc.chown(root, "", "", true)
+	res, err := fc.chown(t.Context(), root, "", "", true)
 
 	require.NoError(t, err)
 	assert.Equal(t, "Changed owner of "+root+" to UID: -1, GID: -1 recursively, leaving 1 hard-linked file(s) unchanged", res.Message)
+}
+
+func TestFtpChown_StopsARecursiveChownWhenTheSessionEnds(t *testing.T) {
+	root := t.TempDir()
+	fc := newTestFtpClient(root)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := fc.chown(ctx, root, "", "", true)
+
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestFtpChown_ReportsNoHardLinksWhenAllWereChowned(t *testing.T) {
@@ -462,7 +473,7 @@ func TestFtpChown_ReportsNoHardLinksWhenAllWereChowned(t *testing.T) {
 	root := hardLinkedTree(t)
 	fc := newTestFtpClient(root)
 
-	res, err := fc.chown(root, "", "", true)
+	res, err := fc.chown(t.Context(), root, "", "", true)
 
 	require.NoError(t, err)
 	assert.Equal(t, "Changed owner of "+root+" to UID: -1, GID: -1 recursively", res.Message)
@@ -471,7 +482,7 @@ func TestFtpChown_ReportsNoHardLinksWhenAllWereChowned(t *testing.T) {
 func TestFtpCommandThatPanicsEndsTheSession(t *testing.T) {
 	fc, serverConn, cleanup := newWiredFtpClient(t)
 	defer cleanup()
-	fc.execute = func(FtpCommand, FtpData) (CommandResult, error) { panic("command handler panicked") }
+	fc.execute = func(context.Context, FtpCommand, FtpData) (CommandResult, error) { panic("command handler panicked") }
 	ctx, cancel := startWiredPumps(fc)
 	defer cancel()
 	msg, err := json.Marshal(FtpContent{Command: Pwd})

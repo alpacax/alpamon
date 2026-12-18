@@ -90,7 +90,7 @@ type SystemInfoManager interface {
 // APISession is the console API subset handlers use: file upload, server
 // unregister and upgrade reports.
 type APISession interface {
-	MultipartRequest(url string, body io.Reader, contentType string, contentLength int64, timeout time.Duration) ([]byte, int, error)
+	MultipartRequest(ctx context.Context, url string, body io.Reader, contentType string, contentLength int64) ([]byte, int, error)
 	Delete(url string, rawBody any, timeout time.Duration) ([]byte, int, error)
 	Post(url string, rawBody any, timeout time.Duration) ([]byte, int, error)
 }

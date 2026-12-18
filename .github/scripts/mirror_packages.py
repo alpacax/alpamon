@@ -19,10 +19,62 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 import zlib
 
+
+@dataclass(frozen=True)
+class ReleaseChecksums:
+    repository: str
+    deb_asset: str
+    rpm_asset: str
+
+
+@dataclass(frozen=True)
+class Channel:
+    repository: str
+    prefix: str
+    fingerprint: str
+    key_files: tuple[str, str]
+    published_key_files: tuple[str, str]
+    package: str
+    release_checksums: ReleaseChecksums | None = None
+
+
+ALPAMON_CHECKSUMS = ReleaseChecksums(
+    "alpacax/alpamon", "alpamon_{version}_linux_{arch}.deb", "alpamon-{version}-1.linux.{arch}.rpm",
+)
+ALPAMON_PUBLISHED_KEYS = ("alpacax-archive-keyring.gpg", "RPM-GPG-KEY-alpacax")
 CHANNELS = {
-    "stable": ("alpamon", "45EEEFC6B61A4E5D6470FEB11AB4A4C1C4261A52"),
-    "latest": ("alpamon-latest", "92211134CC9DB56E46A46401EBD7E931E557DF3F"),
-    "dev": ("alpamon-dev", "470EC599EE6D4B1B789370A012AB73ADDAA0DBA6"),
+    "stable": Channel("alpacax/alpamon", "stable", "45EEEFC6B61A4E5D6470FEB11AB4A4C1C4261A52",
+                      ("stable.gpg", "stable.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
+    "latest": Channel("alpacax/alpamon-latest", "latest", "92211134CC9DB56E46A46401EBD7E931E557DF3F",
+                      ("latest.gpg", "latest.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
+    "dev": Channel("alpacax/alpamon-dev", "dev", "470EC599EE6D4B1B789370A012AB73ADDAA0DBA6",
+                   ("dev.gpg", "dev.asc"), ALPAMON_PUBLISHED_KEYS, "alpamon", ALPAMON_CHECKSUMS),
+    "cli": Channel("alpacax/alpacon", "cli", "64BDECB415582080CBA4406BC81B3F848E825C4F",
+                   ("cli.gpg", "cli.asc"), ("alpacon-archive-keyring.gpg", "RPM-GPG-KEY-alpacon"),
+                   "alpacon", ReleaseChecksums(
+                       "alpacax/alpacon-cli", "alpacon_{version}_linux_{arch}.deb", "alpacon_{version}_linux_{arch}.rpm",
+                   )),
+    "cert-authority": Channel(
+        "alpacax/alpamon-cert-authority", "cert-authority", "59F66BEED352623BF300876191D19EC1B70C73D0",
+        ("cert-authority.gpg", "cert-authority.asc"),
+        ("alpamon-cert-authority-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-cert-authority"), "alpamon-cert-authority",
+    ),
+    "dns": Channel(
+        "alpacax/alpamon-dns-plugin", "dns", "8D37343CD51E03B9587319A632D4C8E5ECE3725B",
+        ("dns.gpg", "dns.asc"),
+        ("alpamon-dns-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dns-plugin"), "alpamon-dns-plugin",
+    ),
+    "proxy": Channel(
+        "alpacax/alpamon-proxy-plugin", "proxy", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21",
+        ("proxy.gpg", "proxy.asc"),
+        ("alpamon-proxy-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-proxy-plugin"), "alpamon-proxy-plugin",
+    ),
+    "repository": Channel(
+        "alpacax/alpamon-repository-plugin", "repository", "1E803D5DC79232237AAB9E53C28257CD0DF2BBA0",
+        ("repository.gpg", "repository.asc"),
+        ("alpamon-repository-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-repository-plugin"),
+        "alpamon-repository-plugin",
+    ),
 }
 ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
 PUBLIC = "https://packages.alpacax.com"
@@ -82,10 +134,10 @@ def apt_by_hash(key, checksum):
     return key.rsplit("/", 1)[0] + "/by-hash/SHA256/" + checksum
 
 
-def keyring(source, channel, pinned, staging):
-    armored = KEYS / f"{channel}.asc"
-    binary = KEYS / f"{channel}.gpg"
-    served = digest(fetch(f"{source}/gpgkey", staging / "served.asc"))
+def keyring(config, channel, staging):
+    binary, armored = (KEYS / name for name in config.key_files)
+    pinned = config.fingerprint
+    served = digest(fetch(f"https://packagecloud.io/{config.repository}/gpgkey", staging / "served.asc"))
     expected = digest(armored)
     if served != expected:
         raise ValueError(f"Packagecloud key for channel {channel} changed (served sha256 {served}, pinned {expected})")
@@ -154,6 +206,7 @@ class Snapshot:
     def __init__(self, staging, channel, origin, key):
         self.staging = staging
         self.channel = channel
+        self.config = CHANNELS[channel]
         self.origin = origin
         self.key = key
         self.packages = {}
@@ -181,7 +234,7 @@ class Snapshot:
             raise ValueError(f"Conflicting package records for {package.key}")
 
     def apt(self):
-        prefix = f"apt/{self.channel}/"
+        prefix = f"apt/{self.config.prefix}/"
         dist = prefix + "dists/any/"
         inrelease, release, signature = [self.get(dist + name) for name in ("InRelease", "Release", "Release.gpg")]
         signed = verified_inrelease(self.key, inrelease)
@@ -253,7 +306,7 @@ class Snapshot:
             self.indexes[dist + path.name] = path
 
     def yum(self, arch):
-        prefix = f"yum/{self.channel}/{arch}/"
+        prefix = f"yum/{self.config.prefix}/{arch}/"
         root = self.get(prefix + "repodata/repomd.xml")
         signature = self.get(prefix + "repodata/repomd.xml.asc")
         verify_signature(self.key, signature, root)
@@ -335,21 +388,17 @@ class Snapshot:
         deb = version + ("~" + prerelease if prerelease else "")
         rpm = version + ("~" + prerelease.replace("-", "_") if prerelease else "")
         rpm += "-1"
-        release = tag.removeprefix("v")
         found = {}
         for deb_arch, rpm_arch in ARCHES.items():
-            for ext, native, arch, name in (
-                ("deb", deb, deb_arch, f"alpamon_{release}_linux_{deb_arch}.deb"),
-                ("rpm", rpm, rpm_arch, f"alpamon-{release}-1.linux.{deb_arch}.rpm"),
-            ):
+            for ext, native, arch in (("deb", deb, deb_arch), ("rpm", rpm, rpm_arch)):
                 variants = [record for record in self.packages.values()
-                            if record.key.endswith("." + ext) and record.name == "alpamon"
+                            if record.key.endswith("." + ext) and record.name == self.config.package
                             and record.version == native and record.arch == arch]
                 if len(variants) != 1:
                     if required:
-                        raise ValueError(f"Expected one Alpamon {native} {arch} {ext} in the index")
+                        raise ValueError(f"Expected one {self.config.package.capitalize()} {native} {arch} {ext} in the index")
                     return {}
-                found[name] = variants[0]
+                found[ext, deb_arch] = variants[0]
         return found
 
     def fetch_pool(self):
@@ -361,8 +410,12 @@ class Snapshot:
                 pass
 
     def verify_release_manifest(self, tag):
-        name = f"alpamon-{tag.removeprefix('v')}-checksums.sha256"
-        url = f"https://github.com/alpacax/alpamon/releases/download/{quote(tag, safe='')}/{name}"
+        config = self.config.release_checksums
+        if config is None:
+            return
+        version = tag.removeprefix("v")
+        name = f"{self.config.package}-{version}-checksums.sha256"
+        url = f"https://github.com/{config.repository}/releases/download/{quote(tag, safe='')}/{name}"
         manifest = fetch(url, self.staging / name)
         entries = {}
         for line in manifest.read_text().splitlines():
@@ -370,7 +423,9 @@ class Snapshot:
             if not match or match[2] in entries:
                 raise ValueError("Invalid or duplicate GitHub release manifest entry")
             entries[match[2]] = match[1].lower()
-        for asset, package in self.release(tag, required=True).items():
+        templates = {"deb": config.deb_asset, "rpm": config.rpm_asset}
+        for (ext, arch), package in self.release(tag, required=True).items():
+            asset = templates[ext].format(version=version, arch=arch)
             if asset not in entries:
                 raise ValueError(f"Missing GitHub checksum for {asset}")
             verify_digest(self.staging / package.key, entries[asset], "sha256")
@@ -506,7 +561,7 @@ def ready_snapshot(staging, channel, origin, key, tag, deadline):
 
 
 def check_rollback(snapshot, staging, keyring_path, bucket):
-    apt_key = f"apt/{snapshot.channel}/dists/any/InRelease"
+    apt_key = f"apt/{snapshot.config.prefix}/dists/any/InRelease"
     current_apt = bucket.get(apt_key, staging / apt_key, allow_missing=True)
     if current_apt is not None:
         try:
@@ -518,7 +573,7 @@ def check_rollback(snapshot, staging, keyring_path, bucket):
             raise ValueError("Refusing to roll back the stored APT InRelease date")
 
     for arch, timestamp in snapshot.rpm_timestamps.items():
-        rpm_key = f"yum/{snapshot.channel}/{arch}/repodata/repomd.xml"
+        rpm_key = f"yum/{snapshot.config.prefix}/{arch}/repodata/repomd.xml"
         current_rpm = bucket.get(rpm_key, staging / rpm_key, allow_missing=True)
         if current_rpm is None:
             continue
@@ -564,8 +619,9 @@ def read_back(snapshot, staging, keyring_path, tag, production):
 
 def mirror():
     channel = os.environ["CHANNEL"]
-    if channel not in CHANNELS:
-        raise ValueError("Expected channel stable, latest or dev")
+    config = CHANNELS.get(channel)
+    if config is None:
+        raise ValueError(f"Expected channel {', '.join(CHANNELS)}")
     tag = os.environ.get("MIRROR_TAG", "")
     if tag and not TAG.fullmatch(tag):
         raise ValueError("Expected a version tag")
@@ -576,11 +632,12 @@ def mirror():
     distribution = os.environ["PACKAGE_DISTRIBUTION_ID"]
     if not bucket_name or not distribution:
         raise ValueError("Missing mirror storage configuration")
-    repo, pinned = CHANNELS[channel]
-    source = f"https://packagecloud.io/alpacax/{repo}"
+    source = f"https://packagecloud.io/{config.repository}"
+    prefix = config.prefix
+    apt_key, rpm_key = config.published_key_files
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         root = Path(temp)
-        binary, armored = keyring(source, channel, pinned, root)
+        binary, armored = keyring(config, channel, root)
         deadline = time.monotonic() + 30 * 60
         for attempt in range(2):
             with tempfile.TemporaryDirectory(dir=root) as staging:
@@ -603,9 +660,9 @@ def mirror():
                     bucket.put(key, path, immutable=True, attempts=3)
                 for key, path in snapshot.index_data.items():
                     bucket.put(key, path, immutable=True, attempts=3)
-                bucket.put(f"apt/{channel}/alpacax-archive-keyring.gpg", binary)
-                bucket.put(f"yum/{channel}/RPM-GPG-KEY-alpacax", armored)
-                inrelease = f"apt/{channel}/dists/any/InRelease"
+                bucket.put(f"apt/{prefix}/{apt_key}", binary)
+                bucket.put(f"yum/{prefix}/{rpm_key}", armored)
+                inrelease = f"apt/{prefix}/dists/any/InRelease"
                 for key, path in snapshot.indexes.items():
                     if key.rsplit("/", 1)[-1] not in SIGNED_ROOTS:
                         bucket.put(key, path, attempts=3)
@@ -616,11 +673,11 @@ def mirror():
                         bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup)
                 bucket.put(inrelease, snapshot.indexes[inrelease], attempts=3)
                 subprocess.run(["aws", "cloudfront", "create-invalidation", "--distribution-id", distribution,
-                                "--paths", f"/apt/{channel}/dists/*",
-                                *(f"/yum/{channel}/{arch}/repodata/*" for arch in ARCHES.values())],
+                                "--paths", f"/apt/{prefix}/dists/*",
+                                *(f"/yum/{prefix}/{arch}/repodata/*" for arch in ARCHES.values())],
                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 read_back(snapshot, root / "live", binary, tag, production)
-                report(channel, pinned, snapshot, tag, binary, armored)
+                report(channel, config.fingerprint, snapshot, tag, binary, armored)
                 return
 
 

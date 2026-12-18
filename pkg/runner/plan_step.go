@@ -92,11 +92,11 @@ func (wc *WebsocketClient) monitorPlanStepCapabilities(ctx context.Context) {
 			return
 		case <-ticker.C:
 			store := localPlanStepStore()
-			publishServerData(wc.apiSession, store != nil && store.AwaitingServerTime())
+			publishServerData(ctx, wc.apiSession, store != nil && store.AwaitingServerTime())
 			continue
 		case <-capabilityRefresh:
 		}
-		publishServerData(wc.apiSession, false)
+		publishServerData(ctx, wc.apiSession, false)
 	}
 }
 

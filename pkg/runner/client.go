@@ -363,7 +363,7 @@ func (wc *WebsocketClient) Serve(
 					(*cb)()
 				}
 				if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
-					safego.Go("refresh server capabilities", func() { syncServerData(wc.apiSession) }, nil)
+					safego.Go("refresh server capabilities", func() { publishServerData(ctx, wc.apiSession, true) }, nil)
 				}
 			}
 			if handle(message) {

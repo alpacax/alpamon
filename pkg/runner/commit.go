@@ -93,6 +93,11 @@ var listPartitions = disk.Partitions // swapped by tests for a fixture list
 // CommitAsync commits system information asynchronously
 // Uses ContextManager for coordinated lifecycle management
 func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agent.ContextManager) {
+	// The startup probe is diagnostic only. Each report uses its own probe to set the capability.
+	safego.Go("startup files host probe", func() {
+		filesHostReachable(ctxManager.Root(), session.BaseURL)
+	}, nil)
+
 	if commissioned {
 		// Use a goroutine with delayed execution for commissioned systems
 		safego.Go("delayed system sync", func() {
@@ -197,20 +202,20 @@ func CommitSystemInfo() {
 
 // commitAndNotify sends commit data to the server and posts a commit event.
 func commitAndNotify(data *commitData) {
-	scheduler.Rqueue.Put(commitURL, data, 80, time.Time{})
+	scheduler.Rqueue.Put(commitURL, scheduler.ReportBody(func(ctx context.Context, serverURL string) any {
+		body := *data
+		body.Capabilities = reportCapabilities(ctx, serverURL, agentCapabilities())
+		return &body
+	}), 80, time.Time{})
 	scheduler.Rqueue.Post(eventURL, fmt.Appendf(nil, `{
 		"reporter": "alpamon",
 		"record": "committed",
 		"description": "Committed system information. version: %s"}`, version.Version), 80, time.Time{})
 }
 
-// WithReportBody samples capabilities at delivery, including each queued retry.
-func (data *commitData) WithReportBody(send func(any) bool) {
-	serverPublisher.commission(func() {
-		snapshot := *data
-		snapshot.Capabilities = agentCapabilities()
-		send(&snapshot)
-	})
+// A concurrent PATCH may have sent an older capability list.
+func (*commitData) WithReportSend(send func()) {
+	serverPublisher.commission(send)
 }
 
 // collectEssentialData collects only the essential categories (info, os)
@@ -387,9 +392,11 @@ func (p *capabilityPublisher) publish(force bool, capabilities func() []string, 
 
 var serverPublisher capabilityPublisher
 
-func syncServerData(session *scheduler.Session) { publishServerData(session, true) }
+func syncServerData(session *scheduler.Session) {
+	publishServerData(context.Background(), session, true)
+}
 
-func publishServerData(session *scheduler.Session, force bool) {
+func publishServerData(ctx context.Context, session *scheduler.Session, force bool) {
 	if session == nil || session.Client == nil {
 		return
 	}
@@ -397,6 +404,10 @@ func publishServerData(session *scheduler.Session, force bool) {
 		loadAvg, err := getLoadAverage()
 		if err != nil {
 			log.Debug().Err(err).Msg("Failed to retrieve load average.")
+		}
+		capabilities = reportCapabilities(ctx, session.BaseURL, capabilities)
+		if ctx.Err() != nil {
+			return false
 		}
 		data := serverDataWithCapabilities(loadAvg, capabilities)
 		entry := commitDefs["server"]
