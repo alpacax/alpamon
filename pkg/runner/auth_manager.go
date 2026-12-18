@@ -2238,13 +2238,16 @@ func (am *AuthManager) releaseDisplaced(old, newcomer *SudoRequest) {
 	}
 }
 
-// Older PAM clients send only command text, so compare argument boundaries
-// only when both requests carry a validated list.
+// Older PAM clients send only command text. Current clients also omit the
+// list if it would put the request over 8192 bytes. On PID reuse, a missing
+// list matches only another missing list.
 func sameWait(a, b *SudoRequest) bool {
-	var missing [sha256.Size]byte
-	return a.Request.SessionID == b.Request.SessionID && a.Request.CommandID == b.Request.CommandID &&
-		a.Request.Command == b.Request.Command && a.Request.RunasUser == b.Request.RunasUser &&
-		(a.argsHash == missing || b.argsHash == missing || a.argsHash == b.argsHash)
+	return a.argsHash == b.argsHash && sameWaitCommand(a.Request, b.Request)
+}
+
+func sameWaitCommand(a, b SudoApprovalRequest) bool {
+	return a.SessionID == b.SessionID && a.CommandID == b.CommandID &&
+		a.Command == b.Command && a.RunasUser == b.RunasUser
 }
 
 // takePendingRequestsLocked detaches a session's pending requests. They are then

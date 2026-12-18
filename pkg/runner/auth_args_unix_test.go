@@ -420,10 +420,11 @@ func TestSameWaitWithMatchingOrMissingArguments(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, oldArgs, newArgs string
+		wantEnds               int
 	}{
 		{name: "same arguments", oldArgs: args, newArgs: args},
-		{name: "previous request has only text", newArgs: args},
-		{name: "new request has only text", oldArgs: args},
+		{name: "previous request has only text", newArgs: args, wantEnds: 1},
+		{name: "new request has only text", oldArgs: args, wantEnds: 1},
 		{name: "both requests have only text"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -443,7 +444,7 @@ func TestSameWaitWithMatchingOrMissingArguments(t *testing.T) {
 				require.Equal(t, wantInterim, current.interim(t))
 				assert.Equal(t, wantInterim, old.output(t))
 				assert.Len(t, api.postsTo("/sudo-approval/"), 2)
-				assert.Empty(t, api.postsTo("/wait-ended/"))
+				assert.Len(t, api.postsTo("/wait-ended/"), tc.wantEnds)
 			})
 		})
 	}
