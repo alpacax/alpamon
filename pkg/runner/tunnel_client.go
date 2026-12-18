@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -334,12 +333,10 @@ const (
 
 func newTunnelDialer() websocket.Dialer {
 	return websocket.Dialer{
-		Proxy:           utils.WebsocketProxy,
-		ReadBufferSize:  tunnelWSBufferSize,
-		WriteBufferSize: tunnelWSBufferSize,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-		},
+		Proxy:            utils.WebsocketProxy,
+		ReadBufferSize:   tunnelWSBufferSize,
+		WriteBufferSize:  tunnelWSBufferSize,
+		TLSClientConfig:  websocketTLSConfig(),
 		HandshakeTimeout: 30 * time.Second,
 	}
 }

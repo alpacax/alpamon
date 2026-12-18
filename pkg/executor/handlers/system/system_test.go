@@ -235,7 +235,9 @@ func TestMain(m *testing.M) {
 	updater.DnfConfFile = filepath.Join(dir, "missing-dnf.conf")
 	updater.YumConfFile = filepath.Join(dir, "missing-yum.conf")
 	updater.UpgradeLockPath = filepath.Join(dir, "upgrade.lock")
+	restore := updater.OverrideMarkerDir(dir)
 	code := m.Run()
+	restore()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }

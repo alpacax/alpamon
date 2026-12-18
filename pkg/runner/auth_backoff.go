@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/retry"
@@ -81,6 +82,21 @@ func isAuthRejection(err error) bool {
 	}
 }
 
+func websocketTLSConfig() *tls.Config {
+	cfg, err := utils.NewTLSConfig(config.GlobalSettings.SSLVerify, config.GlobalSettings.CaCert)
+	if err != nil {
+		cause := "ca_cert unreadable"
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			cause = "ca_cert not found"
+		case errors.Is(err, utils.ErrNoPEMCertificates):
+			cause = "no PEM certificates"
+		}
+		log.Error().Str("cause", cause).Msg("Failed to load the WebSocket CA certificate.")
+	}
+	return cfg
+}
+
 // dialWebsocket opens one connection to url. A handshake the server answered
 // and rejected comes back as a *handshakeError, so the caller can tell a
 // refused credential from an unreachable server. Only the status is kept:
@@ -94,9 +110,7 @@ func dialWebsocket(ctx context.Context, url string, header http.Header) (*websoc
 		Proxy:            utils.WebsocketProxy,
 		NetDialContext:   (&net.Dialer{Control: setTCPUserTimeout}).DialContext,
 		HandshakeTimeout: handshakeTimeout,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-		},
+		TLSClientConfig:  websocketTLSConfig(),
 	}
 
 	bounded, finish := wsclient.Abortable(ctx, &dialer)

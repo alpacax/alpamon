@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,11 +69,7 @@ func InitSettings(settings Settings) {
 	GlobalSettings = settings
 }
 
-func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Settings {
-	var iniData *ini.File
-	var err error
-	var validConfigFile string
-
+func firstConfigFile(configFiles []string) string {
 	for _, configFile := range configFiles {
 		fileInfo, statErr := os.Stat(configFile)
 		if statErr != nil {
@@ -90,20 +87,24 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 		}
 
 		log.Debug().Msgf("Using config file %s.", configFile)
-		validConfigFile = configFile
-		break
+		return configFile
 	}
+	return ""
+}
 
+func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Settings {
+	validConfigFile := firstConfigFile(configFiles)
 	if validConfigFile == "" {
 		log.Fatal().Msg("No valid config file found.")
 	}
 
-	iniData, err = ini.Load(validConfigFile)
+	iniData, err := ini.Load(validConfigFile)
 	if err != nil {
 		log.Fatal().Err(err).Msgf("failed to load config file %s.", validConfigFile)
 	}
 
-	if !hasExplicitTLSVerification(iniData) {
+	verify, explicit, _ := readSSL(iniData)
+	if !explicit {
 		log.Warn().Msg("TLS verification is off because [ssl] verify is not set or is not valid; set verify = true and ca_cert, or verify = false explicitly")
 	}
 
@@ -112,6 +113,8 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 	if err != nil {
 		log.Fatal().Err(err).Msgf("failed to parse config file %s.", validConfigFile)
 	}
+	// Only an explicit true enables verification at startup.
+	config.SSL.Verify = explicit && verify
 
 	if config.Logging.Debug {
 		zerolog.SetGlobalLevel(zerolog.DebugLevel)
@@ -126,6 +129,7 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 	}
 
 	settings.ConfigPath = validConfigFile
+	settings.configFiles = slices.Clone(configFiles)
 	return settings
 }
 
@@ -153,8 +157,7 @@ func validateConfig(config Config, wsPath string, controlWsPath string) (bool, S
 	if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
 		val = NormalizeServerURL(val)
 		settings.ServerURL = val
-		wsBase := strings.Replace(val, "http", "ws", 1)
-		wsBase = strings.Replace(wsBase, "8000", "8081", 1) // just for local environment (not effected in prod)
+		wsBase := WebSocketBase(val)
 		settings.WSPath = wsBase + settings.WSPath
 		settings.ControlWSPath = wsBase + settings.ControlWSPath
 		settings.UseSSL = strings.HasPrefix(val, "https://")
@@ -305,15 +308,7 @@ func Files(name string) []string {
 	}
 }
 
-func hasExplicitTLSVerification(data *ini.File) bool {
-	section, err := data.GetSection("ssl")
-	if err != nil {
-		return false
-	}
-	key, err := section.GetKey("verify")
-	if err != nil {
-		return false
-	}
-	_, err = key.Bool()
-	return err == nil
+// WebSocketBase includes the local development port mapping.
+func WebSocketBase(serverURL string) string {
+	return strings.Replace(strings.Replace(serverURL, "http", "ws", 1), "8000", "8081", 1)
 }

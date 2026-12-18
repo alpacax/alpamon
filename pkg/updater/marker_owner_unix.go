@@ -14,7 +14,7 @@ import (
 // opened file itself: a regular file, owned by this process's user, not
 // writable by group or others. It then reads from the same handle.
 func readStateFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, errors.New("upgrade state file is a symlink")
