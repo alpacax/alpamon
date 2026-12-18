@@ -235,16 +235,19 @@ func sudoDynamicGroups(src sudoSource) (bool, string) {
 	if !trustedFile(conf) {
 		return false, "unreadable sudo configuration"
 	}
-	// Sudo joins continued lines before parsing directives.
-	if bytes.ContainsRune(conf.data, '\\') {
-		return false, "custom sudo configuration"
-	}
 	dynamic := false
-	for line := range strings.SplitSeq(string(conf.data), "\n") {
-		line, _, _ = strings.Cut(line, "#")
+	for raw := range strings.SplitSeq(string(conf.data), "\n") {
+		line, _, _ := strings.Cut(raw, "#")
 		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		// Leave directives ending in a possible continuation to sudo.
+		if strings.HasSuffix(strings.TrimRight(raw, "\r"), "\\") {
+			return false, "custom sudo configuration"
+		}
 		switch strings.Join(fields, " ") {
-		case "", "Plugin sudoers_policy sudoers.so", "Plugin sudoers_io sudoers.so",
+		case "Plugin sudoers_policy sudoers.so", "Plugin sudoers_io sudoers.so",
 			"Plugin sudoers_audit sudoers.so", "Set disable_coredump false":
 			continue
 		case "Set group_source dynamic":

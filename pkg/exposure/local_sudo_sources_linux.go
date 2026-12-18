@@ -14,6 +14,7 @@ const (
 	nsswitchPath      = "/etc/nsswitch.conf"
 	osReleasePath     = "/etc/os-release"
 	vendorReleasePath = "/usr/lib/os-release"
+	sssdCacheDir      = "/var/lib/sss/mc"
 )
 
 // Keep the general no-follow rule outside the two standard root-owned links.
@@ -248,7 +249,7 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 		return src.sssdDirClear("/etc/sssd", service, "sssd.conf") &&
 			src.sssdDirClear("/etc/sssd/conf.d", service) &&
 			src.sssdDirClear("/var/lib/sss/pipes", service, "sudo", "nss") &&
-			src.sssdDirClear("/var/lib/sss/mc", service)
+			src.sssdDirClear(sssdCacheDir, service, "passwd", "group", "initgroups", "sid")
 	}
 	return true
 }
@@ -272,7 +273,7 @@ func sssdAccount(accounts []passwdEntry) passwdEntry {
 
 func trustedSSSDDir(path string, uid, gid, mode uint32, service passwdEntry) bool {
 	switch path {
-	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes", "/var/lib/sss/mc":
+	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes", sssdCacheDir:
 		if uid != 0 && uid != service.uid {
 			return false
 		}
@@ -284,11 +285,11 @@ func trustedSSSDDir(path string, uid, gid, mode uint32, service passwdEntry) boo
 	}
 	// The packaged NSS memory cache uses 0775 with root or the service
 	// group. Even without a socket, a nonempty cache can supply groups.
-	return path == "/var/lib/sss/mc" && mode&0777 == 0775 &&
+	return path == sssdCacheDir && mode&0777 == 0775 &&
 		((uid == 0 && gid == 0) || (uid != 0 && gid == service.gid))
 }
 
-// Check only for missing entries or, without names, an empty directory.
+// Check named entries or, for conf.d, require an empty directory.
 // Never follow links or use service ownership to read file contents.
 func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ...string) bool {
 	f := s.f
@@ -329,9 +330,19 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 	}
 	for _, name := range names {
 		var st unix.Stat_t
-		if !errors.Is(unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
-			return false
+		err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			continue
 		}
+		// NSS can read a populated cache regardless of its owner. Keep
+		// root and service files as candidates even during initialization.
+		if err == nil && path == sssdCacheDir && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == 0 {
+			uid := f.mapOwner(path+"/"+name, st.Uid)
+			if uid != 0 && uid != service.uid {
+				continue
+			}
+		}
+		return false
 	}
 	return true
 }

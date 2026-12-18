@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 const localStatus = "Uid:\t1001 0 0 0\nGid:\t100 0 0 0\nGroups:\t100 42\n"
@@ -213,6 +214,52 @@ func TestSSSDCacheDirectory(t *testing.T) {
 	assert.False(t, trustedSSSDDir(cache, 997, 996, 0777, service))
 	assert.False(t, trustedSSSDDir("/var/lib/sss/pipes", 997, 996, 0775, service))
 	assert.False(t, trustedSSSDDir("/etc/sssd", 0, 0, 0775, service))
+}
+
+func TestLocalSudoSSSDCache(t *testing.T) {
+	const cache = "/var/lib/sss/mc"
+	forBothWalks(t, func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, cache)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.Chmod(dir, 0775))
+		var st unix.Stat_t
+		require.NoError(t, unix.Stat(dir, &st))
+		gid := strconv.FormatUint(uint64(st.Gid), 10)
+
+		m := sudoFiles()
+		m.files[nsswitchPath] = "passwd: files\ngroup: files sss\n"
+		m.files["/etc/passwd"] += "sssd:x:997:" + gid + ":SSSD:/:/sbin/nologin\n"
+		m.files["/etc/group"] = "alpacon:x:42:alice\nusers:x:100:\nsssd:x:" + gid + ":alice\n"
+		for path, data := range m.files {
+			name := filepath.Join(root, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+			require.NoError(t, os.WriteFile(name, []byte(data), 0644))
+		}
+		owners := map[string]uint32{cache: 997, cache + "/notes": 1001}
+		src := sudoSystemFiles{systemFiles{readerFor(t, root, owners)}}
+		checkLocalGrant(t, src, localStatus, onlyGrant)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("text"), 0644))
+		checkLocalGrant(t, src, localStatus, onlyGrant)
+		for _, name := range []string{"passwd", "group", "initgroups", "sid"} {
+			path := filepath.Join(dir, name)
+			require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+			for _, uid := range []uint32{0, 997} {
+				owners[cache+"/"+name] = uid
+				checkLocalGrant(t, src, localStatus, externalSource)
+			}
+			require.NoError(t, os.Remove(path))
+		}
+		path := filepath.Join(dir, "initgroups")
+		owners[cache+"/initgroups"] = 1001
+		require.NoError(t, os.WriteFile(path, nil, 0644))
+		checkLocalGrant(t, src, localStatus, onlyGrant)
+		require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+		checkLocalGrant(t, src, localStatus, externalSource)
+		require.NoError(t, os.Remove(path))
+		require.NoError(t, os.Symlink("missing", path))
+		checkLocalGrant(t, src, localStatus, externalSource)
+	})
 }
 
 func TestLocalSudoSSSD(t *testing.T) {
@@ -435,7 +482,11 @@ func TestLocalSudoGroupSourceConfig(t *testing.T) {
 		{"adaptive last", "Set group_source dynamic\nSet group_source adaptive\n", hostGrant},
 		{"case variant", "set group_source DYNAMIC\n", custom},
 		{"invalid value", "Set group_source unknown\n", custom},
+		{"comment", "# C:\\tools\nSet group_source dynamic\n", onlyGrant},
+		{"inline comment", "Set group_source dynamic # C:\\tools\n", onlyGrant},
+		{"comment only", "# comment\\\nSet group_source dynamic\n", onlyGrant},
 		{"continued line", "Plugin approval_plugin approval.so\\\nSet group_source dynamic\n", custom},
+		{"continued CRLF", "Plugin approval_plugin approval.so\\\r\nSet group_source dynamic\r\n", custom},
 		{"backslash in comment", "Set group_source dynamic # comment\\\n", custom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
