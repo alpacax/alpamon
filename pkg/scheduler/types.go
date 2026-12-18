@@ -11,6 +11,7 @@ type Session struct {
 	BaseURL       string
 	Client        *http.Client
 	Authorization string
+	agentID       string
 }
 
 // Headers is a named map type for HTTP headers attached to queue entries.

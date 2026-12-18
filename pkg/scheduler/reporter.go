@@ -105,7 +105,18 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 			return
 		}
 	}
-	resp, statusCode, respHeader, err := r.session.RequestWithHeaders(entry.method, entry.url, data, 5*time.Second, headers)
+	var resp []byte
+	var statusCode int
+	var respHeader http.Header
+	var err error
+	send := func() {
+		resp, statusCode, respHeader, err = r.session.RequestWithHeaders(entry.method, entry.url, data, 5*time.Second, headers)
+	}
+	if report, ok := data.(interface{ WithReportSend(func()) }); ok {
+		report.WithReportSend(send)
+	} else {
+		send()
+	}
 
 	var success bool
 	if err != nil {

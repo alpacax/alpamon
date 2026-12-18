@@ -338,7 +338,7 @@ type trackedWorkSession struct {
 	reading          *workSessionRead
 	stopPending      map[string]struct{}
 
-	commands  map[string]uint64
+	commands  map[string][]uint64 // command ID -> revision of each live admission
 	terminals map[string]terminalOwner
 	processes map[int]OwnedSession
 
@@ -374,8 +374,8 @@ func (s *trackedWorkSession) owned() OwnedWork {
 // the fence, even when they publish after a later Resume.
 func (s *trackedWorkSession) ownedThrough(revision uint64) OwnedWork {
 	work := OwnedWork{Commands: []string{}, Terminals: []string{}}
-	for id, admitted := range s.commands {
-		if admitted > revision {
+	for id, admissions := range s.commands {
+		if slices.Min(admissions) > revision {
 			continue
 		}
 		work.Commands = append(work.Commands, id)
@@ -541,7 +541,7 @@ func (r *WorkSessionRegistry) session(id string) *trackedWorkSession {
 		s = &trackedWorkSession{
 			state:       workSessionActive,
 			stopResults: map[string]WorkSessionControlResult{},
-			commands:    map[string]uint64{},
+			commands:    map[string][]uint64{},
 			terminals:   map[string]terminalOwner{},
 			processes:   map[int]OwnedSession{},
 		}
@@ -620,8 +620,8 @@ func (r *WorkSessionRegistry) admit(ctx context.Context, ws protocol.WorkSession
 		}
 		err := r.admissible(s, ws)
 		if err == nil {
-			s.commands[commandID] = ws.Revision
-			return func() { r.releaseCommand(ws.ID, commandID) }, nil
+			s.commands[commandID] = append(s.commands[commandID], ws.Revision)
+			return sync.OnceFunc(func() { r.releaseWork(ws.ID, ownedKindCommand, commandID, ws.Revision) }), nil
 		}
 		behind := ws.Revision > s.revision
 		expired := err == errWorkSessionExpired && r.expiredLocked(s)
@@ -656,11 +656,7 @@ func (r *WorkSessionRegistry) admissible(s *trackedWorkSession, ws protocol.Work
 	return nil
 }
 
-func (r *WorkSessionRegistry) releaseCommand(id, commandID string) {
-	r.releaseWork(id, ownedKindCommand, commandID)
-}
-
-func (r *WorkSessionRegistry) releaseWork(id, kind, key string) {
+func (r *WorkSessionRegistry) releaseWork(id, kind, key string, revision uint64) {
 	r.actions.Lock()
 	defer r.actions.Unlock()
 	r.mu.Lock()
@@ -670,6 +666,17 @@ func (r *WorkSessionRegistry) releaseWork(id, kind, key string) {
 			commandID = s.terminals[key].commandID
 			delete(s.terminals, key)
 		} else {
+			admissions := s.commands[key]
+			index := slices.Index(admissions, revision)
+			if index < 0 {
+				r.mu.Unlock()
+				return
+			}
+			if len(admissions) > 1 {
+				s.commands[key] = slices.Delete(admissions, index, index+1)
+				r.mu.Unlock()
+				return
+			}
 			delete(s.commands, key)
 		}
 	}
@@ -697,7 +704,7 @@ func (r *WorkSessionRegistry) registerTerminalAt(ws protocol.WorkSession, termin
 	defer r.mu.Unlock()
 	r.session(ws.ID).terminals[terminalID] = terminalOwner{commandID, ws.Revision}
 	return func() {
-		r.releaseWork(ws.ID, ownedKindTerminal, terminalID)
+		r.releaseWork(ws.ID, ownedKindTerminal, terminalID, ws.Revision)
 	}
 }
 

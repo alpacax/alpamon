@@ -31,7 +31,7 @@ const (
 type verificationOutcome string
 
 type commandVerificationReport struct {
-	Outcome verificationOutcome `json:"verification_outcome"`
+	Outcome verificationOutcome `json:"verification_outcome,omitempty"`
 	Reason  string              `json:"reason,omitempty"`
 }
 
@@ -130,7 +130,7 @@ func (wc *WebsocketClient) verifyCommandSignature(cmd *protocol.Command) (verifi
 	return outcome, nil
 }
 
-// rejectCommand reports a command refused by signature policy.
+// Leave the outcome empty when the refusal is unrelated to signature verification.
 func (wc *WebsocketClient) rejectCommand(commandID string, reason string, outcome verificationOutcome) {
 	scheduler.Rqueue.Post(
 		fmt.Sprintf(eventCommandRejectURL, commandID),

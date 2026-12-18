@@ -101,6 +101,15 @@ type DemoteResult struct {
 // and checks primary or supplementary membership even when not running as root.
 // Non-root execution retains the current credentials after validation.
 func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, error) {
+	return demote(username, groupname, opts, true)
+}
+
+// DemoteExactGroup validates the named group and requires it to exist.
+func DemoteExactGroup(username, groupname string) (*DemoteResult, error) {
+	return demote(username, groupname, DemoteOptions{ValidateGroup: true}, false)
+}
+
+func demote(username, groupname string, opts DemoteOptions, allowPrimaryGroupFallback bool) (*DemoteResult, error) {
 	isRoot := demoteGetuid() == 0
 	if groupname == "" && (isRoot || opts.ValidateGroup) {
 		return nil, fmt.Errorf("groupname is required")
@@ -127,7 +136,7 @@ func Demote(username, groupname string, opts DemoteOptions) (*DemoteResult, erro
 	switch {
 	case err == nil:
 		groupGID = grp.Gid
-	case demoteGOOS == "darwin" && errors.As(err, new(user.UnknownGroupError)) && (isRoot || runsAsPrimaryIdentity(usr)):
+	case allowPrimaryGroupFallback && demoteGOOS == "darwin" && errors.As(err, new(user.UnknownGroupError)) && (isRoot || runsAsPrimaryIdentity(usr)):
 		// The server sends the account name as the group; macOS accounts belong to staff instead.
 	default:
 		return nil, fmt.Errorf("there is no corresponding %s groupname in this server", groupname)

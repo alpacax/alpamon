@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -15,11 +16,15 @@ import (
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/signing"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
 // capabilityFileExec names the verified file lane: commands with shell "file".
 const capabilityFileExec = "file_exec"
+
+var planStepCanSetIdentity = func() bool { return os.Getuid() == 0 && os.Geteuid() == 0 && platformPlanStepPrivileges() }
 
 var newFilesHostClient = utils.NewHTTPClient
 
@@ -29,16 +34,28 @@ var lastFilesHostProbe struct {
 	reachable bool
 }
 
-// agentCapabilities lists the execution lanes compiled into this build, then
-// the control protocols every build speaks. Build constraints decide it,
-// never the version string, and it is never nil, so the key always marshals
-// as a list.
+func planStepConfigured() bool {
+	return planStepCanSetIdentity() &&
+		config.GlobalSettings.ID != "" && config.GlobalSettings.AIServerURL != ""
+}
+
+// Keep the per-delivery files host probe out of local readiness checks.
 func agentCapabilities() []string {
 	capabilities := []string{}
 	if fileExecCompiled {
 		capabilities = append(capabilities, capabilityFileExec)
 	}
-	return append(capabilities, capabilityWorkSessionControl)
+	capabilities = append(capabilities, capabilityWorkSessionControl)
+	if planStepConfigured() {
+		if store := localPlanStepStore(); store != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if store.CanAdmit(ctx) {
+				capabilities = append(capabilities, signing.PlanStepSignatureV1)
+			}
+		}
+	}
+	return capabilities
 }
 
 func reportCapabilities(ctx context.Context, serverURL string, base []string) []string {
