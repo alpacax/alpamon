@@ -14,7 +14,6 @@ const (
 	nsswitchPath      = "/etc/nsswitch.conf"
 	osReleasePath     = "/etc/os-release"
 	vendorReleasePath = "/usr/lib/os-release"
-	sssdCacheDir      = "/var/lib/sss/mc"
 )
 
 // Keep the general no-follow rule outside the two standard root-owned links.
@@ -162,7 +161,7 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 		return false
 	}
 	seen := map[string]bool{}
-	sss, ldap, systemd := false, false, false
+	sssPolicy, ldap, systemd := false, false, false
 	for line := range strings.SplitSeq(string(ns.data), "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		if strings.Contains(line, "\\") {
@@ -201,7 +200,12 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 					}
 					ldap = true
 				case "sss":
-					sss = true
+					// NSS can supply cached identities even without a running
+					// responder. Leave those decisions to the host.
+					if key != "sudoers" {
+						return false
+					}
+					sssPolicy = true
 				default:
 					return false
 				}
@@ -244,12 +248,14 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 			}
 		}
 	}
-	if sss {
+	if sssPolicy {
 		service := sssdAccount(accounts)
 		return src.sssdDirClear("/etc/sssd", service, "sssd.conf") &&
 			src.sssdDirClear("/etc/sssd/conf.d", service) &&
-			src.sssdDirClear("/var/lib/sss/pipes", service, "sudo", "nss") &&
-			src.sssdDirClear(sssdCacheDir, service, "passwd", "group", "initgroups", "sid")
+			src.sssdDirClear("/usr/etc/sssd", service, "sssd.conf") &&
+			src.sssdDirClear("/usr/lib/sssd", service, "sssd.conf") &&
+			src.sssdDirClear("/usr/share/sssd", service, "sssd.conf") &&
+			src.sssdDirClear("/var/lib/sss/pipes", service, "sudo", "nss")
 	}
 	return true
 }
@@ -271,22 +277,16 @@ func sssdAccount(accounts []passwdEntry) passwdEntry {
 	return service
 }
 
-func trustedSSSDDir(path string, uid, gid, mode uint32, service passwdEntry) bool {
+func trustedSSSDDir(path string, uid, mode uint32, service passwdEntry) bool {
+	if mode&0022 != 0 {
+		return false
+	}
 	switch path {
-	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes", sssdCacheDir:
-		if uid != 0 && uid != service.uid {
-			return false
-		}
+	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes":
+		return uid == 0 || uid == service.uid
 	default:
-		return uid == 0 && mode&0022 == 0
+		return uid == 0
 	}
-	if mode&0022 == 0 {
-		return true
-	}
-	// The packaged NSS memory cache directory uses 0775 with root or the
-	// service group. Check its entries even when the NSS socket is absent.
-	return path == sssdCacheDir && mode&0777 == 0775 &&
-		((uid == 0 && gid == 0) || (uid != 0 && gid == service.gid))
 }
 
 // Check named entries or, for conf.d, require an empty directory.
@@ -314,7 +314,7 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 		dir = fd
 		prefix += "/" + part
 		uid := f.mapOwner(prefix, st.Uid)
-		if !trustedSSSDDir(prefix, uid, st.Gid, st.Mode, service) {
+		if !trustedSSSDDir(prefix, uid, st.Mode, service) {
 			return false
 		}
 	}
@@ -330,21 +330,9 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 	}
 	for _, name := range names {
 		var st unix.Stat_t
-		err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if errors.Is(err, unix.ENOENT) {
-			continue
+		if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+			return false
 		}
-		// Only root and the SSSD service account supply trusted cache entries.
-		if err == nil && path == sssdCacheDir {
-			uid := f.mapOwner(path+"/"+name, st.Uid)
-			if uid != 0 && uid != service.uid {
-				continue
-			}
-			if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink != 1 {
-				continue
-			}
-		}
-		return false
 	}
 	return true
 }

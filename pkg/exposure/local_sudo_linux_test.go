@@ -170,7 +170,7 @@ func TestLocalSudoIncludedDefaults(t *testing.T) {
 }
 
 func TestLocalSudoSources(t *testing.T) {
-	const withSSS = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
+	const policySSS = localNSS + "sudoers: files sss\n"
 	for _, tc := range []struct {
 		name, source string
 		only         bool
@@ -178,7 +178,11 @@ func TestLocalSudoSources(t *testing.T) {
 		{"files", localNSS, true},
 		{"compat", "passwd: compat\ngroup: compat\n", true},
 		{"unconfigured LDAP", localNSS + "sudoers: files ldap", true},
-		{"unconfigured SSSD", withSSS, true},
+		{"SSSD policy only", policySSS, true},
+		{"SSSD passwd", "passwd: sss files\ngroup: files\n", false},
+		{"SSSD group", "passwd: files\ngroup: files sss\n", false},
+		{"SSSD initgroups", localNSS + "initgroups: files sss\n", false},
+		{"SSSD identity and policy", policySSS + "initgroups: sss files\n", false},
 		{"unknown source", localNSS + "sudoers: files external", false},
 		{"mixed identity sources", localNSS + "initgroups: files nis", false},
 		{"duplicate", localNSS + "sudoers: files sss\nsudoers: files", false},
@@ -194,101 +198,73 @@ func TestLocalSudoSources(t *testing.T) {
 			}
 		})
 	}
-	for _, p := range []string{"/etc/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/etc/sssd/conf.d"} {
+	for _, p := range []string{
+		"/etc/sssd/sssd.conf", "/etc/sssd/conf.d", "/usr/etc/sssd/sssd.conf",
+		"/usr/lib/sssd/sssd.conf", "/usr/share/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss",
+	} {
 		t.Run(p, func(t *testing.T) {
 			m := sudoFiles()
-			m.files["/etc/nsswitch.conf"] = withSSS
+			m.files["/etc/nsswitch.conf"] = policySSS
 			m.status[p] = statusUnreadable
-			m.dirs[p] = []string{"domain.conf"}
 			checkLocalGrant(t, m, localStatus, externalSource)
 		})
 	}
 }
 
-func TestSSSDCacheDirectory(t *testing.T) {
-	const cache = "/var/lib/sss/mc"
-	service := passwdEntry{uid: 997, gid: 996}
-	assert.True(t, trustedSSSDDir(cache, 0, 0, 0775, service))
-	assert.True(t, trustedSSSDDir(cache, 997, 996, 0775, service))
-	assert.False(t, trustedSSSDDir(cache, 997, 995, 0775, service))
-	assert.False(t, trustedSSSDDir(cache, 997, 996, 0777, service))
-	assert.False(t, trustedSSSDDir("/var/lib/sss/pipes", 997, 996, 0775, service))
-	assert.False(t, trustedSSSDDir("/etc/sssd", 0, 0, 0775, service))
-}
-
 func TestLocalSudoSSSDCache(t *testing.T) {
 	const cache = "/var/lib/sss/mc"
-	forBothWalks(t, func(t *testing.T) {
-		root := t.TempDir()
-		dir := filepath.Join(root, cache)
-		require.NoError(t, os.MkdirAll(dir, 0755))
-		require.NoError(t, os.Chmod(dir, 0775))
-		var st unix.Stat_t
-		require.NoError(t, unix.Stat(dir, &st))
-		gid := strconv.FormatUint(uint64(st.Gid), 10)
+	for _, tc := range []struct{ name, nss, want string }{
+		{"identity", "passwd: files\ngroup: files sss\n", externalSource},
+		{"policy only", localNSS + "sudoers: files sss\n", onlyGrant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forBothWalks(t, func(t *testing.T) {
+				root := t.TempDir()
+				dir := filepath.Join(root, cache)
+				require.NoError(t, os.MkdirAll(dir, 0755))
+				require.NoError(t, os.Chmod(dir, 0775))
+				var st unix.Stat_t
+				require.NoError(t, unix.Stat(dir, &st))
+				gid := strconv.FormatUint(uint64(st.Gid), 10)
 
-		m := sudoFiles()
-		m.files[nsswitchPath] = "passwd: files\ngroup: files sss\n"
-		m.files["/etc/passwd"] += "sssd:x:997:" + gid + ":SSSD:/:/sbin/nologin\n"
-		m.files["/etc/group"] = "alpacon:x:42:alice\nusers:x:100:\nsssd:x:" + gid + ":alice\n"
-		for path, data := range m.files {
-			name := filepath.Join(root, path)
-			require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
-			require.NoError(t, os.WriteFile(name, []byte(data), 0644))
-		}
-		owners := map[string]uint32{cache: 997, cache + "/notes": 1001}
-		src := sudoSystemFiles{systemFiles{readerFor(t, root, owners)}}
-		checkLocalGrant(t, src, localStatus, onlyGrant)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("text"), 0644))
-		checkLocalGrant(t, src, localStatus, onlyGrant)
-		checkOwners := func(t *testing.T, name string) {
-			t.Helper()
-			owners[cache+"/"+name] = 1001
-			checkLocalGrant(t, src, localStatus, onlyGrant)
-			for _, uid := range []uint32{0, 997} {
-				owners[cache+"/"+name] = uid
-				checkLocalGrant(t, src, localStatus, externalSource)
-			}
-		}
-		for _, name := range []string{"passwd", "group", "initgroups", "sid"} {
-			t.Run(name, func(t *testing.T) {
-				path := filepath.Join(dir, name)
-				require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
-				other := filepath.Join(dir, name+".link")
-				require.NoError(t, os.Link(path, other))
-				for _, uid := range []uint32{0, 997} {
-					owners[cache+"/"+name] = uid
-					checkLocalGrant(t, src, localStatus, onlyGrant)
+				m := sudoFiles()
+				m.files[nsswitchPath] = tc.nss
+				m.files["/etc/passwd"] += "sssd:x:997:" + gid + ":SSSD:/:/sbin/nologin\n"
+				m.files["/etc/group"] = "alpacon:x:42:alice\nusers:x:100:\nsssd:x:" + gid + ":alice\n"
+				for path, data := range m.files {
+					name := filepath.Join(root, path)
+					require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+					require.NoError(t, os.WriteFile(name, []byte(data), 0644))
 				}
-				require.NoError(t, os.Remove(other))
-				checkOwners(t, name)
-				require.NoError(t, os.Remove(path))
+				owners := map[string]uint32{cache: 997, cache + "/notes": 1001}
+				src := sudoSystemFiles{systemFiles{readerFor(t, root, owners)}}
+				checkLocalGrant(t, src, localStatus, tc.want)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("text"), 0644))
+				checkLocalGrant(t, src, localStatus, tc.want)
+				for _, name := range []string{"passwd", "group", "initgroups", "sid"} {
+					path := filepath.Join(dir, name)
+					require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+					for _, uid := range []uint32{0, 997, 1001} {
+						owners[cache+"/"+name] = uid
+						checkLocalGrant(t, src, localStatus, tc.want)
+					}
+					require.NoError(t, os.Remove(path))
+				}
+				require.NoError(t, os.Symlink("missing", filepath.Join(dir, "initgroups")))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "sid"), 0755))
+				checkLocalGrant(t, src, localStatus, tc.want)
 			})
-		}
-		path := filepath.Join(dir, "initgroups")
-		for _, data := range [][]byte{nil, []byte(strings.Repeat("cache", 4096))} {
-			require.NoError(t, os.WriteFile(path, data, 0644))
-			checkOwners(t, "initgroups")
-		}
-		require.NoError(t, os.Remove(path))
-		for _, name := range []string{"initgroups", "sid"} {
-			link := filepath.Join(dir, name)
-			require.NoError(t, os.Symlink("missing", link))
-			checkOwners(t, name)
-			require.NoError(t, os.Remove(link))
-		}
-		require.NoError(t, os.Mkdir(filepath.Join(dir, "sid"), 0755))
-		checkOwners(t, "sid")
-	})
+		})
+	}
 }
 
 func TestLocalSudoSSSD(t *testing.T) {
-	const withSSS = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
+	const policySSS = localNSS + "sudoers: files sss\n"
 	forBothWalks(t, func(t *testing.T) {
 		root := t.TempDir()
 		owners := map[string]uint32{
 			"/etc/sssd": 997, "/etc/sssd/conf.d": 997,
-			"/var/lib/sss/pipes": 997, "/var/lib/sss/mc": 997,
+			"/var/lib/sss/pipes": 997,
 		}
 		for dir := range owners {
 			require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0755))
@@ -300,7 +276,7 @@ func TestLocalSudoSSSD(t *testing.T) {
 			require.NoError(t, os.WriteFile(name, []byte(data), 0644))
 		}
 		m := sudoFiles()
-		m.files[nsswitchPath] = withSSS
+		m.files[nsswitchPath] = policySSS
 		m.files["/etc/passwd"] += "sssd:x:997:996:SSSD:/:/sbin/nologin\n"
 		for path, data := range m.files {
 			write(path, data)
@@ -330,11 +306,18 @@ func TestLocalSudoSSSD(t *testing.T) {
 		check(onlyGrant)
 		for _, path := range []string{
 			"/etc/sssd/sssd.conf", "/etc/sssd/conf.d/domain.conf", "/etc/sssd/conf.d/.tmp",
-			"/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss", "/var/lib/sss/mc/initgroups",
+			"/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss",
 		} {
 			write(path, "")
 			check(externalSource)
 			assert.Equal(t, statusRejected, src.load(context.Background(), path).status)
+			require.NoError(t, os.Remove(filepath.Join(root, path)))
+			check(onlyGrant)
+		}
+
+		for _, path := range []string{"/usr/etc/sssd/sssd.conf", "/usr/lib/sssd/sssd.conf", "/usr/share/sssd/sssd.conf"} {
+			write(path, "[sssd]\n")
+			check(externalSource)
 			require.NoError(t, os.Remove(filepath.Join(root, path)))
 			check(onlyGrant)
 		}
@@ -344,7 +327,7 @@ func TestLocalSudoSSSD(t *testing.T) {
 		write(sudoersPath, localPolicy)
 		write(nsswitchPath, localNSS+"sudoers: sss\n")
 		check(externalSource)
-		write(nsswitchPath, withSSS)
+		write(nsswitchPath, policySSS)
 
 		owners["/var/lib"] = 997
 		check(externalSource)
@@ -468,6 +451,8 @@ func TestLocalSudoRocky(t *testing.T) {
 	m.files["/etc/nsswitch.conf"] = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
 	m.files[sudoersPath] = "Defaults match_group_by_gid\nDefaults always_query_group_plugin\n%wheel ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n"
 	m.files[sudoConfPath] = "Plugin sudoers_policy sudoers.so\nPlugin sudoers_io sudoers.so\nPlugin sudoers_audit sudoers.so\nSet disable_coredump false\n"
+	checkLocalGrant(t, m, localStatus, externalSource)
+	m.files[nsswitchPath] = localNSS + "sudoers: files sss\n"
 	checkLocalGrant(t, m, localStatus, onlyGrant)
 	delete(m.files, sudoConfPath)
 	checkLocalGrant(t, m, localStatus, onlyGrant)
