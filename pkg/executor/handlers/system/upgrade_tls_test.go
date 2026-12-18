@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -266,6 +268,9 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 					h.exec.SetResult(tc.query, 0, tc.existing+"\n", nil)
 				case "hold failed":
 					h.exec.SetResult(tc.hold, 1, "", errors.New("hold failed"))
+					const outdated = "alpamon\ntap/tools/alpamon\nalpamon-pam\nother\n"
+					h.exec.SetResult("brew outdated --quiet", 0, "Warning: auto-update failed\n"+outdated, nil)
+					h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 0, outdated, nil)
 				case "release failed":
 					h.exec.SetResult(tc.release, 1, "", errors.New("release failed"))
 				}
@@ -279,6 +284,7 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 						require.NoError(t, err)
 						assert.Zero(t, code)
 						assert.True(t, h.ran("sh", "-c", "brew outdated --quiet 2>/dev/null"))
+						assert.True(t, h.ran("brew", "upgrade", "--", "alpamon-pam", "other"))
 						assert.False(t, h.ran("sh", "-c", "brew upgrade"))
 						return
 					}
@@ -397,6 +403,138 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 }
 
 func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trusted bool
+	}{
+		{"verified", true},
+		{"refused", false},
+	} {
+		t.Run("invalid record without hold/"+tc.name, func(t *testing.T) {
+			h := newPinnedHarness(t, utils.PkgApt)
+			cert, ca := testutil.LoopbackCertificate(t)
+			srv := testutil.NewUnstartedProbeServer(http.NotFoundHandler())
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+			srv.StartTLS()
+			defer srv.Close()
+			if !tc.trusted {
+				ca = "missing"
+			}
+			upgradeConfig(t, srv.URL, "ca_cert = "+ca)
+			require.NoError(t, os.WriteFile(updater.PackageHoldPath(), []byte("invalid"), 0600))
+			h.exec.SetResult("apt-mark showhold", 0, "other-package", nil)
+			code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+			require.NoError(t, err)
+			assert.Zero(t, code)
+			assert.True(t, h.exec.Invoked("sh"))
+			if tc.trusted {
+				assert.NotContains(t, out, tlsFailure)
+				assert.False(t, h.exec.Invoked("apt-mark"))
+				data, err := os.ReadFile(updater.PackageHoldPath())
+				require.NoError(t, err)
+				assert.Equal(t, "invalid", string(data))
+				_, err = os.Stat(updater.PackageHoldPath() + ".lock")
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			} else {
+				assert.Contains(t, out, tlsFailure)
+				assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+				assert.True(t, h.ran("apt-mark", "unhold", "alpamon"))
+				_, err = os.Stat(updater.PackageHoldPath())
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+	t.Run("unavailable lock without hold", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows uses an in-process lock without a lock file.")
+		}
+		h := newPinnedHarness(t, utils.PkgApt)
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		require.NoError(t, os.Mkdir(updater.PackageHoldPath()+".lock", 0700))
+		h.handler.Executor = &updateRecorder{MockCommandExecutor: h.exec, duringUpdate: func() {
+			_, err := os.Stat(updater.PackageHoldPath())
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		}}
+		code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.Contains(t, out, tlsFailure)
+		assert.True(t, h.exec.Invoked("sh"))
+		assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+		assert.True(t, h.ran("apt-mark", "unhold", "alpamon"))
+	})
+	t.Run("hold record cannot be written", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		release, err := h.handler.holdAlpamon(t.Context(), func(updater.PackageHoldState) error {
+			return errors.New("read-only state")
+		})
+		require.Error(t, err)
+		require.NotNil(t, release)
+		assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+		require.NoError(t, release(t.Context()))
+		assert.True(t, h.ran("apt-mark", "unhold", "alpamon"))
+	})
+	t.Run("hold list temporarily unavailable", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		h.handler.Executor = &updateRecorder{MockCommandExecutor: h.exec, failFirstQuery: true}
+		code, _, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+		assert.True(t, h.exec.Invoked("sh"))
+		assert.True(t, h.ran("apt-mark", "unhold", "alpamon"))
+	})
+	t.Run("unknown ownership never authorizes unhold", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		h.exec.SetResult("apt-mark showhold", 1, "", errors.New("cannot list holds"))
+		code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+		assert.True(t, h.exec.Invoked("sh"))
+		assert.False(t, h.ran("apt-mark", "unhold", "alpamon"))
+		assert.Contains(t, out, "ownership is unknown")
+		assert.Contains(t, out, updater.PackageHoldPath())
+	})
+	t.Run("an update without a record owns the hold", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		release, err := h.handler.holdAlpamon(t.Context(), skipHoldRecord)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		h.exec.SetResult("apt-mark showhold", 0, "alpamon", nil)
+		var releaseErr error
+		h.handler.Executor = &updateRecorder{MockCommandExecutor: h.exec, duringUpdate: func() {
+			releaseErr = release(t.Context())
+		}}
+		code, _, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.ErrorIs(t, releaseErr, updater.ErrPackageHoldBusy)
+		assert.False(t, h.ran("apt-mark", "unhold", "alpamon"))
+		require.NoError(t, release(t.Context()))
+	})
+	t.Run("release in progress", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newPinnedHarness(t, utils.PkgApt)
+			upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+			unlock, err := updater.LockPackageRelease()
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+				done <- err
+			}()
+			synctest.Wait()
+			assert.Empty(t, done, "the transaction must wait for the release to finish")
+			unlock()
+			require.NoError(t, <-done)
+			assert.True(t, h.ran("apt-mark", "hold", "alpamon"))
+			assert.True(t, h.ran("apt-mark", "unhold", "alpamon"))
+		})
+	})
 	t.Run("unconfirmed hold with verified routes", func(t *testing.T) {
 		h := newPinnedHarness(t, utils.PkgApt)
 		cert, ca := testutil.LoopbackCertificate(t)
@@ -411,21 +549,21 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, code)
 		assert.True(t, h.exec.Invoked("sh"))
-		assert.False(t, h.ran("apt-mark", "unhold", "alpamon"))
-		assert.Contains(t, out, "ownership")
-		assert.Contains(t, out, updater.PackageHoldPath())
+		assert.False(t, h.exec.Invoked("apt-mark"))
+		assert.NotContains(t, out, updater.PackageHoldPath())
+		state, err := updater.PackageHold()
+		require.NoError(t, err)
+		assert.Equal(t, updater.HoldStarted, state)
 		assert.NotContains(t, out, tlsFailure)
 	})
 	for _, manager := range []string{utils.PkgApt, utils.PkgYum, utils.PkgBrew, utils.PkgZypper} {
 		t.Run("unreadable state/"+manager, func(t *testing.T) {
 			h := newPinnedHarness(t, manager)
-			upgradeConfig(t, "https://127.0.0.1:1", "verify = true")
+			upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
 			require.NoError(t, os.WriteFile(updater.PackageHoldPath(), []byte("invalid"), 0600))
 			h.exec.SetResult("apt-mark showhold", 0, "alpamon", nil)
 			h.exec.SetResult("zypper --non-interactive locks", 0, "2 | alpamon | package | (any)", nil)
-			const outdated = "alpamon\ntap/tools/alpamon\nalpamon-pam\nother\n"
-			h.exec.SetResult("brew outdated --quiet", 0, "Warning: auto-update failed\n"+outdated, nil)
-			h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 0, outdated, nil)
+			h.exec.SetResult("brew list --pinned", 0, "alpamon", nil)
 			code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
 			require.NoError(t, err)
 			assert.Zero(t, code)
@@ -435,8 +573,8 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 			case utils.PkgYum:
 				assert.True(t, h.ran("sh", "-c", "yum update -y --exclude=alpamon"))
 			case utils.PkgBrew:
-				assert.True(t, h.ran("brew", "upgrade", "--", "alpamon-pam", "other"))
-				assert.False(t, h.ran("sh", "-c", "brew upgrade"))
+				assert.True(t, h.ran("sh", "-c", "brew upgrade"))
+				assert.False(t, h.ran("brew", "unpin", "alpamon"))
 			default:
 				assert.True(t, h.exec.Invoked("sh"))
 			}
@@ -448,7 +586,7 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 	for _, interrupted := range []error{context.Canceled, context.DeadlineExceeded} {
 		t.Run(interrupted.Error(), func(t *testing.T) {
 			h := newPinnedHarness(t, utils.PkgApt)
-			release, err := h.handler.holdAlpamon(t.Context())
+			release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 			require.NoError(t, err)
 			require.NotNil(t, release)
 			h.exec.SetResult("apt-mark unhold alpamon", 1, "", interrupted)
@@ -476,11 +614,11 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 	})
 	t.Run("another update still owns the hold", func(t *testing.T) {
 		h := newPinnedHarness(t, utils.PkgApt)
-		upgradeConfig(t, "https://127.0.0.1:1", "verify = true")
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
 		unlock, err := updater.LockPackageHold()
 		require.NoError(t, err)
 		defer unlock()
-		release, err := h.handler.holdAlpamon(t.Context())
+		release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 		h.exec.SetResult("apt-mark showhold", 0, "alpamon", nil)
@@ -501,7 +639,7 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 	t.Run("OS patching recovers a previous hold", func(t *testing.T) {
 		h := newPinnedHarness(t, utils.PkgApt)
 		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
-		release, err := h.handler.holdAlpamon(t.Context())
+		release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 		h.exec.SetResult("apt-mark showhold", 0, "alpamon", nil)
@@ -514,9 +652,9 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 	})
 	t.Run("only the original scoped lock remains", func(t *testing.T) {
 		h := newPinnedHarness(t, utils.PkgZypper)
-		upgradeConfig(t, "https://127.0.0.1:1", "verify = true")
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
 		h.exec.SetResult("zypper --non-interactive locks", 0, "1 | alpamon | package | old-repo", nil)
-		release, err := h.handler.holdAlpamon(t.Context())
+		release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 		code, _, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
@@ -527,9 +665,9 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 	})
 	t.Run("interrupted acquisition has no confirmed owner", func(t *testing.T) {
 		h := newPinnedHarness(t, utils.PkgApt)
-		upgradeConfig(t, "https://127.0.0.1:1", "verify = true")
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
 		h.handler.Executor = &interruptedHold{MockCommandExecutor: h.exec}
-		require.PanicsWithValue(t, "exit", func() { _, _ = h.handler.holdAlpamon(t.Context()) })
+		require.PanicsWithValue(t, "exit", func() { _, _ = h.handler.holdAlpamon(t.Context(), updater.SetPackageHold) })
 		h.handler.Executor = h.exec
 		h.exec.SetResult("apt-mark showhold", 0, "alpamon", nil)
 		_, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
@@ -548,10 +686,10 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 		t.Run(tc.manager, func(t *testing.T) {
 			h := newPinnedHarness(t, tc.manager)
 			h.versions.LatestVersion = "v2.4.0"
-			upgradeConfig(t, "https://127.0.0.1:1", "verify = true")
+			upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
 			h.exec.SetResult("brew list --formula -1", 0, "alpamon\n", nil)
 			// Simulate an exit after hold acquisition, before the deferred release.
-			release, err := h.handler.holdAlpamon(t.Context())
+			release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 			require.NoError(t, err)
 			require.NotNil(t, release)
 			h.exec.SetResult(tc.query, 0, tc.held, nil)
@@ -564,13 +702,10 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 			// The lock clears on its own. Recovery retries the release.
 			h.exec.SetResult(tc.release, 0, "", nil)
 			before := len(h.exec.GetExecutedCommands())
-			code, _, err = h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
-			require.NoError(t, err)
-			assert.Zero(t, code)
+			require.NoError(t, h.handler.recoverPackageHold(t.Context()))
 			retry := h.exec.GetExecutedCommands()[before:]
-			require.Len(t, retry, 3)
+			require.Len(t, retry, 2)
 			assert.Equal(t, tc.release, strings.Join(append([]string{retry[1].Name}, retry[1].Args...), " "))
-			assert.Equal(t, "sh", retry[2].Name)
 			state, err := updater.PackageHold()
 			require.NoError(t, err)
 			assert.Equal(t, updater.NoPackageHold, state)
@@ -578,14 +713,50 @@ func TestSystemUpdateAfterInterruptedHold(t *testing.T) {
 			h.exec.SetResult(tc.query, 0, tc.held, nil)
 			h.exec.SetResult(tc.release, 1, "", errors.New("must not run"))
 			before = len(h.exec.GetExecutedCommands())
-			_, _, err = h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
-			assert.NoError(t, err)
-			assert.Len(t, h.exec.GetExecutedCommands()[before:], 1)
+			require.NoError(t, h.handler.recoverPackageHold(t.Context()))
+			assert.Empty(t, h.exec.GetExecutedCommands()[before:])
 		})
 	}
 }
 
 func TestUpgradeRecoversPackageHold(t *testing.T) {
+	for _, manager := range []string{utils.PkgYum, utils.PkgNone} {
+		t.Run("no temporary holds/"+manager, func(t *testing.T) {
+			h := newPinnedHarness(t, manager)
+			require.NoError(t, os.WriteFile(updater.PackageHoldPath(), []byte("invalid"), 0600))
+			require.NoError(t, h.handler.recoverPackageHold(t.Context()))
+			assert.Empty(t, h.exec.GetExecutedCommands())
+		})
+	}
+	t.Run("no record needs no lock", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		unlock, err := updater.LockPackageHold()
+		require.NoError(t, err)
+		defer unlock()
+		require.NoError(t, h.handler.recoverPackageHold(t.Context()))
+		assert.Empty(t, h.exec.GetExecutedCommands())
+	})
+	t.Run("lock error without a package hold", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows uses an in-process lock without a lock file.")
+		}
+		h := newPinnedHarness(t, utils.PkgApt)
+		require.NoError(t, updater.SetPackageHold(updater.HoldConfirmed))
+		require.NoError(t, os.Mkdir(updater.PackageHoldPath()+".lock", 0700))
+		h.exec.SetResult("apt-mark showhold", 0, "", nil)
+		require.NoError(t, h.handler.recoverPackageHold(t.Context()))
+		assert.True(t, h.ran("apt-mark", "showhold"))
+		assert.False(t, h.ran("apt-mark", "unhold", "alpamon"))
+	})
+	t.Run("invalid record without hold", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgApt)
+		require.NoError(t, os.WriteFile(updater.PackageHoldPath(), []byte("invalid"), 0600))
+		h.exec.SetResult("apt-mark showhold", 0, "", nil)
+		require.NoError(t, h.handler.recoverPackageHold(t.Context()))
+		_, err := os.Stat(updater.PackageHoldPath())
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		assert.False(t, h.ran("apt-mark", "unhold", "alpamon"))
+	})
 	for _, tc := range []struct {
 		name   string
 		target *common.UpgradeTarget
@@ -646,7 +817,7 @@ func TestUpgradeRecoversPackageHold(t *testing.T) {
 
 func TestInterruptedReleasePreservesLaterHold(t *testing.T) {
 	h := newPinnedHarness(t, utils.PkgApt)
-	release, err := h.handler.holdAlpamon(t.Context())
+	release, err := h.handler.holdAlpamon(t.Context(), updater.SetPackageHold)
 	require.NoError(t, err)
 	require.NotNil(t, release)
 	h.handler.Executor = &interruptedHold{MockCommandExecutor: h.exec}
@@ -668,6 +839,7 @@ func (e *interruptedHold) RunAsUser(ctx context.Context, user, name string, args
 
 type updateRecorder struct {
 	*common.MockCommandExecutor
+	failFirstQuery bool
 	duringUpdate   func()
 	fail           bool
 	locks          string
@@ -679,6 +851,10 @@ type updateRecorder struct {
 
 func (e *updateRecorder) RunAsUser(ctx context.Context, user, name string, args ...string) (int, string, error) {
 	code, out, err := e.MockCommandExecutor.RunAsUser(ctx, user, name, args...)
+	if e.failFirstQuery && name == "apt-mark" && args[0] == "showhold" {
+		e.failFirstQuery = false
+		return 1, "", errors.New("package manager busy")
+	}
 	if e.duringUpdate != nil && name == "sh" {
 		e.duringUpdate()
 	}

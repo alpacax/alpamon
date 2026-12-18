@@ -690,17 +690,10 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 	}
 
 	refusal := updater.CheckUpgradeTLS(ctx)
-	unlock, holdErr := updater.LockPackageHold()
-	if holdErr == nil {
-		defer unlock()
-		holdErr = h.releaseInterruptedHold(ctx)
-	} else {
-		holdErr = errors.Join(errHoldLock, holdErr)
+	if refusal == nil {
+		return h.runSystemUpdate(ctx, cmd)
 	}
-	if refusal != nil || holdErr != nil {
-		return h.updateWithoutAlpamon(ctx, cmd, refusal, holdErr)
-	}
-	return h.runSystemUpdate(ctx, cmd)
+	return h.updateWithoutAlpamon(ctx, cmd, refusal)
 }
 
 func (h *SystemHandler) runSystemUpdate(ctx context.Context, cmd string) (int, string, error) {
