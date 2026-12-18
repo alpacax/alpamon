@@ -235,6 +235,7 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 		sysProcAttr, _, err := h.demoteWithHomeDir(args.Username, args.Groupname, true, args.HomeDirectory)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to demote user.")
+			h.statFileTransfer(ctx, 1, upload, err.Error(), args)
 			return 1, err.Error(), nil
 		}
 		code, message = h.fileDownload(ctx, args, sysProcAttr)
@@ -284,6 +285,10 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 	if err := ctx.Err(); err != nil {
 		return 1, err.Error()
 	}
+	native, err := utils.TransferPath(args.Path, false)
+	if err != nil {
+		return 1, err.Error()
+	}
 	src, err := h.getFileData(ctx, args)
 	if err != nil {
 		return 1, err.Error()
@@ -291,7 +296,7 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 	defer func() { _ = src.Close() }()
 
 	// Paths arrive in wire format from the web client.
-	downloadPath, err := utils.SanitizePath(utils.FromWirePath(args.Path))
+	downloadPath, err := utils.SanitizePath(native)
 	if err != nil {
 		return 1, err.Error()
 	}
@@ -327,7 +332,7 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		// requesting user. Deciding here whether the file is an archive would
 		// mean opening it as the agent, and the directories above it are the
 		// user's to swap, so that decision belongs to the worker too.
-		if err := extractZipAs(ctx, args.Path, filepath.Dir(args.Path), sysProcAttr); err != nil {
+		if err := extractZipAs(ctx, args.Path, filepath.Dir(args.Path), sysProcAttr, args.AllowOverwrite); err != nil {
 			log.Error().Err(err).Msg("Failed to unzip file.")
 			return 1, err.Error()
 		}
@@ -409,19 +414,18 @@ func (h *FileHandler) demoteWithHomeDir(username, groupname string, validateGrou
 			return nil, u.HomeDir, nil
 		}
 	}
-	return nil, fallbackHome, nil
+	if fallbackHome != "" {
+		home, err := utils.TransferPath(fallbackHome, false)
+		return nil, home, err
+	}
+	return nil, "", nil
 }
 
 // parsePaths converts wire-format paths to native OS paths and
 // sanitizes them. homeDirectory is used as the anchor for tilde
 // expansion (`~/foo`) and as the base for joining relative paths;
-// it is NOT a containment root. SanitizePath rejects null bytes,
-// Windows UNC/device/extended-length prefixes (`\\...`), and any
-// literal ".." that survives filepath.Clean — that is the path-shape
-// validation performed here. Caller-side privilege demotion (Unix)
-// and Alpacon RBAC (both platforms) handle access control. Returns
-// the sanitized native paths plus bulk/recursive flags inferred from
-// the input.
+// it is not a containment root. Windows spelling checks run before
+// expansion. Unix permissions and Alpacon RBAC still govern access.
 func (h *FileHandler) parsePaths(ctx context.Context, homeDirectory string, pathList []string, attr *syscall.SysProcAttr) ([]string, bool, bool, error) {
 	paths := make([]string, len(pathList))
 	for i, path := range pathList {
@@ -430,7 +434,10 @@ func (h *FileHandler) parsePaths(ctx context.Context, homeDirectory string, path
 		// filepath.IsAbs / Join work, otherwise Windows drive-letter
 		// paths like "/C:/Users/foo" get joined to homeDirectory and
 		// produce "C:\C:\Users\foo".
-		path = utils.FromWirePath(path)
+		path, err := utils.TransferPath(path, true)
+		if err != nil {
+			return nil, false, false, err
+		}
 
 		if strings.HasPrefix(path, "~") {
 			path = strings.Replace(path, "~", homeDirectory, 1)

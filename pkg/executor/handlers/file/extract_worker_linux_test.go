@@ -57,13 +57,13 @@ func TestExtractZipAsWithAgentInPrivateDirectory(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, archive.Bytes(), 0600))
 
 	// An unreadable archive stands as a download. The worker must leave it alone.
-	require.NoError(t, extractZipAs(t.Context(), src, dir, attr))
+	require.NoError(t, extractZipAs(t.Context(), src, dir, attr, false))
 	assert.FileExists(t, src)
 	_, err = os.Stat(dst)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 
 	require.NoError(t, os.Chmod(src, 0644))
-	require.NoError(t, extractZipAs(t.Context(), src, dir, attr))
+	require.NoError(t, extractZipAs(t.Context(), src, dir, attr, false))
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	assert.Equal(t, content, string(got))
@@ -100,9 +100,29 @@ func TestWorkersReportProgressOverTheInheritedPipe(t *testing.T) {
 	extractWatchdog, stopExtract := newIdleWatchdog(ctx, fileIdleTimeout)
 	defer stopExtract()
 	dest := filepath.Join(dir, "extracted")
-	require.NoError(t, extractZipAs(extractWatchdog, zipped, dest, attr))
+	require.NoError(t, extractZipAs(extractWatchdog, zipped, dest, attr, false))
 	assert.Positive(t, extractWatchdog.Value(idleWatchdogKey{}).(*idleWatchdog).last.Load())
 	got, err := os.ReadFile(filepath.Join(dest, "entry.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, content, string(got))
+}
+
+func TestExtractZipAsOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "item")
+	zipped := filepath.Join(dir, "payload.zip")
+	require.NoError(t, os.WriteFile(source, []byte("replacement"), 0600))
+	_, err := utils.CreateZipWithProgress(t.Context(), zipped, []string{source}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(source, []byte("original"), 0600))
+
+	attr := &syscall.SysProcAttr{}
+	require.ErrorContains(t, extractZipAs(t.Context(), zipped, dir, attr, false), "already exists")
+	got, err := os.ReadFile(source)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
+	require.NoError(t, extractZipAs(t.Context(), zipped, dir, attr, true))
+	got, err = os.ReadFile(source)
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", string(got))
 }

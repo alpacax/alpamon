@@ -257,3 +257,26 @@ func TestCreateZip_ArchiveIsNotWorldReadable(t *testing.T) {
 	// download builds it under os.TempDir(), which every user can read.
 	assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
 }
+
+func TestTransferZipPreservesDirectoryMode(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: "child/", mode: os.ModeDir | 0777}, {name: "child/item", body: "data"}})
+	dir := filepath.Join(dest, "child")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.Zero(t, RunExtractWorker(t.Context(), src, dest, io.Discard, nil))
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0700), info.Mode().Perm())
+	assert.FileExists(t, filepath.Join(dir, "item"))
+}
+
+func TestTransferZipPreservesDanglingLink(t *testing.T) {
+	src, dest := newZipFixture(t, []zipEntry{{name: "first", body: "one"}, {name: "link", body: "two"}})
+	link := filepath.Join(dest, "link")
+	require.NoError(t, os.Symlink("missing", link))
+	require.Equal(t, 1, RunExtractWorker(t.Context(), src, dest, io.Discard, nil))
+	got, err := os.Readlink(link)
+	require.NoError(t, err)
+	assert.Equal(t, "missing", got)
+	_, err = os.Stat(filepath.Join(dest, "first"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}

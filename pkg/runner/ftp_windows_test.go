@@ -4,8 +4,7 @@
 // previous home-directory containment was removed from parsePath
 // because alpamon runs as SYSTEM on Windows (privilege demotion is
 // stubbed) and the lexical guard provided no real protection. These
-// tests document the new behavior: parsePath returns the cleaned
-// absolute Windows path for any input the OS itself can resolve.
+// tests cover the accepted wire spellings inside and outside the home.
 
 package runner
 
@@ -72,11 +71,9 @@ func TestParsePath_Windows(t *testing.T) {
 			want: `D:\Data\export.csv`,
 		},
 		{
-			// Dot-dot in the wire path is collapsed by filepath.Clean.
-			// Post-fix this is no longer rejected as an escape.
-			name: "dot-dot in wire path is resolved",
-			path: "/C:/Users/test/../foo.txt",
-			want: `C:\Users\foo.txt`,
+			name:    "parent component is refused before resolution",
+			path:    "/C:/Users/test/../foo.txt",
+			wantErr: true,
 		},
 		{
 			// Security regression guard: null-byte rejection at the top
@@ -181,4 +178,20 @@ func TestNewFtpClient_Windows_NonEmptyHomeReturnsClient(t *testing.T) {
 	client := NewFtpClient(cfg)
 	require.NotNil(t, client, "expected non-nil client for valid HomeDirectory")
 	assert.Equal(t, `C:\Users\test`, client.homeDirectory)
+}
+
+func TestWindowsFtpWireOperands(t *testing.T) {
+	fc := newTestFtpClient(`C:\Users\test`)
+	for _, p := range []string{"dir/", "dir/./file", `dir\..\file`, "dir/NUL.txt", "dir/name."} {
+		_, err := fc.parsePath(p)
+		assert.Error(t, err, p)
+	}
+	got, err := fc.parsePath("")
+	require.NoError(t, err)
+	assert.Equal(t, fc.workingDirectory, got)
+}
+
+func TestWindowsFtpHome(t *testing.T) {
+	client := NewFtpClient(FtpConfigData{URL: "ws://example.com/test", ServerURL: "https://example.com", HomeDirectory: "/C:/Users/../test", Logger: logger.NewFtpLogger()})
+	assert.Nil(t, client)
 }

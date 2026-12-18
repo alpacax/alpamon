@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -154,7 +155,7 @@ func TestMultipartResponseWaitUsesTheCommandDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const payload = "upload contents"
-			path := filepath.Join(t.TempDir(), "source.txt")
+			path := filepath.Join(testutil.CanonicalTempDir(t), "source.txt")
 			require.NoError(t, os.WriteFile(path, []byte(payload), 0600))
 			synctest.Test(t, func(t *testing.T) {
 				transport := transferRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -199,7 +200,7 @@ func TestMultipartResponseWaitUsesTheCommandDeadline(t *testing.T) {
 
 func testTimedDownload(t *testing.T, delays []time.Duration, stall bool, elapsed time.Duration, timeout string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "download")
+	path := filepath.Join(testutil.CanonicalTempDir(t), "download")
 	synctest.Test(t, func(t *testing.T) {
 		h := NewFileHandler(nil, nil)
 		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
