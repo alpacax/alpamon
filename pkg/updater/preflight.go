@@ -17,7 +17,14 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const probeTimeout = 10 * time.Second
+const (
+	probeTimeout = 10 * time.Second
+
+	// The server matches these first lines to distinguish a refused agent
+	// upgrade from a skipped OS update.
+	upgradeStoppedPrefix      = "Upgrade stopped before installation: TLS check failed."
+	SystemUpdateSkippedPrefix = "System update skipped: TLS check failed and Alpamon could not be held back."
+)
 
 // TLSPreflightError carries only the public upgrade result. Transport errors
 // can contain the server URL, proxy credentials or certificate contents.
@@ -34,7 +41,7 @@ func (e *TLSPreflightError) Error() string {
 	case "configuration unreadable":
 		advice = "Check the configuration file and server URL in " + path
 	}
-	return fmt.Sprintf("Upgrade stopped before installation: TLS check failed. %s. %s. "+
+	return fmt.Sprintf(upgradeStoppedPrefix+" %s. %s. "+
 		"See https://docs.alpacax.com/reference/agent-configuration/#tls-verification.", e.cause, advice)
 }
 

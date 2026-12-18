@@ -248,7 +248,101 @@ func TestUpgradeTLSAlreadyCurrent(t *testing.T) {
 	}
 }
 
+const skipFirstLine = "System update skipped: TLS check failed and Alpamon could not be held back."
+
+func TestSystemUpdateSkipFirstLine(t *testing.T) {
+	for _, tc := range []struct{ manager, hold string }{
+		{utils.PkgApt, "apt-mark hold alpamon"},
+		{utils.PkgZypper, "zypper --non-interactive al alpamon"},
+		{utils.PkgBrew, "brew pin alpamon"},
+	} {
+		t.Run(tc.manager, func(t *testing.T) {
+			h := newPinnedHarness(t, tc.manager)
+			path := upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+			h.exec.SetResult(tc.hold, 1, "", errors.New("hold failed"))
+			h.exec.SetResult("brew list --formula -1", 0, "alpamon\n", nil)
+			h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 2, "diagnostic", nil)
+
+			code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+			assert.Error(t, err)
+			assert.Equal(t, 1, code)
+			lines := strings.SplitN(out, "\n", 3)
+			require.Len(t, lines, 3)
+			assert.Equal(t, skipFirstLine, lines[0])
+			assertTLSRefusalLine(t, lines[1], "invalid bundle", path)
+			assert.Contains(t, lines[2], "temporary package hold failed")
+			assert.Contains(t, lines[2], updater.PackageHoldPath())
+			if tc.manager == utils.PkgBrew {
+				assert.True(t, h.ran("brew", "pin", "alpamon"))
+				assert.True(t, h.ran("sh", "-c", "brew outdated --quiet 2>/dev/null"))
+				assert.Contains(t, lines[2], "Could not list outdated Homebrew packages.")
+				assert.False(t, h.ran("sh", "-c", "brew upgrade"))
+			} else {
+				assert.False(t, h.exec.Invoked("sh"))
+			}
+		})
+	}
+}
+
+func TestSystemUpdateWithoutTLSRefusal(t *testing.T) {
+	cert, ca := testutil.LoopbackCertificate(t)
+	srv := testutil.NewUnstartedProbeServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
+	for _, tc := range []struct{ manager, update string }{
+		{utils.PkgApt, "apt-get upgrade"},
+		{utils.PkgZypper, "zypper --non-interactive update"},
+		{utils.PkgYum, "yum update -y"},
+		{utils.PkgBrew, "brew upgrade"},
+	} {
+		for _, settings := range []struct{ name, ssl string }{
+			{"verified routes", "ca_cert = " + ca},
+			{"explicit true", "verify = true"},
+			{"explicit false", "verify = false"},
+		} {
+			t.Run(tc.manager+"/"+settings.name, func(t *testing.T) {
+				h := newPinnedHarness(t, tc.manager)
+				upgradeConfig(t, srv.URL, settings.ssl)
+				require.NoError(t, updater.SetPackageHold(updater.HoldConfirmed))
+				list, hold, release := packageHoldCommands()
+				for _, args := range [][]string{list, hold, release} {
+					if len(args) > 0 {
+						h.exec.SetResult(strings.Join(args, " "), 1, "", errors.New("hold command failed"))
+					}
+				}
+				h.exec.SetResult("brew list --formula -1", 1, "", errors.New("list failed"))
+				h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 1, "", errors.New("outdated failed"))
+				code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+				require.NoError(t, err)
+				assert.Zero(t, code)
+				assert.NotContains(t, out, skipFirstLine)
+				assert.NotContains(t, out, tlsFailure)
+				commands := h.exec.GetExecutedCommands()
+				require.Len(t, commands, 1)
+				assert.Equal(t, "sh", commands[0].Name)
+				assert.Contains(t, strings.Join(commands[0].Args, " "), tc.update)
+				assert.NotContains(t, strings.Join(commands[0].Args, " "), "--exclude")
+			})
+		}
+	}
+}
+
 func TestSystemUpdatePackageSelection(t *testing.T) {
+	t.Run("failed filtered brew transaction is not a skip", func(t *testing.T) {
+		h := newPinnedHarness(t, utils.PkgBrew)
+		upgradeConfig(t, "https://127.0.0.1:1", "ca_cert = missing")
+		h.exec.SetResult("brew list --formula -1", 0, "alpamon", nil)
+		h.exec.SetResult("brew pin alpamon", 1, "", errors.New("pin failed"))
+		h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 0, "alpamon\nother\n", nil)
+		h.exec.SetResult("brew upgrade -- other", 3, "transaction failed", errors.New("upgrade failed"))
+		code, out, err := h.handler.Execute(t.Context(), common.Update.String(), &common.CommandArgs{})
+		assert.ErrorContains(t, err, "upgrade failed")
+		assert.Equal(t, 3, code)
+		assert.Contains(t, out, "transaction failed")
+		assert.Contains(t, out, tlsFailure)
+		assert.NotContains(t, out, skipFirstLine)
+	})
 	for _, tc := range []struct {
 		name, manager, query, existing, hold, release, update string
 	}{
@@ -283,6 +377,7 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 					if tc.manager == utils.PkgBrew {
 						require.NoError(t, err)
 						assert.Zero(t, code)
+						assert.NotContains(t, out, skipFirstLine)
 						assert.True(t, h.ran("sh", "-c", "brew outdated --quiet 2>/dev/null"))
 						assert.True(t, h.ran("brew", "upgrade", "--", "alpamon-pam", "other"))
 						assert.False(t, h.ran("sh", "-c", "brew upgrade"))
@@ -303,6 +398,7 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 					require.NoError(t, err)
 				}
 				assert.Contains(t, out, tlsFailure)
+				assert.NotContains(t, out, skipFirstLine)
 				if scenario == "release failed" {
 					assert.Contains(t, out, updater.PackageHoldPath())
 					state, err := updater.PackageHold()
@@ -336,6 +432,7 @@ func TestSystemUpdatePackageSelection(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, code)
 		assert.Contains(t, out, tlsFailure)
+		assert.NotContains(t, out, skipFirstLine)
 		assert.True(t, h.ran("sh", "-c", "yum update -y --exclude=alpamon"))
 	})
 	t.Run("repository-specific zypper lock", func(t *testing.T) {

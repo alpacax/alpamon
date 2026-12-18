@@ -92,11 +92,13 @@ func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, re
 		// A failed record write or uncertain ownership still leaves a hold.
 		if acquireErr != nil && release == nil && !errors.Is(acquireErr, errHoldUnconfirmed) {
 			holdErr = errors.Join(errHoldAcquire, acquireErr)
-			if utils.PackageManager != utils.PkgBrew || ctx.Err() != nil {
-				return 1, refusal.Error() + "\nSystem update skipped because Alpamon could not be excluded.", holdErr
+			if ctx.Err() != nil {
+				return 1, refusal.Error(), holdErr
 			}
-			code, output, err = h.upgradeOtherBrewPackages(ctx)
-			return code, exclusionNotice(output, refusal), err
+			if utils.PackageManager == utils.PkgBrew {
+				return h.upgradeOtherBrewPackages(ctx, refusal)
+			}
+			return 1, skipNotice(refusal), holdErr
 		}
 	}
 	code, output, err = h.runSystemUpdate(ctx, cmd)
@@ -123,13 +125,20 @@ func exclusionNotice(output string, refusal error) string {
 	return strings.TrimRight(output, "\n") + "\nAlpamon was excluded from this system update.\n" + refusal.Error()
 }
 
+func skipNotice(refusal error) string {
+	return updater.SystemUpdateSkippedPrefix + "\n" + refusal.Error()
+}
+
 // If pinning is unavailable, name the remaining packages explicitly. An
 // empty argument list would upgrade everything, including Alpamon.
-func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context) (int, string, error) {
+func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context, refusal error) (int, string, error) {
 	// RunAsUser combines both streams. Only stdout contains package names.
 	code, out, err := h.Executor.RunAsUser(ctx, "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
 	if code != 0 || err != nil {
-		return code, "Could not list outdated Homebrew packages.", err
+		if ctx.Err() != nil {
+			return 1, refusal.Error(), ctx.Err()
+		}
+		return 1, skipNotice(refusal) + "\nCould not list outdated Homebrew packages.", commandFailed("brew outdated", code, err)
 	}
 	args := []string{"upgrade", "--"}
 	for name := range strings.FieldsSeq(out) {
@@ -137,10 +146,11 @@ func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context) (int, stri
 			args = append(args, name)
 		}
 	}
-	if len(args) == 2 {
-		return 0, "", nil
+	out = ""
+	if len(args) > 2 {
+		code, out, err = h.Executor.RunAsUser(ctx, "root", "brew", args...)
 	}
-	return h.Executor.RunAsUser(ctx, "root", "brew", args...)
+	return code, exclusionNotice(out, refusal), err
 }
 
 func (h *SystemHandler) runHoldCommand(ctx context.Context, args ...string) (string, error) {
