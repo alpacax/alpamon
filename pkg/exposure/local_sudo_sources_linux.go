@@ -283,8 +283,8 @@ func trustedSSSDDir(path string, uid, gid, mode uint32, service passwdEntry) boo
 	if mode&0022 == 0 {
 		return true
 	}
-	// The packaged NSS memory cache uses 0775 with root or the service
-	// group. Even without a socket, a nonempty cache can supply groups.
+	// The packaged NSS memory cache directory uses 0775 with root or the
+	// service group. Check its entries even when the NSS socket is absent.
 	return path == sssdCacheDir && mode&0777 == 0775 &&
 		((uid == 0 && gid == 0) || (uid != 0 && gid == service.gid))
 }
@@ -338,6 +338,9 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 		if err == nil && path == sssdCacheDir {
 			uid := f.mapOwner(path+"/"+name, st.Uid)
 			if uid != 0 && uid != service.uid {
+				continue
+			}
+			if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink != 1 {
 				continue
 			}
 		}

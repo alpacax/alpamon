@@ -254,6 +254,13 @@ func TestLocalSudoSSSDCache(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				path := filepath.Join(dir, name)
 				require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+				other := filepath.Join(dir, name+".link")
+				require.NoError(t, os.Link(path, other))
+				for _, uid := range []uint32{0, 997} {
+					owners[cache+"/"+name] = uid
+					checkLocalGrant(t, src, localStatus, onlyGrant)
+				}
+				require.NoError(t, os.Remove(other))
 				checkOwners(t, name)
 				require.NoError(t, os.Remove(path))
 			})
