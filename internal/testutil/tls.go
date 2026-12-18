@@ -10,13 +10,29 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+// NewUnstartedProbeServer keeps HTTPS and WSS on one listener despite the
+// development port rewrite in WebSocketBase.
+func NewUnstartedProbeServer(handler http.Handler) *httptest.Server {
+	for {
+		srv := httptest.NewUnstartedServer(handler)
+		if !strings.Contains(srv.Listener.Addr().String(), "8000") {
+			return srv
+		}
+		// Keep rejected ports bound until a different port is selected.
+		defer srv.Close()
+	}
+}
 
 // LoopbackCertificate returns a server certificate and the path to its private CA.
 func LoopbackCertificate(t *testing.T) (tls.Certificate, string) {

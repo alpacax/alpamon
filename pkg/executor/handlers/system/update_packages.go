@@ -11,7 +11,12 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
-const releaseHoldFailure = "Could not release the temporary Alpamon package hold. Check the Alpamon package hold before retrying."
+var errHoldUnconfirmed = errors.New("ownership of the package hold is unknown")
+
+func releaseHoldFailure() string {
+	return "Could not release the temporary Alpamon package hold. State file: " + updater.PackageHoldPath() +
+		"\nCheck the Alpamon package hold when no update is running. Release only a temporary hold, then retry."
+}
 
 func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, refusal error) (code int, output string, err error) {
 	defer func() {
@@ -28,8 +33,11 @@ func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, re
 			return 1, refusal.Error() + "\nCould not lock the Alpamon package hold.", lockErr
 		}
 		defer unlock()
-		if err := h.releaseInterruptedHold(ctx); err != nil {
-			return 1, refusal.Error() + "\n" + releaseHoldFailure, err
+		// An unconfirmed hold can protect OS patching, but we cannot release it.
+		if err := h.releaseInterruptedHold(ctx); errors.Is(err, errHoldUnconfirmed) {
+			defer func() { output += "\n" + releaseHoldFailure() }()
+		} else if err != nil {
+			return 1, refusal.Error() + "\n" + releaseHoldFailure(), err
 		}
 		release, holdErr := h.holdAlpamon(ctx)
 		if release != nil {
@@ -42,12 +50,12 @@ func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, re
 						code = 1
 					}
 					err = errors.Join(err, releaseErr)
-					output += "\n" + releaseHoldFailure
+					output += "\n" + releaseHoldFailure()
 				}
 			}()
 		}
 		if holdErr != nil {
-			return 1, refusal.Error() + "\nCould not exclude Alpamon from the system update. Check the Alpamon package hold before retrying.", holdErr
+			return 1, refusal.Error() + "\nCould not exclude Alpamon from the system update.\n" + releaseHoldFailure(), holdErr
 		}
 	}
 	code, output, err = h.runSystemUpdate(ctx, cmd)
@@ -132,6 +140,9 @@ func (h *SystemHandler) holdAlpamon(ctx context.Context) (func(context.Context) 
 	}
 	// After a failed command a newly visible hold may belong to an operator.
 	if _, err := h.runHoldCommand(ctx, hold...); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, errors.Join(err, updater.SetPackageHold(updater.NoPackageHold))
 	}
 	return func(cleanup context.Context) error {
@@ -153,7 +164,7 @@ func (h *SystemHandler) releasePackageHold(ctx context.Context, list, release []
 		return updater.SetPackageHold(updater.NoPackageHold)
 	}
 	if state != updater.HoldConfirmed {
-		return errors.New("ownership of the package hold is unknown")
+		return errHoldUnconfirmed
 	}
 	// Removing by name can also remove repository-specific locks.
 	release[len(release)-1] = id
@@ -161,10 +172,14 @@ func (h *SystemHandler) releasePackageHold(ctx context.Context, list, release []
 }
 
 func (h *SystemHandler) removePackageHold(ctx context.Context, release []string) error {
-	if _, err := h.runHoldCommand(ctx, release...); err != nil {
+	// A crash after release must not authorize removing a later administrator hold.
+	if err := updater.SetPackageHold(updater.NoPackageHold); err != nil {
 		return err
 	}
-	return updater.SetPackageHold(updater.NoPackageHold)
+	if _, err := h.runHoldCommand(ctx, release...); err != nil {
+		return errors.Join(err, updater.SetPackageHold(updater.HoldStarted))
+	}
+	return nil
 }
 
 func alpamonHold(output string) (id string, scoped bool) {

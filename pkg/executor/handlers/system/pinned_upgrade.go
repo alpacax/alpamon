@@ -33,6 +33,9 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 	}
 	report.ToVersion = strings.TrimPrefix(tag, "v")
 
+	if err := h.recoverPackageHold(ctx); err != nil {
+		return h.failPinned(report, updater.Classify(updater.ClassPackageManager, errors.New(releaseHoldFailure())), "")
+	}
 	current := sameVersion(version.Version, tag)
 	if !current {
 		if err := updater.CheckUpgradeTLS(ctx); err != nil {

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,7 +82,7 @@ func TestUpgradeTLSConfig(t *testing.T) {
 
 func TestUpgradeTLSBundleSize(t *testing.T) {
 	cert, ca := testutil.LoopbackCertificate(t)
-	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv := testutil.NewUnstartedProbeServer(http.NotFoundHandler())
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	srv.StartTLS()
 	defer srv.Close()

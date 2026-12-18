@@ -8,7 +8,8 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
-func packageHoldPath() string {
+// PackageHoldPath locates the recovery record for a temporary package hold.
+func PackageHoldPath() string {
 	return filepath.Join(filepath.Dir(MarkerPath()), "system-update.hold")
 }
 
@@ -24,7 +25,7 @@ const (
 
 // PackageHold reads the last recorded state for the current package manager.
 func PackageHold() (PackageHoldState, error) {
-	data, err := readStateFile(packageHoldPath())
+	data, err := readStateFile(PackageHoldPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return NoPackageHold, nil
 	}
@@ -41,7 +42,7 @@ func PackageHold() (PackageHoldState, error) {
 
 // SetPackageHold persists recovery state independently of a pinned upgrade.
 func SetPackageHold(state PackageHoldState) error {
-	path := packageHoldPath()
+	path := PackageHoldPath()
 	if state != NoPackageHold {
 		return writeFileSynced(path, []byte(utils.PackageManager+" "+string(state)), 0600)
 	}

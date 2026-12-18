@@ -180,7 +180,7 @@ func (h *SystemHandler) withTimeout(ctx context.Context, timeout time.Duration, 
 		code, banner, timeoutErr := common.TimeoutError(timeout)
 		// The console reads the TLS refusal from the first output line.
 		var refusal *updater.TLSPreflightError
-		if errors.As(err, &refusal) {
+		if errors.As(err, &refusal) || strings.Contains(output, releaseHoldFailure()) {
 			return code, output + "\n" + banner, timeoutErr
 		}
 		return code, banner, timeoutErr
@@ -206,6 +206,9 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		}
 	}
 
+	if err := h.recoverPackageHold(ctx); err != nil {
+		return 1, releaseHoldFailure(), err
+	}
 	latestVersion, checksumsSHA256 := h.versionResolver.GetLatestVersion(packageProxy)
 	stalePointer := olderStableRelease(latestVersion, version.Version)
 	if stalePointer {
@@ -686,19 +689,15 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 		return 1, fmt.Sprintf("Platform '%s' (package manager %q) not supported.", utils.PlatformLike, utils.PackageManager), nil
 	}
 
-	if refusal := updater.CheckUpgradeTLS(ctx); refusal != nil {
-		latestVersion, _ := h.versionResolver.GetLatestVersion("")
-		if latestVersion == "" || !sameVersion(version.Version, latestVersion) {
-			if err := h.recoverPackageHold(ctx); err != nil {
-				return 1, refusal.Error() + "\n" + releaseHoldFailure, errors.Join(refusal, err)
-			}
-			return 1, refusal.Error(), refusal
-		}
-		// A repository can publish a package ahead of the release pointer.
+	refusal := updater.CheckUpgradeTLS(ctx)
+	recoveryErr := h.recoverPackageHold(ctx)
+	if refusal != nil {
+		// An unreleased hold can still protect OS patching. Recheck it under
+		// the package lock before starting the transaction.
 		return h.updateWithoutAlpamon(ctx, cmd, refusal)
 	}
-	if err := h.recoverPackageHold(ctx); err != nil {
-		return 1, releaseHoldFailure, err
+	if recoveryErr != nil {
+		return 1, releaseHoldFailure(), recoveryErr
 	}
 	return h.runSystemUpdate(ctx, cmd)
 }
