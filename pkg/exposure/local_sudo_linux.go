@@ -235,6 +235,10 @@ func sudoDynamicGroups(src sudoSource) (bool, string) {
 	if !trustedFile(conf) {
 		return false, "unreadable sudo configuration"
 	}
+	// Sudo joins continued lines before parsing directives.
+	if bytes.ContainsRune(conf.data, '\\') {
+		return false, "custom sudo configuration"
+	}
 	dynamic := false
 	for line := range strings.SplitSeq(string(conf.data), "\n") {
 		line, _, _ = strings.Cut(line, "#")

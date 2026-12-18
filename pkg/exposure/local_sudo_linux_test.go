@@ -426,6 +426,26 @@ func TestLocalSudoGroupSource(t *testing.T) {
 	}
 }
 
+func TestLocalSudoGroupSourceConfig(t *testing.T) {
+	const status = "Uid:\t1001 0 0 0\nGid:\t100 0 0 0\nGroups:\t100 42 27\n"
+	const custom = "custom sudo configuration"
+	for _, tc := range []struct{ name, config, want string }{
+		{"dynamic last", "Set group_source static\nSet group_source dynamic\n", onlyGrant},
+		{"static last", "Set group_source dynamic\nSet group_source static\n", hostGrant},
+		{"adaptive last", "Set group_source dynamic\nSet group_source adaptive\n", hostGrant},
+		{"case variant", "set group_source DYNAMIC\n", custom},
+		{"invalid value", "Set group_source unknown\n", custom},
+		{"continued line", "Plugin approval_plugin approval.so\\\nSet group_source dynamic\n", custom},
+		{"backslash in comment", "Set group_source dynamic # comment\\\n", custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoConfPath] = tc.config
+			checkLocalGrant(t, m, status, tc.want)
+		})
+	}
+}
+
 func TestLocalSudoDynamicGroupSourceOverride(t *testing.T) {
 	m := sudoFiles()
 	m.files["/usr/etc/sudo.conf"] = "Set group_source dynamic # vendor default\n"
@@ -482,7 +502,7 @@ func TestLocalSudoUnresolvedGroups(t *testing.T) {
 }
 
 func TestLocalSudoSystemdMembership(t *testing.T) {
-	for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
+	for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
 		t.Run(dir, func(t *testing.T) {
 			m := sudoFiles()
 			m.files[sudoersPath] += "%hostadmins ALL=(ALL) ALL\n"

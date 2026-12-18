@@ -216,7 +216,7 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 	// systemd can merge additional memberships, including records
 	// installed after the login. A live provider can do the same.
 	if systemd {
-		for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
+		for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
 			names, l := src.list(ctx, dir)
 			if !l.complete() {
 				return false
