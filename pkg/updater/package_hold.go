@@ -8,6 +8,8 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
+var ErrPackageHoldBusy = errors.New("a system update is running; retry after it finishes")
+
 // PackageHoldPath locates the recovery record for a temporary package hold.
 func PackageHoldPath() string {
 	return filepath.Join(filepath.Dir(MarkerPath()), "system-update.hold")

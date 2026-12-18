@@ -11,56 +11,117 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
-var errHoldUnconfirmed = errors.New("ownership of the package hold is unknown")
+var (
+	errHoldUnconfirmed = errors.New("package hold ownership is unknown")
+	errHoldState       = errors.New("the package hold state is unreadable")
+	errHoldAcquire     = errors.New("the temporary package hold failed")
+	errHoldLock        = errors.New("the package hold state could not be locked")
+)
 
-func releaseHoldFailure() string {
-	return "Could not release the temporary Alpamon package hold. State file: " + updater.PackageHoldPath() +
+func holdFailure(err error) string {
+	path := ". State file: " + updater.PackageHoldPath()
+	if errors.Is(err, updater.ErrPackageHoldBusy) {
+		return "Alpamon skipped because " + updater.ErrPackageHoldBusy.Error() + path
+	}
+	cause := "Could not release the temporary Alpamon package hold"
+	for _, known := range []error{errHoldState, errHoldUnconfirmed, errHoldAcquire, errHoldLock} {
+		if errors.Is(err, known) {
+			cause = "Alpamon skipped because " + known.Error()
+			break
+		}
+	}
+	return cause + path +
 		"\nCheck the Alpamon package hold when no update is running. Release only a temporary hold, then retry."
 }
 
-func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, refusal error) (code int, output string, err error) {
+// A failed probe and a failed recovery both exclude only Alpamon. When the
+// record or lock is unavailable, leave the package manager's holds untouched.
+func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, refusal, holdErr error) (code int, output string, err error) {
 	defer func() {
-		// Keep the notice and any cleanup warning alongside a timeout.
-		if err != nil && common.IsTimeout(ctx) {
-			err = errors.Join(err, refusal)
+		if holdErr != nil {
+			output += "\n" + holdFailure(holdErr)
+		}
+		if common.IsTimeout(ctx) {
+			err = errors.Join(err, ctx.Err(), refusal)
 		}
 	}()
 	if utils.PackageManager == utils.PkgYum {
 		cmd += " --exclude=alpamon"
-	} else {
-		unlock, lockErr := updater.LockPackageHold()
-		if lockErr != nil {
-			return 1, refusal.Error() + "\nCould not lock the Alpamon package hold.", lockErr
-		}
-		defer unlock()
-		// An unconfirmed hold can protect OS patching, but we cannot release it.
-		if err := h.releaseInterruptedHold(ctx); errors.Is(err, errHoldUnconfirmed) {
-			defer func() { output += "\n" + releaseHoldFailure() }()
-		} else if err != nil {
-			return 1, refusal.Error() + "\n" + releaseHoldFailure(), err
-		}
-		release, holdErr := h.holdAlpamon(ctx)
+	} else if holdErr == nil {
+		release, acquireErr := h.holdAlpamon(ctx)
 		if release != nil {
 			defer func() {
-				// A timed-out update must still remove the hold it created.
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), common.SystemCmdTimeout)
 				defer cancel()
 				if releaseErr := release(cleanup); releaseErr != nil {
-					if code == 0 {
-						code = 1
-					}
-					err = errors.Join(err, releaseErr)
-					output += "\n" + releaseHoldFailure()
+					holdErr = releaseErr
 				}
 			}()
 		}
-		if holdErr != nil {
-			return 1, refusal.Error() + "\nCould not exclude Alpamon from the system update.\n" + releaseHoldFailure(), holdErr
+		if acquireErr != nil {
+			holdErr = errors.Join(errHoldAcquire, acquireErr)
 		}
 	}
-	code, output, err = h.runSystemUpdate(ctx, cmd)
-	output = strings.TrimRight(output, "\n") + "\nAlpamon was excluded from this system update.\n" + refusal.Error()
+
+	if holdErr == nil || utils.PackageManager == utils.PkgYum {
+		code, output, err = h.runSystemUpdate(ctx, cmd)
+	} else if done := h.useExistingHold(ctx); done != nil {
+		defer done()
+		code, output, err = h.runSystemUpdate(ctx, cmd)
+	} else if utils.PackageManager == utils.PkgBrew && ctx.Err() == nil {
+		code, output, err = h.upgradeOtherBrewPackages(ctx)
+	} else {
+		output = "System update skipped because Alpamon could not be excluded."
+		if refusal != nil {
+			output = refusal.Error() + "\n" + output
+		}
+		return 1, output, errors.Join(holdErr, ctx.Err())
+	}
+	output = strings.TrimRight(output, "\n") + "\nAlpamon was excluded from this system update."
+	if refusal != nil {
+		output += "\n" + refusal.Error()
+	}
 	return code, output, err
+}
+
+// The owner can finish its own transaction while ours is running. Protect
+// the hold from release before checking the package list.
+func (h *SystemHandler) useExistingHold(ctx context.Context) func() {
+	if ctx.Err() != nil {
+		return nil
+	}
+	done, err := updater.UsePackageHold()
+	if err != nil {
+		return nil
+	}
+	list, _, _ := packageHoldCommands()
+	current, err := h.runHoldCommand(ctx, list...)
+	id, _ := alpamonHold(current)
+	if err != nil || id == "" {
+		done()
+		return nil
+	}
+	return done
+}
+
+// If pinning is unavailable, name the remaining packages explicitly. An
+// empty argument list would upgrade everything, including Alpamon.
+func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context) (int, string, error) {
+	// RunAsUser combines both streams. Only stdout contains package names.
+	code, out, err := h.Executor.RunAsUser(ctx, "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
+	if code != 0 || err != nil {
+		return code, "Could not list outdated Homebrew packages.", err
+	}
+	args := []string{"upgrade", "--"}
+	for name := range strings.FieldsSeq(out) {
+		if !listsAlpamon(name) {
+			args = append(args, name)
+		}
+	}
+	if len(args) == 2 {
+		return 0, "", nil
+	}
+	return h.Executor.RunAsUser(ctx, "root", "brew", args...)
 }
 
 func (h *SystemHandler) runHoldCommand(ctx context.Context, args ...string) (string, error) {
@@ -92,12 +153,12 @@ func packageHoldCommands() (list, hold, release []string) {
 }
 
 func (h *SystemHandler) recoverPackageHold(ctx context.Context) error {
-	if state, err := updater.PackageHold(); err != nil || state == updater.NoPackageHold {
-		return err
+	if utils.PackageManager == utils.PkgNone {
+		return nil
 	}
 	unlock, err := updater.LockPackageHold()
 	if err != nil {
-		return err
+		return errors.Join(errHoldLock, err)
 	}
 	defer unlock()
 	return h.releaseInterruptedHold(ctx)
@@ -106,8 +167,11 @@ func (h *SystemHandler) recoverPackageHold(ctx context.Context) error {
 // Recheck ownership under the lock. Another invocation may have finished.
 func (h *SystemHandler) releaseInterruptedHold(ctx context.Context) error {
 	state, err := updater.PackageHold()
-	if err != nil || state == updater.NoPackageHold {
-		return err
+	if err != nil {
+		return errors.Join(errHoldState, err)
+	}
+	if state == updater.NoPackageHold {
+		return nil
 	}
 	list, _, release := packageHoldCommands()
 	if list == nil {
@@ -140,7 +204,7 @@ func (h *SystemHandler) holdAlpamon(ctx context.Context) (func(context.Context) 
 	}
 	// After a failed command a newly visible hold may belong to an operator.
 	if _, err := h.runHoldCommand(ctx, hold...); err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if holdInterrupted(ctx, err) {
 			return nil, err
 		}
 		return nil, errors.Join(err, updater.SetPackageHold(updater.NoPackageHold))
@@ -171,13 +235,28 @@ func (h *SystemHandler) releasePackageHold(ctx context.Context, list, release []
 	return h.removePackageHold(ctx, release)
 }
 
+func holdInterrupted(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (h *SystemHandler) removePackageHold(ctx context.Context, release []string) error {
+	unlock, err := updater.LockPackageRelease()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	// A crash after release must not authorize removing a later administrator hold.
 	if err := updater.SetPackageHold(updater.NoPackageHold); err != nil {
 		return err
 	}
 	if _, err := h.runHoldCommand(ctx, release...); err != nil {
-		return errors.Join(err, updater.SetPackageHold(updater.HoldStarted))
+		// Retry a definite failure next time. An interrupted command may
+		// have succeeded, so a later hold could belong to someone else.
+		state := updater.HoldConfirmed
+		if holdInterrupted(ctx, err) {
+			state = updater.HoldStarted
+		}
+		return errors.Join(err, updater.SetPackageHold(state))
 	}
 	return nil
 }

@@ -180,7 +180,7 @@ func (h *SystemHandler) withTimeout(ctx context.Context, timeout time.Duration, 
 		code, banner, timeoutErr := common.TimeoutError(timeout)
 		// The console reads the TLS refusal from the first output line.
 		var refusal *updater.TLSPreflightError
-		if errors.As(err, &refusal) || strings.Contains(output, releaseHoldFailure()) {
+		if errors.As(err, &refusal) || strings.Contains(output, updater.PackageHoldPath()) {
 			return code, output + "\n" + banner, timeoutErr
 		}
 		return code, banner, timeoutErr
@@ -207,7 +207,7 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	}
 
 	if err := h.recoverPackageHold(ctx); err != nil {
-		return 1, releaseHoldFailure(), err
+		return 1, holdFailure(err), err
 	}
 	latestVersion, checksumsSHA256 := h.versionResolver.GetLatestVersion(packageProxy)
 	stalePointer := olderStableRelease(latestVersion, version.Version)
@@ -690,14 +690,15 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 	}
 
 	refusal := updater.CheckUpgradeTLS(ctx)
-	recoveryErr := h.recoverPackageHold(ctx)
-	if refusal != nil {
-		// An unreleased hold can still protect OS patching. Recheck it under
-		// the package lock before starting the transaction.
-		return h.updateWithoutAlpamon(ctx, cmd, refusal)
+	unlock, holdErr := updater.LockPackageHold()
+	if holdErr == nil {
+		defer unlock()
+		holdErr = h.releaseInterruptedHold(ctx)
+	} else {
+		holdErr = errors.Join(errHoldLock, holdErr)
 	}
-	if recoveryErr != nil {
-		return 1, releaseHoldFailure(), recoveryErr
+	if refusal != nil || holdErr != nil {
+		return h.updateWithoutAlpamon(ctx, cmd, refusal, holdErr)
 	}
 	return h.runSystemUpdate(ctx, cmd)
 }

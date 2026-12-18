@@ -34,7 +34,7 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 	report.ToVersion = strings.TrimPrefix(tag, "v")
 
 	if err := h.recoverPackageHold(ctx); err != nil {
-		return h.failPinned(report, updater.Classify(updater.ClassPackageManager, errors.New(releaseHoldFailure())), "")
+		return h.failPinned(report, updater.Classify(updater.ClassPackageManager, errors.New(holdFailure(err))), "")
 	}
 	current := sameVersion(version.Version, tag)
 	if !current {
