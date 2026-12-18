@@ -3,6 +3,7 @@ package exposure
 import (
 	"bytes"
 	"context"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -51,44 +52,46 @@ func (a sudoAccount) matches(users []sudoUser) bool {
 	return false
 }
 
-// Include both the process and database groups. A login can predate a
-// membership change, and sudo can consult either set.
-func invokingGroups(status, uid string) (map[uint32]bool, bool) {
-	gids := map[uint32]bool{}
-	var user, primary, supplementary bool
+// Sudo keeps the real GID even when it looks up supplementary groups afresh.
+func invokingGroups(status, uid string) (uint32, map[uint32]bool, bool) {
+	var realGID uint32
+	var user, primary bool
+	var supplementary map[uint32]bool
 	for line := range strings.SplitSeq(status, "\n") {
 		key, rest, _ := strings.Cut(line, ":")
 		switch key {
 		case "Uid":
 			values := strings.Fields(rest)
 			if user || len(values) != 4 || values[0] != uid {
-				return nil, false
+				return 0, nil, false
 			}
 			user = true
-		case "Gid", "Groups":
+		case "Gid":
 			values := strings.Fields(rest)
-			if key == "Gid" {
-				if primary || len(values) != 4 {
-					return nil, false
-				}
-				primary = true
-				values = values[:1]
-			} else {
-				if supplementary {
-					return nil, false
-				}
-				supplementary = true
+			if primary || len(values) != 4 {
+				return 0, nil, false
 			}
-			for _, s := range values {
+			gid, err := strconv.ParseUint(values[0], 10, 32)
+			if err != nil {
+				return 0, nil, false
+			}
+			realGID = uint32(gid)
+			primary = true
+		case "Groups":
+			if supplementary != nil {
+				return 0, nil, false
+			}
+			supplementary = map[uint32]bool{}
+			for _, s := range strings.Fields(rest) {
 				gid, err := strconv.ParseUint(s, 10, 32)
 				if err != nil {
-					return nil, false
+					return 0, nil, false
 				}
-				gids[uint32(gid)] = true
+				supplementary[uint32(gid)] = true
 			}
 		}
 	}
-	return gids, user && primary && supplementary
+	return realGID, supplementary, user && primary && supplementary != nil
 }
 
 func trustedFile(l loaded) bool {
@@ -110,7 +113,7 @@ func (s systemFiles) absent(path string) bool {
 
 func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 	ctx := context.Background()
-	gids, ok := invokingGroups(status, uid)
+	realGID, supplementary, ok := invokingGroups(status, uid)
 	if !ok || uid == "0" {
 		return false, "unconfirmed invoking account"
 	}
@@ -123,6 +126,7 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 		return false, "incomplete local accounts"
 	}
 	a := sudoAccount{groups: map[string]bool{}}
+	gids := map[uint32]bool{realGID: true}
 	for _, entry := range passwd.entries {
 		if strconv.FormatUint(uint64(entry.uid), 10) == uid {
 			if a.name != "" {
@@ -139,6 +143,19 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 		if slices.Contains(group.members, a.name) {
 			gids[group.gid] = true
 		}
+	}
+	// Skip policy reads when neither group source can include this account.
+	if !slices.ContainsFunc(groups.groups, func(g groupEntry) bool {
+		return strings.EqualFold(g.name, "alpacon") && (gids[g.gid] || supplementary[g.gid])
+	}) {
+		return false, SudoNonMember
+	}
+	dynamic, reason := sudoDynamicGroups(src)
+	if reason != "" {
+		return false, reason
+	}
+	if !dynamic {
+		maps.Copy(gids, supplementary)
 	}
 	resolved := map[uint32]bool{}
 	for _, group := range groups.groups {
@@ -210,29 +227,38 @@ func (p *localPolicyFiles) list(ctx context.Context, name string) ([]string, loa
 	return names, l
 }
 
-func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
-	ctx := context.Background()
-	if !src.absent(sudoersRSPath) {
-		return false, "possible alternate sudoers file"
+func sudoDynamicGroups(src sudoSource) (bool, string) {
+	conf := src.load(context.Background(), localSudoPath(src, sudoConfPath))
+	if conf.status == statusAbsent {
+		return false, ""
 	}
-	conf := src.load(ctx, localSudoPath(src, sudoConfPath))
-	if conf.status != statusAbsent {
-		if !trustedFile(conf) {
-			return false, "unreadable sudo configuration"
-		}
-		for line := range strings.SplitSeq(string(conf.data), "\n") {
-			line, _, _ = strings.Cut(line, "#")
-			fields := strings.Fields(line)
-			switch strings.Join(fields, " ") {
-			case "", "Plugin sudoers_policy sudoers.so", "Plugin sudoers_io sudoers.so",
-				"Set group_source static", "Set group_source dynamic", "Set group_source adaptive",
-				"Plugin sudoers_audit sudoers.so", "Set disable_coredump false":
-				continue
-			}
+	if !trustedFile(conf) {
+		return false, "unreadable sudo configuration"
+	}
+	dynamic := false
+	for line := range strings.SplitSeq(string(conf.data), "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		fields := strings.Fields(line)
+		switch strings.Join(fields, " ") {
+		case "", "Plugin sudoers_policy sudoers.so", "Plugin sudoers_io sudoers.so",
+			"Plugin sudoers_audit sudoers.so", "Set disable_coredump false":
+			continue
+		case "Set group_source dynamic":
+			dynamic = true
+		case "Set group_source static", "Set group_source adaptive":
+			dynamic = false
+		default:
 			if len(fields) != 3 || fields[0] != "Plugin" || fields[1] != "approval_plugin" {
 				return false, "custom sudo configuration"
 			}
 		}
+	}
+	return dynamic, ""
+}
+
+func (a sudoAccount) onlyPackageGrant(src sudoSource) (bool, string) {
+	if !src.absent(sudoersRSPath) {
+		return false, "possible alternate sudoers file"
 	}
 	files := &localPolicyFiles{systemSource: src}
 	r := sudoReader{allowDirSlash: true, src: files, pol: &sudoPolicy{global: reasonSet{}}, walker: includeWalker{src: files}}

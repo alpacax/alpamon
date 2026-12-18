@@ -409,11 +409,45 @@ func TestLocalSudoRocky(t *testing.T) {
 }
 
 func TestLocalSudoGroupSource(t *testing.T) {
-	for _, source := range []string{"static", "dynamic", "adaptive"} {
-		m := sudoFiles()
-		m.files[sudoConfPath] = "Set group_source " + source + "\n"
-		checkLocalGrant(t, m, localStatus, onlyGrant)
-		checkLocalGrant(t, m, strings.Replace(localStatus, "100 42", "100 42 27", 1), hostGrant)
+	const supplementary = "Uid:\t1001 0 0 0\nGid:\t100 0 0 0\nGroups:\t100 42 27\n"
+	const real = "Uid:\t1001 0 0 0\nGid:\t27 0 0 0\nGroups:\t100 42\n"
+	for _, tc := range []struct{ source, wantSupplementary string }{
+		{"static", hostGrant},
+		{"dynamic", onlyGrant},
+		{"adaptive", hostGrant},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoConfPath] = "Set group_source " + tc.source + "\n"
+			checkLocalGrant(t, m, localStatus, onlyGrant)
+			checkLocalGrant(t, m, supplementary, tc.wantSupplementary)
+			checkLocalGrant(t, m, real, hostGrant)
+		})
+	}
+}
+
+func TestLocalSudoDynamicGroupSourceOverride(t *testing.T) {
+	m := sudoFiles()
+	m.files["/usr/etc/sudo.conf"] = "Set group_source dynamic # vendor default\n"
+	const status = "Uid:\t1001 0 0 0\nGid:\t100 0 0 0\nGroups:\t100 42 4001\n"
+	checkLocalGrant(t, m, status, onlyGrant)
+	m.files[sudoConfPath] = "Set group_source static\n"
+	checkLocalGrant(t, m, status, "unresolved account or process group")
+}
+
+func TestLocalSudoDynamicGroups(t *testing.T) {
+	for _, tc := range []struct{ name, path, data, want string }{
+		{"passwd primary", "/etc/passwd", "alice:x:1001:27::/home/alice:/bin/bash\n", hostGrant},
+		{"group member", "/etc/group", "alpacon:x:42:alice\nsudo:x:27:alice\nusers:x:100:\n", hostGrant},
+		{"process only Alpacon", "/etc/group", "alpacon:x:42:bob\nusers:x:100:\n", SudoNonMember},
+		{"external groups", nsswitchPath, "passwd: files\ngroup: files ldap\n", externalSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sudoFiles()
+			m.files[sudoConfPath] = "Set group_source dynamic\n"
+			m.files[tc.path] = tc.data
+			checkLocalGrant(t, m, localStatus, tc.want)
+		})
 	}
 }
 
