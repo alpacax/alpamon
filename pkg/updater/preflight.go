@@ -30,7 +30,7 @@ func (e *TLSPreflightError) Error() string {
 	advice := fmt.Sprintf("Add to [ssl] in %s: verify = true and ca_cert = /path/to/ca.pem", path)
 	switch e.cause {
 	case "route unavailable":
-		advice = "Retry, and check the network and proxy"
+		advice = "Retry, and check the network and proxy. Configuration file: " + path
 	case "configuration unreadable":
 		advice = "Check the configuration file and server URL in " + path
 	}
@@ -50,16 +50,9 @@ func CheckUpgradeTLS(ctx context.Context) error {
 	if server == "" {
 		return nil
 	}
-	cfg := &tls.Config{}
-	if ca != "" {
-		data, err := utils.ReadCABundle(ca, 1<<20)
-		if err != nil {
-			return &TLSPreflightError{path, "invalid bundle"}
-		}
-		cfg, err = utils.NewTLSConfigFromPEM(data)
-		if err != nil {
-			return &TLSPreflightError{path, "invalid bundle"}
-		}
+	cfg, err := utils.NewTLSConfig(true, ca)
+	if err != nil {
+		return &TLSPreflightError{path, "invalid bundle"}
 	}
 	if err := probeRoutes(ctx, server, cfg); err != nil {
 		cause := "route unavailable"

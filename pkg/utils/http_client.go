@@ -72,16 +72,20 @@ func NewTLSConfig(verify bool, caCert string) (*tls.Config, error) {
 	if !verify || caCert == "" {
 		return &tls.Config{InsecureSkipVerify: !verify}, nil
 	}
-	data, err := ReadCABundle(caCert, 0)
+	cfg := &tls.Config{RootCAs: x509.NewCertPool()}
+	data, err := readCABundle(caCert)
 	if err != nil {
-		return &tls.Config{RootCAs: x509.NewCertPool()}, err
+		return cfg, err
 	}
-	return NewTLSConfigFromPEM(data)
+	if !cfg.RootCAs.AppendCertsFromPEM(data) {
+		return cfg, ErrNoPEMCertificates
+	}
+	return cfg, nil
 }
 
-// ReadCABundle reads a regular file from one open handle. A zero limit
-// preserves the configured client bundle size.
-func ReadCABundle(path string, limit int64) ([]byte, error) {
+var ErrNoPEMCertificates = errors.New("no PEM certificate found in the CA file")
+
+func readCABundle(path string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -94,28 +98,7 @@ func ReadCABundle(path string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("CA bundle is not a regular file")
 	}
-	if limit == 0 {
-		limit = info.Size()
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, errors.New("CA bundle exceeds size limit")
-	}
-	return data, nil
-}
-
-var ErrNoPEMCertificates = errors.New("no PEM certificate found in the CA file")
-
-// NewTLSConfigFromPEM verifies against only the supplied certificates.
-func NewTLSConfigFromPEM(data []byte) (*tls.Config, error) {
-	cfg := &tls.Config{RootCAs: x509.NewCertPool()}
-	if !cfg.RootCAs.AppendCertsFromPEM(data) {
-		return cfg, ErrNoPEMCertificates
-	}
-	return cfg, nil
+	return io.ReadAll(f)
 }
 
 // WithoutKeepAlives returns a copy of rt that opens a fresh connection per request.

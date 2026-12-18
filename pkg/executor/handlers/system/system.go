@@ -689,10 +689,16 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 	if refusal := updater.CheckUpgradeTLS(ctx); refusal != nil {
 		latestVersion, _ := h.versionResolver.GetLatestVersion("")
 		if latestVersion == "" || !sameVersion(version.Version, latestVersion) {
+			if err := h.recoverPackageHold(ctx); err != nil {
+				return 1, refusal.Error() + "\n" + releaseHoldFailure, errors.Join(refusal, err)
+			}
 			return 1, refusal.Error(), refusal
 		}
 		// A repository can publish a package ahead of the release pointer.
 		return h.updateWithoutAlpamon(ctx, cmd, refusal)
+	}
+	if err := h.recoverPackageHold(ctx); err != nil {
+		return 1, releaseHoldFailure, err
 	}
 	return h.runSystemUpdate(ctx, cmd)
 }

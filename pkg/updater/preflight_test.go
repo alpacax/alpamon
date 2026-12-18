@@ -4,18 +4,22 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/testutil"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
@@ -42,6 +46,9 @@ func TestSelfUpdateTLSRefusal(t *testing.T) {
 func TestTLSRefusalKeepsPathOnOneLine(t *testing.T) {
 	err := &TLSPreflightError{path: "config\r\nfile", cause: "invalid bundle"}
 	assert.Contains(t, err.Error(), `Add to [ssl] in config\r\nfile: verify = true`)
+	err.cause = "route unavailable"
+	assert.Contains(t, err.Error(), `Configuration file: config\r\nfile.`)
+	assert.NotContains(t, err.Error(), "\n")
 }
 
 func TestUpgradeTLSConfig(t *testing.T) {
@@ -75,18 +82,27 @@ func TestUpgradeTLSConfig(t *testing.T) {
 }
 
 func TestUpgradeTLSBundleSize(t *testing.T) {
-	_, ca := testutil.LoopbackCertificate(t)
+	cert, ca := testutil.LoopbackCertificate(t)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	defer srv.Close()
 	original := config.GlobalSettings
 	t.Cleanup(func() { config.GlobalSettings = original })
 	path := filepath.Join(t.TempDir(), "agent.conf")
-	require.NoError(t, os.WriteFile(path, []byte("[server]\nurl = https://127.0.0.1:1\n[ssl]\nca_cert = "+ca), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("[server]\nurl = "+srv.URL+"\n[ssl]\nca_cert = "+ca), 0600))
 	config.InitSettings(config.Settings{ConfigPath: path})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.NoError(t, os.Truncate(ca, 1<<20))
-	assert.ErrorContains(t, CheckUpgradeTLS(ctx), "route unavailable")
-	require.NoError(t, os.Truncate(ca, 1<<20+1))
-	assert.ErrorContains(t, CheckUpgradeTLS(ctx), "invalid bundle")
+	pem, err := os.ReadFile(ca)
+	require.NoError(t, err)
+	// The trusted root is beyond the first MiB.
+	require.NoError(t, os.WriteFile(ca, append([]byte(strings.Repeat("\n", 1<<20)), pem...), 0600))
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	cfg, err := utils.NewTLSConfig(true, ca)
+	require.NoError(t, err)
+	_, err = leaf.Verify(x509.VerifyOptions{DNSName: "127.0.0.1", Roots: cfg.RootCAs})
+	require.NoError(t, err)
+	require.NoError(t, CheckUpgradeTLS(t.Context()))
 }
 
 func TestUpgradeTLSDeadline(t *testing.T) {
