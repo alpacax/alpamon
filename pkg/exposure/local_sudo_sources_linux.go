@@ -334,9 +334,8 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 		if errors.Is(err, unix.ENOENT) {
 			continue
 		}
-		// NSS can read a populated cache regardless of its owner. Keep
-		// root and service files as candidates even during initialization.
-		if err == nil && path == sssdCacheDir && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == 0 {
+		// Only root and the SSSD service account supply trusted cache entries.
+		if err == nil && path == sssdCacheDir {
 			uid := f.mapOwner(path+"/"+name, st.Uid)
 			if uid != 0 && uid != service.uid {
 				continue

@@ -241,24 +241,37 @@ func TestLocalSudoSSSDCache(t *testing.T) {
 		checkLocalGrant(t, src, localStatus, onlyGrant)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "notes"), []byte("text"), 0644))
 		checkLocalGrant(t, src, localStatus, onlyGrant)
-		for _, name := range []string{"passwd", "group", "initgroups", "sid"} {
-			path := filepath.Join(dir, name)
-			require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+		checkOwners := func(t *testing.T, name string) {
+			t.Helper()
+			owners[cache+"/"+name] = 1001
+			checkLocalGrant(t, src, localStatus, onlyGrant)
 			for _, uid := range []uint32{0, 997} {
 				owners[cache+"/"+name] = uid
 				checkLocalGrant(t, src, localStatus, externalSource)
 			}
-			require.NoError(t, os.Remove(path))
+		}
+		for _, name := range []string{"passwd", "group", "initgroups", "sid"} {
+			t.Run(name, func(t *testing.T) {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
+				checkOwners(t, name)
+				require.NoError(t, os.Remove(path))
+			})
 		}
 		path := filepath.Join(dir, "initgroups")
-		owners[cache+"/initgroups"] = 1001
-		require.NoError(t, os.WriteFile(path, nil, 0644))
-		checkLocalGrant(t, src, localStatus, onlyGrant)
-		require.NoError(t, os.WriteFile(path, []byte("cache"), 0644))
-		checkLocalGrant(t, src, localStatus, externalSource)
+		for _, data := range [][]byte{nil, []byte(strings.Repeat("cache", 4096))} {
+			require.NoError(t, os.WriteFile(path, data, 0644))
+			checkOwners(t, "initgroups")
+		}
 		require.NoError(t, os.Remove(path))
-		require.NoError(t, os.Symlink("missing", path))
-		checkLocalGrant(t, src, localStatus, externalSource)
+		for _, name := range []string{"initgroups", "sid"} {
+			link := filepath.Join(dir, name)
+			require.NoError(t, os.Symlink("missing", link))
+			checkOwners(t, name)
+			require.NoError(t, os.Remove(link))
+		}
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "sid"), 0755))
+		checkOwners(t, "sid")
 	})
 }
 
