@@ -93,6 +93,7 @@ var listPartitions = disk.Partitions // swapped by tests for a fixture list
 // CommitAsync commits system information asynchronously
 // Uses ContextManager for coordinated lifecycle management
 func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agent.ContextManager) {
+	// The startup probe is diagnostic only. Each report uses its own probe to set the capability.
 	safego.Go("startup files host probe", func() {
 		filesHostReachable(ctxManager.Root(), session.BaseURL)
 	}, nil)

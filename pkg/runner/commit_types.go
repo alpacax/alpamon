@@ -80,7 +80,8 @@ type ServerData struct {
 	// from which it never reads a host as covered. Servers that predate the
 	// key ignore it.
 	LoginCapture *utils.LoginCapture `json:"login_capture,omitempty"`
-	// An empty list reports no capabilities. Agents that predate the key omit it.
+	// Leave off omitempty so an empty list distinguishes an agent with no
+	// capabilities from one that predates the key.
 	Capabilities []string `json:"capabilities"`
 }
 

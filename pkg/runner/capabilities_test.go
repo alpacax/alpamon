@@ -1,17 +1,21 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -75,12 +79,53 @@ func TestFilesHostReachable(t *testing.T) {
 }
 
 func TestFilesHostWithoutDNSRoot(t *testing.T) {
-	filesHostStub(t, func(http.ResponseWriter, *http.Request) {
-		t.Error("unexpected probe")
+	filesHostStub(t, func(_ http.ResponseWriter, r *http.Request) {
+		assert.Fail(t, "unexpected probe", "host %s", r.Host)
 	})
-	for _, server := range []string{"", "://bad", "https://localhost", "https://127.0.0.1:8443", "https://[::1]", "https://ws..test"} {
+	for _, server := range []string{
+		"", "://bad", "https://localhost", "https://127.0.0.1:8443", "https://[::1]", "https://ws..test",
+		"https://ws.com", "https://ws.co.uk", "https://ws.co.uk.",
+		"https://ws.compute.amazonaws.com",
+	} {
 		assert.False(t, filesHostReachable(t.Context(), server), server)
 	}
+}
+
+func TestFilesHostReachabilityLog(t *testing.T) {
+	var output bytes.Buffer
+	previous, level := log.Logger, zerolog.GlobalLevel()
+	log.Logger = zerolog.New(&output)
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	t.Cleanup(func() {
+		log.Logger = previous
+		zerolog.SetGlobalLevel(level)
+	})
+
+	var calls atomic.Int32
+	filesHostStub(t, func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1, 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 3:
+			_, err := io.WriteString(w, "unexpected response")
+			assert.NoError(t, err)
+		default:
+			_, err := io.WriteString(w, "ok")
+			assert.NoError(t, err)
+		}
+	})
+	for i := range 5 {
+		assert.Equal(t, i >= 3, filesHostReachable(t.Context(), "https://ws.logs.test/?q=private"))
+	}
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	require.Len(t, lines, 2)
+	assert.Contains(t, lines[0], `"level":"debug"`)
+	assert.Contains(t, lines[0], `"host":"files.logs.test"`)
+	assert.Contains(t, lines[0], `"error_class":"http_status"`)
+	assert.Contains(t, lines[0], `"reachable":false`)
+	assert.Contains(t, lines[1], `"reachable":true`)
+	assert.NotContains(t, output.String(), "private")
+	assert.NotContains(t, output.String(), "unexpected response")
 }
 
 func TestFilesHostStartupAndTimeout(t *testing.T) {
@@ -88,10 +133,14 @@ func TestFilesHostStartupAndTimeout(t *testing.T) {
 	t.Cleanup(func() { newFilesHostClient = previous })
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
+		var startupErr error
 		newFilesHostClient = func() *http.Client {
 			return &http.Client{Transport: filesHostTransport(func(r *http.Request) (*http.Response, error) {
-				calls.Add(1)
+				first := calls.Add(1) == 1
 				<-r.Context().Done()
+				if first {
+					startupErr = r.Context().Err()
+				}
 				return nil, r.Context().Err()
 			})}
 		}
@@ -102,6 +151,7 @@ func TestFilesHostStartupAndTimeout(t *testing.T) {
 		assert.Equal(t, int32(1), calls.Load())
 		manager.Shutdown()
 		synctest.Wait()
+		assert.ErrorIs(t, startupErr, context.Canceled)
 		start := time.Now()
 		assert.Equal(t, agentCapabilities(), reportCapabilities(t.Context(), session.BaseURL, agentCapabilities()))
 		assert.Equal(t, 5*time.Second, time.Since(start))

@@ -8,9 +8,12 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
@@ -19,6 +22,12 @@ import (
 const capabilityFileExec = "file_exec"
 
 var newFilesHostClient = utils.NewHTTPClient
+
+var lastFilesHostProbe struct {
+	sync.Mutex
+	host      string
+	reachable bool
+}
 
 // agentCapabilities lists the execution lanes compiled into this build, then
 // the control protocols every build speaks. Build constraints decide it,
@@ -52,24 +61,59 @@ func filesHostReachable(ctx context.Context, serverURL string) bool {
 	if !ok || label == "" || root == "" || strings.Contains(host, "..") {
 		return false
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://files."+root+"/healthz", nil)
+	domain, err := publicsuffix.EffectiveTLDPlusOne(strings.TrimSuffix(root, "."))
 	if err != nil {
 		return false
+	}
+
+	filesHost := "files." + root
+	for _, name := range []string{host, filesHost} {
+		if registered, err := publicsuffix.EffectiveTLDPlusOne(strings.TrimSuffix(name, ".")); err != nil || registered != domain {
+			return false
+		}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	errorClass := probeFilesHost(probeCtx, filesHost)
+	if ctx.Err() != nil {
+		return false
+	}
+	if probeCtx.Err() != nil {
+		errorClass = "timeout"
+	}
+	reachable := errorClass == ""
+	lastFilesHostProbe.Lock()
+	defer lastFilesHostProbe.Unlock()
+	if lastFilesHostProbe.host != filesHost || lastFilesHostProbe.reachable != reachable {
+		lastFilesHostProbe.host, lastFilesHostProbe.reachable = filesHost, reachable
+		log.Debug().Str("host", filesHost).Bool("reachable", reachable).Str("error_class", errorClass).
+			Msg("WebFTP files host reachability changed.")
+	}
+	return reachable
+}
+
+func probeFilesHost(ctx context.Context, host string) (errorClass string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/healthz", nil)
+	if err != nil {
+		return "request"
 	}
 	// Use the transfer transport without the workspace session's credentials.
 	client := newFilesHostClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return "transport"
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return "http_status"
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 3))
-	return err == nil && ctx.Err() == nil && string(body) == "ok"
+	if err != nil {
+		return "read"
+	}
+	if string(body) != "ok" {
+		return "body"
+	}
+	return ""
 }
