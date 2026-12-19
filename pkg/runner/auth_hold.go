@@ -545,12 +545,18 @@ func (am *AuthManager) postWaitEndedOnce(parent context.Context, req SudoApprova
 
 // liveHoldForLocked reports whether the same session (or deploy Command)
 // already holds a request for the same command, requesting user and run-as
-// user. Waits across sessions are the server's to deduplicate, since two
+// user. For this local refusal, argument lists must match only when both
+// requests provide one. The server deduplicates across sessions because two
 // Alpacon users may share one host account. Callers must hold am.mu.
-func (am *AuthManager) liveHoldForLocked(req SudoApprovalRequest) bool {
+func (am *AuthManager) liveHoldForLocked(req *SudoRequest) bool {
+	var missing [sha256.Size]byte
 	for _, session := range am.pidToSessionMap {
 		for _, other := range session.Requests {
-			if other.hold != nil && other.Request.Username == req.Username && sameWait(other.Request, req) {
+			if other.hold == nil || other.Request.Username != req.Request.Username ||
+				!sameWaitCommand(other.Request, req.Request) {
+				continue
+			}
+			if other.argsHash == missing || req.argsHash == missing || other.argsHash == req.argsHash {
 				return true
 			}
 		}
