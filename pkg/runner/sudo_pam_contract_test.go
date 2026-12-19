@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/pkg/exposure"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -123,6 +124,37 @@ func validPAMHoldRef(ref string) bool {
 		digits++
 	}
 	return digits >= 8
+}
+
+func TestSudoSSSDResponseCompatibility(t *testing.T) {
+	am := newTestAuthManager()
+	id := sudoIdentity{
+		processUID: "1001",
+		validate:   func() bool { return true },
+		process: sudoProcessView{onlyAlpaconGrant: func(int, string) (bool, string) {
+			return true, exposure.SudoSSSDUnconfigured
+		}},
+	}
+
+	// Earlier PAM clients use the unmatched verdict and supply their own message.
+	check := &sudoDeadlineConn{}
+	am.sendSudoCheck(check, IsAlpconRequest{}, nil, false, id)
+	frame, valid := pamReplayObject(check.data)
+	require.True(t, valid)
+	require.Equal(t, false, frame["is_alpacon_user"])
+	require.Equal(t, true, frame["unmatched_session"])
+	require.Equal(t, true, frame["sssd_unconfigured"])
+	assert.Equal(t, pamReplayDeny, replayPAMCheck(check.data, true, pamReplayTagged, nil))
+
+	// The approval plugin can already display the hint on a denied command.
+	approval := &sudoDeadlineConn{}
+	am.sendLocalSudoApproval(approval, SudoApprovalRequest{}, id)
+	frame, valid = pamReplayObject(approval.data)
+	require.True(t, valid)
+	require.Equal(t, false, frame["approved"])
+	assert.Equal(t, sssdSudoDenial, frame["reason"])
+	assert.Equal(t, sssdSudoDenial+". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/", frame["hint"])
+	assert.Equal(t, pamReplayDeny, replayApprovalPlugin(approval.data, true, true))
 }
 
 func TestSudoPAMResponseContract(t *testing.T) {
