@@ -134,7 +134,7 @@ func (m *MockAPISession) posts() []mockPost {
 // MultipartRequest exists only to satisfy the APISession interface; SystemHandler
 // never calls it. Tripwiring with panic makes any accidental future use loud
 // instead of silently returning a fake success.
-func (m *MockAPISession) MultipartRequest(url string, body io.Reader, contentType string, contentLength int64, timeout time.Duration) ([]byte, int, error) {
+func (m *MockAPISession) MultipartRequest(ctx context.Context, url string, body io.Reader, contentType string, contentLength int64) ([]byte, int, error) {
 	panic("MockAPISession.MultipartRequest: unexpected call (system handler should not invoke MultipartRequest)")
 }
 
@@ -235,7 +235,9 @@ func TestMain(m *testing.M) {
 	updater.DnfConfFile = filepath.Join(dir, "missing-dnf.conf")
 	updater.YumConfFile = filepath.Join(dir, "missing-yum.conf")
 	updater.UpgradeLockPath = filepath.Join(dir, "upgrade.lock")
+	restore := updater.OverrideMarkerDir(dir)
 	code := m.Run()
+	restore()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }

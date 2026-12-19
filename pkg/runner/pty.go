@@ -4,7 +4,6 @@ package runner
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -122,9 +121,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		Proxy:            utils.WebsocketProxy,
 		HandshakeTimeout: handshakeTimeout,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-		},
+		TLSClientConfig:  websocketTLSConfig(),
 	}
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
 	conn, _, err := bounded.DialContext(ctx, sanitizedURL, pc.requestHeader)
@@ -694,9 +691,7 @@ func (pc *PtyClient) recovery(ctx context.Context) error {
 		dialer := websocket.Dialer{
 			Proxy:            utils.WebsocketProxy,
 			HandshakeTimeout: handshakeTimeout,
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-			},
+			TLSClientConfig:  websocketTLSConfig(),
 		}
 		bounded, finish := wsclient.Abortable(retryCtx, &dialer) // the recovery deadline also ends a handshake in flight
 		conn, _, err := bounded.DialContext(retryCtx, sanitizedURL, pc.requestHeader)

@@ -5,6 +5,7 @@ package file
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -14,13 +15,41 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestWriteFileAs_TeePath_CreatesParentDir(t *testing.T) {
+func TestDemotedWriteCreatesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "output")
+	reference := filepath.Join(t.TempDir(), "reference")
+	require.NoError(t, os.WriteFile(reference, nil, 0666))
+	expected, err := os.Stat(reference)
+	require.NoError(t, err)
+	var entries []os.DirEntry
+	body := io.MultiReader(strings.NewReader("first"), transferReaderFunc(func([]byte) (int, error) {
+		var err error
+		entries, err = os.ReadDir(dir)
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}))
+	require.NoError(t, writeFileAs(t.Context(), path, body, &syscall.SysProcAttr{}, false))
+	require.Len(t, entries, 1)
+	assert.True(t, strings.HasPrefix(entries[0].Name(), ".output.alpamon-"))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "first", string(got))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, expected.Mode().Perm(), info.Mode().Perm())
+}
+
+func TestWriteFileAs_Requester_CreatesParentDir(t *testing.T) {
 	for _, dir := range []string{"nested/deep", "space and 'quote'/$literal;name"} {
 		t.Run(strings.ReplaceAll(dir, "/", "_"), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), dir, "out 'file'.bin")
@@ -32,11 +61,15 @@ func TestWriteFileAs_TeePath_CreatesParentDir(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "payload", string(got))
 
+			require.NoError(t, os.Chmod(path, 0640))
 			err = writeFileAs(t.Context(), path, strings.NewReader("next"), &syscall.SysProcAttr{}, true)
 			require.NoError(t, err)
 			got, err = os.ReadFile(path)
 			require.NoError(t, err)
 			assert.Equal(t, "next", string(got))
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
 		})
 	}
 }
@@ -47,7 +80,7 @@ func TestWriteFileAs_RejectsNonAbsolutePath(t *testing.T) {
 	assert.ErrorContains(t, err, "absolute")
 }
 
-func TestWriteFileAs_TeePath_RejectsUnwritableParent(t *testing.T) {
+func TestWriteFileAs_Requester_RejectsUnwritableParent(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through directory mode restrictions")
 	}
@@ -62,21 +95,18 @@ func TestWriteFileAs_TeePath_RejectsUnwritableParent(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestWriteFileAs_TeePath_SurfacesTeeFailureAfterMkdirSucceeds(t *testing.T) {
+func TestWriteFileAs_Requester_RejectsDirectoryDestination(t *testing.T) {
 	dir := t.TempDir()
-	// mkdir -p is a no-op here since the parent already exists, so this exercises
-	// "mkdir succeeds, tee fails" rather than the mkdir-failure branch above.
 	path := filepath.Join(dir, "target")
 	require.NoError(t, os.Mkdir(path, 0755))
 
 	err := writeFileAs(t.Context(), path, strings.NewReader("payload"), &syscall.SysProcAttr{}, true)
 	require.Error(t, err)
-	// tee's "Is a directory" message is locale-dependent; the path it names is not.
 	assert.ErrorContains(t, err, path)
 	assert.DirExists(t, path)
 }
 
-func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnTeeFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsUnwritableTarget(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through file mode restrictions")
 	}
@@ -90,7 +120,7 @@ func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnTeeFailure(t *testing.T) {
 	assert.Equal(t, "ORIGINAL", string(got))
 }
 
-func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnSourceReadFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsUnwritableTargetOnSourceReadFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can write through file mode restrictions")
 	}
@@ -104,20 +134,109 @@ func TestWriteFileAs_TeePath_KeepsUnwritableTargetOnSourceReadFailure(t *testing
 	assert.Equal(t, "ORIGINAL", string(got))
 }
 
-func TestWriteFileAs_TeePath_LeavesTruncatedPreexistingTargetOnSourceReadFailure(t *testing.T) {
+func TestWriteFileAs_Requester_LeavesTruncatedTargetOnSourceReadFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out.bin")
 	require.NoError(t, os.WriteFile(path, []byte("ORIGINAL"), 0644))
 
 	err := writeFileAs(t.Context(), path, iotest.ErrReader(errors.New("boom")), &syscall.SysProcAttr{}, true)
 	require.Error(t, err)
-	// tee opened and truncated it before the read failed, so the old content is gone either
-	// way; what matters is that createdTarget stays false and the file itself is not unlinked.
 	got, readErr := os.ReadFile(path)
 	require.NoError(t, readErr)
-	assert.Empty(t, string(got))
+	assert.Empty(t, got, "the existing file was truncated before the source failed")
 }
 
-func TestWriteFileAs_TeePath_RemovesFreshTargetOnSourceReadFailure(t *testing.T) {
+func TestDemotedOverwriteKeepsInodeInReadOnlyDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	assertOverwriteKeepsInode(t, t.TempDir(), &syscall.SysProcAttr{})
+}
+
+func assertOverwriteKeepsInode(t *testing.T, dir string, attr *syscall.SysProcAttr) {
+	t.Helper()
+	path, link := filepath.Join(dir, "file"), filepath.Join(dir, "hard-link")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0666))
+	require.NoError(t, os.Chmod(path, 0666))
+	require.NoError(t, os.Link(path, link))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(dir, 0555))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0700)) })
+
+	require.NoError(t, writeFileAs(t.Context(), path, strings.NewReader("replacement"), attr, true))
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(before, after))
+	assert.Equal(t, before.Mode(), after.Mode())
+	old, got := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+	assert.EqualValues(t, 2, got.Nlink)
+	assert.Equal(t, old.Uid, got.Uid)
+	assert.Equal(t, old.Gid, got.Gid)
+	body, err := os.ReadFile(link)
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", string(body))
+}
+
+func TestDemotedOverwriteFollowsSymlink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root requester")
+	}
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "link"), filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
+	require.NoError(t, os.Symlink("target", path))
+	require.NoError(t, writeFileAs(t.Context(), path, strings.NewReader("new"), &syscall.SysProcAttr{}, true))
+	link, err := os.Readlink(path)
+	require.NoError(t, err)
+	assert.Equal(t, "target", link)
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "new", string(data))
+}
+
+func TestDemotedOverwriteCancelKeepsDestination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	body := io.MultiReader(strings.NewReader("partial"), transferReaderFunc(func([]byte) (int, error) {
+		cancel()
+		return 0, io.EOF
+	}))
+	require.ErrorIs(t, writeFileAs(ctx, path, body, &syscall.SysProcAttr{}, true), context.Canceled)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(before, after))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "partial", string(data))
+}
+
+func TestDemotedWriteExistingWithoutOverwriteLeavesSourceUnread(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+	var read bool
+	body := transferReaderFunc(func([]byte) (int, error) {
+		read = true
+		return 0, io.EOF
+	})
+	require.ErrorIs(t, writeFileAs(t.Context(), path, body, &syscall.SysProcAttr{}, false), os.ErrExist)
+	assert.False(t, read)
+}
+
+func TestTemporaryWriteNameKeepsValidUTF8(t *testing.T) {
+	base := strings.Repeat("é", 127)
+	name := temporaryWriteName(base)
+	assert.LessOrEqual(t, len(name), 255)
+	assert.True(t, utf8.ValidString(name))
+	prefix, _, found := strings.Cut(name, ".alpamon-")
+	require.True(t, found)
+	assert.True(t, strings.HasPrefix(base, strings.TrimPrefix(prefix, ".")))
+}
+
+func TestWriteFileAs_Requester_RemovesFreshTargetOnSourceReadFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.bin")
 
@@ -168,7 +287,7 @@ func TestFirstMissingAncestor(t *testing.T) {
 	})
 }
 
-func TestWriteFileAs_TeePath_RemovesDirsItCreatedOnFailure(t *testing.T) {
+func TestWriteFileAs_Requester_RemovesDirsItCreatedOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "new", "nested", "out.bin")
 
@@ -179,7 +298,7 @@ func TestWriteFileAs_TeePath_RemovesDirsItCreatedOnFailure(t *testing.T) {
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
 
-func TestWriteFileAs_TeePath_KeepsPreexistingParentOnFailure(t *testing.T) {
+func TestWriteFileAs_Requester_KeepsPreexistingParentOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "sub")
 	require.NoError(t, os.Mkdir(sub, 0755))
@@ -195,6 +314,7 @@ func TestRootOnly_WriteFileAsCreatesParentsAsUser(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("credential demotion requires root")
 	}
+	useAccessibleFileWorker(t)
 	// Only the demoted user should own the newly created parents.
 	uid, gid := nobodyIDs(t)
 	dir := t.TempDir()
@@ -226,6 +346,7 @@ func TestRootOnly_WriteFileAsCleanupCannotRemoveRootOwnedDirectory(t *testing.T)
 	if os.Geteuid() != 0 {
 		t.Skip("credential demotion requires root")
 	}
+	useAccessibleFileWorker(t)
 	uid, gid := nobodyIDs(t)
 	dir := t.TempDir()
 	parent := filepath.Dir(dir)
@@ -269,6 +390,19 @@ func TestRootOnly_WriteFileAsCleanupCannotRemoveRootOwnedDirectory(t *testing.T)
 	entries, err := os.ReadDir(unrelated)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestRootOnly_OverwriteAsRequesterKeepsOwnership(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("credential demotion requires root")
+	}
+	useAccessibleFileWorker(t)
+	uid, gid := nobodyIDs(t)
+	dir, err := os.MkdirTemp("/tmp", "alpamon-overwrite-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	attr := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+	assertOverwriteKeepsInode(t, dir, attr)
 }
 
 func nobodyIDs(t *testing.T) (int, int) {

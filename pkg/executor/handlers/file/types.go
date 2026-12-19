@@ -1,11 +1,5 @@
 package file
 
-import "time"
-
-const (
-	fileUploadTimeout = 10 * time.Minute
-)
-
 type transferType string
 
 const (

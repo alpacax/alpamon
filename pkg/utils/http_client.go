@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -55,24 +57,48 @@ func transport() *http.Transport {
 // read or holds no PEM certificate, it returns the error with a transport that trusts no CA.
 // It honors HTTPS_PROXY, HTTP_PROXY and NO_PROXY; with none of them set it dials directly.
 func NewTransport() (*http.Transport, error) {
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: !config.GlobalSettings.SSLVerify,
-	}
-	var err error
-	if config.GlobalSettings.CaCert != "" {
-		tlsConfig.RootCAs = x509.NewCertPool()
-		var caCert []byte
-		if caCert, err = os.ReadFile(config.GlobalSettings.CaCert); err == nil && !tlsConfig.RootCAs.AppendCertsFromPEM(caCert) {
-			err = errors.New("no PEM certificate found in the CA file")
-		}
-	}
-
+	tlsConfig, err := NewTLSConfig(config.GlobalSettings.SSLVerify, config.GlobalSettings.CaCert)
 	return &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		TLSClientConfig:     tlsConfig,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
 		IdleConnTimeout:     idleConnTimeout,
 	}, err
+}
+
+// NewTLSConfig replaces system roots when a bundle is configured. A failed
+// load leaves an empty pool so even a caller retaining the config fails closed.
+func NewTLSConfig(verify bool, caCert string) (*tls.Config, error) {
+	if !verify || caCert == "" {
+		return &tls.Config{InsecureSkipVerify: !verify}, nil
+	}
+	cfg := &tls.Config{RootCAs: x509.NewCertPool()}
+	data, err := readCABundle(caCert)
+	if err != nil {
+		return cfg, err
+	}
+	if !cfg.RootCAs.AppendCertsFromPEM(data) {
+		return cfg, ErrNoPEMCertificates
+	}
+	return cfg, nil
+}
+
+var ErrNoPEMCertificates = errors.New("no PEM certificate found in the CA file")
+
+func readCABundle(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("CA bundle is not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 // WithoutKeepAlives returns a copy of rt that opens a fresh connection per request.
@@ -95,11 +121,11 @@ func WithoutKeepAlives(rt http.RoundTripper) http.RoundTripper {
 // truncating (which would hide server error details).
 const putMaxResponseSize = 1 << 20 // 1 MiB
 
-// Put issues a PUT request. Pass contentLength=-1 to force chunked transfer.
+// Put issues a PUT request using the caller's context. Pass contentLength=-1 to force chunked transfer.
 //
 // codeql[go/request-forgery]: Intentional - HTTP client for admin-specified URLs
-func Put(url string, body io.Reader, contentLength int64, timeout time.Duration) ([]byte, int, error) {
-	req, err := http.NewRequest(http.MethodPut, url, body) // lgtm[go/request-forgery]
+func Put(ctx context.Context, url string, body io.Reader, contentLength int64) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, body) // lgtm[go/request-forgery]
 	if err != nil {
 		return nil, 0, err
 	}
@@ -107,7 +133,7 @@ func Put(url string, body io.Reader, contentLength int64, timeout time.Duration)
 	// bytes/strings readers, which would defeat a caller's -1 chunked opt-in.
 	req.ContentLength = contentLength
 
-	client := &http.Client{Transport: WithoutKeepAlives(transport()), Timeout: timeout}
+	client := &http.Client{Transport: WithoutKeepAlives(transport())}
 
 	resp, err := client.Do(req)
 	if err != nil {

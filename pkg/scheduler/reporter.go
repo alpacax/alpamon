@@ -93,12 +93,30 @@ func reportStartupEvent() {
 	Rqueue.Post(startUpEventURL, eventData, 10, time.Time{})
 }
 
-func (r *Reporter) query(entry PriorityEntry) {
+func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	var headers Headers
 	if entry.headers != nil {
 		headers = *entry.headers
 	}
-	resp, statusCode, respHeader, err := r.session.RequestWithHeaders(entry.method, entry.url, entry.data, 5*time.Second, headers)
+	data := entry.data
+	if build, ok := data.(ReportBody); ok {
+		data = build(ctx, r.session.BaseURL)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	var resp []byte
+	var statusCode int
+	var respHeader http.Header
+	var err error
+	send := func() {
+		resp, statusCode, respHeader, err = r.session.RequestWithHeaders(entry.method, entry.url, data, 5*time.Second, headers)
+	}
+	if report, ok := data.(interface{ WithReportSend(func()) }); ok {
+		report.WithReportSend(send)
+	} else {
+		send()
+	}
 
 	var success bool
 	if err != nil {
@@ -160,7 +178,7 @@ func (r *Reporter) Run(ctx context.Context) {
 		}
 
 		// Process the entry
-		r.processEntry(entry)
+		r.processEntry(ctx, entry)
 	}
 }
 
@@ -201,12 +219,12 @@ func broadcastQueue() {
 }
 
 // processEntry handles the business logic for a queue entry
-func (r *Reporter) processEntry(entry PriorityEntry) {
+func (r *Reporter) processEntry(ctx context.Context, entry PriorityEntry) {
 	// Handle expired entries
 	if !entry.expiry.IsZero() && entry.expiry.Before(time.Now()) {
 		return
 	}
 
 	// Process the entry
-	r.query(entry)
+	r.query(ctx, entry)
 }

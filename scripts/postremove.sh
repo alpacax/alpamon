@@ -27,6 +27,8 @@ FILES_TO_REMOVE="
   /lib/systemd/system/alpamon-restart.service
   /lib/systemd/system/alpamon-restart.timer
   /var/log/alpamon/alpamon.log
+  /var/lib/alpamon/plan-step-nonces.sqlite3
+  /var/lib/alpamon/plan-step-nonces.sqlite3-journal
   /var/lib/alpamon/alpamon.db
   /var/lib/alpamon/alpamon.db-journal
   /var/lib/alpamon/alpamon.db-wal

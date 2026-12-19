@@ -177,7 +177,13 @@ func (h *SystemHandler) withTimeout(ctx context.Context, timeout time.Duration, 
 	defer cancel()
 	exitCode, output, err := fn(ctx)
 	if err != nil && common.IsTimeout(ctx) {
-		return common.TimeoutError(timeout)
+		code, banner, timeoutErr := common.TimeoutError(timeout)
+		// The console reads the TLS refusal from the first output line.
+		var refusal *updater.TLSPreflightError
+		if errors.As(err, &refusal) || strings.Contains(output, updater.PackageHoldPath()) {
+			return code, output + "\n" + banner, timeoutErr
+		}
+		return code, banner, timeoutErr
 	}
 	return exitCode, output, err
 }
@@ -200,6 +206,9 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		}
 	}
 
+	if err := h.recoverPackageHold(ctx); err != nil {
+		return 1, holdFailure(err), err
+	}
 	latestVersion, checksumsSHA256 := h.versionResolver.GetLatestVersion(packageProxy)
 	stalePointer := olderStableRelease(latestVersion, version.Version)
 	if stalePointer {
@@ -209,7 +218,7 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 		case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
 			latestVersion = ""
 		default:
-			return 0, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion), nil
+			return 0, withTLSNotice(ctx, fmt.Sprintf("Keeping Alpamon %s because the package host reports an older release (%s).", version.Version, latestVersion)), nil
 		}
 	}
 
@@ -223,7 +232,7 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	// Reached only when alpamon-pam is absent, since an installed one always
 	// goes to the package manager.
 	if !needAlpamon && !needPam {
-		return 0, fmt.Sprintf("Already up-to-date (alpamon: %s, pam: not installed)", version.Version), nil
+		return 0, withTLSNotice(ctx, fmt.Sprintf("Already up-to-date (alpamon: %s, pam: not installed)", version.Version)), nil
 	}
 
 	var packages []string
@@ -236,8 +245,13 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 
 	// A package upgrade must not run in the middle of a pinned upgrade: take the upgrade latch and
 	// refuse while a pinned attempt is still pending. Self updates take the latch themselves.
+	var notice error
 	switch utils.PackageManager {
 	case utils.PkgApt, utils.PkgYum, utils.PkgZypper:
+		notice = updater.CheckUpgradeTLS(ctx)
+		if needAlpamon && notice != nil {
+			return 1, notice.Error(), notice
+		}
 		if latestVersion == "" && !stalePointer {
 			log.Warn().Msg("Could not read the Alpamon release pointer. Proceeding with the package manager.")
 		}
@@ -348,7 +362,20 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 	if exitCode == 0 && needPam {
 		h.versionResolver.InvalidatePamCache()
 	}
-	return exitCode, output, err
+	return exitCode, appendTLSNotice(output, notice), err
+}
+
+// An already-current agent can report a trust problem without failing a
+// no-op or blocking an independent PAM update.
+func withTLSNotice(ctx context.Context, output string) string {
+	return appendTLSNotice(output, updater.CheckUpgradeTLS(ctx))
+}
+
+func appendTLSNotice(output string, notice error) string {
+	if notice != nil {
+		return strings.TrimRight(output, "\n") + "\nA future Alpamon upgrade would report the following.\n" + notice.Error()
+	}
+	return output
 }
 
 // resolveZypperAlpamonRepos returns the aliases of every enabled alpamon channel repo to scope the refresh to, or nil when none resolves.
@@ -431,6 +458,10 @@ func (h *SystemHandler) unmovedPackages(ctx context.Context, versionsBefore map[
 
 func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string, opts updater.Options) (int, string, error) {
 	if err := h.selfUpdateFn(ctx, latestVersion, opts); err != nil {
+		var refusal *updater.TLSPreflightError
+		if errors.As(err, &refusal) {
+			return 1, refusal.Error(), err
+		}
 		if errors.Is(err, updater.ErrSelfUpdateInProgress) {
 			// Rejecting a duplicate is correct, not a failure; the run that owns
 			// the update handles its own restart, so don't schedule another.
@@ -658,6 +689,14 @@ func (h *SystemHandler) handleSystemUpdate(ctx context.Context) (int, string, er
 		return 1, fmt.Sprintf("Platform '%s' (package manager %q) not supported.", utils.PlatformLike, utils.PackageManager), nil
 	}
 
+	refusal := updater.CheckUpgradeTLS(ctx)
+	if refusal == nil {
+		return h.runSystemUpdate(ctx, cmd)
+	}
+	return h.updateWithoutAlpamon(ctx, cmd, refusal)
+}
+
+func (h *SystemHandler) runSystemUpdate(ctx context.Context, cmd string) (int, string, error) {
 	// A system-wide update covers every repo by definition, so a skipped repo
 	// means part of the update did not happen: 106 stays a failure here.
 	exitCode, output, err := retryWhileZypperLocked(ctx, func() (int, string, error) {

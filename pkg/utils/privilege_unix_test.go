@@ -253,6 +253,19 @@ func TestDemoteOnDarwinFallsBackToPrimaryGroupWhenGroupIsMissing(t *testing.T) {
 	}
 	demoteGroupIDs = func(*user.User) ([]string, error) { return []string{"20", "80"}, nil }
 
+	t.Run("exact group forbids the primary group fallback", func(t *testing.T) {
+		demoteGOOS = "darwin"
+		demoteGetuid = func() int { return 0 }
+		result, err := DemoteExactGroup("alice", "alice")
+		require.EqualError(t, err, "there is no corresponding alice groupname in this server")
+		assert.Nil(t, result)
+
+		result, err = DemoteExactGroup("alice", "admin")
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Equal(t, uint32(80), result.SysProcAttr.Credential.Gid)
+	})
+
 	for _, tt := range []struct {
 		name, goos, group, wantGID, wantErr string
 		agentUID, agentGID                  int

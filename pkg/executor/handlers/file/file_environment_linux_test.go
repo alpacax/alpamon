@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -39,10 +40,17 @@ func TestFileReaderDoesNotInheritAgentEnvironment(t *testing.T) {
 func TestFileWriterDoesNotInheritAgentEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ALPAMON_HELPER_SENTINEL", "synthetic-value")
-	// The selected shell records the child's environment in the requested file.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "sh"), []byte("#!/bin/sh\nprintf '%s' \"$ALPAMON_HELPER_SENTINEL\" > \""+filepath.Join(dir, "observed")+"\"\n"), 0700))
-	t.Setenv("PATH", dir)
-	stubFileHelpers(t, dir)
+	worker := filepath.Join(dir, "worker")
+	script := "#!/bin/sh\nprintf '%s' \"$ALPAMON_HELPER_SENTINEL\" > \"" + filepath.Join(dir, "observed") + "\"\nprintf '1'\n/bin/cat >/dev/null\n/bin/dd bs=1 count=1 <&3 >/dev/null 2>/dev/null"
+	require.NoError(t, os.WriteFile(worker, []byte(script), 0700))
+	original := fileHelperCommand
+	t.Cleanup(func() { fileHelperCommand = original })
+	fileHelperCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if len(args) > 0 && args[0] == transferio.WriteWorkerCommand {
+			return exec.CommandContext(ctx, worker)
+		}
+		return original(ctx, name, args...)
+	}
 	require.NoError(t, writeFileAs(t.Context(), filepath.Join(dir, "output"), strings.NewReader("content"), &syscall.SysProcAttr{}, true))
 	got, err := os.ReadFile(filepath.Join(dir, "observed"))
 	require.NoError(t, err)
@@ -55,7 +63,7 @@ func TestFileRemovalDoesNotInheritAgentEnvironment(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "rm"), []byte("#!/bin/sh\nprintf '%s' \"$ALPAMON_HELPER_SENTINEL\" > \""+filepath.Join(dir, "observed")+"\"\n"), 0700))
 	t.Setenv("PATH", dir)
 	stubFileHelpers(t, dir)
-	removeAsRequester(t.Context(), filepath.Join(dir, "output"), &syscall.SysProcAttr{})
+	removeTemporaryAsRequester(t.Context(), filepath.Join(dir, ".output.alpamon-test"), &syscall.SysProcAttr{})
 	got, err := os.ReadFile(filepath.Join(dir, "observed"))
 	require.NoError(t, err)
 	assert.Empty(t, got)
@@ -111,7 +119,7 @@ func TestFileHelpersIgnoreInheritedCommandPath(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reader.Close())
 	assert.Equal(t, "content", string(got))
-	removeAsRequester(t.Context(), path, attr)
+	require.NoError(t, os.Remove(path))
 	removeCreatedDirsAsRequester(t.Context(), filepath.Join(dir, "new", "missing"), filepath.Join(dir, "new"), attr)
 	_, err = os.Stat(filepath.Join(dir, "new"))
 	assert.ErrorIs(t, err, os.ErrNotExist)

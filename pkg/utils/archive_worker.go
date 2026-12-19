@@ -1,13 +1,14 @@
 package utils
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"unicode/utf8"
 )
 
-// The archive worker exists because CreateZip walks and opens the requested
+// The archive worker exists because in-process archiving walks and opens the requested
 // paths in-process. alpamon runs as root, so doing that in the agent applies
 // root's credentials to every open and the requesting user's filesystem
 // permissions never enter into it. Running the same work in a child process
@@ -118,14 +119,15 @@ func encodeArchiveStatus(status io.Writer, resp ArchiveResponse) {
 
 // RunArchiveWorker reads an ArchiveRequest from in, writes the archive to dst
 // and an ArchiveResponse to status, and returns the process exit code.
-func RunArchiveWorker(in io.Reader, dst io.Writer, status io.Writer) int {
+// Progress follows CreateZipWithProgress's byte and boundary counts.
+func RunArchiveWorker(ctx context.Context, in io.Reader, dst io.Writer, status io.Writer, progress func(int)) int {
 	var resp ArchiveResponse
 
 	var req ArchiveRequest
 	if err := json.NewDecoder(in).Decode(&req); err != nil {
 		resp.Error = fmt.Sprintf("failed to read archive request: %v", err)
 	} else {
-		skipped, err := WriteZip(dst, req.Paths, req.Recursive)
+		skipped, err := writeZip(ctx, dst, req.Paths, req.Recursive, progress)
 		resp.SkippedTotal = len(skipped)
 		if len(skipped) > archiveSkippedReported {
 			skipped = skipped[:archiveSkippedReported]

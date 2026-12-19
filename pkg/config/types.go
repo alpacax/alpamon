@@ -1,7 +1,8 @@
 package config
 
 type Settings struct {
-	ConfigPath         string `json:"-"`
+	configFiles        []string // Reapply the startup search order before an upgrade.
+	ConfigPath         string   `json:"-"`
 	ServerURL          string
 	WSPath             string
 	ControlWSPath      string

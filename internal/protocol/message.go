@@ -9,6 +9,7 @@ import (
 type MessageType string
 
 const (
+	MessageTypePlanStep  MessageType = "plan_step"
 	MessageTypeCommand   MessageType = "command"
 	MessageTypeCancel    MessageType = "cancel"
 	MessageTypeQuit      MessageType = "quit"

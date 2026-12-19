@@ -8,10 +8,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 )
 
 const unitShowProperties = "Id,User,LoadState,DynamicUser,Transient,ActiveState,Triggers,Accept"
 const unitBatchSize = 128
+
+// NSS lookups share this part of the discovery deadline.
+const nssLookupBudget = 15 * time.Second
 
 type accountUnit struct {
 	name           string
@@ -158,6 +164,9 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 			}
 		}
 	}
+	// disable-linger stops the account's user manager, so nothing may list it
+	// any more. show loads it from user@.service and resolves User=%i.
+	services = append(services, "user@"+strconv.FormatUint(uid, 10)+".service")
 	var probes []string
 	seen := make(map[string]bool)
 	for _, service := range services {
@@ -175,6 +184,13 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 	for service, props := range extra {
 		properties[service] = props
 	}
+	type nssOwner struct {
+		uid   uint64
+		found bool
+		err   error
+	}
+	nssOwners := make(map[string]nssOwner)
+	var nssDeadline time.Time
 	var units []accountUnit
 	clear(seen)
 	for _, service := range services {
@@ -187,24 +203,56 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 			continue
 		}
 		owner := props["User"]
-		if owner == "" && props["LoadState"] != "loaded" && props["LoadState"] != "masked" {
-			errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
-			continue
+		if owner == "" {
+			switch props["LoadState"] {
+			case "loaded", "masked":
+			case "not-found", "bad-setting":
+				// systemd starts nothing from a unit file it cannot find or parse.
+				continue
+			default:
+				errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
+				continue
+			}
 		}
 		matches := owner == name || owner == strconv.FormatUint(uid, 10)
 		if owner != "" && owner != "root" && !matches {
 			if ownerUID, err := strconv.ParseUint(owner, 10, 32); err == nil {
 				matches = ownerUID == uid
 			} else {
-				account, err := l.handler.lookupUser(owner)
-				if err != nil || account == nil {
-					if props["DynamicUser"] == "yes" {
-						continue
-					}
+				account, found, err := common.UserExists(l.handler.lookupUser, owner)
+				switch {
+				case err == nil && found && account != nil:
+					matches = account.Uid == strconv.FormatUint(uid, 10)
+				case err != nil || found || strings.ContainsAny(owner[:1], "+0123456789"):
+					// A failed lookup leaves the owner unknown, and older systemd
+					// may read a User= led by a digit or "+" as a uid.
 					errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
 					continue
+				default:
+					// lookupUser reads only /etc/passwd, so ask NSS for the uid.
+					result, cached := nssOwners[owner]
+					if !cached {
+						if nssDeadline.IsZero() {
+							nssDeadline = time.Now().Add(nssLookupBudget)
+						}
+						result.uid, result.found, result.err = l.nssUID(ctx, nssDeadline, owner)
+						nssOwners[owner] = result
+					}
+					switch {
+					case result.err != nil:
+						errs = append(errs, fmt.Errorf("unit_unresolved: %s: %w", service, result.err))
+						continue
+					case result.found:
+						matches = result.uid == uid
+					case props["DynamicUser"] == "yes":
+						// For an absent name, systemd allocates a fresh uid from the dynamic range.
+						continue
+					default:
+						// Exit 2 cannot tell an absent account from an unavailable directory, so the owner stays unknown.
+						errs = append(errs, fmt.Errorf("unit_unresolved: %s", service))
+						continue
+					}
 				}
-				matches = account.Uid == strconv.FormatUint(uid, 10)
 			}
 		}
 		if !matches {
@@ -220,6 +268,42 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 		units = append(units, unit)
 	}
 	return units, errors.Join(errs...)
+}
+
+func (l *linuxAccountLocker) nssUID(ctx context.Context, budget time.Time, name string) (uint64, bool, error) {
+	getent, err := l.resolveTool("getent")
+	if err != nil {
+		return 0, false, err
+	}
+	now := time.Now()
+	if !now.Before(budget) {
+		return 0, false, fmt.Errorf("lookup budget spent")
+	}
+	deadline := now.Add(5 * time.Second)
+	if budget.Before(deadline) {
+		deadline = budget
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	code, output, err := l.handler.Executor.Run(ctx, getent, "passwd", "--", name)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, false, fmt.Errorf("getent did not finish: %w", ctxErr)
+	}
+	if code == 2 {
+		return 0, false, nil
+	}
+	if code != 0 || err != nil {
+		return 0, false, fmt.Errorf("getent exited %d: %s (%v)", code, strings.TrimSpace(output), err)
+	}
+	fields := strings.Split(strings.TrimSpace(output), ":")
+	if len(fields) != 7 {
+		return 0, false, fmt.Errorf("getent returned an invalid passwd entry")
+	}
+	uid, err := strconv.ParseUint(fields[2], 10, 32)
+	if err != nil {
+		return 0, false, fmt.Errorf("getent returned an invalid uid: %w", err)
+	}
+	return uid, true, nil
 }
 
 func (l *linuxAccountLocker) installDropIns(ctx context.Context, name string, units []accountUnit, states map[string]accountLockState, state *accountLockState) error {

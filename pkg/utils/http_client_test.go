@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bufio"
+	"context"
 	"encoding/pem"
 	"io"
 	"net"
@@ -185,7 +186,9 @@ func TestPut_GivenServerDropsIdleConnection_WhenUploadingTwice_ThenSecondUploadS
 	url := serveOnceThenDrop(t)
 	setSettings(t, config.Settings{})
 	upload := func() (int, error) {
-		_, status, err := Put(url, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, status, err := Put(ctx, url, io.NopCloser(strings.NewReader("data")), 4)
 		return status, err
 	}
 	status, err := upload()
@@ -207,7 +210,9 @@ func TestPut_WhenUploading_ThenAsksServerToCloseConnection(t *testing.T) {
 	t.Cleanup(server.Close)
 	setSettings(t, config.Settings{})
 
-	_, status, err := Put(server.URL, io.NopCloser(strings.NewReader("data")), 4, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, status, err := Put(ctx, server.URL, io.NopCloser(strings.NewReader("data")), 4)
 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, status)

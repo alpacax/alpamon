@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -10,10 +11,14 @@ type Session struct {
 	BaseURL       string
 	Client        *http.Client
 	Authorization string
+	agentID       string
 }
 
 // Headers is a named map type for HTTP headers attached to queue entries.
 type Headers map[string]string
+
+// ReportBody builds a payload for each delivery attempt, including retries.
+type ReportBody func(ctx context.Context, serverURL string) any
 
 // queue //
 type PriorityEntry struct {

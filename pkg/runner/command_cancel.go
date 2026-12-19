@@ -106,6 +106,10 @@ func (c *commandCancellations) cancel(id string) {
 }
 
 func (c *commandCancellations) finish(id string, state *commandcancel.State) (bool, []int) {
+	return c.unregister(id, state, true)
+}
+
+func (c *commandCancellations) unregister(id string, state *commandcancel.State, finished bool) (bool, []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cancelled, survivors := state.Finish()
@@ -119,14 +123,14 @@ func (c *commandCancellations) finish(id string, state *commandcancel.State) (bo
 	delete(c.active[id], state)
 	if len(c.active[id]) == 0 {
 		delete(c.active, id)
-		if !cancelled {
+		if finished && !cancelled {
 			if e := c.recent[id]; e != nil && !e.Value.(recentCommand).effective {
 				delete(c.recent, id)
 				c.order.Remove(e)
 			}
 		}
 	}
-	if id != "" && len(id) <= 128 && !cancelled {
+	if finished && id != "" && len(id) <= 128 && !cancelled {
 		if c.finished == nil {
 			c.finished = make(map[string]*list.Element)
 		}

@@ -15,7 +15,7 @@ func ChownArchive(ctx context.Context, fd int, path string, uid, gid, linkOwner 
 	if err != nil {
 		return 0, &os.PathError{Op: "dup", Path: path, Err: err}
 	}
-	return chownTree(ctx, walkFD, path, uid, gid, linkOwner, true)
+	return chownTree(ctx, walkFD, path, uid, gid, linkOwner, true /* archive */)
 }
 
 func openChownChild(fd int, name string, flags int, archive bool) (int, error) {

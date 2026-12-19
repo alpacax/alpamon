@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,21 @@ func newTestReporter(t *testing.T, handler http.HandlerFunc) (*Reporter, *int32)
 	return NewReporter(0, session), &hits
 }
 
+func TestReporterShutdownDuringReportPreparation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	recorder := &deadlineRecorder{}
+	reporter := NewReporter(0, &Session{BaseURL: "https://workspace.example.test", Client: &http.Client{Transport: recorder}})
+	reporter.query(ctx, PriorityEntry{
+		method: http.MethodPut, url: "/report",
+		data: ReportBody(func(context.Context, string) any {
+			cancel()
+			return "body"
+		}),
+	})
+	assert.False(t, recorder.called)
+}
+
 func TestReporter_GivenChunkPastExpiryPlusGrace_WhenProcessed_ThenDroppedWithoutDelivering(t *testing.T) {
 	reporter, hits := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -50,7 +66,7 @@ func TestReporter_GivenChunkPastExpiryPlusGrace_WhenProcessed_ThenDroppedWithout
 		retry:  RetryLimit,
 	}
 
-	reporter.processEntry(entry)
+	reporter.processEntry(t.Context(), entry)
 
 	assert.Equal(t, int32(0), atomic.LoadInt32(hits), "an expired chunk must never reach the server")
 }
@@ -71,7 +87,7 @@ func TestReporter_GivenChunkQueuedBeforeDeadlineButDrainedWithinGrace_WhenProces
 		retry:  RetryLimit,
 	}
 
-	reporter.processEntry(entry)
+	reporter.processEntry(t.Context(), entry)
 
 	assert.Equal(t, int32(1), atomic.LoadInt32(hits), "a chunk still within its grace window must be delivered")
 }
@@ -91,7 +107,7 @@ func TestReporter_GivenRetryAfterFailure_WhenBackoffCrossesExpiry_ThenResurrecte
 		retry:  RetryLimit,
 	}
 
-	reporter.query(entry)
+	reporter.query(t.Context(), entry)
 	require.Equal(t, int32(1), atomic.LoadInt32(hits), "first attempt should have reached the server")
 	require.Equal(t, 1, queueSize(), "failed entry with retries left should be requeued")
 
@@ -100,7 +116,7 @@ func TestReporter_GivenRetryAfterFailure_WhenBackoffCrossesExpiry_ThenResurrecte
 	assert.Equal(t, entry.expiry, requeued.expiry, "requeue must carry the original expiry")
 
 	requeued.expiry = time.Now().Add(-time.Millisecond) // stands in for the backoff wait outliving expiry
-	reporter.processEntry(requeued)
+	reporter.processEntry(t.Context(), requeued)
 
 	assert.Equal(t, int32(1), atomic.LoadInt32(hits), "retry/backoff must not resurrect a chunk past its expiry")
 }
@@ -112,7 +128,7 @@ func TestReporter_GivenFailureOnBackedUpQueue_WhenRequeued_ThenBackoffCountsFrom
 	})
 	newRequestQueue()
 
-	reporter.query(PriorityEntry{
+	reporter.query(t.Context(), PriorityEntry{
 		method: http.MethodPost,
 		url:    "/chunk",
 		data:   json.RawMessage(`{}`),
@@ -133,7 +149,7 @@ func TestReporter_GivenNonRetryableStatus_WhenQueried_ThenNotRequeued(t *testing
 			})
 			newRequestQueue()
 
-			reporter.query(PriorityEntry{
+			reporter.query(t.Context(), PriorityEntry{
 				method: http.MethodPost,
 				url:    "/chunk",
 				data:   json.RawMessage(`{}`),
@@ -155,7 +171,7 @@ func TestReporter_Given429WithRetryAfter_WhenRequeued_ThenWaitsAtLeastRetryAfter
 	})
 	newRequestQueue()
 
-	reporter.query(PriorityEntry{
+	reporter.query(t.Context(), PriorityEntry{
 		method: http.MethodPost,
 		url:    "/chunk",
 		data:   json.RawMessage(`{}`),
@@ -175,7 +191,7 @@ func TestReporter_Given503WithRetryAfter_WhenRequeued_ThenWaitsAtLeastRetryAfter
 	})
 	newRequestQueue()
 
-	reporter.query(PriorityEntry{
+	reporter.query(t.Context(), PriorityEntry{
 		method: http.MethodPost,
 		url:    "/chunk",
 		data:   json.RawMessage(`{}`),
@@ -194,7 +210,7 @@ func TestReporter_GivenForbidden_WhenQueried_ThenRequeuedWithBackoff(t *testing.
 	})
 	newRequestQueue()
 
-	reporter.query(PriorityEntry{
+	reporter.query(t.Context(), PriorityEntry{
 		method: http.MethodPost,
 		url:    "/chunk",
 		data:   json.RawMessage(`{}`),

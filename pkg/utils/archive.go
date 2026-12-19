@@ -3,15 +3,20 @@ package utils
 import (
 	"archive/zip"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 )
 
 const (
@@ -42,7 +47,10 @@ const (
 	symlinkAttempts = 3
 )
 
-var errNotRegular = errors.New("not a regular file")
+var (
+	errNotRegular  = errors.New("not a regular file")
+	errLinkSkipped = errors.New("symlink creation unsupported")
+)
 
 // SkippedEntry is a path left out of the archive, with the reason it was left
 // out. Everything else was archived.
@@ -75,7 +83,95 @@ type deferredEntry struct {
 	path string
 }
 
-// CreateZip creates a zip archive at destPath containing the specified paths.
+type extractionDir struct {
+	name    string
+	mode    os.FileMode
+	created bool
+}
+
+type extractionDirs map[string]extractionDir
+
+func (dirs extractionDirs) mkdir(path string, mkdir func(string, os.FileMode) error) error {
+	if err := mkdir(path, 0700); err != nil {
+		return err
+	}
+	dirs[path] = extractionDir{name: path, created: true}
+	return nil
+}
+
+func (dirs extractionDirs) ensureRoot(path string) (string, error) {
+	var missing []string
+	var resolved string
+	for {
+		fi, err := os.Lstat(path)
+		if err == nil {
+			resolved, err = resolveExtractionDir(path, fi)
+			if err != nil {
+				return "", err
+			}
+			break
+		}
+		parent := filepath.Dir(path)
+		if !os.IsNotExist(err) || parent == path {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(path))
+		path = parent
+	}
+
+	for _, name := range slices.Backward(missing) {
+		path = filepath.Join(resolved, name)
+		err := dirs.mkdir(path, os.Mkdir)
+		if err == nil {
+			resolved = path
+			continue
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		resolved, err = resolveExtractionDir(path, fi)
+		if err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
+}
+
+func resolveExtractionDir(path string, fi os.FileInfo) (string, error) {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		var err error
+		fi, err = os.Stat(path)
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("destination is a dangling symlink: %s", path)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", path)
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+func (dirs extractionDirs) record(path string, entry *zip.File) {
+	dir := dirs[path]
+	dir.name = entry.Name
+	// Only Unix creators carry a directory mode. A missing mode keeps
+	// the default for a new directory and leaves an existing one alone.
+	if creator := entry.CreatorVersion >> 8; creator == zipCreatorUnix || creator == zipCreatorMacOSX {
+		if mode := entry.Mode().Perm(); mode != 0 {
+			dir.mode = mode
+		}
+	}
+	dirs[path] = dir
+}
+
+// CreateZipWithProgress creates a zip archive at destPath containing the specified paths.
 // If recursive is true and a path is a directory, its contents are included
 // recursively. A directory holding nothing gets an entry of its own, since it
 // has no contents to carry it across.
@@ -91,7 +187,13 @@ type deferredEntry struct {
 // does a read that fails once an entry is already being written. An archive that
 // holds nothing while something was skipped is an error too: an empty archive is
 // a failed request, not a partial one.
-func CreateZip(destPath string, paths []string, recursive bool) (skipped []SkippedEntry, err error) {
+//
+// Progress reports archive writes and source reads in bytes.
+// A zero count marks a boundary where pending progress can be flushed.
+func CreateZipWithProgress(ctx context.Context, destPath string, paths []string, recursive bool, progress func(int)) (_ []SkippedEntry, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 0600, not os.Create's 0666: the archive holds whatever the requested
 	// paths held, and the WebFTP download builds it under os.TempDir().
 	f, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
@@ -104,15 +206,10 @@ func CreateZip(destPath string, paths []string, recursive bool) (skipped []Skipp
 		}
 	}()
 
-	return WriteZip(f, paths, recursive)
+	return writeZip(ctx, f, paths, recursive, progress)
 }
 
-// WriteZip writes the archive CreateZip describes to dst instead of to a path,
-// so a caller that already holds the destination open can hand over the file
-// descriptor. The archive worker runs demoted and writes to the descriptor it
-// inherits, which is how the requesting user's credentials end up applied to
-// every open below.
-func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedEntry, err error) {
+func writeZip(ctx context.Context, dst io.Writer, paths []string, recursive bool, progress func(int)) (skipped []SkippedEntry, err error) {
 	note := func(path string, reason error) {
 		// A PathError repeats the path the entry already carries, so keep
 		// the cause on its own and let the caller pair the two.
@@ -137,16 +234,22 @@ func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedE
 	// must not be handed over as one.
 	archived := false
 
-	w := zip.NewWriter(dst)
+	w := zip.NewWriter(transferio.Writer(ctx, dst, progress))
 	// Close writes the central directory, so discarding its error would
 	// report a truncated archive as a successful one.
 	defer func() {
 		if cerr := w.Close(); cerr != nil && err == nil {
 			err = fmt.Errorf("failed to finalize zip file: %w", cerr)
 		}
+		if progress != nil {
+			progress(0)
+		}
 	}()
 
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
 		info, err := os.Stat(path)
 		if err != nil {
 			note(path, err)
@@ -167,6 +270,9 @@ func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedE
 				base = ""
 			}
 			err = filepath.Walk(root, func(fpath string, fi os.FileInfo, err error) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if err != nil {
 					// Walk hands over the directory it could not read and
 					// carries on with its siblings once this returns nil.
@@ -187,7 +293,7 @@ func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedE
 					// so only one holding nothing needs an entry of its own. It
 					// is still not content, and must not make an archive that
 					// holds only directories look like a finished one.
-					empty, err := isEmptyDir(fpath)
+					empty, err := isEmptyDir(ctx, fpath)
 					if err != nil {
 						note(fpath, err)
 						return nil
@@ -205,7 +311,7 @@ func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedE
 					// and opening a FIFO blocks until a writer shows up.
 					return nil
 				default:
-					err = addFileToZip(w, fpath, name, fi)
+					err = addFileToZip(ctx, w, fpath, name, fi, progress)
 				}
 				if skip(fpath, err) {
 					return nil
@@ -225,7 +331,7 @@ func WriteZip(dst io.Writer, paths []string, recursive bool) (skipped []SkippedE
 				note(path, errNotRegular)
 				continue
 			}
-			err := addFileToZip(w, path, filepath.Base(path), info)
+			err := addFileToZip(ctx, w, path, filepath.Base(path), info, progress)
 			if skip(path, err) {
 				continue
 			}
@@ -295,7 +401,7 @@ func addDirToZip(w *zip.Writer, archiveName string, fi os.FileInfo) error {
 	return err
 }
 
-func addFileToZip(w *zip.Writer, filePath, archiveName string, fi os.FileInfo) error {
+func addFileToZip(ctx context.Context, w *zip.Writer, filePath, archiveName string, fi os.FileInfo, progress func(int)) error {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return unreadable{err}
@@ -307,20 +413,23 @@ func addFileToZip(w *zip.Writer, filePath, archiveName string, fi os.FileInfo) e
 		return err
 	}
 
-	if _, err := io.Copy(zw, f); err != nil {
+	if _, err := io.Copy(zw, transferio.Reader(ctx, f, progress)); err != nil {
 		// A read failing here has already written a partial entry that
 		// archive/zip cannot take back, so it ends the archive rather than
 		// leaving a silently truncated file in it.
 		return fmt.Errorf("failed to write zip entry: %w", err)
 	}
 
+	if progress != nil {
+		progress(0)
+	}
 	return nil
 }
 
 // isEmptyDir reports whether the archive will see the directory as empty.
 // FIFOs, sockets and device nodes are dropped by the walk, so they must not
 // hold a directory back from the entry that keeps it in the download.
-func isEmptyDir(path string) (bool, error) {
+func isEmptyDir(ctx context.Context, path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
@@ -330,6 +439,9 @@ func isEmptyDir(path string) (bool, error) {
 	for {
 		// One archivable entry answers the question; os.ReadDir would read
 		// and sort them all.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		entries, err := f.ReadDir(64)
 		for _, e := range entries {
 			if t := e.Type(); t.IsRegular() || t.IsDir() || t&os.ModeSymlink != 0 {
@@ -361,22 +473,29 @@ func Unzip(src, destDir string) error {
 // the descriptor its parent validated, so the archive is never resolved by name
 // twice.
 func UnzipFile(f *os.File, destDir string) error {
+	return unzipFile(context.Background(), f, destDir, nil)
+}
+
+func unzipFile(ctx context.Context, f *os.File, destDir string, progress func(int)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	r, err := zip.NewReader(f, info.Size())
+	r, err := zip.NewReader(transferio.ReaderAt(ctx, f, progress), info.Size())
 	if err != nil {
 		return fmt.Errorf("failed to open zip: %w", err)
 	}
-	return UnzipReader(r, destDir)
+	return unzipReader(ctx, r, destDir, progress)
 }
 
 // UnzipReader extracts an already-opened zip into destDir. Caller owns r.
 // Used when the caller has pre-validated the same handle to close TOCTOU windows.
 //
 // A link entry—the target path as the body with ModeSymlink set, the layout
-// CreateZip writes—comes back as a real symlink, dropped on a Windows host that
+// CreateZipWithProgress writes—comes back as a real symlink, dropped on a Windows host that
 // makes none rather than failing the whole extraction.
 //
 // Nothing may leave destDir: an escaping entry name, a link target that lands
@@ -388,50 +507,110 @@ func UnzipFile(f *os.File, destDir string) error {
 // A directory entry's mode lands last, deepest first, so a read-only directory
 // cannot block the entries below it.
 func UnzipReader(r *zip.Reader, destDir string) error {
-	// destDir used to appear on its own with the first entry, back when every
-	// entry called os.MkdirAll on its own parent.
-	if err := os.MkdirAll(destDir, 0755); err != nil {
+	return unzipReader(context.Background(), r, destDir, nil)
+}
+
+func unzipReader(ctx context.Context, r *zip.Reader, destDir string, progress func(int)) error {
+	return (*transferExtraction)(nil).extract(ctx, r, destDir, progress)
+}
+
+func zipEntryPath(root string, f *zip.File) (string, error) {
+	name := filepath.Clean(f.Name)
+	if !filepath.IsLocal(name) || hasControlBytes(f.Name) {
+		return "", fmt.Errorf("illegal file path in zip: %q", f.Name)
+	}
+	path := filepath.Join(root, name)
+	if !isInside(root, path) || (path == root && !f.FileInfo().IsDir()) {
+		return "", fmt.Errorf("illegal file path in zip: %q", f.Name)
+	}
+	return path, nil
+}
+
+// extractionOutput keeps member operations on the same filesystem, including
+// deferred links, cleanup and mode changes.
+type extractionOutput struct {
+	*transferExtraction
+	openFile func(string, int, os.FileMode) (*os.File, error)
+	mkdir    func(string, os.FileMode) error
+	lstat    func(string) (os.FileInfo, error)
+	remove   func(string) error
+	readlink func(string) (string, error)
+	symlink  func(string, string) error
+	chmodDir func(string, os.FileMode, bool) error
+}
+
+func localOutput(x *transferExtraction) *extractionOutput {
+	return &extractionOutput{
+		transferExtraction: x, openFile: os.OpenFile, mkdir: os.Mkdir, lstat: os.Lstat,
+		remove: os.Remove, readlink: os.Readlink, symlink: os.Symlink, chmodDir: chmodDir,
+	}
+}
+
+func rootedOutput(x *transferExtraction, root *os.Root) *extractionOutput {
+	return &extractionOutput{
+		transferExtraction: x, openFile: root.OpenFile, mkdir: root.Mkdir, lstat: root.Lstat,
+		remove: root.Remove, readlink: root.Readlink, symlink: root.Symlink,
+		chmodDir: func(name string, mode os.FileMode, _ bool) error { return root.Chmod(name, mode) },
+	}
+}
+
+func (x *transferExtraction) extract(ctx context.Context, r *zip.Reader, destDir string, progress func(int)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dirs := make(extractionDirs)
+	destDir, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	if x != nil {
+		if err := x.preflight(ctx, r, destDir); err != nil {
+			return err
+		}
+	}
+	root, err := dirs.ensureRoot(destDir)
+	if err != nil {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	// Unresolved, every extraction under /tmp on darwin reads as an escape,
-	// since /tmp is itself a link.
-	root, err := filepath.EvalSymlinks(destDir)
-	if err != nil {
-		return fmt.Errorf("failed to resolve destination directory: %w", err)
+	out := localOutput(x)
+	if x != nil && runtime.GOOS == "windows" {
+		handle, err := os.OpenRoot(root)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handle.Close() }()
+		out = rootedOutput(x, handle)
+		root = "."
+		// Only members have modes to restore under the opened Windows root.
+		clear(dirs)
 	}
 
 	var links []deferredEntry
-	var dirs []deferredEntry
 	for _, f := range r.File {
-		// A decodable control character is refused here; an undecodable byte
-		// deliberately passes and is handled by EscapeControlBytes on display.
-		if hasControlBytes(f.Name) {
-			return fmt.Errorf("illegal file path in zip: %q", f.Name)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		fpath := filepath.Join(root, f.Name)
-		if !isInside(root, fpath) {
-			return fmt.Errorf("illegal file path in zip: %q", f.Name)
+		fpath, err := zipEntryPath(root, f)
+		if err != nil {
+			return err
 		}
 		if fpath == root {
-			// "./" and "sub/../" both land here. A directory entry has nothing
-			// to make and its mode would land on the caller's directory, and
-			// anything else would replace that directory.
-			if f.FileInfo().IsDir() {
-				continue
-			}
-			return fmt.Errorf("illegal file path in zip: %q", f.Name)
-		}
-
-		if f.FileInfo().IsDir() {
-			if err := mkdirAllInside(root, fpath, f.Name); err != nil {
-				return err
-			}
-			dirs = append(dirs, deferredEntry{file: f, path: fpath})
+			// An entry for the root must leave the caller's directory mode alone.
 			continue
 		}
 
-		if err := mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
+		if f.FileInfo().IsDir() {
+			if err := out.mkdirAllInside(dirs, root, fpath, f.Name); err != nil {
+				return err
+			}
+			if !out.exclusive() || dirs[fpath].created {
+				dirs.record(fpath, f)
+			}
+			continue
+		}
+
+		if err := out.mkdirAllInside(dirs, root, filepath.Dir(fpath), f.Name); err != nil {
 			return err
 		}
 
@@ -443,21 +622,31 @@ func UnzipReader(r *zip.Reader, destDir string) error {
 			continue
 		}
 
-		if err := extractFile(f, fpath); err != nil {
+		if err := out.extractFile(ctx, f, fpath, progress); err != nil {
 			return fmt.Errorf("failed to extract %q: %w", f.Name, err)
 		}
 	}
 
 	var failed error
+	processed := 0
 	for _, link := range links {
-		if err := extractSymlink(link.file, root, link.path); err != nil {
+		if err := ctx.Err(); err != nil {
 			failed = err
 			break
 		}
+		if err := out.extractSymlink(link.file, root, link.path, dirs); err != nil {
+			if errors.Is(err, errLinkSkipped) {
+				continue
+			}
+			failed = err
+			break
+		}
+		links[processed] = link
+		processed++
 	}
 	// Links already on disk were validated against an archive that was not
 	// fully written yet, so sweep them even when a later entry ended the run.
-	rejected, left := recheckLinks(root, links)
+	rejected, left := out.recheckLinks(root, links[:processed])
 	switch {
 	case left != nil:
 		return left
@@ -467,48 +656,62 @@ func UnzipReader(r *zip.Reader, destDir string) error {
 		return rejected
 	}
 
-	return applyDirModes(dirs)
+	return out.applyDirModes(ctx, dirs)
 }
 
-// applyDirModes lands each directory entry's mode once everything below it is
-// out, because a directory entry from zip -r comes before its children and a
-// read-only mode landing first would block them. Deepest first for the same
-// reason: a parent without search permission blocks the chmod below it. A
-// child's path is longer than its parent's, so longest first is deepest first.
-func applyDirModes(dirs []deferredEntry) error {
-	slices.SortStableFunc(dirs, func(a, b deferredEntry) int {
-		return cmp.Compare(len(b.path), len(a.path))
+// applyDirModes commits the final modes deepest first so a parent's mode
+// cannot block changes to directories below it.
+func (out *extractionOutput) applyDirModes(ctx context.Context, dirs extractionDirs) (err error) {
+	paths := make([]string, 0, len(dirs))
+	for path := range dirs {
+		paths = append(paths, path)
+	}
+	slices.SortFunc(paths, func(a, b string) int {
+		return cmp.Compare(len(b), len(a))
 	})
 
-	for _, dir := range dirs {
-		// A link entry that took the directory's name has nothing for this
-		// mode to land on, and os.Chmod would follow it to whatever it points
-		// at.
-		fi, err := os.Lstat(dir.path)
+	defaultMode := sync.OnceValues(func() (os.FileMode, error) { return defaultExtractionMode(ctx) })
+	var changed []string
+	defer func() {
 		if err != nil {
-			return fmt.Errorf("failed to set mode of %q: %w", dir.file.Name, err)
+			for _, path := range slices.Backward(changed) {
+				err = errors.Join(err, out.chmodDir(path, 0700, false))
+			}
+		}
+	}()
+
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir := dirs[path]
+		fi, err := out.lstat(path)
+		if err != nil {
+			return fmt.Errorf("failed to set mode of %q: %w", dir.name, err)
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("illegal entry in zip: %q is no longer a directory", dir.file.Name)
+			return fmt.Errorf("illegal entry in zip: %q is no longer a directory", dir.name)
 		}
-		// A header only carries a mode a Unix host chose; archive/zip derives
-		// 0666 from any other creator's attributes, which would leave the
-		// directory impossible to enter.
-		if creator := dir.file.CreatorVersion >> 8; creator != zipCreatorUnix && creator != zipCreatorMacOSX {
+		mode := dir.mode
+		useDefault := mode == 0 && dir.created
+		if useDefault {
+			mode, err = defaultMode()
+			if err != nil {
+				return fmt.Errorf("failed to determine mode of %q: %w", dir.name, err)
+			}
+		}
+		if mode == 0 && !useDefault {
 			continue
 		}
-		// Perm only, for the reason extractFile gives. Zero is an archive that
-		// carried no mode at all, not a directory nobody may enter.
-		mode := dir.file.Mode().Perm()
-		if mode == 0 {
-			continue
+		if err := out.chmodDir(path, mode, useDefault); err != nil {
+			return fmt.Errorf("failed to set mode of %q: %w", dir.name, err)
 		}
-		if err := chmodDir(dir.path, mode); err != nil {
-			return fmt.Errorf("failed to set mode of %q: %w", dir.file.Name, err)
+		if dir.created {
+			changed = append(changed, path)
 		}
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // recheckLinks walks every link the extraction wrote once the archive is fully
@@ -518,19 +721,19 @@ func applyDirModes(dirs []deferredEntry) error {
 // as it was. rejected is the first offender removed and left the first one
 // still on disk. The caller reports left ahead of everything else, since it
 // means destDir still holds an escape.
-func recheckLinks(root string, links []deferredEntry) (rejected, left error) {
+func (out *extractionOutput) recheckLinks(root string, links []deferredEntry) (rejected, left error) {
 	for _, link := range links {
-		target, err := os.Readlink(link.path)
+		target, err := out.readlink(link.path)
 		if err != nil {
 			// Never written: dropped on a host that makes no links, or listed
 			// after the entry that ended the extraction. Nothing to check.
 			continue
 		}
-		if isValidLinkTarget(root, link.path, target) {
+		if out.isValidLinkTarget(root, link.path, target) {
 			continue
 		}
 		// Another extraction into the same destination may have swept it first.
-		if err := os.Remove(link.path); err != nil && !os.IsNotExist(err) {
+		if err := out.remove(link.path); err != nil && !os.IsNotExist(err) {
 			if left == nil {
 				left = fmt.Errorf("failed to remove link %q: %w", link.file.Name, err)
 			}
@@ -595,9 +798,10 @@ func isInside(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
+// A nil directory map checks existing parents without creating any.
 // mkdirAllInside walks dir one component at a time because os.MkdirAll follows a
 // symlink, which would put the entries below one outside root.
-func mkdirAllInside(root, dir, name string) error {
+func (out *extractionOutput) mkdirAllInside(dirs extractionDirs, root, dir, name string) error {
 	rel, err := filepath.Rel(root, dir)
 	if err != nil {
 		return fmt.Errorf("illegal file path in zip: %q", name)
@@ -609,15 +813,18 @@ func mkdirAllInside(root, dir, name string) error {
 	current := root
 	for part := range strings.SplitSeq(rel, string(os.PathSeparator)) {
 		current = filepath.Join(current, part)
-		fi, err := os.Lstat(current)
+		fi, err := out.lstat(current)
 		if os.IsNotExist(err) {
+			if dirs == nil {
+				return nil
+			}
 			// Commands run on a worker pool, so another extraction may win
 			// the create. Not a failure, but the check below still needs
 			// to see what landed.
-			if err := os.Mkdir(current, 0755); err != nil && !os.IsExist(err) {
+			if err := dirs.mkdir(current, out.mkdir); err != nil && !os.IsExist(err) {
 				return fmt.Errorf("failed to create directory for %q: %w", name, err)
 			}
-			fi, err = os.Lstat(current)
+			fi, err = out.lstat(current)
 		}
 		if err != nil {
 			return fmt.Errorf("failed to create directory for %q: %w", name, err)
@@ -638,11 +845,11 @@ func mkdirAllInside(root, dir, name string) error {
 }
 
 // extractSymlink is the mirror of addSymlinkToZip.
-func extractSymlink(f *zip.File, root, fpath string) error {
+func (out *extractionOutput) extractSymlink(f *zip.File, root, fpath string, dirs extractionDirs) error {
 	// The first pass checked this parent before any link entry was written,
 	// and a link entry ahead of this one may have swapped a directory on it
 	// for a link since—one to ".." would carry this entry outside root.
-	if err := mkdirAllInside(root, filepath.Dir(fpath), f.Name); err != nil {
+	if err := out.mkdirAllInside(dirs, root, filepath.Dir(fpath), f.Name); err != nil {
 		return err
 	}
 
@@ -650,7 +857,7 @@ func extractSymlink(f *zip.File, root, fpath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to restore link %q: %w", f.Name, err)
 	}
-	body, err := io.ReadAll(io.LimitReader(rc, maxSymlinkTarget+1))
+	body, err := io.ReadAll(io.LimitReader(out.reader(rc), maxSymlinkTarget+1))
 	_ = rc.Close()
 	if err != nil {
 		return fmt.Errorf("failed to restore link %q: %w", f.Name, err)
@@ -663,27 +870,42 @@ func extractSymlink(f *zip.File, root, fpath string) error {
 	if hasControlBytes(target) {
 		return fmt.Errorf("illegal link target in zip: %q -> %q", f.Name, target)
 	}
-	if !isValidLinkTarget(root, fpath, target) {
+	if !out.isValidLinkTarget(root, fpath, target) {
 		return fmt.Errorf("illegal link target in zip: %q -> %q", f.Name, target)
 	}
 
-	if err := createSymlink(target, fpath); err != nil {
+	if out.exclusive() {
+		err = out.symlink(target, fpath)
+		if symlinkUnsupported(err) {
+			// A host without link privileges may report that before it
+			// reports a name occupied since preflight.
+			if _, statErr := out.lstat(fpath); statErr == nil {
+				err = os.ErrExist
+			} else if os.IsNotExist(statErr) {
+				return errLinkSkipped
+			} else {
+				err = statErr
+			}
+		}
+	} else {
+		err = out.createSymlink(target, fpath)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to restore link %q: %w", f.Name, err)
 	}
 	return nil
 }
 
 // createSymlink puts a link to target at fpath, over whatever is already there.
-// A regular entry gets that from O_TRUNC in one call, and this is the same
-// thing in two: commands run on a worker pool, so a second extraction can fill
+// Commands run on a worker pool, so a second extraction can fill
 // the path back in between them, and losing that race is not a failure.
-func createSymlink(target, fpath string) error {
+func (out *extractionOutput) createSymlink(target, fpath string) error {
 	for attempt := 0; ; attempt++ {
-		if err := os.Remove(fpath); err != nil && !os.IsNotExist(err) {
+		if err := out.remove(fpath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 
-		err := os.Symlink(target, fpath)
+		err := out.symlink(target, fpath)
 		if err == nil || symlinkUnsupported(err) {
 			return nil
 		}
@@ -693,7 +915,7 @@ func createSymlink(target, fpath string) error {
 
 		// Whoever won carries the same entry when the target matches, so
 		// there is nothing left to write.
-		if got, rerr := os.Readlink(fpath); rerr == nil && got == target {
+		if got, rerr := out.readlink(fpath); rerr == nil && got == target {
 			return nil
 		}
 		if attempt == symlinkAttempts-1 {
@@ -707,7 +929,7 @@ func createSymlink(target, fpath string) error {
 // because filepath.Join folds "a/link/.." down to "a" while the kernel follows
 // the link first and lands somewhere else entirely. It starts from
 // filepath.Dir(fpath), which the caller has just shown to be link-free.
-func isValidLinkTarget(root, fpath, target string) bool {
+func (out *extractionOutput) isValidLinkTarget(root, fpath, target string) bool {
 	if target == "" || isAbsTarget(target) {
 		return false
 	}
@@ -728,10 +950,10 @@ func isValidLinkTarget(root, fpath, target string) bool {
 		case "", ".":
 			continue
 		case "..":
-			current = filepath.Dir(current)
+			current = filepath.Join(current, "..")
 		default:
 			next := filepath.Join(current, part)
-			if fi, err := os.Lstat(next); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if fi, err := out.lstat(next); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 				hops++
 				if hops > maxLinkResolution {
 					// Past the kernel's own bound nothing resolves this
@@ -739,7 +961,7 @@ func isValidLinkTarget(root, fpath, target string) bool {
 					// deep carries nobody anywhere, outside included.
 					return true
 				}
-				link, err := os.Readlink(next)
+				link, err := out.readlink(next)
 				// An absolute link is refused rather than followed: only a link
 				// the extraction did not write can be one, and reasoning about
 				// where it lands is not worth the archive.
@@ -771,17 +993,39 @@ func isAbsTarget(target string) bool {
 	return strings.HasPrefix(filepath.ToSlash(target), "/") || filepath.IsAbs(target)
 }
 
-// extractFile is the mirror of addFileToZip.
-func extractFile(f *zip.File, fpath string) error {
-	// A link sitting at the path is the one component mkdirAllInside does not
-	// cover. createFile refuses to write through one, so it is cleared first
-	// rather than followed.
-	if fi, err := os.Lstat(fpath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		if err := os.Remove(fpath); err != nil && !os.IsNotExist(err) {
-			return err
+func (out *extractionOutput) openOutput(path string, mode os.FileMode) (*os.File, error) {
+	if out.exclusive() {
+		return out.openFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollow, mode)
+	}
+	// Replacement clears an existing link without writing through it.
+	if fi, err := out.lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if err := out.remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, err
 		}
 	}
+	if out.transferExtraction == nil {
+		return createFile(path, mode)
+	}
+	f, err := out.openFile(path, os.O_WRONLY|os.O_CREATE|noFollow, mode)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && os.SameFile(info, out.source) {
+		err = errors.New("ZIP entry names the source archive")
+	}
+	if err == nil {
+		err = f.Truncate(0)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
 
+// extractFile is the mirror of addFileToZip.
+func (out *extractionOutput) extractFile(ctx context.Context, f *zip.File, fpath string, progress func(int)) error {
 	// Perm only: extraction runs as root on a normal install, so setuid, setgid
 	// or sticky off an entry would land on a root-owned file. newZipEntry drops
 	// the same bits on the way in.
@@ -792,7 +1036,7 @@ func extractFile(f *zip.File, fpath string) error {
 		// entry; umask still applies.
 		mode = 0666
 	}
-	outFile, err := createFile(fpath, mode)
+	outFile, err := out.openOutput(fpath, mode)
 	if err != nil {
 		return err
 	}
@@ -803,9 +1047,12 @@ func extractFile(f *zip.File, fpath string) error {
 		return err
 	}
 
-	_, err = io.Copy(outFile, rc)
+	_, err = io.Copy(transferio.Writer(ctx, outFile, progress), out.reader(rc))
 	_ = rc.Close()
 	_ = outFile.Close()
 
+	if progress != nil {
+		progress(0)
+	}
 	return err
 }

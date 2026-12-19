@@ -3,23 +3,18 @@ package file
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestMain(m *testing.M) {
-	if len(os.Args) == 4 && os.Args[1] == extractWorkerCommand {
-		os.Exit(utils.RunExtractWorker(os.Args[2], os.Args[3], os.Stderr))
-	}
-	os.Exit(m.Run())
-}
 
 func TestExtractZipAsWithAgentInPrivateDirectory(t *testing.T) {
 	if os.Geteuid() != 0 {
@@ -62,13 +57,13 @@ func TestExtractZipAsWithAgentInPrivateDirectory(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, archive.Bytes(), 0600))
 
 	// An unreadable archive stands as a download. The worker must leave it alone.
-	require.NoError(t, extractZipAs(t.Context(), src, dir, attr))
+	require.NoError(t, extractZipAs(t.Context(), src, dir, attr, false))
 	assert.FileExists(t, src)
 	_, err = os.Stat(dst)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 
 	require.NoError(t, os.Chmod(src, 0644))
-	require.NoError(t, extractZipAs(t.Context(), src, dir, attr))
+	require.NoError(t, extractZipAs(t.Context(), src, dir, attr, false))
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	assert.Equal(t, content, string(got))
@@ -80,4 +75,54 @@ func TestExtractZipAsWithAgentInPrivateDirectory(t *testing.T) {
 	assert.Equal(t, uint32(gid), stat.Gid)
 	_, err = os.Stat(src)
 	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestWorkersReportProgressOverTheInheritedPipe(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "entry.txt")
+	zipped := filepath.Join(dir, "output.zip")
+	// An empty source contributes no input bytes to the archive heartbeat.
+	require.NoError(t, os.WriteFile(src, nil, 0600))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	attr := &syscall.SysProcAttr{}
+	archiveWatchdog, stopArchive := newIdleWatchdog(ctx, fileIdleTimeout)
+	defer stopArchive()
+	_, err := createArchiveAs(archiveWatchdog, zipped, []string{src}, false, attr)
+	require.NoError(t, err)
+	assert.Positive(t, archiveWatchdog.Value(idleWatchdogKey{}).(*idleWatchdog).last.Load())
+
+	const content = "fixture"
+	require.NoError(t, os.WriteFile(src, []byte(content), 0600))
+	_, err = utils.CreateZipWithProgress(t.Context(), zipped, []string{src}, false, nil)
+	require.NoError(t, err)
+	extractWatchdog, stopExtract := newIdleWatchdog(ctx, fileIdleTimeout)
+	defer stopExtract()
+	dest := filepath.Join(dir, "extracted")
+	require.NoError(t, extractZipAs(extractWatchdog, zipped, dest, attr, false))
+	assert.Positive(t, extractWatchdog.Value(idleWatchdogKey{}).(*idleWatchdog).last.Load())
+	got, err := os.ReadFile(filepath.Join(dest, "entry.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, content, string(got))
+}
+
+func TestExtractZipAsOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "item")
+	zipped := filepath.Join(dir, "payload.zip")
+	require.NoError(t, os.WriteFile(source, []byte("replacement"), 0600))
+	_, err := utils.CreateZipWithProgress(t.Context(), zipped, []string{source}, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(source, []byte("original"), 0600))
+
+	attr := &syscall.SysProcAttr{}
+	require.ErrorContains(t, extractZipAs(t.Context(), zipped, dir, attr, false), "already exists")
+	got, err := os.ReadFile(source)
+	require.NoError(t, err)
+	assert.Equal(t, "original", string(got))
+	require.NoError(t, extractZipAs(t.Context(), zipped, dir, attr, true))
+	got, err = os.ReadFile(source)
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", string(got))
 }

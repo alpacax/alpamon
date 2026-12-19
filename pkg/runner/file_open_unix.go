@@ -106,6 +106,9 @@ func RunFileEntrypointWorker(dst, stderr io.Writer, path string) error {
 }
 
 func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, groupname string) error {
+	if credentials := common.CommandCredentialsFromContext(ctx); credentials != nil {
+		return copyFileEntrypointWithCredentials(ctx, dst, path, username, credentials)
+	}
 	if username == "" {
 		return copyFileEntrypoint(dst, path)
 	}
@@ -129,12 +132,15 @@ func copyFileEntrypointAs(ctx context.Context, dst io.Writer, path, username, gr
 		}
 		return copyFileEntrypoint(dst, path)
 	}
+	return copyFileEntrypointWithCredentials(ctx, dst, path, username, result.SysProcAttr)
+}
 
+func copyFileEntrypointWithCredentials(ctx context.Context, dst io.Writer, path, username string, attr *syscall.SysProcAttr) error {
 	executable, err := utils.SelfExecPath()
 	if err != nil {
 		return fmt.Errorf("failed to locate the Alpamon binary: %w", err)
 	}
-	return copyFileEntrypointWorker(ctx, dst, executable, path, username, result.SysProcAttr)
+	return copyFileEntrypointWorker(ctx, dst, executable, path, username, attr)
 }
 
 func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, path, username string, attr *syscall.SysProcAttr) error {
@@ -142,8 +148,9 @@ func copyFileEntrypointWorker(ctx context.Context, dst io.Writer, executable, pa
 	defer cancel()
 	stderr := &fileEntrypointStderr{}
 	cmd := exec.CommandContext(ctx, executable, "file-entrypoint", "--", path)
-	cmd.SysProcAttr = attr
-	cmd.SysProcAttr.Setsid = true
+	workerAttr := *attr
+	workerAttr.Setsid = true
+	cmd.SysProcAttr = &workerAttr
 	cmd.Env = []string{}
 	cmd.Stdout = dst
 	cmd.Stderr = stderr

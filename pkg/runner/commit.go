@@ -63,6 +63,7 @@ const (
 )
 
 var syncMutex sync.Mutex
+var startupTime startupTimeSync
 
 // essentialSyncKeys are categories included in the lightweight commit.
 // These provide enough data for the server to set commissioned=True
@@ -92,6 +93,11 @@ var listPartitions = disk.Partitions // swapped by tests for a fixture list
 // CommitAsync commits system information asynchronously
 // Uses ContextManager for coordinated lifecycle management
 func CommitAsync(session *scheduler.Session, commissioned bool, ctxManager *agent.ContextManager) {
+	// The startup probe is diagnostic only. Each report uses its own probe to set the capability.
+	safego.Go("startup files host probe", func() {
+		filesHostReachable(ctxManager.Root(), session.BaseURL)
+	}, nil)
+
 	if commissioned {
 		// Use a goroutine with delayed execution for commissioned systems
 		safego.Go("delayed system sync", func() {
@@ -196,11 +202,20 @@ func CommitSystemInfo() {
 
 // commitAndNotify sends commit data to the server and posts a commit event.
 func commitAndNotify(data *commitData) {
-	scheduler.Rqueue.Put(commitURL, data, 80, time.Time{})
+	scheduler.Rqueue.Put(commitURL, scheduler.ReportBody(func(ctx context.Context, serverURL string) any {
+		body := *data
+		body.Capabilities = reportCapabilities(ctx, serverURL, agentCapabilities())
+		return &body
+	}), 80, time.Time{})
 	scheduler.Rqueue.Post(eventURL, fmt.Appendf(nil, `{
 		"reporter": "alpamon",
 		"record": "committed",
 		"description": "Committed system information. version: %s"}`, version.Version), 80, time.Time{})
+}
+
+// A concurrent PATCH may have sent an older capability list.
+func (*commitData) WithReportSend(send func()) {
+	serverPublisher.commission(send)
 }
 
 // collectEssentialData collects only the essential categories (info, os)
@@ -252,10 +267,11 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	log.Debug().Msg("Start system information synchronization.")
 
+	fullSync := len(keys) == 0
+	skipTime := (fullSync || slices.Contains(keys, "time")) && startupTime.syncIfPending(session)
+
 	syncMutex.Lock()
 	defer syncMutex.Unlock()
-
-	fullSync := len(keys) == 0
 
 	// Warn about unknown keys from caller (e.g., info sync command).
 	if !fullSync {
@@ -277,6 +293,9 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 	// Step 2 & 3: check hashes with server and sync changed categories.
 	if !snap.empty() {
 		for _, key := range syncRequiredKeys(session, snap) {
+			if key == "time" && skipTime {
+				continue
+			}
 			data, exists := snap.data[key]
 			if !exists {
 				log.Warn().Str("key", key).Msg("Server requested sync for uncollected category, skipping.")
@@ -323,23 +342,92 @@ func takeExposureKey(keys []string) (rest []string, exposureOnly bool) {
 	return rest, len(rest) == 0
 }
 
-func syncServerData(session *scheduler.Session) {
-	loadAvg, err := getLoadAverage()
-	if err != nil {
-		log.Debug().Err(err).Msg("Failed to retrieve load average.")
-	}
-	entry := commitDefs["server"]
-	scheduler.Rqueue.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), newServerData(loadAvg), 80, time.Time{})
+type capabilityPublisher struct {
+	mu         sync.Mutex
+	last       []string
+	sending    bool
+	dirty      bool
+	generation uint64
 }
 
-func newServerData(load float64) *ServerData {
+func (p *capabilityPublisher) commission(send func()) {
+	send()
+	p.mu.Lock()
+	p.generation++
+	p.last = nil
+	p.mu.Unlock()
+	notifyCapabilityRefresh()
+}
+
+func (p *capabilityPublisher) publish(force bool, capabilities func() []string, send func([]string) bool) {
+	p.mu.Lock()
+	if p.sending {
+		p.dirty = true
+		p.mu.Unlock()
+		return
+	}
+	p.sending = true
+	generation := p.generation
+	last := p.last
+	p.mu.Unlock()
+
+	current := capabilities()
+	skip := !force && last != nil && slices.Equal(current, last)
+	ok := skip || send(current)
+
+	p.mu.Lock()
+	if ok && p.generation == generation && !p.dirty {
+		p.last = slices.Clone(current)
+	} else {
+		p.last = nil
+	}
+	refresh := p.dirty || p.generation != generation
+	p.dirty = false
+	p.sending = false
+	p.mu.Unlock()
+	if refresh {
+		notifyCapabilityRefresh()
+	}
+}
+
+var serverPublisher capabilityPublisher
+
+func syncServerData(session *scheduler.Session) {
+	publishServerData(context.Background(), session, true)
+}
+
+func publishServerData(ctx context.Context, session *scheduler.Session, force bool) {
+	if session == nil || session.Client == nil {
+		return
+	}
+	serverPublisher.publish(force, agentCapabilities, func(capabilities []string) bool {
+		loadAvg, err := getLoadAverage()
+		if err != nil {
+			log.Debug().Err(err).Msg("Failed to retrieve load average.")
+		}
+		capabilities = reportCapabilities(ctx, session.BaseURL, capabilities)
+		if ctx.Err() != nil {
+			return false
+		}
+		data := serverDataWithCapabilities(loadAvg, capabilities)
+		entry := commitDefs["server"]
+		_, status, err := session.Patch(utils.JoinPath(entry.URL, entry.URLSuffix), data, 10*time.Second)
+		if err != nil || status < 200 || status >= 300 {
+			log.Warn().Err(err).Int("status", status).Msg("Server data report failed.")
+			return false
+		}
+		return true
+	})
+}
+
+func serverDataWithCapabilities(load float64, capabilities []string) *ServerData {
 	return &ServerData{
 		Version:      version.Version,
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
 		Load:         load,
-		Capabilities: agentCapabilities(),
+		Capabilities: capabilities,
 	}
 }
 
