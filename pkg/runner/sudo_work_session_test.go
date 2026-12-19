@@ -353,7 +353,7 @@ func TestSudoPositiveCheckFencedAtWrite(t *testing.T) {
 			am.mu.Unlock()
 			require.False(t, abandoned)
 			conn := &sudoDeadlineConn{}
-			am.sendSudoCheck(conn, IsAlpconRequest{PID: 71}, selected, selected == nil && managed)
+			am.sendSudoCheck(conn, IsAlpconRequest{PID: 71}, selected, selected == nil && managed, sudoIdentity{})
 			var reply IsAlpconResponse
 			require.NoError(t, json.Unmarshal(conn.data, &reply))
 			assert.True(t, reply.IsAlpconUser)

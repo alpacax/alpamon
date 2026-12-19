@@ -8,6 +8,10 @@ import (
 // SudoNonMember identifies a local account outside the package group.
 const SudoNonMember = "outside the alpacon group"
 
+// SudoSSSDUnconfigured selects the direct-login message when NSS lists
+// SSSD for identities but the host has no evidence of SSSD configuration.
+const SudoSSSDUnconfigured = "only the Alpacon grant with SSSD unconfigured"
+
 // loaded is the outcome of reading one source through the secure reader.
 // data is set only when status is read and the content is usable: a file
 // that hit a cap or changed during the read comes back with no data.

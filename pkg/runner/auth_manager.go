@@ -203,6 +203,7 @@ type IsAlpconRequest struct {
 
 type IsAlpconResponse struct {
 	UnmatchedSession bool   `json:"unmatched_session,omitempty"`
+	SSSDUnconfigured bool   `json:"sssd_unconfigured,omitempty"`
 	Type             string `json:"type"`
 	Username         string `json:"username"`
 	Groupname        string `json:"groupname"`
@@ -690,8 +691,8 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 			am.mu.Unlock()
 			owner, blockLocal := am.releaseAuthOwner(isAlpconReq.PID, isAlpconReq.PPID, binding, resolve, releaseSID)
 			unmatched := owner == nil && (managed || blockLocal ||
-				am.retiredCommandGroup(identity, false) || identity.onlyPackageSudo())
-			am.sendSudoCheck(reply, isAlpconReq, owner, unmatched)
+				am.retiredCommandGroup(identity, false))
+			am.sendSudoCheck(reply, isAlpconReq, owner, unmatched, identity)
 			return
 		}
 		if abandoned {
@@ -714,8 +715,8 @@ func (am *AuthManager) handleSudoRequestWithIdentity(unixConn net.Conn, resolve 
 		} else if observed != nil {
 			am.rememberSudoObservation(isAlpconReq.PID, identity, observed, false)
 		}
-		unmatched := !matched && (managed || blockLocal || identity.onlyPackageSudo())
-		am.sendSudoCheck(reply, isAlpconReq, session, unmatched)
+		unmatched := !matched && (managed || blockLocal)
+		am.sendSudoCheck(reply, isAlpconReq, session, unmatched, identity)
 
 	case "sudo_approval":
 		am.handleBoundSudoApprovalRequest(requestCtx, approvalReq, approvalArgs, reply, binding, resolve, func(req *SudoRequest) {
@@ -786,10 +787,8 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "Communication error", "")
 		case managed || blockLocal || am.retiredCommandGroup(identity, false):
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
-		case identity.onlyPackageSudo():
-			sendPackageSudoDenial(unixConn, sudoApprovalReq)
 		default:
-			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
+			am.sendLocalSudoApproval(unixConn, sudoApprovalReq, identity)
 		}
 		return
 	}
@@ -814,14 +813,7 @@ func (am *AuthManager) handleBoundSudoApprovalRequest(requestCtx context.Context
 			am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, false, "No Authority", "")
 			return
 		}
-		if identity.onlyPackageSudo() {
-			sendPackageSudoDenial(unixConn, sudoApprovalReq)
-			return
-		}
-
-		// Leave the host decision in place.
-		log.Debug().Msgf("Local sudo approved: %s for user %s", sudoApprovalReq.RequestID, sudoApprovalReq.Username)
-		am.sendSudoApprovalResponse(unixConn, sudoApprovalReq, true, "Approved", "")
+		am.sendLocalSudoApproval(unixConn, sudoApprovalReq, identity)
 		return
 	}
 
@@ -985,10 +977,6 @@ func (am *AuthManager) awaitTakenRequest(req *SudoRequest) {
 	}
 }
 
-func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *SessionInfo, unmatched bool) {
-	am.sendIsAlpconResponse(conn, req.Username, req.Groupname, req.PID, req.PPID, owner != nil, unmatched)
-}
-
 // Stop a stalled affirmative write early enough to begin sending a denial.
 const sudoDenyWriteReserve = 100 * time.Millisecond
 
@@ -1059,15 +1047,20 @@ func writeSudoApprovalBytes(conn net.Conn, response SudoApprovalResponse, deadli
 	return n, err
 }
 
-func (am *AuthManager) sendIsAlpconResponse(conn net.Conn, username, groupname string, pid, ppid int, isAlpconUser, unmatchedSession bool) {
+func (am *AuthManager) sendSudoCheck(conn net.Conn, req IsAlpconRequest, owner *SessionInfo, unmatched bool, id sudoIdentity) {
 	response := IsAlpconResponse{
 		Type:             "is_alpacon_response",
-		Username:         username,
-		Groupname:        groupname,
-		PID:              pid,
-		PPID:             ppid,
-		IsAlpconUser:     isAlpconUser,
-		UnmatchedSession: unmatchedSession,
+		Username:         req.Username,
+		Groupname:        req.Groupname,
+		PID:              req.PID,
+		PPID:             req.PPID,
+		IsAlpconUser:     owner != nil,
+		UnmatchedSession: unmatched,
+	}
+	if owner == nil && !unmatched {
+		denial := id.packageSudoDenial()
+		response.UnmatchedSession = denial != ""
+		response.SSSDUnconfigured = denial == sssdSudoDenial
 	}
 
 	responseJSON, err := json.Marshal(response)
@@ -1096,8 +1089,15 @@ func (am *AuthManager) sendSudoApprovalResponse(conn net.Conn, req SudoApprovalR
 	writeLocalSudoResponse(conn, sudoApprovalResponse(req, approved, reason, errorCode))
 }
 
-func sendPackageSudoDenial(conn net.Conn, req SudoApprovalRequest) {
-	const reason = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
+const sssdSudoDenial = "This host's SSSD isn't configured, so only local sudo rules apply. Ask an admin to grant sudo locally, or use Websh"
+
+func (am *AuthManager) sendLocalSudoApproval(conn net.Conn, req SudoApprovalRequest, id sudoIdentity) {
+	reason := id.packageSudoDenial()
+	if reason == "" {
+		log.Debug().Msgf("Local sudo approved: %s for user %s", req.RequestID, req.Username)
+		am.sendSudoApprovalResponse(conn, req, true, "Approved", "")
+		return
+	}
 	response := sudoApprovalResponse(req, false, reason, "")
 	// The approval plugin displays the hint and reserves error_code for machine-readable codes.
 	response.Hint = reason + ". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/"
@@ -1452,15 +1452,15 @@ type sudoIdentity struct {
 	generations     map[int]uint64
 }
 
-// onlyPackageSudo runs outside the session lock, only for a local request
+// packageSudoDenial runs outside the session lock, only for a local request
 // that would otherwise continue. Never use the username supplied by PAM.
-func (id sudoIdentity) onlyPackageSudo() bool {
+func (id sudoIdentity) packageSudoDenial() string {
 	if id.processUID == "0" {
-		return false
+		return ""
 	}
 	if id.invalid || id.releaseFallback || id.processUID == "" || id.validate == nil || id.process.onlyAlpaconGrant == nil || !id.validate() {
 		log.Info().Msg("Keeping local sudo policy for an unconfirmed peer")
-		return false
+		return ""
 	}
 	only, reason := id.process.onlyAlpaconGrant(id.pid, id.processUID)
 	if only && !id.validate() {
@@ -1471,7 +1471,13 @@ func (id sudoIdentity) onlyPackageSudo() bool {
 		level = zerolog.DebugLevel
 	}
 	log.WithLevel(level).Str("uid", id.processUID).Str("reason", reason).Bool("denied", only).Msg("Local sudo policy")
-	return only
+	if !only {
+		return ""
+	}
+	if reason == exposure.SudoSSSDUnconfigured {
+		return sssdSudoDenial
+	}
+	return "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
 }
 
 func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -154,31 +155,39 @@ func nssServices(text string) ([]string, bool) {
 	return services, true
 }
 
-func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
+type sudoSources uint8
+
+const (
+	externalSudoSources sudoSources = iota
+	localSudoOnly
+	localSudoWithoutSSSD
+)
+
+func localSudoSources(src sudoSource, accounts []passwdEntry) sudoSources {
 	ctx := context.Background()
 	ns := src.load(ctx, localSudoPath(src, nsswitchPath))
 	if !trustedFile(ns) {
-		return false
+		return externalSudoSources
 	}
 	seen := map[string]bool{}
-	sssPolicy, ldap, systemd := false, false, false
+	var sssIdentity, sssPolicy, ldap, systemd bool
 	for line := range strings.SplitSeq(string(ns.data), "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		if strings.Contains(line, "\\") {
-			return false
+			return externalSudoSources
 		}
 		k, v, _ := strings.Cut(line, ":")
 		key := strings.ToLower(strings.TrimSpace(k))
 		switch key {
 		case "passwd", "group", "initgroups", "sudoers":
 			if seen[key] {
-				return false
+				return externalSudoSources
 			}
 			seen[key] = true
 			files := false
 			sources, ok := nssServices(v)
 			if !ok {
-				return false
+				return externalSudoSources
 			}
 			for _, source := range sources {
 				switch source {
@@ -186,37 +195,36 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 					files = true
 				case "compat":
 					if key == "sudoers" {
-						return false
+						return externalSudoSources
 					}
 					files = true
 				case "systemd":
 					systemd = true
 					if key == "sudoers" {
-						return false
+						return externalSudoSources
 					}
 				case "ldap":
 					if key != "sudoers" {
-						return false
+						return externalSudoSources
 					}
 					ldap = true
 				case "sss":
-					// NSS can supply cached identities even without a running
-					// responder. Leave those decisions to the host.
-					if key != "sudoers" {
-						return false
+					if key == "sudoers" {
+						sssPolicy = true
+					} else {
+						sssIdentity = true
 					}
-					sssPolicy = true
 				default:
-					return false
+					return externalSudoSources
 				}
 			}
 			if !files {
-				return false
+				return externalSudoSources
 			}
 		}
 	}
 	if !seen["passwd"] || !seen["group"] {
-		return false
+		return externalSudoSources
 	}
 	// systemd can merge additional memberships, including records
 	// installed after the login. A live provider can do the same.
@@ -224,11 +232,11 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 		for _, dir := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/local/lib/userdb", "/usr/lib/userdb", "/run/systemd/userdb"} {
 			names, l := src.list(ctx, dir)
 			if !l.complete() {
-				return false
+				return externalSudoSources
 			}
 			for _, name := range names {
 				if dir != "/run/systemd/userdb" {
-					return false
+					return externalSudoSources
 				}
 				// NSS and drop-in sources are checked separately. The
 				// multiplexer forwards queries and DynamicUser supplies
@@ -236,7 +244,7 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 				switch name {
 				case "io.systemd.DynamicUser", "io.systemd.Multiplexer", "io.systemd.NameServiceSwitch", "io.systemd.DropIn":
 				default:
-					return false
+					return externalSudoSources
 				}
 			}
 		}
@@ -244,20 +252,29 @@ func localSudoSources(src sudoSource, accounts []passwdEntry) bool {
 	if ldap {
 		for _, p := range []string{"/etc/sudo-ldap.conf", "/etc/ldap.conf", "/etc/openldap/ldap.conf", "/etc/ldap/ldap.conf"} {
 			if !src.absent(p) {
-				return false
+				return externalSudoSources
 			}
 		}
 	}
-	if sssPolicy {
-		service := sssdAccount(accounts)
-		return src.sssdDirClear("/etc/sssd", service, "sssd.conf") &&
-			src.sssdDirClear("/etc/sssd/conf.d", service) &&
-			src.sssdDirClear("/usr/etc/sssd", service, "sssd.conf") &&
-			src.sssdDirClear("/usr/lib/sssd", service, "sssd.conf") &&
-			src.sssdDirClear("/usr/share/sssd", service, "sssd.conf") &&
-			src.sssdDirClear("/var/lib/sss/pipes", service, "sudo", "nss")
+	if (sssPolicy || sssIdentity) && !sssdUnconfigured(src, sssdAccount(accounts)) {
+		return externalSudoSources
 	}
-	return true
+	if sssIdentity {
+		return localSudoWithoutSSSD
+	}
+	return localSudoOnly
+}
+
+const sssdPipes = "/var/lib/sss/pipes"
+
+// An authselect profile and an enabled unit can both be distribution
+// defaults. Only check protected configuration and live responders.
+func sssdUnconfigured(src sudoSource, service passwdEntry) bool {
+	// openSUSE ships its vendor configuration under /usr/etc.
+	return src.sssdDirClear("/etc/sssd", service, "sssd.conf") &&
+		src.sssdDirClear("/etc/sssd/conf.d", service) &&
+		src.sssdDirClear("/usr/etc/sssd", service, "sssd.conf") &&
+		src.sssdDirClear(sssdPipes, service, "sudo", "nss")
 }
 
 // Use the same local account snapshot as the invoking user. A zero value
@@ -282,7 +299,7 @@ func trustedSSSDDir(path string, uid, mode uint32, service passwdEntry) bool {
 		return false
 	}
 	switch path {
-	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", "/var/lib/sss/pipes":
+	case "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss", sssdPipes:
 		return uid == 0 || uid == service.uid
 	default:
 		return uid == 0
@@ -329,10 +346,47 @@ func (s sudoSystemFiles) sssdDirClear(path string, service passwdEntry, names ..
 		return len(entries) == 0 && errors.Is(err, io.EOF)
 	}
 	for _, name := range names {
+		if path == sssdPipes {
+			if !s.responderAbsent(dir, name) {
+				return false
+			}
+			continue
+		}
 		var st unix.Stat_t
 		if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return false
 		}
 	}
 	return true
+}
+
+// Pin the entry under the verified directory. Connect without sending a
+// request or waiting for space in the listen queue. Only a refused connection
+// to the same socket proves it is stale. Other errors leave sudo to the host.
+func (s sudoSystemFiles) responderAbsent(dir int, name string) bool {
+	fd, err := s.f.openAt(dir, name, unix.O_PATH)
+	if err != nil {
+		return errors.Is(err, unix.ENOENT)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return false
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return true
+	}
+
+	sock, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unix.Close(sock) }()
+	addr := &unix.SockaddrUnix{Name: "/proc/self/fd/" + strconv.Itoa(fd)}
+	if !errors.Is(unix.Connect(sock, addr), unix.ECONNREFUSED) {
+		return false
+	}
+	var current unix.Stat_t
+	return unix.Fstatat(dir, name, &current, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		current.Dev == st.Dev && current.Ino == st.Ino
 }

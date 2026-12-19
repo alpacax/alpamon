@@ -49,6 +49,7 @@ func sudoFiles() mapSource {
 
 const (
 	onlyGrant      = "only the Alpacon grant"
+	sssdOnlyGrant  = "only the Alpacon grant with SSSD unconfigured"
 	hostGrant      = "possible host grant"
 	externalSource = "possible external policy or account source"
 )
@@ -57,7 +58,7 @@ func checkLocalGrant(t *testing.T, src sudoSource, status, want string) {
 	t.Helper()
 	only, reason := localSudoGrant(src, "1001", status)
 	assert.Equal(t, want, reason)
-	assert.Equal(t, want == onlyGrant, only)
+	assert.Equal(t, want == onlyGrant || want == sssdOnlyGrant, only)
 }
 
 func TestLocalSudoPolicy(t *testing.T) {
@@ -173,39 +174,37 @@ func TestLocalSudoSources(t *testing.T) {
 	const policySSS = localNSS + "sudoers: files sss\n"
 	for _, tc := range []struct {
 		name, source string
-		only         bool
+		want         string
 	}{
-		{"files", localNSS, true},
-		{"compat", "passwd: compat\ngroup: compat\n", true},
-		{"unconfigured LDAP", localNSS + "sudoers: files ldap", true},
-		{"SSSD policy only", policySSS, true},
-		{"SSSD passwd", "passwd: sss files\ngroup: files\n", false},
-		{"SSSD group", "passwd: files\ngroup: files sss\n", false},
-		{"SSSD initgroups", localNSS + "initgroups: files sss\n", false},
-		{"SSSD identity and policy", policySSS + "initgroups: sss files\n", false},
-		{"unknown source", localNSS + "sudoers: files external", false},
-		{"mixed identity sources", localNSS + "initgroups: files nis", false},
-		{"duplicate", localNSS + "sudoers: files sss\nsudoers: files", false},
-		{"missing sources", "", false},
+		{"files", localNSS, onlyGrant},
+		{"compat", "passwd: compat\ngroup: compat\n", onlyGrant},
+		{"unconfigured LDAP", localNSS + "sudoers: files ldap", onlyGrant},
+		{"SSSD policy only", policySSS, onlyGrant},
+		{"SSSD passwd", "passwd: sss files\ngroup: files\n", sssdOnlyGrant},
+		{"SSSD group", "passwd: files\ngroup: files sss\n", sssdOnlyGrant},
+		{"SSSD initgroups", localNSS + "initgroups: files sss\n", sssdOnlyGrant},
+		{"SSSD identity and policy", policySSS + "initgroups: sss files\n", sssdOnlyGrant},
+		{"unknown source", localNSS + "sudoers: files external", externalSource},
+		{"mixed identity sources", localNSS + "initgroups: files nis", externalSource},
+		{"duplicate", localNSS + "sudoers: files sss\nsudoers: files", externalSource},
+		{"missing sources", "", externalSource},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := sudoFiles()
 			m.files["/etc/nsswitch.conf"] = tc.source
-			if tc.only {
-				checkLocalGrant(t, m, localStatus, onlyGrant)
-			} else {
-				checkLocalGrant(t, m, localStatus, externalSource)
-			}
+			checkLocalGrant(t, m, localStatus, tc.want)
 		})
 	}
 	for _, p := range []string{
 		"/etc/sssd/sssd.conf", "/etc/sssd/conf.d", "/usr/etc/sssd/sssd.conf",
-		"/usr/lib/sssd/sssd.conf", "/usr/share/sssd/sssd.conf", "/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss",
+		"/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss",
 	} {
 		t.Run(p, func(t *testing.T) {
 			m := sudoFiles()
 			m.files["/etc/nsswitch.conf"] = policySSS
 			m.status[p] = statusUnreadable
+			checkLocalGrant(t, m, localStatus, externalSource)
+			m.files[nsswitchPath] = "passwd: files sss\ngroup: files sss\n"
 			checkLocalGrant(t, m, localStatus, externalSource)
 		})
 	}
@@ -214,7 +213,7 @@ func TestLocalSudoSources(t *testing.T) {
 func TestLocalSudoSSSDCache(t *testing.T) {
 	const cache = "/var/lib/sss/mc"
 	for _, tc := range []struct{ name, nss, want string }{
-		{"identity", "passwd: files\ngroup: files sss\n", externalSource},
+		{"identity", "passwd: files\ngroup: files sss\n", sssdOnlyGrant},
 		{"policy only", localNSS + "sudoers: files sss\n", onlyGrant},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -306,7 +305,6 @@ func TestLocalSudoSSSD(t *testing.T) {
 		check(onlyGrant)
 		for _, path := range []string{
 			"/etc/sssd/sssd.conf", "/etc/sssd/conf.d/domain.conf", "/etc/sssd/conf.d/.tmp",
-			"/var/lib/sss/pipes/sudo", "/var/lib/sss/pipes/nss",
 		} {
 			write(path, "")
 			check(externalSource)
@@ -315,12 +313,17 @@ func TestLocalSudoSSSD(t *testing.T) {
 			check(onlyGrant)
 		}
 
-		for _, path := range []string{"/usr/etc/sssd/sssd.conf", "/usr/lib/sssd/sssd.conf", "/usr/share/sssd/sssd.conf"} {
-			write(path, "[sssd]\n")
+		const vendor = "/usr/etc/sssd"
+		write(vendor+"/sssd.conf", "[sssd]\n")
+		check(externalSource)
+		require.NoError(t, os.Remove(filepath.Join(root, vendor, "sssd.conf")))
+		check(onlyGrant)
+		for _, uid := range []uint32{997, 1001} {
+			owners[vendor] = uid
 			check(externalSource)
-			require.NoError(t, os.Remove(filepath.Join(root, path)))
-			check(onlyGrant)
 		}
+		delete(owners, vendor)
+		check(onlyGrant)
 
 		write(sudoersPath, localPolicy+"alice ALL=(ALL) ALL\n")
 		check(hostGrant)
@@ -446,13 +449,90 @@ func TestLocalSudoNonmemberSkipsPolicy(t *testing.T) {
 	checkLocalGrant(t, accountFilesOnly{m, t}, localStatus, SudoNonMember)
 }
 
-func TestLocalSudoRocky(t *testing.T) {
+func TestLocalSudoRockySSSDIdentity(t *testing.T) {
 	m := sudoFiles()
-	m.files["/etc/nsswitch.conf"] = "passwd: sss files systemd\ngroup: sss files systemd\nsudoers: files sss\n"
+	m.files["/etc/nsswitch.conf"] = "passwd: files sss systemd\ngroup: files sss systemd\n"
 	m.files[sudoersPath] = "Defaults match_group_by_gid\nDefaults always_query_group_plugin\n%wheel ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n"
 	m.files[sudoConfPath] = "Plugin sudoers_policy sudoers.so\nPlugin sudoers_io sudoers.so\nPlugin sudoers_audit sudoers.so\nSet disable_coredump false\n"
-	checkLocalGrant(t, m, localStatus, externalSource)
+	checkLocalGrant(t, m, localStatus, sssdOnlyGrant)
+	m.files["/etc/group"] += "wheel:x:10:alice\n"
+	checkLocalGrant(t, m, localStatus, hostGrant)
+}
+
+func TestLocalSudoRockyPreset(t *testing.T) {
+	forBothWalks(t, func(t *testing.T) {
+		root := t.TempDir()
+		m := sudoFiles()
+		m.files[nsswitchPath] = "passwd: files sss systemd\ngroup: files sss systemd\n"
+		m.files["/etc/passwd"] += "sssd:x:997:996:SSSD:/:/sbin/nologin\n"
+		for path, data := range m.files {
+			name := filepath.Join(root, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+			require.NoError(t, os.WriteFile(name, []byte(data), 0644))
+		}
+		const pipes = "/var/lib/sss/pipes"
+		owners := map[string]uint32{"/etc/sssd": 997, "/etc/sssd/conf.d": 997, pipes: 997}
+		for path := range owners {
+			require.NoError(t, os.MkdirAll(filepath.Join(root, path), 0755))
+		}
+		wants := filepath.Join(root, "etc/systemd/system/multi-user.target.wants")
+		require.NoError(t, os.MkdirAll(wants, 0755))
+		require.NoError(t, os.Symlink("/usr/lib/systemd/system/sssd.service", filepath.Join(wants, "sssd.service")))
+		src := sudoSystemFiles{systemFiles{readerFor(t, root, owners)}}
+		t.Run("enabled only", func(t *testing.T) {
+			checkLocalGrant(t, src, localStatus, sssdOnlyGrant)
+		})
+		for _, path := range []string{"/etc/sssd/sssd.conf", "/etc/sssd/conf.d/domain.conf", "/usr/etc/sssd/sssd.conf"} {
+			name := filepath.Join(root, path)
+			require.NoError(t, os.MkdirAll(filepath.Dir(name), 0755))
+			require.NoError(t, os.WriteFile(name, []byte("[sssd]\n"), 0600))
+			checkLocalGrant(t, src, localStatus, externalSource)
+			require.NoError(t, os.Remove(name))
+		}
+		dir, err := os.Open(filepath.Join(root, pipes))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, dir.Close()) })
+		for _, name := range []string{"nss", "sudo"} {
+			t.Run(name, func(t *testing.T) {
+				// Keep the socket name short even under a long test directory.
+				addr := &unix.SockaddrUnix{Name: "/proc/self/fd/" + strconv.Itoa(int(dir.Fd())) + "/" + name}
+				checkLiveResponder(t, src, addr)
+
+				// Closing the listener leaves the socket on disk.
+				path := filepath.Join(root, pipes, name)
+				checkLocalGrant(t, src, localStatus, sssdOnlyGrant)
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.WriteFile(path, nil, 0600))
+				checkLocalGrant(t, src, localStatus, sssdOnlyGrant)
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Symlink("missing", path))
+				checkLocalGrant(t, src, localStatus, externalSource)
+				require.NoError(t, os.Remove(path))
+			})
+		}
+	})
+}
+
+func checkLiveResponder(t *testing.T, src sudoSource, addr *unix.SockaddrUnix) {
+	t.Helper()
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, unix.Close(fd)) }()
+	require.NoError(t, unix.Bind(fd, addr))
+	require.NoError(t, unix.Listen(fd, 0))
+	checkLocalGrant(t, src, localStatus, externalSource)
+	// A full listen queue must also defer to the host without waiting.
+	checkLocalGrant(t, src, localStatus, externalSource)
+	client, _, err := unix.Accept4(fd, unix.SOCK_CLOEXEC)
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(client))
+}
+
+func TestLocalSudoSSSDPolicyOnly(t *testing.T) {
+	m := sudoFiles()
 	m.files[nsswitchPath] = localNSS + "sudoers: files sss\n"
+	m.files[sudoersPath] = "Defaults match_group_by_gid\nDefaults always_query_group_plugin\n%wheel ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n"
+	m.files[sudoConfPath] = "Plugin sudoers_policy sudoers.so\nPlugin sudoers_io sudoers.so\nPlugin sudoers_audit sudoers.so\nSet disable_coredump false\n"
 	checkLocalGrant(t, m, localStatus, onlyGrant)
 	delete(m.files, sudoConfPath)
 	checkLocalGrant(t, m, localStatus, onlyGrant)

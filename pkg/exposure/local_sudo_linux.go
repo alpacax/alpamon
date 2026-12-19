@@ -98,8 +98,8 @@ func trustedFile(l loaded) bool {
 	return l.usable() && l.complete() && l.mode&0022 == 0 && !bytes.ContainsRune(l.data, 0)
 }
 
-// Check external provider configuration by presence alone. Its contents
-// are unnecessary for the local decision.
+// Check provider configuration and responder availability without
+// reading configuration contents or requesting account data.
 type sudoSource interface {
 	systemSource
 	absent(path string) bool
@@ -170,10 +170,15 @@ func localSudoGrant(src sudoSource, uid, status string) (bool, string) {
 	if len(resolved) != len(gids) {
 		return false, "unresolved account or process group"
 	}
-	if !localSudoSources(src, passwd.entries) {
+	sources := localSudoSources(src, passwd.entries)
+	if sources == externalSudoSources {
 		return false, "possible external policy or account source"
 	}
-	return a.onlyPackageGrant(src)
+	only, reason := a.onlyPackageGrant(src)
+	if only && sources == localSudoWithoutSSSD {
+		return true, SudoSSSDUnconfigured
+	}
+	return only, reason
 }
 
 // Capture the exact fragment reached during include expansion. The reporting

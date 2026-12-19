@@ -131,9 +131,9 @@ func TestSudoPAMResponseContract(t *testing.T) {
 		positive := &sudoDeadlineConn{}
 		negative := &sudoDeadlineConn{}
 		unmatched := &sudoDeadlineConn{}
-		am.sendSudoCheck(positive, IsAlpconRequest{}, &SessionInfo{}, false)
-		am.sendSudoCheck(negative, IsAlpconRequest{}, nil, false)
-		am.sendSudoCheck(unmatched, IsAlpconRequest{}, nil, true)
+		am.sendSudoCheck(positive, IsAlpconRequest{}, &SessionInfo{}, false, sudoIdentity{})
+		am.sendSudoCheck(negative, IsAlpconRequest{}, nil, false, sudoIdentity{})
+		am.sendSudoCheck(unmatched, IsAlpconRequest{}, nil, true, sudoIdentity{})
 		approved := &sudoDeadlineConn{}
 		denied := &sudoDeadlineConn{}
 		am.sendSudoApprovalResponse(approved, SudoApprovalRequest{}, true, "Approved", "")
