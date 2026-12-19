@@ -16,8 +16,9 @@ var posixEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // list: variables that decide which program a fixed command runs, or what it
 // loads, configures or hands control to. The agent checks them independently
 // of the server. Keep both lists uppercase and sorted to match
-// testdata/command_env_policy_vectors.json. Compare the vectors with the
-// server's during review because the two releases can differ.
+// testdata/command_env_policy_vectors.json. Each repository's tests read
+// only its own copy, so neither suite catches drift. Compare the agent's
+// vectors with the server's during review.
 //
 // The list is a floor, not an inventory of every dangerous variable. Proxy,
 // trust and resolver variables (HTTPS_PROXY, SSL_CERT_FILE, PIP_INDEX_URL)
