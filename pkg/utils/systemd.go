@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,22 +19,37 @@ var (
 // HasSystemd returns true if systemd is available and running as PID 1.
 func HasSystemd() bool {
 	systemdOnce.Do(func() {
-		systemdAvailable = detectSystemd()
+		systemdAvailable = detectSystemd(os.DirFS("/"))
 	})
 	return systemdAvailable
 }
 
-func detectSystemd() bool {
+func detectSystemd(root fs.FS) bool {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return false
 	}
+	return systemdPID1(root)
+}
+
+// SystemdBooted checks for a local system manager independently of systemctl.
+func SystemdBooted(root fs.FS) bool {
+	if !systemdPID1(root) {
+		return false
+	}
+	// A container can see the host's PID 1. Check the local runtime
+	// directory as sd_booted does.
+	info, err := fs.Stat(root, "run/systemd/system")
+	return err == nil && info.IsDir()
+}
+
+func systemdPID1(root fs.FS) bool {
 	// Only Linux uses /proc/1/comm to verify PID 1 is systemd.
 	// Other platforms (macOS, etc.) always return false even if
 	// systemctl happens to be in PATH (e.g., via Homebrew).
 	if runtime.GOOS != "linux" {
 		return false
 	}
-	data, err := os.ReadFile("/proc/1/comm")
+	data, err := fs.ReadFile(root, "proc/1/comm")
 	if err != nil {
 		return false
 	}

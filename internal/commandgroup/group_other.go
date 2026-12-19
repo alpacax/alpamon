@@ -8,6 +8,7 @@ import (
 )
 
 func Path(int) string                                               { return "" }
+func Owner(string) string                                           { return "" }
 func Prepare(ctx context.Context) (context.Context, string, func()) { return ctx, "", func() {} }
 func Configure(context.Context, *exec.Cmd)                          {}
 
