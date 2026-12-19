@@ -49,7 +49,8 @@ func TestCommandEnvironment(t *testing.T) {
 		"HOME",
 		"XDG_CONFIG_HOME"} {
 		for _, key := range []string{name, strings.ToLower(name), strings.ToUpper(name[:1]) + strings.ToLower(name[1:])} {
-			assert.Error(t, validateEnvironment(map[string]string{"FOO_BAR": "1", key: "value"}), key)
+			err := validateEnvironment(map[string]string{"FOO_BAR": "1", key: "value"})
+			assert.EqualError(t, err, "command environment name is restricted", key)
 		}
 		if !strings.HasPrefix(name, "LD_") && !strings.HasPrefix(name, "DYLD_") && !strings.HasPrefix(name, "GIT_CONFIG_") && !strings.HasPrefix(name, "BASH_FUNC_") {
 			for _, key := range []string{name + "X", strings.ToLower(name) + "_X"} {

@@ -6,20 +6,18 @@ import (
 	"strings"
 )
 
-// commandEnvRefusedResult names neither the variable nor its value: a value
-// can carry a credential, and the requester already knows what it sent.
-const commandEnvRefusedResult = "Command refused: its environment sets a variable the agent does not accept"
+// Other readers can see the command result, so omit both names and values.
+const commandEnvRefusedResult = "Command refused: remove environment variables the agent doesn't accept and run the command again. " +
+	"See https://docs.alpacax.com/reference/api/commands/#command-environment-policy"
 
 var posixEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // commandEnvPrefixes and commandEnvExactNames are the platform environment
 // list: variables that decide which program a fixed command runs, or what it
-// loads, configures or hands control to. The server refuses them too; this
-// copy keeps a server that skipped its check from delivering one. Both are
-// uppercase and sorted to match testdata/command_env_policy_vectors.json,
-// which the tests read. The server's copy is tested against an identical
-// file; keeping the two files identical is a review step, since neither
-// repository's tests can see the other's.
+// loads, configures or hands control to. The agent checks them independently
+// of the server. Keep both lists uppercase and sorted to match
+// testdata/command_env_policy_vectors.json. Compare the vectors with the
+// server's during review because the two releases can differ.
 //
 // The list is a floor, not an inventory of every dangerous variable. Proxy,
 // trust and resolver variables (HTTPS_PROXY, SSL_CERT_FILE, PIP_INDEX_URL)

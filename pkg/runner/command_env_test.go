@@ -116,10 +116,14 @@ func TestCommandEnvRefused_AdmitsOtherValues(t *testing.T) {
 }
 
 func TestCommandRunner_Run_RefusedEnvFinishesBeforeAnyShellRuns(t *testing.T) {
+	const wantResult = "Command refused: remove environment variables the agent doesn't accept and run the command again. " +
+		"See https://docs.alpacax.com/reference/api/commands/#command-environment-policy"
 	envs := map[string]map[string]string{
-		"listed key":     {benignEnvKey: "value", "LD_PRELOAD": "/tmp/preload.so"},
-		"malformed key":  {benignEnvKey: "value", "FOO-BAR": "value"},
-		"function value": {benignEnvKey: "() { :; }"},
+		"listed key":        {benignEnvKey: "value", "LD_PRELOAD": "/tmp/preload.so"},
+		"one variable":      {"CDPATH": "private-directory"},
+		"several variables": {"POSIXLY_CORRECT": "yes", "CDPATH": "private-directory", "BASH_COMPAT": "4.4"},
+		"malformed key":     {benignEnvKey: "value", "FOO-BAR": "value"},
+		"function value":    {benignEnvKey: "() { :; }"},
 	}
 	// "file" carries no payload, so it yields the env refusal only if the env
 	// check comes first. "future" stands for a lane added later.
@@ -142,7 +146,7 @@ func TestCommandRunner_Run_RefusedEnvFinishesBeforeAnyShellRuns(t *testing.T) {
 				assert.Equal(t, int32(0), d.calls.Load(), "a refused env must never reach a handler")
 				assert.Equal(t, false, report["success"])
 				assert.Equal(t, float64(1), report["exit_code"])
-				assert.Equal(t, commandEnvRefusedResult, report["result"])
+				assert.Equal(t, wantResult, report["result"])
 			})
 		}
 	}
