@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -233,7 +236,7 @@ func TestSudoWithUnreadableCgroupUsesConfirmedRootIdentity(t *testing.T) {
 				var check IsAlpconResponse
 				exchange("check_user", &check)
 				assert.False(t, check.IsAlpconUser)
-				assert.Equal(t, tc.unmatched, check.UnmatchedSession)
+				assert.Equal(t, tc.blocked || tc.unmatched, check.UnmatchedSession)
 				var approval SudoApprovalResponse
 				exchange("sudo_approval", &approval)
 				assert.Equal(t, !tc.blocked && !tc.unmatched, approval.Approved)
@@ -250,6 +253,7 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 		uid      string
 		owner    string
 		retired  bool
+		keptSID  bool
 		path     string
 		ownerKey string
 		ownerID  string
@@ -257,6 +261,7 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 		{name: "retired command", group: service, uid: "1000", owner: TrackerKindCommand, retired: true},
 		{name: "live command", group: service, uid: "1000", owner: TrackerKindCommand, path: "/api/sudo/approval/", ownerKey: "command_id", ownerID: "command"},
 		{name: "live Websh", group: service, uid: "1000", owner: TrackerKindWebsh, path: "/api/websh/sessions/" + holdTestSession + "/sudo-approval/", ownerKey: "session_id", ownerID: holdTestSession},
+		{name: "su keeps Websh SID", keptSID: true, group: "/user.slice", uid: "1001", owner: TrackerKindWebsh, path: "/api/websh/sessions/" + holdTestSession + "/sudo-approval/", ownerKey: "session_id", ownerID: holdTestSession},
 		{name: "local user", group: "/user.slice", uid: "1000"},
 		{name: "root in the agent cgroup", group: service, uid: "0"},
 	} {
@@ -276,7 +281,10 @@ func TestSudoFromActiveAndRetiredProcessesWithoutCommandGroups(t *testing.T) {
 				}
 				req := holdTestRequest("900", false)
 				sid := holdTestPPID
-				if tc.owner != TrackerKindWebsh {
+				if tc.keptSID {
+					req.PPID = 810
+					am.pidToSessionMap[holdTestPPID].Username = "other"
+				} else if tc.owner != TrackerKindWebsh {
 					req.PPID = 1
 				} else {
 					sid = req.PID
@@ -463,7 +471,7 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 						if tc.newMatch != "" {
 							assert.Empty(t, posts)
 							wantDenial := tc.grouped && tc.uid != "0"
-							assert.Equal(t, wantDenial, result.check.UnmatchedSession)
+							assert.Equal(t, blockLocal || wantDenial, result.check.UnmatchedSession)
 							assert.Equal(t, release.allow && !wantDenial, result.allow)
 							return result
 						}
@@ -535,7 +543,10 @@ func TestSudoApprovalMatchesMain(t *testing.T) {
 						})
 					})
 					if tc.newMatch == "" || !tc.grouped {
-						assert.Equal(t, release, current)
+						// A blocked local check now stops PAM before password fallback.
+						want := release
+						want.check.UnmatchedSession = blockLocal && !found
+						assert.Equal(t, want, current)
 					}
 				})
 			})
@@ -586,7 +597,7 @@ func TestSudoOldKernelHiddenLivePeerMatchesRelease(t *testing.T) {
 								var check IsAlpconResponse
 								require.NoError(t, json.NewDecoder(start("check_user")).Decode(&check))
 								assert.Equal(t, wantOwner != nil, check.IsAlpconUser)
-								assert.False(t, check.UnmatchedSession)
+								assert.Equal(t, block && wantOwner == nil, check.UnmatchedSession)
 							}
 							before := len(server.recorded())
 							conn := start("sudo_approval")
@@ -620,5 +631,216 @@ func TestSudoOldKernelHiddenLivePeerMatchesRelease(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func assertPackageSudoDenial(t *testing.T, approval SudoApprovalResponse) {
+	t.Helper()
+	const message = "sudo for this account works only in Alpacon; use Websh or an Alpacon command"
+	assert.False(t, approval.Approved)
+	assert.Equal(t, message, approval.Reason)
+	assert.Equal(t, message+". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/", approval.Hint)
+	assert.LessOrEqual(t, len(approval.Hint), 256)
+	assert.Empty(t, approval.ErrorCode)
+}
+
+func TestLocalSudoGrantDecision(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run("stopped="+strconv.FormatBool(stopped), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				am := newTestAuthManager()
+				am.sudoStopped = stopped
+				only, reason := true, "fixture"
+				calls := 0
+				resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+						start:  func(int) (uint64, bool) { return 42, false },
+						sid:    func(int) (int, bool) { return pid, true },
+						parent: func(int) (int, bool) { return 1, true },
+						group:  func(int) string { return "" },
+						uid:    func(int) string { return "1001" },
+						onlyAlpaconGrant: func(peer int, uid string) (bool, string) {
+							assert.Equal(t, 900, peer)
+							assert.Equal(t, "1001", uid)
+							if assert.True(t, am.mu.TryLock(), "read local policy outside the session lock") {
+								am.mu.Unlock()
+							}
+							calls++
+							return only, reason
+						},
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					req := SudoApprovalRequest{Type: kind, PID: 900, PPID: 1, RequestID: "900", Username: "root"}
+					require.NoError(t, json.NewEncoder(client).Encode(req))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				for _, only = range []bool{true, false} {
+					var check IsAlpconResponse
+					exchange("check_user", &check)
+					assert.False(t, check.IsAlpconUser)
+					assert.Equal(t, only, check.UnmatchedSession)
+					assert.False(t, check.SSSDUnconfigured)
+					var approval SudoApprovalResponse
+					exchange("sudo_approval", &approval)
+					assert.Equal(t, !only, approval.Approved)
+					if only {
+						assertPackageSudoDenial(t, approval)
+					} else {
+						assert.Empty(t, approval.Hint)
+					}
+				}
+				only, reason = true, "only the Alpacon grant with SSSD unconfigured"
+				var unconfigured IsAlpconResponse
+				exchange("check_user", &unconfigured)
+				assert.False(t, unconfigured.IsAlpconUser)
+				assert.True(t, unconfigured.UnmatchedSession)
+				assert.True(t, unconfigured.SSSDUnconfigured)
+				var approval SudoApprovalResponse
+				exchange("sudo_approval", &approval)
+				const message = "This host's SSSD isn't configured, so only local sudo rules apply. Ask an admin to grant sudo locally, or use Websh"
+				assert.False(t, approval.Approved)
+				assert.Equal(t, message, approval.Reason)
+				assert.Equal(t, message+". See https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/", approval.Hint)
+				assert.LessOrEqual(t, len(approval.Hint), 256)
+				assert.Empty(t, approval.ErrorCode)
+
+				am.UpdateBlockLocalSudo(true)
+				var denial SudoApprovalResponse
+				exchange("sudo_approval", &denial)
+				assert.False(t, denial.Approved)
+				assert.Equal(t, "No Authority", denial.Reason)
+				assert.Empty(t, denial.Hint)
+				var blocked IsAlpconResponse
+				exchange("check_user", &blocked)
+				assert.True(t, blocked.UnmatchedSession)
+				assert.False(t, blocked.SSSDUnconfigured)
+				am.AddPIDSessionMapping(900, &SessionInfo{Kind: TrackerKindWebsh, SessionID: holdTestSession, Username: "other"})
+				var tracked IsAlpconResponse
+				exchange("check_user", &tracked)
+				assert.True(t, tracked.IsAlpconUser)
+				assert.False(t, tracked.UnmatchedSession)
+				assert.False(t, tracked.SSSDUnconfigured)
+				assert.Equal(t, 6, calls)
+			})
+		})
+	}
+}
+
+func TestLocalSudoRequiresStablePeer(t *testing.T) {
+	live := true
+	checks := 0
+	id := sudoIdentity{pid: 900, processUID: "1001", validate: func() bool { return live },
+		process: sudoProcessView{onlyAlpaconGrant: func(int, string) (bool, string) {
+			checks++
+			live = false
+			return true, "fixture"
+		}}}
+	assert.Empty(t, id.packageSudoDenial())
+	assert.Equal(t, 1, checks)
+	assert.Empty(t, id.packageSudoDenial())
+	assert.Equal(t, 1, checks)
+}
+
+func TestSudoDetachedWebshDescendant(t *testing.T) {
+	const service = "/system.slice/alpamon.service"
+	for _, tc := range []struct {
+		name, service, group string
+		hostGrant, allow     bool
+	}{
+		{"su in a user slice", service, "/user.slice/user-1001.slice", false, false},
+		{"su with host grant", service, "/user.slice/user-1001.slice", true, true},
+		{"new session without group evidence", "", "", false, false},
+		{"new session with host grant", "", "", true, true},
+		{"new session in the service", service, service, false, false},
+		{"service evidence still refuses a host grant", service, service, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := &fakeAlpacon{approvalBody: "{}"}
+				am := newHoldTestManager(t, srv)
+				am.systemdGroup = tc.service
+				am.pidToSessionMap[holdTestPPID].groupPath = service
+				const parent = 810
+				req := holdTestRequest("900", false)
+				req.PPID = parent
+				reads := 0
+				resolve := func(pid, ppid int, _ sudoPeerBinding) sudoIdentity {
+					return observeSudoIdentity(pid, ppid, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
+						unified: tc.service != "",
+						start:   func(int) (uint64, bool) { return 42, false },
+						sid:     func(int) (int, bool) { return parent, true },
+						parent: func(p int) (int, bool) {
+							switch p {
+							case pid:
+								return parent, true
+							case parent:
+								return holdTestPPID, true
+							}
+							return 1, true
+						},
+						group:            func(int) string { return tc.group },
+						uid:              func(int) string { return "1001" },
+						onlyAlpaconGrant: func(int, string) (bool, string) { reads++; return !tc.hostGrant, "fixture" },
+					})
+				}
+				exchange := func(kind string, response any) {
+					client, agent := net.Pipe()
+					defer func() { _ = client.Close() }()
+					go am.handleSudoRequestWithIdentity(agent, resolve)
+					request := req
+					request.Type = kind
+					require.NoError(t, json.NewEncoder(client).Encode(request))
+					require.NoError(t, json.NewDecoder(client).Decode(response))
+				}
+				var check IsAlpconResponse
+				exchange("check_user", &check)
+				assert.False(t, check.IsAlpconUser)
+				assert.Equal(t, !tc.allow, check.UnmatchedSession)
+				var approval SudoApprovalResponse
+				exchange("sudo_approval", &approval)
+				assert.Equal(t, tc.allow, approval.Approved)
+				if tc.group == service {
+					assert.Equal(t, "No Authority", approval.Reason)
+					assert.Empty(t, approval.Hint)
+				} else if !tc.allow {
+					assertPackageSudoDenial(t, approval)
+				}
+				assert.Empty(t, srv.recorded())
+				if tc.group == service {
+					assert.Zero(t, reads)
+				} else {
+					assert.Equal(t, 2, reads)
+				}
+			})
+		})
+	}
+}
+
+func TestLocalSudoLogLevel(t *testing.T) {
+	var logs bytes.Buffer
+	old := log.Logger
+	log.Logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = old })
+	for _, tc := range []struct {
+		reason, level string
+		deny          bool
+	}{
+		{"outside the alpacon group", "debug", false},
+		{"possible host grant", "info", false},
+		{"incomplete sudoers files", "info", false},
+		{"only the Alpacon grant", "info", true},
+	} {
+		logs.Reset()
+		id := sudoIdentity{pid: 900, processUID: "1001", validate: func() bool { return true },
+			process: sudoProcessView{onlyAlpaconGrant: func(int, string) (bool, string) { return tc.deny, tc.reason }}}
+		assert.Equal(t, tc.deny, id.packageSudoDenial() != "")
+		var line map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &line))
+		assert.Equal(t, tc.level, line["level"])
+		assert.Equal(t, tc.reason, line["reason"])
 	}
 }

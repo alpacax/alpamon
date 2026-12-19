@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
+	"github.com/alpacax/alpamon/v2/pkg/exposure"
 	"golang.org/x/sys/unix"
 )
 
@@ -120,3 +121,7 @@ func sudoClientDisconnected(conn *net.UnixConn) bool {
 }
 
 var sudoUnifiedHierarchy = sync.OnceValue(func() bool { return commandgroup.Path(os.Getpid()) != "" })
+
+func onlyAlpaconSudoGrant(pid int, uid string) (bool, string) {
+	return exposure.OnlyAlpaconSudoGrant(pid, uid)
+}

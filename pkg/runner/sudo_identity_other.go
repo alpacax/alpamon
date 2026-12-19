@@ -13,3 +13,5 @@ func sudoProcessUID(int) string { return "" }
 func sudoClientDisconnected(*net.UnixConn) bool { return false }
 
 func sudoUnifiedHierarchy() bool { return false }
+
+func onlyAlpaconSudoGrant(int, string) (bool, string) { return false, "unsupported platform" }
