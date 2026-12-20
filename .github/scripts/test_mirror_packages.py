@@ -68,6 +68,66 @@ class MirrorPackagesTest(unittest.TestCase):
                     for key in mirror.keyring(config, channel, Path(temp)):
                         self.assertEqual(sums[key.name], mirror.digest(key))
 
+    def test_deb_only_plugins_publish_and_read_back_both_apt_architectures(self):
+        def apt(snapshot):
+            origins.append(snapshot.origin)
+            prefix = f"apt/{snapshot.channel}"
+            snapshot.indexes[f"{prefix}/dists/any/InRelease"] = snapshot.key
+            for arch in ("amd64", "arm64"):
+                snapshot.add(mirror.Package(f"{prefix}/pool/{arch}.deb", snapshot.config.package,
+                                            "1.3.1", arch, "checksum", "sha256"))
+
+        for channel in ("dhcp", "power"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temp:
+                config = mirror.CHANNELS[channel]
+                origins = []
+                keys = tuple(mirror.KEYS / name for name in config.key_files)
+                output, summary = Path(temp) / "output", Path(temp) / "summary"
+                env = {"CHANNEL": channel, "MIRROR_TAG": "v1.3.1", "GITHUB_REF": "refs/tags/v2.0.0",
+                       "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test", "RUNNER_TEMP": temp,
+                       "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+                with (patch.dict(os.environ, env), patch.object(mirror, "keyring", return_value=keys),
+                      patch.object(mirror.Snapshot, "apt", apt), patch.object(mirror.Snapshot, "yum") as yum,
+                      patch.object(mirror.Snapshot, "fetch_pool"), patch.object(mirror, "Bucket") as bucket,
+                      patch.object(mirror.subprocess, "run") as invalidate,
+                      patch.object(mirror.time, "sleep", side_effect=AssertionError("Unexpected indexing wait"))):
+                    bucket.return_value.get.return_value = None
+                    mirror.mirror()
+
+                self.assertEqual([f"https://packagecloud.io/{config.repository}", mirror.PUBLIC], origins)
+                yum.assert_not_called()
+                prefix = f"apt/{channel}"
+                uploads = [call.args[0] for call in bucket.return_value.put.call_args_list]
+                self.assertEqual([f"{prefix}/pool/amd64.deb", f"{prefix}/pool/arm64.deb",
+                                  f"{prefix}/{config.published_key_files[0]}", f"{prefix}/dists/any/InRelease"], uploads)
+                args = invalidate.call_args.args[0]
+                self.assertEqual([f"/{prefix}/dists/*"], args[args.index("--paths") + 1:])
+                self.assertEqual({"deb-only=true", "release-version=1.3.1", "deb-version=1.3.1"},
+                                 set(output.read_text().splitlines()))
+                self.assertNotIn("RPM key", summary.read_text())
+
+    def test_deb_only_release_still_requires_both_architectures_at_the_requested_version(self):
+        snapshot = mirror.Snapshot(Path("staging"), "dhcp", "https://example.org", Path("keyring"))
+        for arch, version in (("amd64", "1.3.1"), ("arm64", "1.3.0")):
+            snapshot.add(mirror.Package(f"pool/{arch}.deb", snapshot.config.package, version, arch, "", "sha256"))
+        self.assertFalse(snapshot.release("v1.3.1"))
+        with self.assertRaisesRegex(ValueError, "1.3.1 arm64 deb"):
+            snapshot.release("v1.3.1", required=True)
+
+    def test_missing_rpms_cannot_turn_an_existing_channel_into_a_deb_only_mirror(self):
+        for channel in ("stable", "latest", "dev", "cli", "cert-authority", "dns", "proxy", "repository"):
+            with self.subTest(channel=channel):
+                snapshot = mirror.Snapshot(Path("staging"), channel, "https://example.org", Path("keyring"))
+                for arch in ("amd64", "arm64"):
+                    snapshot.add(mirror.Package(f"pool/{arch}.deb", snapshot.config.package,
+                                                "1.3.1", arch, "checksum", "sha256"))
+                self.assertFalse(snapshot.release("v1.3.1"))
+                with self.assertRaisesRegex(ValueError, "x86_64 rpm"):
+                    snapshot.release("v1.3.1", required=True)
+                with (patch.object(snapshot, "apt"), patch.object(snapshot, "yum"),
+                      self.assertRaisesRegex(ValueError, "No .* RPMs for x86_64")):
+                    snapshot.load()
+
     def test_cli_key_names_are_distinct_from_alpamon(self):
         # The probe uses the published basenames for the local key files too.
         cli_keys = mirror.CHANNELS["cli"].published_key_files
