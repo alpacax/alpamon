@@ -30,7 +30,7 @@ on:
         description: Packagecloud channel to mirror
         type: choice
         required: true
-        options: [stable, latest, dev, cli, cert-authority, dns, proxy, repository]
+        options: [stable, latest, dev, cli, cert-authority, dhcp, dns, power, proxy, repository]
       tag:
         description: Release tag to verify (required for cli and plugins, optional for Alpamon)
         type: string
@@ -511,7 +511,7 @@ jobs:
           set -euo pipefail
           case "$CHANNEL" in
             stable|latest|dev) require_tag=false ;;
-            cli|cert-authority|dns|proxy|repository) require_tag=true ;;
+            cli|cert-authority|dhcp|dns|power|proxy|repository) require_tag=true ;;
             *) echo 'Invalid package channel'; exit 1 ;;
           esac
           if [[ "$require_tag" == true ]] &&

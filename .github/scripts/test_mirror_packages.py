@@ -44,7 +44,9 @@ class MirrorPackagesTest(unittest.TestCase):
     def test_plugin_channels_use_their_own_package_and_signing_key(self):
         expected = {
             "cert-authority": ("alpamon-cert-authority", "59F66BEED352623BF300876191D19EC1B70C73D0"),
+            "dhcp": ("alpamon-dhcp-plugin", "5F4F6BAB0BC86A312B2DA3EE179249695289F661"),
             "dns": ("alpamon-dns-plugin", "8D37343CD51E03B9587319A632D4C8E5ECE3725B"),
+            "power": ("alpamon-power-plugin", "A5ABCF1C043297BBFFB78FB9F7B4F4E5F0DF8D21"),
             "proxy": ("alpamon-proxy-plugin", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21"),
             "repository": ("alpamon-repository-plugin", "1E803D5DC79232237AAB9E53C28257CD0DF2BBA0"),
         }

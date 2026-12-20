@@ -59,10 +59,20 @@ CHANNELS = {
         ("cert-authority.gpg", "cert-authority.asc"),
         ("alpamon-cert-authority-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-cert-authority"), "alpamon-cert-authority",
     ),
+    "dhcp": Channel(
+        "alpacax/alpamon-dhcp-plugin", "dhcp", "5F4F6BAB0BC86A312B2DA3EE179249695289F661",
+        ("dhcp.gpg", "dhcp.asc"),
+        ("alpamon-dhcp-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dhcp-plugin"), "alpamon-dhcp-plugin",
+    ),
     "dns": Channel(
         "alpacax/alpamon-dns-plugin", "dns", "8D37343CD51E03B9587319A632D4C8E5ECE3725B",
         ("dns.gpg", "dns.asc"),
         ("alpamon-dns-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dns-plugin"), "alpamon-dns-plugin",
+    ),
+    "power": Channel(
+        "alpacax/alpamon-power-plugin", "power", "A5ABCF1C043297BBFFB78FB9F7B4F4E5F0DF8D21",
+        ("power.gpg", "power.asc"),
+        ("alpamon-power-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-power-plugin"), "alpamon-power-plugin",
     ),
     "proxy": Channel(
         "alpacax/alpamon-proxy-plugin", "proxy", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21",
