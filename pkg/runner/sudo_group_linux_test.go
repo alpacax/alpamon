@@ -20,17 +20,21 @@ type ownershipPeer struct {
 	group, uid  string
 	sid, parent int
 	owner       func(string) string
+	readGroup   func(int) string
 }
 
 func (p ownershipPeer) exchange(t *testing.T, am *AuthManager, kind string, response any) {
 	t.Helper()
+	if p.readGroup == nil {
+		p.readGroup = func(int) string { return p.group }
+	}
 	resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
 		return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
 			unified:   true,
 			start:     func(int) (uint64, bool) { return 42, false },
 			sid:       func(int) (int, bool) { return p.sid, true },
 			parent:    func(i int) (int, bool) { return parent, i == pid },
-			group:     func(int) string { return p.group },
+			group:     p.readGroup,
 			uid:       func(int) string { return p.uid },
 			ownerPath: p.owner,
 		})
@@ -197,6 +201,45 @@ func TestSudoGroupRechecksMembership(t *testing.T) {
 	assert.True(t, am.ownsSudoGroup(id))
 	start++
 	assert.False(t, am.ownsSudoGroup(id))
+}
+
+func TestSudoGroupLocalPolicy(t *testing.T) {
+	const group = "/other.slice/custom.service/alpamon-command-test"
+	for _, tc := range []struct {
+		name, current string
+		unmatched     bool
+	}{
+		{"unknown", "", true},
+		{"read error", commandgroup.Path(-1), true},
+		{"different", "/user.slice", false},
+		{"descendant", group + "/worker", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, stopped := range []bool{false, true} {
+				for _, block := range []bool{false, true} {
+					am := newTestAuthManager()
+					am.systemdPID1, am.sudoStopped, am.blockLocalSudo = true, stopped, block
+					current := group
+					peer := ownershipPeer{
+						uid: "1000", sid: 900, parent: 1,
+						readGroup: func(int) string { return current },
+						owner: func(path string) string {
+							assert.Equal(t, group, path)
+							current = tc.current
+							return group
+						},
+					}
+					var check IsAlpconResponse
+					peer.exchange(t, am, "check_user", &check)
+					assert.Equal(t, tc.unmatched, check.UnmatchedSession, "stopped=%t block=%t", stopped, block)
+					current = group
+					var approval SudoApprovalResponse
+					peer.exchange(t, am, "sudo_approval", &approval)
+					assert.Equal(t, !tc.unmatched && !block, approval.Approved, "stopped=%t block=%t", stopped, block)
+				}
+			}
+		})
+	}
 }
 
 func TestSudoGroupKeepsLiveRoutes(t *testing.T) {

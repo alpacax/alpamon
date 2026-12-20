@@ -1260,11 +1260,16 @@ func (am *AuthManager) selectSudoRequest(ctx context.Context, pid, parent int, b
 // can require a refusal, but cannot supply an approval route.
 func (am *AuthManager) ownsSudoGroup(id sudoIdentity) bool {
 	if !am.systemdPID1 || !id.process.unified || id.processUID == "0" ||
-		id.invalid || id.releaseFallback || id.group == "" || id.validateGroup == nil || id.process.ownerPath == nil {
+		id.invalid || id.releaseFallback || id.group == "" || id.validate == nil ||
+		id.process.group == nil || id.process.ownerPath == nil {
 		return false
 	}
 	owner := id.process.ownerPath(id.group)
-	return owner != "" && id.validateGroup(owner)
+	if owner == "" {
+		return false
+	}
+	current := id.process.group(id.pid)
+	return current == "" || inSudoCommandGroup(current, owner) && id.validate()
 }
 
 func (am *AuthManager) retiredCommandGroup(id sudoIdentity, hasLiveOwner bool) bool {
