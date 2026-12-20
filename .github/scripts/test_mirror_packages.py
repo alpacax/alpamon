@@ -69,42 +69,64 @@ class MirrorPackagesTest(unittest.TestCase):
                         self.assertEqual(sums[key.name], mirror.digest(key))
 
     def test_deb_only_plugins_publish_and_read_back_both_apt_architectures(self):
-        def apt(snapshot):
-            origins.append(snapshot.origin)
-            prefix = f"apt/{snapshot.channel}"
-            snapshot.indexes[f"{prefix}/dists/any/InRelease"] = snapshot.key
-            for arch in ("amd64", "arm64"):
-                snapshot.add(mirror.Package(f"{prefix}/pool/{arch}.deb", snapshot.config.package,
-                                            "1.3.1", arch, "checksum", "sha256"))
-
         for channel in ("dhcp", "power"):
-            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as temp:
-                config = mirror.CHANNELS[channel]
-                origins = []
-                keys = tuple(mirror.KEYS / name for name in config.key_files)
-                output, summary = Path(temp) / "output", Path(temp) / "summary"
-                env = {"CHANNEL": channel, "MIRROR_TAG": "v1.3.1", "GITHUB_REF": "refs/tags/v2.0.0",
-                       "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test", "RUNNER_TEMP": temp,
-                       "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
-                with (patch.dict(os.environ, env), patch.object(mirror, "keyring", return_value=keys),
-                      patch.object(mirror.Snapshot, "apt", apt), patch.object(mirror.Snapshot, "yum") as yum,
-                      patch.object(mirror.Snapshot, "fetch_pool"), patch.object(mirror, "Bucket") as bucket,
-                      patch.object(mirror.subprocess, "run") as invalidate,
-                      patch.object(mirror.time, "sleep", side_effect=AssertionError("Unexpected indexing wait"))):
-                    bucket.return_value.get.return_value = None
-                    mirror.mirror()
+            with self.subTest(channel=channel):
+                self.publish_deb_only(channel)
 
-                self.assertEqual([f"https://packagecloud.io/{config.repository}", mirror.PUBLIC], origins)
-                yum.assert_not_called()
-                prefix = f"apt/{channel}"
-                uploads = [call.args[0] for call in bucket.return_value.put.call_args_list]
-                self.assertEqual([f"{prefix}/pool/amd64.deb", f"{prefix}/pool/arm64.deb",
-                                  f"{prefix}/{config.published_key_files[0]}", f"{prefix}/dists/any/InRelease"], uploads)
-                args = invalidate.call_args.args[0]
-                self.assertEqual([f"/{prefix}/dists/*"], args[args.index("--paths") + 1:])
-                self.assertEqual({"deb-only=true", "release-version=1.3.1", "deb-version=1.3.1"},
-                                 set(output.read_text().splitlines()))
-                self.assertNotIn("RPM key", summary.read_text())
+    def test_deb_only_plugins_check_the_published_inrelease(self):
+        for channel in ("dhcp", "power"):
+            with self.subTest(channel=channel), self.assertRaisesRegex(ValueError, "Live indexes do not match"):
+                self.publish_deb_only(channel, change_inrelease=True)
+
+    def publish_deb_only(self, channel, *, change_inrelease=False):
+        config = mirror.CHANNELS[channel]
+        source = self.apt_repository({}, package=config.package)
+        origin = f"https://packagecloud.io/{config.repository}/any/"
+        prefix = f"apt/{channel}"
+        inrelease = f"{prefix}/dists/any/InRelease"
+        stored = {}
+
+        def put(key, path, **kwargs):
+            stored[key] = path.read_bytes()
+            if change_inrelease and key == inrelease:
+                stored[key] = stored[key].removesuffix(b"\n")
+
+        def fetch(url, path):
+            if url.startswith(mirror.PUBLIC + "/"):
+                body = stored[url.removeprefix(mirror.PUBLIC + "/")]
+            else:
+                self.assertTrue(url.startswith(origin), url)
+                body = source[url.removeprefix(origin)]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return path
+
+        with tempfile.TemporaryDirectory() as temp:
+            keys = tuple(mirror.KEYS / name for name in config.key_files)
+            output, summary = Path(temp) / "output", Path(temp) / "summary"
+            env = {"CHANNEL": channel, "MIRROR_TAG": "v1.3.1", "GITHUB_REF": "refs/tags/v2.0.0",
+                   "GITHUB_REF_NAME": "v2.0.0", "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test",
+                   "RUNNER_TEMP": temp, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+            with (patch.dict(os.environ, env), patch.object(mirror, "keyring", return_value=keys),
+                  patch.object(mirror, "fetch", side_effect=fetch), patch.object(mirror, "verify_signature"),
+                  patch.object(mirror, "verified_inrelease", side_effect=lambda key, path: path.read_bytes()),
+                  patch.object(mirror.Snapshot, "yum") as yum, patch.object(mirror.Bucket, "get", return_value=None),
+                  patch.object(mirror.Bucket, "put", side_effect=put),
+                  patch.object(mirror.subprocess, "run") as invalidate, patch.object(mirror, "time") as clock):
+                clock.monotonic.side_effect = [0, 0, 5 * 60 + 1]
+                mirror.mirror()
+
+            yum.assert_not_called()
+            expected = {f"{prefix}/{key}": body for key, body in source.items()}
+            expected[f"{prefix}/{config.published_key_files[0]}"] = keys[0].read_bytes()
+            self.assertEqual(expected, stored)
+            self.assertEqual([f"{prefix}/pool/amd64.deb", f"{prefix}/pool/arm64.deb"], list(stored)[:2])
+            self.assertEqual(inrelease, next(reversed(stored)))
+            args = invalidate.call_args.args[0]
+            self.assertEqual([f"/{prefix}/dists/*"], args[args.index("--paths") + 1:])
+            self.assertEqual({"deb-only=true", "release-version=1.3.1", "deb-version=1.3.1"},
+                             set(output.read_text().splitlines()))
+            self.assertNotIn("RPM key", summary.read_text())
 
     def test_deb_only_release_still_requires_both_architectures_at_the_requested_version(self):
         snapshot = mirror.Snapshot(Path("staging"), "dhcp", "https://example.org", Path("keyring"))
@@ -250,15 +272,21 @@ class MirrorPackagesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"{name}.*APT architecture i386 needs mirroring"):
                 snapshot.verify_additional_apt_indexes()
 
-    @contextmanager
-    def apt_snapshot(self, extra_indexes):
-        dist = "apt/dev/dists/any/"
+    def apt_repository(self, extra_indexes, *, package=None):
+        dist = "dists/any/"
         release = "Acquire-By-Hash: yes\nDate: Wed, 09 Dec 2026 00:00:00 +0000\nSHA256:\n"
         remote = {}
         indexes = dict(extra_indexes)
         for arch in mirror.ARCHES:
-            for filename, body in (("Packages", b""), ("Packages.gz", gzip.compress(b"")),
-                                   ("Packages.bz2", bz2.compress(b""))):
+            records = b""
+            if package:
+                key = f"pool/{arch}.deb"
+                remote[key] = arch.encode()
+                sha256 = hashlib.sha256(remote[key]).hexdigest()
+                records = (f"Package: {package}\nVersion: 1.3.1\nArchitecture: {arch}\n"
+                           f"Filename: {key}\nSHA256: {sha256}\n").encode()
+            for filename, body in (("Packages", records), ("Packages.gz", gzip.compress(records)),
+                                   ("Packages.bz2", bz2.compress(records))):
                 name = f"main/binary-{arch}/{filename}"
                 indexes[name] = body
                 checksum = hashlib.sha256(body).hexdigest()
@@ -268,7 +296,11 @@ class MirrorPackagesTest(unittest.TestCase):
             remote[dist + name] = body
         remote[dist + "InRelease"] = remote[dist + "Release"] = release.encode()
         remote[dist + "Release.gpg"] = b"signature"
+        return remote
 
+    @contextmanager
+    def apt_snapshot(self, extra_indexes):
+        remote = self.apt_repository(extra_indexes)
         with tempfile.TemporaryDirectory() as temp:
             staging = Path(temp)
             keyring = staging / "keyring"
@@ -278,11 +310,11 @@ class MirrorPackagesTest(unittest.TestCase):
             def get(key):
                 path = staging / key
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(remote[key])
+                path.write_bytes(remote[key.removeprefix("apt/dev/")])
                 return path
 
             with (patch.object(snapshot, "get", side_effect=get),
-                  patch.object(mirror, "verified_inrelease", return_value=release.encode()),
+                  patch.object(mirror, "verified_inrelease", side_effect=lambda key, path: path.read_bytes()),
                   patch.object(mirror, "verify_signature")):
                 yield snapshot
 
