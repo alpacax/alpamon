@@ -44,7 +44,9 @@ class MirrorPackagesTest(unittest.TestCase):
     def test_plugin_channels_use_their_own_package_and_signing_key(self):
         expected = {
             "cert-authority": ("alpamon-cert-authority", "59F66BEED352623BF300876191D19EC1B70C73D0"),
+            "dhcp": ("alpamon-dhcp-plugin", "5F4F6BAB0BC86A312B2DA3EE179249695289F661"),
             "dns": ("alpamon-dns-plugin", "8D37343CD51E03B9587319A632D4C8E5ECE3725B"),
+            "power": ("alpamon-power-plugin", "A5ABCF1C043297BBFFB78FB9F7B4F4E5F0DF8D21"),
             "proxy": ("alpamon-proxy-plugin", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21"),
             "repository": ("alpamon-repository-plugin", "1E803D5DC79232237AAB9E53C28257CD0DF2BBA0"),
         }
@@ -65,6 +67,88 @@ class MirrorPackagesTest(unittest.TestCase):
                 with patch.object(mirror, "fetch", return_value=mirror.KEYS / f"{channel}.asc"):
                     for key in mirror.keyring(config, channel, Path(temp)):
                         self.assertEqual(sums[key.name], mirror.digest(key))
+
+    def test_deb_only_plugins_publish_and_read_back_both_apt_architectures(self):
+        for channel in ("dhcp", "power"):
+            with self.subTest(channel=channel):
+                self.publish_deb_only(channel)
+
+    def test_deb_only_plugins_check_the_published_inrelease(self):
+        for channel in ("dhcp", "power"):
+            with self.subTest(channel=channel), self.assertRaisesRegex(ValueError, "Live indexes do not match"):
+                self.publish_deb_only(channel, change_inrelease=True)
+
+    def publish_deb_only(self, channel, *, change_inrelease=False):
+        config = mirror.CHANNELS[channel]
+        source = self.apt_repository({}, package=config.package)
+        origin = f"https://packagecloud.io/{config.repository}/any/"
+        prefix = f"apt/{channel}"
+        inrelease = f"{prefix}/dists/any/InRelease"
+        stored = {}
+
+        def put(key, path, **kwargs):
+            stored[key] = path.read_bytes()
+            if change_inrelease and key == inrelease:
+                stored[key] = stored[key].removesuffix(b"\n")
+
+        def fetch(url, path):
+            if url.startswith(mirror.PUBLIC + "/"):
+                body = stored[url.removeprefix(mirror.PUBLIC + "/")]
+            else:
+                self.assertTrue(url.startswith(origin), url)
+                body = source[url.removeprefix(origin)]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return path
+
+        with tempfile.TemporaryDirectory() as temp:
+            keys = tuple(mirror.KEYS / name for name in config.key_files)
+            output, summary = Path(temp) / "output", Path(temp) / "summary"
+            env = {"CHANNEL": channel, "MIRROR_TAG": "v1.3.1", "GITHUB_REF": "refs/tags/v2.0.0",
+                   "GITHUB_REF_NAME": "v2.0.0", "PACKAGE_BUCKET": "test", "PACKAGE_DISTRIBUTION_ID": "test",
+                   "RUNNER_TEMP": temp, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+            with (patch.dict(os.environ, env), patch.object(mirror, "keyring", return_value=keys),
+                  patch.object(mirror, "fetch", side_effect=fetch), patch.object(mirror, "verify_signature"),
+                  patch.object(mirror, "verified_inrelease", side_effect=lambda key, path: path.read_bytes()),
+                  patch.object(mirror.Snapshot, "yum") as yum, patch.object(mirror.Bucket, "get", return_value=None),
+                  patch.object(mirror.Bucket, "put", side_effect=put),
+                  patch.object(mirror.subprocess, "run") as invalidate, patch.object(mirror, "time") as clock):
+                clock.monotonic.side_effect = [0, 0, 5 * 60 + 1]
+                mirror.mirror()
+
+            yum.assert_not_called()
+            expected = {f"{prefix}/{key}": body for key, body in source.items()}
+            expected[f"{prefix}/{config.published_key_files[0]}"] = keys[0].read_bytes()
+            self.assertEqual(expected, stored)
+            self.assertEqual([f"{prefix}/pool/amd64.deb", f"{prefix}/pool/arm64.deb"], list(stored)[:2])
+            self.assertEqual(inrelease, next(reversed(stored)))
+            args = invalidate.call_args.args[0]
+            self.assertEqual([f"/{prefix}/dists/*"], args[args.index("--paths") + 1:])
+            self.assertEqual({"deb-only=true", "release-version=1.3.1", "deb-version=1.3.1"},
+                             set(output.read_text().splitlines()))
+            self.assertNotIn("RPM key", summary.read_text())
+
+    def test_deb_only_release_still_requires_both_architectures_at_the_requested_version(self):
+        snapshot = mirror.Snapshot(Path("staging"), "dhcp", "https://example.org", Path("keyring"))
+        for arch, version in (("amd64", "1.3.1"), ("arm64", "1.3.0")):
+            snapshot.add(mirror.Package(f"pool/{arch}.deb", snapshot.config.package, version, arch, "", "sha256"))
+        self.assertFalse(snapshot.release("v1.3.1"))
+        with self.assertRaisesRegex(ValueError, "1.3.1 arm64 deb"):
+            snapshot.release("v1.3.1", required=True)
+
+    def test_missing_rpms_cannot_turn_an_existing_channel_into_a_deb_only_mirror(self):
+        for channel in ("stable", "latest", "dev", "cli", "cert-authority", "dns", "proxy", "repository"):
+            with self.subTest(channel=channel):
+                snapshot = mirror.Snapshot(Path("staging"), channel, "https://example.org", Path("keyring"))
+                for arch in ("amd64", "arm64"):
+                    snapshot.add(mirror.Package(f"pool/{arch}.deb", snapshot.config.package,
+                                                "1.3.1", arch, "checksum", "sha256"))
+                self.assertFalse(snapshot.release("v1.3.1"))
+                with self.assertRaisesRegex(ValueError, "x86_64 rpm"):
+                    snapshot.release("v1.3.1", required=True)
+                with (patch.object(snapshot, "apt"), patch.object(snapshot, "yum"),
+                      self.assertRaisesRegex(ValueError, "No .* RPMs for x86_64")):
+                    snapshot.load()
 
     def test_cli_key_names_are_distinct_from_alpamon(self):
         # The probe uses the published basenames for the local key files too.
@@ -188,15 +272,21 @@ class MirrorPackagesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"{name}.*APT architecture i386 needs mirroring"):
                 snapshot.verify_additional_apt_indexes()
 
-    @contextmanager
-    def apt_snapshot(self, extra_indexes):
-        dist = "apt/dev/dists/any/"
+    def apt_repository(self, extra_indexes, *, package=None):
+        dist = "dists/any/"
         release = "Acquire-By-Hash: yes\nDate: Wed, 09 Dec 2026 00:00:00 +0000\nSHA256:\n"
         remote = {}
         indexes = dict(extra_indexes)
         for arch in mirror.ARCHES:
-            for filename, body in (("Packages", b""), ("Packages.gz", gzip.compress(b"")),
-                                   ("Packages.bz2", bz2.compress(b""))):
+            records = b""
+            if package:
+                key = f"pool/{arch}.deb"
+                remote[key] = arch.encode()
+                sha256 = hashlib.sha256(remote[key]).hexdigest()
+                records = (f"Package: {package}\nVersion: 1.3.1\nArchitecture: {arch}\n"
+                           f"Filename: {key}\nSHA256: {sha256}\n").encode()
+            for filename, body in (("Packages", records), ("Packages.gz", gzip.compress(records)),
+                                   ("Packages.bz2", bz2.compress(records))):
                 name = f"main/binary-{arch}/{filename}"
                 indexes[name] = body
                 checksum = hashlib.sha256(body).hexdigest()
@@ -206,7 +296,11 @@ class MirrorPackagesTest(unittest.TestCase):
             remote[dist + name] = body
         remote[dist + "InRelease"] = remote[dist + "Release"] = release.encode()
         remote[dist + "Release.gpg"] = b"signature"
+        return remote
 
+    @contextmanager
+    def apt_snapshot(self, extra_indexes):
+        remote = self.apt_repository(extra_indexes)
         with tempfile.TemporaryDirectory() as temp:
             staging = Path(temp)
             keyring = staging / "keyring"
@@ -216,11 +310,11 @@ class MirrorPackagesTest(unittest.TestCase):
             def get(key):
                 path = staging / key
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(remote[key])
+                path.write_bytes(remote[key.removeprefix("apt/dev/")])
                 return path
 
             with (patch.object(snapshot, "get", side_effect=get),
-                  patch.object(mirror, "verified_inrelease", return_value=release.encode()),
+                  patch.object(mirror, "verified_inrelease", side_effect=lambda key, path: path.read_bytes()),
                   patch.object(mirror, "verify_signature")):
                 yield snapshot
 

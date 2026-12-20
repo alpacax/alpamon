@@ -30,7 +30,7 @@ on:
         description: Packagecloud channel to mirror
         type: choice
         required: true
-        options: [stable, latest, dev, cli, cert-authority, dns, proxy, repository]
+        options: [stable, latest, dev, cli, cert-authority, dhcp, dns, power, proxy, repository]
       tag:
         description: Release tag to verify (required for cli and plugins, optional for Alpamon)
         type: string
@@ -488,6 +488,7 @@ jobs:
     outputs:
       channel: ${{ steps.request.outputs.channel }}
       release-version: ${{ steps.mirror.outputs.release-version }}
+      deb-only: ${{ steps.mirror.outputs.deb-only }}
       deb-version: ${{ steps.mirror.outputs.deb-version }}
       rpm-version: ${{ steps.mirror.outputs.rpm-version }}
     steps:
@@ -511,7 +512,7 @@ jobs:
           set -euo pipefail
           case "$CHANNEL" in
             stable|latest|dev) require_tag=false ;;
-            cli|cert-authority|dns|proxy|repository) require_tag=true ;;
+            cli|cert-authority|dhcp|dns|power|proxy|repository) require_tag=true ;;
             *) echo 'Invalid package channel'; exit 1 ;;
           esac
           if [[ "$require_tag" == true ]] &&
@@ -577,6 +578,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify by-name and pinned installs in clean containers
+        if: matrix.family == 'apt' || needs.mirror-packages.outputs.deb-only != 'true'
         env:
           IMAGE: ${{ matrix.image }}
           FAMILY: ${{ matrix.family }}

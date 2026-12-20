@@ -36,6 +36,7 @@ class Channel:
     published_key_files: tuple[str, str]
     package: str
     release_checksums: ReleaseChecksums | None = None
+    deb_only: bool = False
 
 
 ALPAMON_CHECKSUMS = ReleaseChecksums(
@@ -59,10 +60,22 @@ CHANNELS = {
         ("cert-authority.gpg", "cert-authority.asc"),
         ("alpamon-cert-authority-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-cert-authority"), "alpamon-cert-authority",
     ),
+    "dhcp": Channel(
+        "alpacax/alpamon-dhcp-plugin", "dhcp", "5F4F6BAB0BC86A312B2DA3EE179249695289F661",
+        ("dhcp.gpg", "dhcp.asc"),
+        ("alpamon-dhcp-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dhcp-plugin"), "alpamon-dhcp-plugin",
+        deb_only=True,
+    ),
     "dns": Channel(
         "alpacax/alpamon-dns-plugin", "dns", "8D37343CD51E03B9587319A632D4C8E5ECE3725B",
         ("dns.gpg", "dns.asc"),
         ("alpamon-dns-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-dns-plugin"), "alpamon-dns-plugin",
+    ),
+    "power": Channel(
+        "alpacax/alpamon-power-plugin", "power", "A5ABCF1C043297BBFFB78FB9F7B4F4E5F0DF8D21",
+        ("power.gpg", "power.asc"),
+        ("alpamon-power-plugin-archive-keyring.gpg", "RPM-GPG-KEY-alpamon-power-plugin"), "alpamon-power-plugin",
+        deb_only=True,
     ),
     "proxy": Channel(
         "alpacax/alpamon-proxy-plugin", "proxy", "4E8AAC65995A4E5AA01761B1DF80651DD8F9AA21",
@@ -355,8 +368,13 @@ class Snapshot:
 
     def load(self):
         self.apt()
+        if self.config.deb_only:
+            return self
         for arch in ARCHES.values():
             self.yum(arch)
+            if not any(p.name == self.config.package and p.arch == arch and p.key.endswith(".rpm")
+                       for p in self.packages.values()):
+                raise ValueError(f"No {self.config.package} RPMs for {arch}")
         return self
 
     def verify_additional_apt_indexes(self):
@@ -391,6 +409,8 @@ class Snapshot:
         found = {}
         for deb_arch, rpm_arch in ARCHES.items():
             for ext, native, arch in (("deb", deb, deb_arch), ("rpm", rpm, rpm_arch)):
+                if ext == "rpm" and self.config.deb_only:
+                    continue
                 variants = [record for record in self.packages.values()
                             if record.key.endswith("." + ext) and record.name == self.config.package
                             and record.version == native and record.arch == arch]
@@ -556,7 +576,7 @@ def ready_snapshot(staging, channel, origin, key, tag, deadline):
                 raise ValueError(f"Packagecloud snapshot was unavailable: {detail}") from error
         else:
             if time.monotonic() >= deadline:
-                raise ValueError(f"Packagecloud indexing did not finish for {tag} on all four package targets")
+                raise ValueError(f"Packagecloud indexing did not finish for {tag} on all required package targets")
         time.sleep(10)
 
 
@@ -661,7 +681,10 @@ def mirror():
                 for key, path in snapshot.index_data.items():
                     bucket.put(key, path, immutable=True, attempts=3)
                 bucket.put(f"apt/{prefix}/{apt_key}", binary)
-                bucket.put(f"yum/{prefix}/{rpm_key}", armored)
+                paths = [f"/apt/{prefix}/dists/*"]
+                if not config.deb_only:
+                    bucket.put(f"yum/{prefix}/{rpm_key}", armored)
+                    paths.extend(f"/yum/{prefix}/{arch}/repodata/*" for arch in ARCHES.values())
                 inrelease = f"apt/{prefix}/dists/any/InRelease"
                 for key, path in snapshot.indexes.items():
                     if key.rsplit("/", 1)[-1] not in SIGNED_ROOTS:
@@ -673,8 +696,7 @@ def mirror():
                         bucket.put_signed_pair(key, path, signature, snapshot.indexes[signature], backup)
                 bucket.put(inrelease, snapshot.indexes[inrelease], attempts=3)
                 subprocess.run(["aws", "cloudfront", "create-invalidation", "--distribution-id", distribution,
-                                "--paths", f"/apt/{prefix}/dists/*",
-                                *(f"/yum/{prefix}/{arch}/repodata/*" for arch in ARCHES.values())],
+                                "--paths", *paths],
                                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 read_back(snapshot, root / "live", binary, tag, production)
                 report(channel, config.fingerprint, snapshot, tag, binary, armored)
@@ -682,19 +704,20 @@ def mirror():
 
 
 def report(channel, pinned, snapshot, tag, binary, armored):
-    outputs = {}
+    outputs = {"deb-only": "true"} if snapshot.config.deb_only else {}
     if tag:
         matches = snapshot.release(tag, required=True)
-        outputs.update({"release-version": tag.removeprefix("v"),
-                        "deb-version": next(p.version for p in matches.values() if p.key.endswith(".deb")),
-                        "rpm-version": next(p.version for p in matches.values() if p.key.endswith(".rpm"))})
+        outputs["release-version"] = tag.removeprefix("v")
+        for (ext, _), package in matches.items():
+            outputs[f"{ext}-version"] = package.version
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
         for key, value in outputs.items():
             stream.write(f"{key}={value}\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
         stream.write(f"Mirrored the `{channel}` channel with Packagecloud primary `{pinned}`.\n\n"
-                     f"- APT key SHA-256 `{digest(binary)}`\n"
-                     f"- RPM key SHA-256 `{digest(armored)}`\n")
+                     f"- APT key SHA-256 `{digest(binary)}`\n")
+        if not snapshot.config.deb_only:
+            stream.write(f"- RPM key SHA-256 `{digest(armored)}`\n")
 
 
 if __name__ == "__main__":
