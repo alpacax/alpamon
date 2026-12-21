@@ -422,6 +422,12 @@ func TestLocalSudoApproval(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(client.output(t)), &response))
 				assert.False(t, response.Approved)
 				assert.Equal(t, "No Authority", response.Reason)
+
+				req.Type = "check_user"
+				client, _ = startPAMClient(t, am, req)
+				require.NoError(t, json.Unmarshal([]byte(client.output(t)), &classification))
+				assert.False(t, classification.IsAlpconUser)
+				assert.True(t, classification.UnmatchedSession)
 			})
 		})
 	}

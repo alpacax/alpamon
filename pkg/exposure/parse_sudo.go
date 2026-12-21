@@ -168,19 +168,20 @@ type sudoLine struct {
 }
 
 type sudoReader struct {
-	src          systemSource
-	pol          *sudoPolicy
-	host         string
-	walker       includeWalker
-	lines        []sudoLine
-	userAliases  map[string][]sudoWord
-	hostAliases  map[string][]sudoWord
-	runasAliases map[string][]sudoWord
-	cmndAliases  map[string][][]sudoWord
-	userMemo     map[string][]sudoUser
-	hostMemo     map[string][2]bool
-	runasMemo    map[string][]string
-	cmndMemo     map[string][]cmndItem
+	allowDirSlash bool
+	src           systemSource
+	pol           *sudoPolicy
+	host          string
+	walker        includeWalker
+	lines         []sudoLine
+	userAliases   map[string][]sudoWord
+	hostAliases   map[string][]sudoWord
+	runasAliases  map[string][]sudoWord
+	cmndAliases   map[string][][]sudoWord
+	userMemo      map[string][]sudoUser
+	hostMemo      map[string][2]bool
+	runasMemo     map[string][]string
+	cmndMemo      map[string][]cmndItem
 }
 
 func (r *sudoReader) file(name string, depth int, top bool) {
@@ -282,6 +283,9 @@ func (r *sudoReader) line(source, text string, depth int) {
 		}
 		if !strings.HasPrefix(arg, "/") {
 			arg = path.Dir(source) + "/" + arg
+		}
+		if r.allowDirSlash && strings.HasSuffix(d, "dir") {
+			arg = strings.TrimSuffix(arg, "/")
 		}
 		if strings.Contains(arg, "%") || !validPath(arg) {
 			r.pol.global.add(reasonParseError)
@@ -614,12 +618,7 @@ func (r *sudoReader) defaults(text string) {
 	r.pol.global.add(reasonSudoUnsupportedSyntax)
 }
 
-func (r *sudoReader) spec(ln sudoLine) {
-	toks, ok := tokenizeSudo(ln.text)
-	if !ok {
-		r.pol.global.add(reasonParseError)
-		return
-	}
+func (r *sudoReader) specUsers(toks []sudoWord) ([]sudoUser, []sudoWord, bool) {
 	// The user list ends at the first word not preceded by a comma.
 	i := 0
 	for i < len(toks) {
@@ -638,6 +637,16 @@ func (r *sudoReader) spec(ln sudoLine) {
 		break
 	}
 	users, usersOK := r.users(toks[:i], map[string]bool{})
+	return users, toks[i:], usersOK
+}
+
+func (r *sudoReader) spec(ln sudoLine) {
+	toks, ok := tokenizeSudo(ln.text)
+	if !ok {
+		r.pol.global.add(reasonParseError)
+		return
+	}
+	users, rest, usersOK := r.specUsers(toks)
 	rule := sudoRule{source: ln.source, users: users}
 	if !usersOK {
 		// Which accounts the rule covers is unknown: every account is
@@ -645,7 +654,7 @@ func (r *sudoReader) spec(ln sudoLine) {
 		r.pol.global.add(reasonSudoUnsupportedSyntax)
 		return
 	}
-	groups, ok := splitHostGroups(toks[i:])
+	groups, ok := splitHostGroups(rest)
 	if !ok {
 		rule.unsupported = true
 		r.pol.rules = append(r.pol.rules, rule)
