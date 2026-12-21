@@ -111,13 +111,25 @@ The alpamon service must be running with the socket at `/var/run/alpamon/auth.so
 
 ### Where to run sudo
 
-Run `sudo` in the Websh shell or Alpacon command that started your work. Alpacon decides requests that still match that session, including after a plain `su` that keeps the session ID. A process that moves to a separate login session outside the managed group, as can happen with `su -`, follows the host's own sudo rules.
+Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve it. A plain `su` can keep the tracked session ID. In that case, Alpacon still decides the request.
 
 If Alpamon recognizes a managed process but cannot match it to a live session, it refuses sudo even when the host would allow it. This can happen in tmux or screen. Retry in a fresh Websh session or Alpacon command.
 
 On Linux hosts booted with systemd and using cgroup v2, Alpamon can recognize non-root processes that remain in a marked command or Websh cgroup after the session closes or Alpamon restarts. This also applies when Alpamon runs manually or under a renamed unit. A daemon you start by hand from Websh as a regular user loses sudo when the session ends if it stays in that group. Run long-lived daemons in their own systemd units.
 
 If Alpamon cannot mark a group, it remembers the group only until it is removed or Alpamon restarts. If cgroup v2 is unavailable or tracking fails, Alpamon logs one warning per run. Commands and Websh sessions can still start.
+
+Users can deliberately start work outside the managed cgroup. Examples include a separate scope created by `systemd-run --user --scope`, a job scheduled by `cron` or `at`, and a login shell started with `su -`. A process in tmux or screen can also lose its session association. If a process is outside the managed cgroup and Alpamon can no longer match it to a session, the host's own sudo rules apply, subject to the same local checks as a direct login.
+
+For a direct login, Alpamon refuses sudo when it can confirm that the unmodified `/etc/sudoers.d/alpacon` rule is the account's only grant. Even a limited host grant leaves the full package rule in effect.
+
+If Alpamon refuses sudo because you have only the package grant, retry in Websh or run an Alpacon command. The approval plugin displays a link to [Troubleshoot sudo](https://docs.alpacax.com/use/work-sessions/terminal/troubleshoot-sudo/). If PAM refuses the request first, the message depends on your installed version of `alpamon-pam`.
+
+Alpamon checks local sudo policies on Ubuntu 22.04, 24.04 and 26.04, Fedora 45, openSUSE Leap 15.6 and Tumbleweed, and RHEL-family 9 hosts including Rocky Linux 9. It recognizes the standard authselect link for `nsswitch.conf`. For `nsswitch.conf`, `sudo.conf` and `sudoers`, it uses the vendor copy in `/usr/etc` only when the corresponding file is absent from `/etc`. Unreadable files, unresolved groups, edited package rules, custom authentication or group comparison settings and unsupported syntax leave the host's decision in place. The same applies if LDAP, systemd user records or another provider might supply grants or group memberships.
+
+Rocky Linux 9 can enable `sssd.service` and list `sss` in the standard authselect profile before anyone configures SSSD. Neither default counts as a host grant. When `passwd`, `group`, `initgroups` or `sudoers` lists `sss`, Alpamon leaves sudo to the host if it finds an `sssd.conf` in `/etc/sssd` or `/usr/etc/sssd`, an entry in `/etc/sssd/conf.d`, or an NSS or sudo responder that accepts a connection. Alpamon also defers to the host if it cannot verify those checks. Otherwise it checks local grants. It ignores the shared SSSD cache and stale sockets that refuse connections.
+
+An administrator whose only host grant depends on a stale SSSD cache can lose direct sudo when SSSD is unconfigured. Use a local administrator account or root to grant sudo locally or restore SSSD.
 
 With `block_local_sudo` enabled, Alpamon refuses all local sudo requests it receives.
 

@@ -54,7 +54,7 @@ class BundleTests(unittest.TestCase):
         bucket = Mock()
         with patch("publish_release_assets.SOURCE", self.source):
             with self.assertRaisesRegex(ValueError, f"missing {name}"):
-                publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+                publish(bucket, self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
     def test_oversized_object_prevents_any_write(self):
@@ -63,7 +63,7 @@ class BundleTests(unittest.TestCase):
             stream.truncate(MAX_PUT_BYTES + 1)
         bucket = Mock()
         with self.assertRaisesRegex(ValueError, "exceeds the 5 GiB single PUT limit"):
-            publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+            publish(bucket, self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
     def test_extra_file(self):
@@ -93,7 +93,7 @@ class BundleTests(unittest.TestCase):
         bucket = Mock()
         with patch("publish_release_assets.SOURCE", self.source):
             with self.assertRaisesRegex(ValueError, "GitHub release checksum differs"):
-                publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+                publish(bucket, self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
     def test_manifest_and_pointer_follow_verified_assets(self):
@@ -114,8 +114,8 @@ class BundleTests(unittest.TestCase):
             events.append(("pointer", self.release.tag))
             return {"tag_name": self.release.tag, "checksums_sha256": digest(self.manifest)}
 
-        def read_pointer(_bucket, _key, selection, *, rehearsal):
-            self.assertFalse(rehearsal)
+        def read_pointer(_bucket, key, selection):
+            self.assertEqual(key, KEY)
             events.append(("read-pointer", selection["tag_name"]))
 
         bucket.put.side_effect = put
@@ -125,7 +125,7 @@ class BundleTests(unittest.TestCase):
               patch("publish_release_assets.fetch", side_effect=fetch),
               patch("publish_release_assets.advance_pointer", side_effect=pointer),
               patch("publish_release_assets.verify_public_pointer", side_effect=read_pointer)):
-            publish(bucket, "alpamon", self.release, self.bundle, readback, self.github_release)
+            publish(bucket, self.release, self.bundle, readback, self.github_release)
 
         versioned = self.release.assets - set(ALIASES)
         assets = self.release.files - {self.release.manifest}
@@ -139,17 +139,16 @@ class BundleTests(unittest.TestCase):
 
     def test_production_version_floor(self):
         cases = [
-            ("alpamon", "v2.10.1", False), ("alpamon", "v2.11.0-rc.1", False),
-            ("alpamon", "v2.11.0", True), ("alpamon", "v2.12.0-rc.1", True),
-            ("alpamon-rehearsal", "v2.10.0-SNAPSHOT-abcd123.1.1", True),
+            ("v2.10.1", False), ("v2.11.0-rc.1", False),
+            ("v2.11.0", True), ("v2.12.0-rc.1", True),
         ]
-        for prefix, tag, supported in cases:
-            with self.subTest(prefix=prefix, tag=tag):
+        for tag, supported in cases:
+            with self.subTest(tag=tag):
                 bucket = Mock()
                 with patch("publish_release_assets.validate", side_effect=ValueError("Reached bundle validation")) as check:
                     expected = "Reached bundle validation" if supported else "first supported production release v2.11.0"
                     with self.assertRaisesRegex(ValueError, expected):
-                        publish(bucket, prefix, Release(tag), self.bundle, self.bundle.parent, self.github_release)
+                        publish(bucket, Release(tag), self.bundle, self.bundle.parent, self.github_release)
                     self.assertEqual(check.called, supported)
                 self.assertEqual(bucket.mock_calls, [])
 
@@ -160,7 +159,7 @@ class BundleTests(unittest.TestCase):
         with (patch("publish_release_assets.SOURCE", self.source),
               patch("publish_release_assets.fetch", side_effect=AssertionError("Unexpected public read-back"))):
             with self.assertRaisesRegex(ValueError, "v2.11.0 must be published as a GA release"):
-                publish(bucket, "alpamon", self.release, self.bundle, self.bundle.parent, self.github_release)
+                publish(bucket, self.release, self.bundle, self.bundle.parent, self.github_release)
         self.assertEqual(bucket.mock_calls, [])
 
     def test_prerelease_with_unreadable_pointer_never_uploads(self):
@@ -173,14 +172,14 @@ class BundleTests(unittest.TestCase):
               patch("mirror_packages.subprocess.run", return_value=process) as run,
               patch.object(bucket, "put") as put):
             with self.assertRaises(S3Error) as error:
-                publish(bucket, "alpamon", self.release, self.bundle, self.root, self.github_release)
+                publish(bucket, self.release, self.bundle, self.root, self.github_release)
         self.assertEqual(error.exception.code, "AccessDenied")
         self.assertEqual(run.call_args.args[0][2], "get-object")
         run.assert_called_once()
         put.assert_not_called()
 
     def test_prereleases_publish_without_moving_the_stable_pointer(self):
-        for tag, prerelease in [("v2.12.0-rc.1", False), ("v2.12.0", True)]:
+        for tag, prerelease in [("v2.12.0-dev.1", True), ("v2.12.0-rc.1", False), ("v2.12.0", True)]:
             with self.subTest(tag=tag):
                 self.build_bundle(tag, prerelease=prerelease)
                 self.check_prerelease_publish()
@@ -202,13 +201,13 @@ class BundleTests(unittest.TestCase):
         with (patch("publish_release_assets.SOURCE", self.source),
               patch("publish_release_assets.fetch", side_effect=fetch),
               patch("publish_release_assets.verify_public_pointer") as verify_pointer):
-            publish(bucket, "alpamon", self.release, self.bundle, self.root, self.github_release)
+            publish(bucket, self.release, self.bundle, self.root, self.github_release)
         self.assertEqual(bucket.mock_calls[0][0], "s3")
         bucket.s3.assert_called_once()
         self.assertCountEqual([call.args[0] for call in bucket.put.call_args_list], [
             f"alpamon/releases/{self.release.tag}/{name}" for name in self.release.files
         ])
-        verify_pointer.assert_called_once_with(bucket, KEY, stable, rehearsal=False)
+        verify_pointer.assert_called_once_with(bucket, KEY, stable)
 
 
 class WriteOnceTests(unittest.TestCase):
@@ -346,14 +345,6 @@ class PointerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different checksum for v2.11.0"):
             advance_pointer(bucket, KEY, "v2.11.0", OTHER_SHA256)
 
-    def test_rehearsal_updates_to_snapshot_after_412_even_if_older(self):
-        key = "alpamon-rehearsal/latest.json"
-        tag = "v2.10.0-SNAPSHOT-abcd123.1.1"
-        bucket = self.bucket(key, [('"old"', "v2.12.0-SNAPSHOT-abcd123.2.1"), ('"new"', tag)],
-                             [(('--if-none-match', '*'), None), (('--if-match', '"old"'), {})])
-        self.assertEqual(advance_pointer(bucket, key, tag, SHA256, rehearsal=True), self.pointer(tag))
-        self.assertEqual(self.operations(bucket), ["put-object", "get-object"] * 2)
-
     def test_409_retries_conditional_create(self):
         writes = [(('--if-none-match', '*'), S3Error("conflict", code="ConditionalRequestConflict")),
                   (('--if-none-match', '*'), {})]
@@ -401,24 +392,24 @@ class PublicPointerTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def test_dev_and_tag_refs_select_their_own_prefixes(self):
-        for ref, tag, prefix in [
-            ("refs/heads/dev", "v2.10.0-SNAPSHOT-abcd123.1.1", "alpamon-rehearsal"),
-            ("refs/tags/v2.11.0", "v2.11.0", "alpamon"),
-        ]:
-            with self.subTest(ref=ref), TemporaryDirectory() as temp:
-                env = {"GITHUB_REF": ref, "RELEASE_TAG": tag, "PACKAGE_BUCKET": "fixture", "RUNNER_TEMP": temp,
-                       "GITHUB_OUTPUT": str(Path(temp) / "output")}
-                with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
-                      patch("publish_release_assets.publish") as publish, patch("builtins.print")):
-                    main()
-                self.assertEqual(publish.call_args.args[1:3], (prefix, Release(tag)))
-                self.assertEqual((Path(temp) / "output").read_text(encoding="utf-8"), f"prefix={prefix}\ntag={tag}\n")
+    def test_matching_tag_publishes_under_alpamon(self):
+        with TemporaryDirectory() as temp:
+            tag = "v2.11.0"
+            env = {"GITHUB_REF": f"refs/tags/{tag}", "RELEASE_TAG": tag, "PACKAGE_BUCKET": "fixture",
+                   "RUNNER_TEMP": temp, "GITHUB_OUTPUT": str(Path(temp) / "output")}
+            with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
+                  patch("publish_release_assets.publish") as publish, patch("builtins.print")):
+                main()
+            self.assertEqual(publish.call_args.args[1], Release(tag))
+            self.assertEqual((Path(temp) / "output").read_text(encoding="utf-8"), f"prefix=alpamon\ntag={tag}\n")
 
     def test_non_release_ref_is_rejected_before_publishing(self):
-        env = {"GITHUB_REF": "refs/heads/main", "RELEASE_TAG": "v2.11.0", "RUNNER_TEMP": "/unused"}
-        with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
-              patch("publish_release_assets.publish") as publish):
-            with self.assertRaisesRegex(ValueError, "does not match the protected tag"):
-                main()
-        publish.assert_not_called()
+        for ref in ("refs/heads/main", "refs/heads/dev"):
+            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+                env = {"GITHUB_REF": ref, "RELEASE_TAG": "v2.11.0", "RUNNER_TEMP": temp,
+                       "PACKAGE_BUCKET": "fixture", "GITHUB_OUTPUT": str(Path(temp) / "output")}
+                with (patch.dict("os.environ", env), patch("sys.argv", ["publisher", "publish"]),
+                      patch("publish_release_assets.publish") as publish):
+                    with self.assertRaisesRegex(ValueError, "does not match the protected tag"):
+                        main()
+                publish.assert_not_called()

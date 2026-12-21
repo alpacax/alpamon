@@ -231,11 +231,12 @@ func TestSudoGroupLocalPolicy(t *testing.T) {
 					}
 					var check IsAlpconResponse
 					peer.exchange(t, am, "check_user", &check)
-					assert.Equal(t, tc.unmatched, check.UnmatchedSession, "stopped=%t block=%t", stopped, block)
+					wantDenied := tc.unmatched || block
+					assert.Equal(t, wantDenied, check.UnmatchedSession, "stopped=%t block=%t", stopped, block)
 					current = group
 					var approval SudoApprovalResponse
 					peer.exchange(t, am, "sudo_approval", &approval)
-					assert.Equal(t, !tc.unmatched && !block, approval.Approved, "stopped=%t block=%t", stopped, block)
+					assert.Equal(t, !wantDenied, approval.Approved, "stopped=%t block=%t", stopped, block)
 				}
 			}
 		})
