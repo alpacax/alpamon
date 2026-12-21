@@ -19,7 +19,7 @@
 # The smoke tests, Packagecloud upload and package-host publication have not run for that tag. Do not publish it by
 # hand: mark its GitHub release as a prerelease and cut a new tag.
 name: Release
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Mirror {0} {1}', inputs.channel, inputs.tag) || '' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('{0} {1} {2}', github.ref_type == 'tag' && 'Mirror' || 'Skip mirror', inputs.channel, inputs.tag) || '' }}
 
 on:
   push:

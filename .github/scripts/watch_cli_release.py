@@ -9,6 +9,7 @@ from urllib.request import urlopen
 REPO = "repos/alpacax/alpamon"
 WORKFLOW = f"{REPO}/actions/workflows/release.yml"
 INDEX = "https://packages.alpacax.com/apt/cli/dists/any/main/binary-amd64/Packages"
+RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
 
 
 def pages(path):
@@ -20,7 +21,7 @@ def newest_release(repo):
                 if not release["draft"] and not release["prerelease"] and release["tag_name"].startswith("v"))
     latest = max(releases, key=lambda release: release["published_at"])
     tag = latest["tag_name"]
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+    if not RELEASE_TAG.fullmatch(tag):
         raise ValueError(f"Invalid release tag for {repo}")
     return tag, datetime.fromisoformat(latest["published_at"])
 
@@ -46,6 +47,8 @@ def already_requested(tag, published):
     if len(runs) != results[0]["total_count"]:
         raise ValueError("Incomplete release workflow history")
     for run in runs:
+        if not RELEASE_TAG.fullmatch(run["head_branch"]):
+            continue
         title = run["display_title"]
         if title == f"Mirror cli {tag}":
             return True

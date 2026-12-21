@@ -49,9 +49,10 @@ class WatchCLIReleaseTest(unittest.TestCase):
             with self.subTest(status=status):
                 self.index.return_value = BytesIO(INDEX)
                 self.pages[watch.WORKFLOW + "/runs"] = [
-                    {"total_count": 2, "workflow_runs": [{"display_title": "Mirror cli v1.2.0"}]},
+                    {"total_count": 2, "workflow_runs": [{"display_title": "Mirror cli v1.2.0",
+                                                          "head_branch": "v2.12.0"}]},
                     {"total_count": 2, "workflow_runs": [{"display_title": "Mirror cli v1.22.0",
-                                                          "status": status}]},
+                                                          "head_branch": "v2.12.0", "status": status}]},
                 ]
                 watch.main(NOW)
                 self.dispatch.assert_not_called()
@@ -61,7 +62,8 @@ class WatchCLIReleaseTest(unittest.TestCase):
             with self.subTest(channel=channel):
                 self.index.return_value = BytesIO(INDEX)
                 self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 1, "workflow_runs": [
-                    {"display_title": "Release", "id": 42, "created_at": "2026-12-20T19:30:00Z"},
+                    {"display_title": "Release", "head_branch": "v2.11.3", "id": 42,
+                     "created_at": "2026-12-20T19:30:00Z"},
                 ]}]
                 groups = [{"group_name": f"mirror-packages-{channel}"}] if channel else []
                 self.pages["repos/alpacax/alpamon/actions/runs/42/concurrency_groups"] = [
@@ -70,6 +72,15 @@ class WatchCLIReleaseTest(unittest.TestCase):
                 self.dispatch.reset_mock()
                 watch.main(NOW)
                 self.assertEqual(int(channel == "dns"), self.dispatch.call_count)
+
+    def test_branch_dispatch_does_not_count_as_a_mirror(self):
+        self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 3, "workflow_runs": [
+            {"display_title": "Mirror cli v1.22.0", "head_branch": "main"},
+            {"display_title": "Release", "head_branch": "dev", "created_at": PUBLISHED},
+            {"display_title": "Skip mirror cli v1.22.0", "head_branch": "v2.12.0"},
+        ]}]
+        watch.main(NOW)
+        self.dispatch.assert_called_once()
 
     def test_new_release_at_thirty_minutes(self):
         self.pages["repos/alpacax/alpacon-cli/releases"][0].extend([
@@ -81,9 +92,9 @@ class WatchCLIReleaseTest(unittest.TestCase):
             [release("v2.11.2", "2026-12-18T10:17:39Z"), release("v2.11.3")],
         ]
         self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 3, "workflow_runs": [
-            {"display_title": "Release", "created_at": "2026-12-19T12:00:00Z"},
-            {"display_title": "Mirror cli v1.22.01"},
-            {"display_title": "Mirror dns v1.22.0"},
+            {"display_title": "Release", "head_branch": "v2.11.3", "created_at": "2026-12-19T12:00:00Z"},
+            {"display_title": "Mirror cli v1.22.01", "head_branch": "v2.12.0"},
+            {"display_title": "Mirror dns v1.22.0", "head_branch": "v2.12.0"},
         ]}]
         self.index.return_value = BytesIO(INDEX + b"Package: other\nVersion: 1.22.0\n")
         watch.main(NOW)
