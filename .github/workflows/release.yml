@@ -2,8 +2,8 @@
 # `channel` and `--ref` set to the latest release tag on that channel that includes the mirror workflow.
 # The publisher Environment then asks for approval.
 # To wait for a specific Alpamon release, add -f tag=<release-tag>.
-# Once the CLI release is public and its Packagecloud upload has succeeded, dispatch from a protected Alpamon
-# release tag that includes this workflow, with -f channel=cli -f tag=<CLI-release-tag>.
+# watch-cli-release.yml requests the CLI mirror. Rerun a failed request from its original run.
+# To mirror an older CLI release manually, use a protected Alpamon tag and -f channel=cli -f tag=<CLI-release-tag>.
 # A third queued run cancels the pending second run in its channel. Rerun the skipped tag for its probes and manifest check.
 # The later run mirrors the skipped release from Packagecloud without running its tag-specific checks.
 # RPM package checksums in Packagecloud's signed primary metadata are SHA-1, the same check dnf applies.
@@ -19,6 +19,7 @@
 # The smoke tests, Packagecloud upload and package-host publication have not run for that tag. Do not publish it by
 # hand: mark its GitHub release as a prerelease and cut a new tag.
 name: Release
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Mirror {0} {1}', inputs.channel, inputs.tag) || '' }}
 
 on:
   push:
