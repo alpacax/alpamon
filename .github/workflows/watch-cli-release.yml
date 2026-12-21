@@ -1,0 +1,31 @@
+name: Watch CLI releases
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: watch-cli-release
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: github.repository == 'alpacax/alpamon' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the watcher ref
+        run: test "$GITHUB_REF" = refs/heads/main
+      - name: Check out the watcher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check for a new CLI release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/watch_cli_release.py
