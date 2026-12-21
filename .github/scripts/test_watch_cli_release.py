@@ -48,22 +48,47 @@ class WatchCLIReleaseTest(unittest.TestCase):
         for status in ("queued", "waiting", "in_progress", "completed"):
             with self.subTest(status=status):
                 self.index.return_value = BytesIO(INDEX)
+                match = {"display_title": "Mirror cli v1.22.0", "head_branch": "v2.12.0",
+                         "status": status, "conclusion": "success" if status == "completed" else None}
                 self.pages[watch.WORKFLOW + "/runs"] = [
                     {"total_count": 2, "workflow_runs": [{"display_title": "Mirror cli v1.2.0",
                                                           "head_branch": "v2.12.0"}]},
-                    {"total_count": 2, "workflow_runs": [{"display_title": "Mirror cli v1.22.0",
-                                                          "head_branch": "v2.12.0", "status": status}]},
+                    {"total_count": 2, "workflow_runs": [match]},
                 ]
                 watch.main(NOW)
                 self.dispatch.assert_not_called()
 
+    def test_unsuccessful_mirror_requires_a_rerun(self):
+        url = "https://github.com/alpacax/alpamon/actions/runs/123"
+        for conclusion in ("failure", "cancelled", "rejected", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                self.index.return_value = BytesIO(INDEX)
+                self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 2, "workflow_runs": [
+                    {"display_title": "Release", "head_branch": "v2.11.3", "id": 42,
+                     "created_at": PUBLISHED, "status": "queued"},
+                    {"display_title": "Mirror cli v1.22.0", "head_branch": "v2.12.0", "status": "completed",
+                     "conclusion": conclusion, "html_url": url},
+                ]}]
+                self.pages["repos/alpacax/alpamon/actions/runs/42/concurrency_groups"] = [
+                    {"concurrency_groups": []},
+                ]
+                with self.assertRaises(RuntimeError) as error:
+                    watch.main(NOW)
+                self.assertIn("v1.22.0", str(error.exception))
+                self.assertIn(url, str(error.exception))
+                self.assertIn("maintainer must rerun", str(error.exception))
+                self.dispatch.assert_not_called()
+
     def test_legacy_dispatch_after_publication(self):
-        for channel in ("cli", None, "dns"):
-            with self.subTest(channel=channel):
+        for status, channel, dispatches in (
+            ("in_progress", "cli", 0), ("queued", None, 0), ("in_progress", "dns", 1),
+            ("completed", "cli", 1), ("completed", None, 1),
+        ):
+            with self.subTest(status=status, channel=channel):
                 self.index.return_value = BytesIO(INDEX)
                 self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 1, "workflow_runs": [
                     {"display_title": "Release", "head_branch": "v2.11.3", "id": 42,
-                     "created_at": "2026-12-20T19:30:00Z"},
+                     "created_at": "2026-12-20T19:30:00Z", "status": status},
                 ]}]
                 groups = [{"group_name": f"mirror-packages-{channel}"}] if channel else []
                 self.pages["repos/alpacax/alpamon/actions/runs/42/concurrency_groups"] = [
@@ -71,7 +96,7 @@ class WatchCLIReleaseTest(unittest.TestCase):
                 ]
                 self.dispatch.reset_mock()
                 watch.main(NOW)
-                self.assertEqual(int(channel == "dns"), self.dispatch.call_count)
+                self.assertEqual(dispatches, self.dispatch.call_count)
 
     def test_branch_dispatch_does_not_count_as_a_mirror(self):
         self.pages[watch.WORKFLOW + "/runs"] = [{"total_count": 3, "workflow_runs": [

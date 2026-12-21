@@ -46,13 +46,18 @@ def already_requested(tag, published):
     runs = [run for page in results for run in page["workflow_runs"]]
     if len(runs) != results[0]["total_count"]:
         raise ValueError("Incomplete release workflow history")
-    for run in runs:
-        if not RELEASE_TAG.fullmatch(run["head_branch"]):
-            continue
-        title = run["display_title"]
-        if title == f"Mirror cli {tag}":
+    tag_runs = [run for run in runs if RELEASE_TAG.fullmatch(run["head_branch"])]
+    for run in tag_runs:
+        if run["display_title"] == f"Mirror cli {tag}":
+            if run["status"] == "completed" and run["conclusion"] != "success":
+                raise RuntimeError(f"CLI mirror for {tag} ended with {run['conclusion']}. "
+                                   f"A maintainer must rerun {run['html_url']}")
             return True
-        if title != "Release" or datetime.fromisoformat(run["created_at"]) < published:
+
+    for run in tag_runs:
+        if run["display_title"] != "Release" or datetime.fromisoformat(run["created_at"]) < published:
+            continue
+        if run["status"] == "completed":
             continue
         # Older release tags omit the inputs from the title. A queued job may have no group yet.
         groups = pages(f"{REPO}/actions/runs/{run['id']}/concurrency_groups")
