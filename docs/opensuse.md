@@ -32,7 +32,11 @@ Leap keeps that file at `/etc/sudoers`; Tumbleweed ships it as `/usr/etc/sudoers
 
 Accounts Alpacon provisions get `sudo` from `alpamon-pam` (see PAM module below), not from `wheel`. The package's install script writes `/etc/sudoers.d/alpacon`, which lets `alpacon` group members pass the sudoers check and, with its `Defaults:%alpacon !targetpw` line, has them authenticate as themselves, so SUSE's `targetpw` default does not reach them. The same script adds `pam_alpamon.so` to `/etc/pam.d/sudo` and the approval plugin to `/etc/sudo.conf`, so installing the package is the whole prerequisite—Alpacon accounts need no other sudoers change.
 
-Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve it. A plain `su` can keep the tracked session ID. In that case, Alpacon still decides the request. A process that leaves the tracked session needs a host grant for sudo. This can happen with `su -`, tmux or screen. If Alpamon still recognizes a managed process but cannot match it to a session, it refuses the request.
+Run `sudo` directly in the Websh shell or Alpacon command so Alpacon can approve it. A plain `su` can keep the tracked session ID. In that case, Alpacon still decides the request.
+
+Alpamon refuses a non-root request from a recognized managed process with no matching live session, even with a host grant. On systemd hosts using cgroup v2, this includes processes that remain in a marked Websh or command cgroup after session close or agent restart. If this happens in tmux or screen, retry in a fresh Websh session or Alpacon command. See [Where to run sudo](../README.md#where-to-run-sudo).
+
+A process outside the managed group that no longer matches a session follows the same local checks as a direct login. This can happen with `su -`.
 
 On Leap and Tumbleweed, Alpamon refuses direct sudo requests when the package supplies the account's only possible grant. For `nsswitch.conf`, `sudo.conf` and `sudoers`, Alpamon uses the vendor copy in `/usr/etc` only when the corresponding file is absent from `/etc`. An unreadable file or unresolved group leaves the host decision in place. With `block_local_sudo` enabled, Alpamon refuses every local sudo request it receives.
 
