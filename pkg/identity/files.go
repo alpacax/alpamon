@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
 const materialDirName = "identity"
@@ -33,7 +35,7 @@ func openProtectedFiles(root string) (*os.Root, error) {
 	if err != nil {
 		return nil, errors.Join(err, files.Close())
 	}
-	if err := syncDirectory(root); err != nil {
+	if err := utils.SyncDirectory(root); err != nil {
 		return nil, errors.Join(err, files.Close())
 	}
 	return files, nil
@@ -99,5 +101,5 @@ func writeProtectedFile(root *os.Root, name string, write func(*os.File) error) 
 	if err := commitProtectedFile(root, temp, name); err != nil {
 		return fmt.Errorf("commit protected identity file: %w", err)
 	}
-	return syncDirectory(root.Name())
+	return utils.SyncDirectory(root.Name())
 }

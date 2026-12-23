@@ -19,6 +19,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
@@ -454,7 +455,7 @@ func (s *Store) prepareReserved(ctx context.Context, row *ent.IdentityRecord) (*
 			clear(material)
 			return nil, nil, err
 		}
-	} else if err := syncDirectory(s.files.Name()); err != nil {
+	} else if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		clear(material)
 		return nil, nil, fmt.Errorf("sync recovered proof material: %w", err)
 	}
@@ -534,7 +535,7 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 }
 
 func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte) (*ent.IdentityRecord, error) {
-	if err := syncDirectory(s.files.Name()); err != nil {
+	if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		return nil, fmt.Errorf("sync registration body: %w", err)
 	}
 	digest := sha256.Sum256(body)

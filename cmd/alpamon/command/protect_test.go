@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -132,7 +133,9 @@ func TestAHandoffReachesTheConfiguration(t *testing.T) {
 			assert.True(t, saved.Key == secret)
 			info, err := os.Stat(settings.ConfigPath)
 			require.NoError(t, err)
-			assert.Zero(t, info.Mode().Perm()&0o077)
+			if runtime.GOOS != "windows" { // it has no such bits, and the directory limits access
+				assert.Zero(t, info.Mode().Perm()&0o077)
+			}
 		})
 	}
 }

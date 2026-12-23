@@ -517,13 +517,19 @@ func copyInstallation(t *testing.T, path string) string {
 		}
 		target := filepath.Join(to, relative)
 		if entry.IsDir() {
-			return os.Mkdir(target, info.Mode().Perm())
+			if err := os.Mkdir(target, info.Mode().Perm()); err != nil {
+				return err
+			}
+			return copySecurity(name, target)
 		}
 		data, err := os.ReadFile(name)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(target, data, info.Mode().Perm())
+		if err := os.WriteFile(target, data, info.Mode().Perm()); err != nil {
+			return err
+		}
+		return copySecurity(name, target)
 	}))
 	return filepath.Join(to, filepath.Base(path))
 }

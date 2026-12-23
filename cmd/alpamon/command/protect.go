@@ -90,7 +90,7 @@ func adopt(ctx context.Context, store *identity.Store, path string, handoff iden
 	if err := saveCredentials(path, handoff); err != nil {
 		return err
 	}
-	err := syncDirectory(filepath.Dir(path))
+	err := utils.SyncDirectory(filepath.Dir(path))
 	if err == nil {
 		err = store.FinishHandoff(ctx, handoff.ServerID)
 	}
@@ -98,16 +98,6 @@ func adopt(ctx context.Context, store *identity.Store, path string, handoff iden
 		log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
 	}
 	return nil
-}
-
-// syncDirectory makes the last rename in dir last. Windows has no such call, so
-// there the next start confirms the file by reading it.
-func syncDirectory(dir string) error {
-	directory, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
 }
 
 func newPrimaryLink(store *identity.Store, session *scheduler.Session, settings config.Settings, restart func()) *primary.Runtime {

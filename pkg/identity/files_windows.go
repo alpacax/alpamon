@@ -116,6 +116,3 @@ func commitProtectedFile(root *os.Root, tmp, name string) error {
 	}
 	return windows.MoveFileEx(source, destination, windows.MOVEFILE_WRITE_THROUGH)
 }
-
-// Windows waits for the rename in commitProtectedFile to finish on disk.
-func syncDirectory(string) error { return nil }

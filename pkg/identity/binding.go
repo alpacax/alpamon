@@ -12,6 +12,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
 // maxProposals bounds the keys kept between two admissions.
@@ -428,7 +429,7 @@ func (s *Store) purge(ctx context.Context) error {
 		if err := s.files.Remove(row.ID + ".material"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := syncDirectory(s.files.Name()); err != nil {
+		if err := utils.SyncDirectory(s.files.Name()); err != nil {
 			return fmt.Errorf("sync deleted proof material: %w", err)
 		}
 		if err := s.client.IdentityRecord.DeleteOne(row).Exec(ctx); err != nil {
