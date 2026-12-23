@@ -123,12 +123,17 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		HandshakeTimeout: handshakeTimeout,
 		TLSClientConfig:  websocketTLSConfig(),
 	}
+	grant, err := ChildGrant(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to connect Websh server: %w", err)
+	}
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
-	conn, _, err := bounded.DialContext(ctx, sanitizedURL, pc.requestHeader)
+	conn, _, err := bounded.DialContext(ctx, sanitizedURL, grant.Apply(pc.requestHeader))
 	finish()
 	if err != nil {
 		return fmt.Errorf("failed to connect Websh server: %w", err)
 	}
+	closeWithGrant(ctx, grant, conn)
 	pc.installConn(ctx, conn)
 
 	shell, args := resolveShell(pc.shell, loadValidShells())
@@ -661,6 +666,10 @@ func (pc *PtyClient) recovery(ctx context.Context) error {
 	}
 
 	return retry.Retry(retryCtx, b, func() error {
+		// The request below cannot be canceled, so do not let it wait for a grant.
+		if _, err := ChildGrant(retryCtx); err != nil {
+			return err
+		}
 		data := map[string]any{
 			"session": pc.sessionID,
 		}
@@ -693,13 +702,18 @@ func (pc *PtyClient) recovery(ctx context.Context) error {
 			HandshakeTimeout: handshakeTimeout,
 			TLSClientConfig:  websocketTLSConfig(),
 		}
+		grant, err := ChildGrant(retryCtx)
+		if err != nil {
+			return err
+		}
 		bounded, finish := wsclient.Abortable(retryCtx, &dialer) // the recovery deadline also ends a handshake in flight
-		conn, _, err := bounded.DialContext(retryCtx, sanitizedURL, pc.requestHeader)
+		conn, _, err := bounded.DialContext(retryCtx, sanitizedURL, grant.Apply(pc.requestHeader))
 		finish()
 		if err != nil {
 			log.Warn().Err(err).Msg("Websh reconnect failed.")
 			return err
 		}
+		closeWithGrant(ctx, grant, conn)
 
 		// Close the replaced conn: its fd would leak otherwise, and a reader still blocked on a silently dead conn must be forced onto the new one.
 		if old := pc.installConn(ctx, conn); old != nil {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/signing"
@@ -67,7 +68,19 @@ func InitSession() *Session {
 	return session
 }
 
+// CheckSession waits until Alpacon answers for this server and reports whether
+// it is commissioned. It ends the process when ctx ends first.
 func (session *Session) CheckSession(ctx context.Context) bool {
+	commissioned, err := session.WaitCommissioned(ctx)
+	if err != nil {
+		log.Error().Msg("Session check cancelled or timed out.")
+		os.Exit(1)
+	}
+	return commissioned
+}
+
+// WaitCommissioned is CheckSession for a caller that outlives a canceled ctx.
+func (session *Session) WaitCommissioned(ctx context.Context) (bool, error) {
 	timeout := 0 * time.Second
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, MaxRetryTimeout)
 	defer cancel()
@@ -75,8 +88,7 @@ func (session *Session) CheckSession(ctx context.Context) bool {
 	for {
 		select {
 		case <-ctxWithTimeout.Done():
-			log.Error().Msg("Session check cancelled or timed out.")
-			os.Exit(1)
+			return false, ctxWithTimeout.Err()
 		case <-time.After(timeout):
 			resp, statusCode, err := session.Get(checkSessionURL, 5*time.Second)
 			if err != nil || statusCode != http.StatusOK {
@@ -88,7 +100,7 @@ func (session *Session) CheckSession(ctx context.Context) bool {
 					log.Debug().Err(err).Msgf("Failed to unmarshal JSON, will try again in %ds.", int(timeout.Seconds()))
 				} else {
 					if commissioned, ok := response["commissioned"].(bool); ok {
-						return commissioned
+						return commissioned, nil
 					}
 				}
 			}
@@ -172,7 +184,12 @@ func (session *Session) doWithHeader(req *http.Request, timeout time.Duration, p
 	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	defer cancel()
 
+	grant, err := agentlease.Agent.Wait(ctx)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	req = req.WithContext(ctx)
+	req.Header = grant.Apply(req.Header)
 
 	req.Header.Set("Authorization", session.Authorization)
 	req.Header.Set("User-Agent", utils.GetUserAgent("alpamon"))
@@ -315,6 +332,11 @@ func (session *Session) MultipartRequest(ctx context.Context, rawURL string, bod
 	req.ContentLength = contentLength
 
 	if utils.IsServerURL(target, server) {
+		grant, err := agentlease.Agent.Wait(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		req.Header = grant.Apply(req.Header)
 		req.Header.Set("Authorization", session.Authorization)
 	}
 	req.Header.Set("User-Agent", utils.GetUserAgent("alpamon"))

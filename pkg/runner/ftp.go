@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -49,6 +50,7 @@ func NewFtpClient(data FtpConfigData) *FtpClient {
 		"Origin":     {data.ServerURL},
 		"User-Agent": {utils.GetUserAgent("alpamon")},
 	}
+	maps.Copy(headers, data.Header)
 
 	homeDir, err := utils.TransferPath(data.HomeDirectory, false)
 	if err != nil {

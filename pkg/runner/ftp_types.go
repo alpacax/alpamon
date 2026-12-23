@@ -53,6 +53,8 @@ type FtpConfigData struct {
 	// CaCertPEM contains the trust bundle read by the agent.
 	CaCertPEM  []byte
 	Connection FtpConnectionConfig
+	// Header authorizes the session of a protected installation.
+	Header http.Header
 }
 
 type FtpData struct {
@@ -272,6 +274,8 @@ type FtpWorkerConfig struct {
 	URL        string
 	CaCertPEM  []byte
 	Connection FtpConnectionConfig
+	// Header is set only for a protected installation.
+	Header http.Header `json:",omitempty"`
 }
 
 // ErrFtpProxyConfig reports an unusable proxy setting without its value, which can carry credentials.

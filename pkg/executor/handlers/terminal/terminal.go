@@ -202,6 +202,11 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 		cmd.ExtraFiles = []*os.File{socket}
 		settings.Connection = runner.FtpConnectionConfig{ProxySocket: true}
 	}
+	grant, err := runner.ChildGrant(ctx)
+	if err != nil {
+		return 1, fmt.Sprintf("openftp: Failed to prepare connection settings. %v", err), nil
+	}
+	settings.Header = grant.Apply(nil)
 	payload, _ := json.Marshal(settings)
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.SysProcAttr = sysProcAttr
@@ -218,8 +223,10 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 	// signals only the main agent, so without this an `alpamon ftp` child would be
 	// orphaned across a restart.
 	done := runner.RegisterFtpWorker(args.SessionID, cmd)
+	forget := runner.StopFtpWorkerWithGrant(grant, args.SessionID, cmd)
 	go func() {
 		_ = cmd.Wait()
+		forget()
 		close(done)
 		runner.UnregisterFtpWorker(args.SessionID, cmd)
 	}()

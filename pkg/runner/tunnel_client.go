@@ -367,8 +367,12 @@ func (tc *TunnelClient) connect(ctx context.Context) error {
 		return c, nil
 	}
 
+	grant, err := ChildGrant(dialCtx)
+	if err != nil {
+		return fmt.Errorf("failed to connect to tunnel server: %w", err)
+	}
 	bounded, finish := wsclient.Abortable(dialCtx, &dialer)
-	conn, resp, err := bounded.DialContext(dialCtx, target, tc.requestHeader)
+	conn, resp, err := bounded.DialContext(dialCtx, target, grant.Apply(tc.requestHeader))
 	finish()
 	if !unwatch() || dialCtx.Err() != nil {
 		if conn != nil {
@@ -382,7 +386,7 @@ func (tc *TunnelClient) connect(ctx context.Context) error {
 	if err != nil {
 		err = sanitizeURLError(err)
 		if resp != nil {
-			err = &handshakeError{StatusCode: resp.StatusCode, Err: err}
+			err = &HandshakeError{StatusCode: resp.StatusCode, Err: err}
 		}
 		return fmt.Errorf("failed to connect to tunnel server: %w", err)
 	}
@@ -404,6 +408,7 @@ func (tc *TunnelClient) connect(ctx context.Context) error {
 	}
 	tc.wsConn = conn
 	tc.session = session
+	closeWithGrant(tc.ctx, grant, conn)
 	log.Debug().Msgf("Tunnel smux session established for %s.", tc.sessionID)
 	return nil
 }

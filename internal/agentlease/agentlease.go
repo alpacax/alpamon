@@ -1,0 +1,210 @@
+// Package agentlease holds the authority that the primary connection of a
+// protected installation gives to every other request the agent makes. An
+// installation that never calls Protect sends no lease and never waits for one.
+package agentlease
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const (
+	FingerprintHeader = "Alpacon-Host-Fingerprint"
+	LeaseHeader       = "Alpacon-Agent-Lease"
+	ChallengeHeader   = "Alpacon-Identity-Challenge"
+	KeyHeader         = "Alpacon-Identity-Key"
+	ProofHeader       = "Alpacon-Identity-Proof"
+	SourceHeader      = "Alpacon-Identity-Source"
+)
+
+// ErrNoGrant means a protected installation has no live primary connection.
+var ErrNoGrant = errors.New("the primary connection to Alpacon has no live grant")
+
+// Agent is the lease of this process.
+var Agent = &Lease{}
+
+// Strip removes everything that proves this installation from header.
+func Strip(header http.Header) {
+	for _, name := range []string{FingerprintHeader, LeaseHeader, ChallengeHeader, KeyHeader, ProofHeader, SourceHeader} {
+		header.Del(name)
+	}
+}
+
+// Lease tracks the current grant.
+type Lease struct {
+	mu        sync.Mutex
+	protected bool
+	grant     *Grant
+	// installed is closed and replaced when a grant is installed.
+	installed chan struct{}
+}
+
+// Grant is the authority of one primary connection. The nil Grant belongs to an
+// unprotected installation and never ends.
+type Grant struct {
+	mu          sync.Mutex
+	fingerprint string
+	lease       string
+	deadline    time.Time
+	done        chan struct{}
+	ended       bool
+	next        int
+	onEnd       map[int]func()
+}
+
+// Protect makes every request need a grant. It cannot be undone.
+func (l *Lease) Protect() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.protected = true
+	if l.installed == nil {
+		l.installed = make(chan struct{})
+	}
+}
+
+// Protected reports whether requests need a grant.
+func (l *Lease) Protected() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.protected
+}
+
+// Install makes a new grant current and ends the previous one.
+func (l *Lease) Install(fingerprint, lease string, deadline time.Time) *Grant {
+	grant := &Grant{
+		fingerprint: fingerprint, lease: lease, deadline: deadline,
+		done: make(chan struct{}), onEnd: make(map[int]func()),
+	}
+	l.mu.Lock()
+	previous := l.grant
+	l.grant = grant
+	installed := l.installed
+	l.installed = make(chan struct{})
+	l.mu.Unlock()
+	previous.End()
+	if installed != nil {
+		close(installed)
+	}
+	return grant
+}
+
+// Current returns the live grant. It is nil without an error when the
+// installation is not protected.
+func (l *Lease) Current() (*Grant, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.protected {
+		return nil, nil
+	}
+	if l.grant == nil || !l.grant.Live() {
+		return nil, ErrNoGrant
+	}
+	return l.grant, nil
+}
+
+// Wait returns the live grant, waiting for one until ctx ends.
+func (l *Lease) Wait(ctx context.Context) (*Grant, error) {
+	for {
+		l.mu.Lock()
+		installed := l.installed
+		l.mu.Unlock()
+		grant, err := l.Current()
+		if err == nil {
+			return grant, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ErrNoGrant, ctx.Err())
+		case <-installed:
+		}
+	}
+}
+
+// Live reports whether the grant still gives authority.
+func (g *Grant) Live() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.ended && time.Now().Before(g.deadline)
+}
+
+// Extend moves the deadline of a grant that is still live.
+func (g *Grant) Extend(deadline time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ended || !time.Now().Before(g.deadline) {
+		return false
+	}
+	g.deadline = deadline
+	return true
+}
+
+// End retires the grant for good and runs its OnEnd functions.
+func (g *Grant) End() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.ended {
+		g.mu.Unlock()
+		return
+	}
+	g.ended = true
+	close(g.done)
+	callbacks := g.onEnd
+	g.onEnd = nil
+	g.mu.Unlock()
+	for _, callback := range callbacks {
+		callback()
+	}
+}
+
+// Done is closed when the grant ends. It is nil for the nil Grant.
+func (g *Grant) Done() <-chan struct{} {
+	if g == nil {
+		return nil
+	}
+	return g.done
+}
+
+// OnEnd runs end once when the grant ends, or now if it already has. The
+// returned function forgets it. end must not block.
+func (g *Grant) OnEnd(end func()) (forget func()) {
+	if g == nil {
+		return func() {}
+	}
+	g.mu.Lock()
+	if g.ended {
+		g.mu.Unlock()
+		end()
+		return func() {}
+	}
+	defer g.mu.Unlock()
+	id := g.next
+	g.next++
+	g.onEnd[id] = end
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		delete(g.onEnd, id)
+	}
+}
+
+// Apply returns header with the lease added. The argument is not changed.
+func (g *Grant) Apply(header http.Header) http.Header {
+	if g == nil {
+		return header
+	}
+	header = header.Clone()
+	if header == nil {
+		header = make(http.Header)
+	}
+	header.Set(FingerprintHeader, g.fingerprint)
+	header.Set(LeaseHeader, g.lease)
+	return header
+}

@@ -3,8 +3,10 @@ package runner
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -47,21 +49,35 @@ const (
 	handshakeTimeout = 45 * time.Second
 )
 
-// handshakeError carries the HTTP status a rejected WebSocket handshake came
+// HandshakeError carries the HTTP status a rejected WebSocket handshake came
 // back with. gorilla/websocket reports every rejected handshake as the same
 // websocket.ErrBadHandshake and hands the response to the caller separately,
 // so without keeping the status a 401 is indistinguishable from a refused
 // TCP connection.
-type handshakeError struct {
+type HandshakeError struct {
 	StatusCode int
+	// Code and RetryAfter are set when the refusal names them.
+	Code       string
+	RetryAfter string
 	Err        error
 }
 
-func (e *handshakeError) Error() string {
+func newHandshakeError(resp *http.Response, err error) *HandshakeError {
+	refusal := &HandshakeError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"), Err: err}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if resp.Body != nil && json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&body) == nil {
+		refusal.Code = body.Code
+	}
+	return refusal
+}
+
+func (e *HandshakeError) Error() string {
 	return fmt.Sprintf("%v (HTTP %d)", e.Err, e.StatusCode)
 }
 
-func (e *handshakeError) Unwrap() error { return e.Err }
+func (e *HandshakeError) Unwrap() error { return e.Err }
 
 // isAuthRejection reports whether err is a handshake the server refused on
 // the agent's credentials rather than one it could not serve: unauthorized,
@@ -69,7 +85,7 @@ func (e *handshakeError) Unwrap() error { return e.Err }
 // and every transport error, is treated as a server that is temporarily
 // unwell and keeps the ordinary backoff.
 func isAuthRejection(err error) bool {
-	var handshake *handshakeError
+	var handshake *HandshakeError
 	if !errors.As(err, &handshake) {
 		return false
 	}
@@ -98,8 +114,8 @@ func websocketTLSConfig() *tls.Config {
 }
 
 // dialWebsocket opens one connection to url. A handshake the server answered
-// and rejected comes back as a *handshakeError, so the caller can tell a
-// refused credential from an unreachable server. Only the status is kept:
+// and rejected comes back as a *HandshakeError, so the caller can tell a
+// refused credential from an unreachable server. Only what HandshakeError names is kept:
 // the response also carries the request, and with it the Authorization
 // header, which has no business travelling with an error.
 //
@@ -120,7 +136,7 @@ func dialWebsocket(ctx context.Context, url string, header http.Header) (*websoc
 		if resp == nil {
 			return nil, err
 		}
-		return nil, &handshakeError{StatusCode: resp.StatusCode, Err: err}
+		return nil, newHandshakeError(resp, err)
 	}
 
 	return conn, nil

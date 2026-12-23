@@ -164,12 +164,17 @@ func (pc *PtyClient) initializeSession(ctx context.Context) error {
 		HandshakeTimeout: handshakeTimeout,
 		TLSClientConfig:  websocketTLSConfig(),
 	}
+	grant, err := ChildGrant(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to connect Websh server: %w", err)
+	}
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
-	pc.conn, _, err = bounded.DialContext(ctx, sanitizedURL, pc.requestHeader)
+	pc.conn, _, err = bounded.DialContext(ctx, sanitizedURL, grant.Apply(pc.requestHeader))
 	finish()
 	if err != nil {
 		return fmt.Errorf("failed to connect Websh server: %w", err)
 	}
+	closeWithGrant(ctx, grant, pc.conn)
 
 	// Build command line
 	shell, args := resolveShell(pc.shell, loadValidShells())

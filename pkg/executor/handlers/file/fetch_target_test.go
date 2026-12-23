@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/rs/zerolog"
@@ -178,4 +180,37 @@ func TestFetchFromURL_RedirectCarriesTheKeyOnlyOnTheServer(t *testing.T) {
 			assert.Equal(t, tc.want, <-hits)
 		})
 	}
+}
+
+func TestFetchFromURL_CarriesTheLeaseOnlyToTheServer(t *testing.T) {
+	hits := make(chan string, 4)
+	record := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { hits <- r.Header.Get(agentlease.LeaseHeader) })
+	other := httptest.NewServer(record)
+	t.Cleanup(other.Close)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/away" {
+			http.Redirect(w, r, other.URL, http.StatusFound)
+			return
+		}
+		record(w, r)
+	}))
+	t.Cleanup(server.Close)
+	settings, agent := config.GlobalSettings, agentlease.Agent
+	t.Cleanup(func() { config.GlobalSettings, agentlease.Agent = settings, agent })
+	config.GlobalSettings.ServerURL = server.URL
+	h := NewFileHandler(common.NewMockCommandExecutor(t), nil)
+	fetch := func(target string) string {
+		body, err := h.fetchFromURL(t.Context(), target)
+		require.NoError(t, err)
+		_ = body.Close()
+		return <-hits
+	}
+
+	agentlease.Agent = &agentlease.Lease{}
+	assert.Empty(t, fetch("/file"))
+	agentlease.Agent.Protect()
+	agentlease.Agent.Install("vector", "id.secret", time.Now().Add(time.Minute))
+	assert.Equal(t, "id.secret", fetch("/file"))
+	assert.Empty(t, fetch("/away"))
+	assert.Empty(t, fetch(other.URL))
 }
