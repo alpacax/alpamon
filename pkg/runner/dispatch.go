@@ -202,22 +202,15 @@ func waitForJournal[T any](slow *atomic.Bool, use func() (T, error)) (value T, e
 }
 
 // startWhileLive checks the grant again before a process of a command is prepared
-// and right before each attempt to launch it. Once one runs, the command has started
-// and runs to its end.
+// and right before each attempt to launch it. Once one runs that is not a probe, the
+// command has started and runs to its end.
 func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Context {
 	if grant == nil {
 		return ctx
 	}
 	ctx = agentlease.WithGrant(ctx, grant)
 	guard, check := common.ProcessStartGuardFromContext(ctx), common.ProcessLaunchCheckFromContext(ctx)
-	observe := common.ProcessObserverFromContext(ctx)
 	work := ctx
-	ctx = common.WithProcessObserver(ctx, func(commandID string, pid int) {
-		agentlease.Started(work)
-		if observe != nil {
-			observe(commandID, pid)
-		}
-	})
 	ctx = common.WithProcessLaunchCheck(ctx, func() error {
 		if check != nil {
 			if err := check(); err != nil {

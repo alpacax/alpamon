@@ -219,7 +219,10 @@ func (g *Grant) Apply(header http.Header) http.Header {
 	return header
 }
 
-type workKey struct{}
+type (
+	workKey  struct{}
+	probeKey struct{}
+)
 
 // work is what one command does under its grant.
 type work struct {
@@ -249,9 +252,23 @@ func CheckStart(ctx context.Context) error {
 	return nil
 }
 
-// Started records that the work of ctx has started.
+// Probe returns ctx for a process that only reads. Like any other it needs a live
+// connection to start, but the work has not started because of it.
+func Probe(ctx context.Context) context.Context {
+	if FromContext(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, probeKey{}, true)
+}
+
+// IsProbe reports whether a process of ctx only reads.
+func IsProbe(ctx context.Context) bool {
+	return ctx.Value(probeKey{}) != nil
+}
+
+// Started records that the work of ctx has started, unless ctx is a probe.
 func Started(ctx context.Context) {
-	if w, _ := ctx.Value(workKey{}).(*work); w != nil {
+	if w, _ := ctx.Value(workKey{}).(*work); w != nil && !IsProbe(ctx) {
 		w.started.Store(true)
 	}
 }
@@ -259,7 +276,7 @@ func Started(ctx context.Context) {
 // Begin starts the work of ctx. Call it right before the first change that the agent
 // makes itself, and only on a path that makes one: after it, a process of the command
 // starts even if the connection has ended. A path that only starts processes leaves
-// the check to their start.
+// the check to their start, which begins the work unless the process is a Probe.
 func Begin(ctx context.Context) error {
 	if err := CheckStart(ctx); err != nil {
 		return err

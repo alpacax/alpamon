@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -96,4 +98,22 @@ func TestOriginOnlyAuthorization(t *testing.T) {
 	via := make([]*http.Request, 10)
 	via[0] = origin
 	assert.Error(t, OriginOnlyAuthorization(req, via))
+}
+
+func TestHostOnlyURLError(t *testing.T) {
+	for _, location := range []string{"https://storage.example:port/secret-path?sig=secret-sig", "ftp://storage.example/secret-path?sig=secret-sig"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(server.Close)
+		_, err := server.Client().Get(server.URL + "/secret-path?sig=secret-sig")
+		require.Error(t, err)
+		err = HostOnlyURLError(err)
+		assert.Contains(t, err.Error(), "Get ")
+		assert.NotContains(t, err.Error(), "secret")
+	}
+	err := errors.New("another error")
+	assert.Same(t, err, HostOnlyURLError(err))
+	assert.NoError(t, WithoutLocation(nil))
 }

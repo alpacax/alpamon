@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -33,7 +34,7 @@ func (s *IptablesBackend) Name() string {
 
 // Detect checks if iptables is available
 func (s *IptablesBackend) Detect(ctx context.Context) bool {
-	exitCode, _, _ := s.executor.RunWithTimeout(ctx, 5*time.Second, "which", "iptables")
+	exitCode, _, _ := s.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "which", "iptables")
 	return exitCode == 0
 }
 
@@ -122,7 +123,7 @@ func (s *IptablesBackend) DeleteRule(ctx context.Context, ruleID, chainName stri
 	}
 
 	// Get current rules to find the one to delete
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "iptables", "-L", chainName, "--line-numbers", "-n", "-v")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "iptables", "-L", chainName, "--line-numbers", "-n", "-v")
 	if err != nil {
 		return fmt.Errorf("failed to list iptables rules: %w", err)
 	}
@@ -196,8 +197,7 @@ func (s *IptablesBackend) DeleteChain(ctx context.Context, chainName string) err
 
 // ListRules returns all rules in a chain
 func (s *IptablesBackend) ListRules(ctx context.Context, chainName string) ([]common.FirewallRule, error) {
-	args := []string{"iptables-save"}
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", args[0], args[1:]...)
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "iptables-save")
 	if err != nil {
 		return nil, fmt.Errorf("failed to run iptables-save: %w", err)
 	}
@@ -360,7 +360,7 @@ func (s *IptablesBackend) ReorderChains(ctx context.Context, chainNames []string
 	log.Debug().Msg("Starting iptables chain reordering")
 
 	// Get current INPUT chain rules
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "iptables", "-L", "INPUT", "--line-numbers", "-n")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "iptables", "-L", "INPUT", "--line-numbers", "-n")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list INPUT chain rules: %w", err)
 	}
@@ -444,7 +444,7 @@ func (s *IptablesBackend) ReorderRules(ctx context.Context, chainName string, ru
 
 // Backup creates a backup of current firewall state
 func (s *IptablesBackend) Backup(ctx context.Context) (string, error) {
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "iptables-save")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "iptables-save")
 	if err != nil {
 		return "", fmt.Errorf("failed to run iptables-save: %w", err)
 	}
@@ -463,6 +463,9 @@ func (s *IptablesBackend) Restore(ctx context.Context, backup string) error {
 
 	log.Warn().Msg("Restoring iptables backup")
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return err
+	}
 	// Write backup to temp file
 	tmpFile := fmt.Sprintf("/tmp/iptables-backup-%d-%d.rules", os.Getpid(), time.Now().UnixNano())
 	f, err := os.OpenFile(tmpFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)

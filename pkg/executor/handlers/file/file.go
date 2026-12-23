@@ -658,7 +658,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	if err != nil {
 		// The path and query may carry a token or a signature; name only the host.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, urlErr.Err)
+			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, utils.WithoutLocation(urlErr.Err))
 		}
 		return nil, fmt.Errorf("failed to download content from URL: %w", err)
 	}

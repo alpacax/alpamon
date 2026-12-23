@@ -129,7 +129,7 @@ func (h *SystemHandler) Execute(ctx context.Context, cmd string, args *common.Co
 	case common.Restart.String():
 		ctx, cancel := common.WithHandlerTimeout(ctx, common.SystemCmdTimeout)
 		defer cancel()
-		exitCode, output, err := h.handleRestart(args)
+		exitCode, output, err := h.handleRestart(ctx, args)
 		if err != nil && common.IsTimeout(ctx) {
 			return common.TimeoutError(common.SystemCmdTimeout)
 		}
@@ -137,7 +137,7 @@ func (h *SystemHandler) Execute(ctx context.Context, cmd string, args *common.Co
 	case common.Quit.String():
 		ctx, cancel := common.WithHandlerTimeout(ctx, common.SystemCmdTimeout)
 		defer cancel()
-		exitCode, output, err := h.handleQuit()
+		exitCode, output, err := h.handleQuit(ctx)
 		if err != nil && common.IsTimeout(ctx) {
 			return common.TimeoutError(common.SystemCmdTimeout)
 		}
@@ -153,7 +153,7 @@ func (h *SystemHandler) Execute(ctx context.Context, cmd string, args *common.Co
 	case common.Reboot.String():
 		ctx, cancel := common.WithHandlerTimeout(ctx, common.SystemCmdTimeout)
 		defer cancel()
-		exitCode, output, err := h.handleReboot()
+		exitCode, output, err := h.handleReboot(ctx)
 		if err != nil && common.IsTimeout(ctx) {
 			return common.TimeoutError(common.SystemCmdTimeout)
 		}
@@ -161,7 +161,7 @@ func (h *SystemHandler) Execute(ctx context.Context, cmd string, args *common.Co
 	case common.Shutdown.String():
 		ctx, cancel := common.WithHandlerTimeout(ctx, common.SystemCmdTimeout)
 		defer cancel()
-		exitCode, output, err := h.handleShutdown()
+		exitCode, output, err := h.handleShutdown(ctx)
 		if err != nil && common.IsTimeout(ctx) {
 			return common.TimeoutError(common.SystemCmdTimeout)
 		}
@@ -260,10 +260,13 @@ func (h *SystemHandler) handleUpgrade(ctx context.Context, args *common.CommandA
 			return 0, "Upgrade already in progress.", nil
 		}
 		defer updater.ReleaseSelfUpdateLatch()
-		if err := updater.CheckNoPending(h.serviceManager, h.now()); err != nil {
+		if err := updater.CheckNoPending(ctx, h.serviceManager, h.now()); err != nil {
 			if errors.Is(err, updater.ErrUpgradePending) {
 				log.Warn().Err(err).Msg("Refusing a package upgrade while a pinned upgrade is pending.")
 				return 1, fmt.Sprintf("Upgrade refused: %v. Retry once it completes.", err), err
+			}
+			if errors.Is(err, agentlease.ErrEnded) {
+				return 1, err.Error(), err
 			}
 			log.Warn().Err(err).Msg("Could not check for a pending pinned upgrade; continuing.")
 		}
@@ -382,7 +385,7 @@ func appendTLSNotice(output string, notice error) string {
 // resolveZypperAlpamonRepos returns the aliases of every enabled alpamon channel repo to scope the refresh to, or nil when none resolves.
 // `lr --export -` is parsed rather than the table form: it emits ini and needs no column splitting.
 func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string {
-	exitCode, output, err := h.Executor.RunAsUser(ctx, "root", "zypper", "--non-interactive", "lr", "--export", "-")
+	exitCode, output, err := h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "zypper", "--non-interactive", "lr", "--export", "-")
 	if err != nil || exitCode != 0 {
 		log.Debug().Int("exitCode", exitCode).Msg("Could not list zypper repositories; upgrading without a repo scope.")
 		return nil
@@ -435,7 +438,7 @@ func (h *SystemHandler) resolveZypperAlpamonRepos(ctx context.Context) []string 
 func (h *SystemHandler) installedRPMVersions(ctx context.Context, packages []string) map[string]string {
 	versions := make(map[string]string, len(packages))
 	for _, pkg := range packages {
-		exitCode, output, err := h.Executor.RunAsUser(ctx, "root", "rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg)
+		exitCode, output, err := h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg)
 		if err != nil || exitCode != 0 {
 			continue
 		}
@@ -512,7 +515,10 @@ func (h *SystemHandler) scheduleDelayedAction(delay time.Duration, action func(c
 
 // handleRestart is fire-and-forget: it returns immediately while the restart runs asynchronously
 // on the pool with its own context from ctxManager. Execute's timeout covers only the dispatch.
-func (h *SystemHandler) handleRestart(args *common.CommandArgs) (int, string, error) {
+func (h *SystemHandler) handleRestart(ctx context.Context, args *common.CommandArgs) (int, string, error) {
+	if err := agentlease.Begin(ctx); err != nil { // the answer starts it, the action follows
+		return 1, err.Error(), err
+	}
 	if args.Target == "collector" {
 		log.Info().Msg("Restart collector.")
 		h.wsClient.RestartCollector()
@@ -529,7 +535,10 @@ func (h *SystemHandler) handleRestart(args *common.CommandArgs) (int, string, er
 
 // handleQuit handles the quit command.
 // See scheduleDelayedAction for the fire-and-forget pattern.
-func (h *SystemHandler) handleQuit() (int, string, error) {
+func (h *SystemHandler) handleQuit(ctx context.Context) (int, string, error) {
+	if err := agentlease.Begin(ctx); err != nil { // the answer starts it, the action follows
+		return 1, err.Error(), err
+	}
 	if err := h.scheduleDelayedAction(delayedActionDelay, func(_ context.Context) {
 		h.wsClient.ShutDown()
 	}); err != nil {
@@ -563,6 +572,9 @@ func (h *SystemHandler) unregisterFromConsole() {
 func (h *SystemHandler) handleUninstall(ctx context.Context) (int, string, error) {
 	log.Info().Msg("Uninstall request received.")
 
+	if err := agentlease.Begin(ctx); err != nil { // the answer starts it, the action follows
+		return 1, err.Error(), err
+	}
 	// Execute uninstall after a delay (1 second in production) to ensure the
 	// response is sent first.
 	grant := agentlease.FromContext(ctx)
@@ -650,9 +662,12 @@ func (h *SystemHandler) executeUninstall(grant *agentlease.Grant) {
 
 // handleReboot handles the reboot command; the pool task runs after the handler returns so the
 // response is sent before the reboot fires. See scheduleDelayedAction.
-func (h *SystemHandler) handleReboot() (int, string, error) {
+func (h *SystemHandler) handleReboot(ctx context.Context) (int, string, error) {
 	log.Info().Msg("Reboot request received.")
 
+	if err := agentlease.Begin(ctx); err != nil { // the answer starts it, the action follows
+		return 1, err.Error(), err
+	}
 	if err := h.scheduleDelayedAction(delayedActionDelay, func(ctx context.Context) {
 		_, _, _ = h.Executor.RunAsUser(ctx, "root", "reboot")
 	}); err != nil {
@@ -663,9 +678,12 @@ func (h *SystemHandler) handleReboot() (int, string, error) {
 
 // handleShutdown handles the shutdown command.
 // See handleReboot for the fire-and-forget pattern.
-func (h *SystemHandler) handleShutdown() (int, string, error) {
+func (h *SystemHandler) handleShutdown(ctx context.Context) (int, string, error) {
 	log.Info().Msg("Shutdown request received.")
 
+	if err := agentlease.Begin(ctx); err != nil { // the answer starts it, the action follows
+		return 1, err.Error(), err
+	}
 	if err := h.scheduleDelayedAction(delayedActionDelay, func(ctx context.Context) {
 		_, _, _ = h.Executor.RunAsUser(ctx, "root", "shutdown", "now")
 	}); err != nil {

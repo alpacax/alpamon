@@ -508,7 +508,7 @@ func TestTheGrantIsCheckedRightBeforeTheStart(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			common.ProcessObserverFromContext(ctx)("two steps", 4242)
+			agentlease.Started(ctx) // as the executor does once the process runs
 			release()
 			admitted(lease, connectionB, "1")
 			release, err = guard()

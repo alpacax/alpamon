@@ -1,9 +1,11 @@
 package updater
 
 import (
+	"context"
 	"fmt"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
@@ -29,7 +31,7 @@ type recoveryConfigurer interface {
 // first action can still leave the service stopped—permanently so when the reset
 // period is INFINITE, since the failure count never ages out and the third update
 // lands on NoAction. Undetectable here: mgr.RecoveryActions() omits the reset period.
-func ensureSelfRestartable() error {
+func ensureSelfRestartable(ctx context.Context) error {
 	isSvc, err := svc.IsWindowsService()
 	if err != nil {
 		// Deliberately stricter than runningAsWindowsService(), which assumes
@@ -55,7 +57,7 @@ func ensureSelfRestartable() error {
 	}
 	defer rc.close()
 
-	return ensureRecoveryRestart(rc)
+	return ensureRecoveryRestart(ctx, rc)
 }
 
 // scmRecovery opens each SCM handle with the least access the call needs, so the
@@ -109,7 +111,7 @@ func (r *scmRecovery) SetRecoveryActions(actions []mgr.RecoveryAction, resetPeri
 // ensureRecoveryRestart passes when rc's first recovery action is a prompt
 // restart, otherwise self-heals register's defaults and trusts only a confirming
 // re-query. Any SCM error aborts (fail-closed).
-func ensureRecoveryRestart(rc recoveryConfigurer) error {
+func ensureRecoveryRestart(ctx context.Context, rc recoveryConfigurer) error {
 	actions, err := rc.RecoveryActions()
 	if err != nil {
 		return abortf("failed to query recovery actions: %w", err)
@@ -118,6 +120,9 @@ func ensureRecoveryRestart(rc recoveryConfigurer) error {
 		return nil
 	}
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return err
+	}
 	// register already applies exactly this config, but SetRecoveryActions replaces
 	// the whole array—record what's lost, since this log is the only way back.
 	log.Warn().Strs("replaced", describeActions(actions)).

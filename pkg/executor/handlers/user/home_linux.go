@@ -515,7 +515,7 @@ func (l *linuxAccountLocker) checkArchiveActivity(ctx context.Context, uid uint6
 }
 
 func (l *linuxAccountLocker) hasLoginUser(ctx context.Context, loginctl string, uid uint64) (bool, error) {
-	output, err := l.run(ctx, loginctl, "list-users", "--no-legend", "--no-pager")
+	output, err := l.probe(ctx, loginctl, "list-users", "--no-legend", "--no-pager")
 	if err != nil {
 		return false, err
 	}

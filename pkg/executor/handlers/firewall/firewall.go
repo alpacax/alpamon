@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/rs/zerolog/log"
 )
@@ -86,6 +87,9 @@ func (h *FirewallHandler) Execute(ctx context.Context, cmd string, args *common.
 
 	// Check for high-level firewall tools
 	result := h.detector.Detect(ctx)
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error(), err
+	}
 	if result.HighLevel != HighLevelNone {
 		return 1, fmt.Sprintf("Alpacon firewall management is disabled because %s is active. Please use %s to manage firewall rules.",
 			result.HighLevel, result.HighLevel), nil

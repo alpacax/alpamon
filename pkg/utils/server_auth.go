@@ -57,5 +57,14 @@ func HostOnlyURLError(err error) error {
 	if u, perr := url.Parse(urlErr.URL); perr == nil && u.Host != "" {
 		host = u.Host
 	}
-	return fmt.Errorf("%s %s: %w", urlErr.Op, host, urlErr.Err)
+	return fmt.Errorf("%s %s: %w", urlErr.Op, host, WithoutLocation(urlErr.Err))
+}
+
+// WithoutLocation replaces the error of net/http that quotes a Location header it
+// could not parse, whose path and query may carry a token or a signature.
+func WithoutLocation(err error) error {
+	if err != nil && strings.Contains(err.Error(), "Location header") {
+		return errors.New("the redirect of the server is not valid")
+	}
+	return err
 }

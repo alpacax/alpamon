@@ -374,6 +374,11 @@ func (l *linuxAccountLocker) run(ctx context.Context, path string, args ...strin
 	return output, nil
 }
 
+// probe runs a program that only reads.
+func (l *linuxAccountLocker) probe(ctx context.Context, path string, args ...string) (string, error) {
+	return l.run(agentlease.Probe(ctx), path, args...)
+}
+
 func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string, uid uint64) error {
 	if err := l.verifyUID(name, uid); err != nil {
 		return err
@@ -384,7 +389,7 @@ func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string,
 	}
 	// logind forgets a user after its final session and linger are removed.
 	// Verify absence rather than matching localized error messages.
-	output, err := l.run(ctx, l.loginctl, "list-users", "--no-legend", "--no-pager")
+	output, err := l.probe(ctx, l.loginctl, "list-users", "--no-legend", "--no-pager")
 	if err != nil {
 		return errors.Join(terminateErr, err)
 	}

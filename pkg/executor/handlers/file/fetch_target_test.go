@@ -113,6 +113,19 @@ func TestFetchFromURL_FailuresNameOnlyTheHost(t *testing.T) {
 		assert.NotContains(t, err.Error(), "secret")
 	})
 
+	t.Run("invalid redirect", func(t *testing.T) {
+		redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "https://storage.example:port/secret-path?sig=secret-sig")
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(redirect.Close)
+
+		_, err := h.fetchFromURL(context.Background(), redirect.URL+"/files/secret-path/?sig=secret-sig")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), strings.TrimPrefix(redirect.URL, "http://"))
+		assert.NotContains(t, err.Error(), "secret")
+	})
+
 	t.Run("transport error", func(t *testing.T) {
 		closed := httptest.NewServer(http.NotFoundHandler())
 		closedURL := closed.URL
