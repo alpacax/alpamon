@@ -19,6 +19,17 @@ import (
 //go:embed migration/*
 var migrations embed.FS
 
+// protectionMigrations add the tables of a protected installation. An agent that
+// is not protected runs without them, so a database that cannot take them now, such
+// as on a full disk, must not stop it. The identity store finds out by itself
+// whether it can do without its tables, and a protected agent without a journal
+// starts no command.
+var protectionMigrations = map[string]bool{
+	"20261204000000": true, // identity records
+	"20261222000000": true, // identity bindings
+	"20261223010000": true, // dispatch journal
+}
+
 // MigrationFile represents a migration file with its metadata
 type MigrationFile struct {
 	Version     string
@@ -75,9 +86,8 @@ func RunMigration(path string, ctx context.Context) error {
 		_, failedBefore := appliedVersions[mf.Version]
 		if err := applyMigration(ctx, db, mf); err != nil {
 			log.Error().Err(err).Msgf("Failed to apply migration: %s", mf.Filename)
-			// The agent has already run without this migration, so it still can. The
-			// identity store finds out by itself whether it can do without its tables.
-			if ctx.Err() == nil && (failedBefore || strings.Contains(mf.Description, "identity")) {
+			// After a recorded failure the agent has already run without this migration.
+			if ctx.Err() == nil && (failedBefore || protectionMigrations[mf.Version]) {
 				continue
 			}
 			return fmt.Errorf("migration %s failed: %w", mf.Version, err)
