@@ -468,9 +468,9 @@ func (wc *WebsocketClient) Serve(
 					continue
 				}
 				if grant != nil {
+					// Also when the grant has ended since: the handler knows what still counts.
 					select {
 					case queue <- delivery{conn, grant, message}:
-					case <-grant.Done(): // the next read fails
 					case <-ctx.Done():
 					}
 				}

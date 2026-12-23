@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -191,6 +192,55 @@ func TestAQueuedMessageStaysWithItsConnection(t *testing.T) {
 	}
 	receive(t, authenticated, "the connection that a message asked for")
 	stop()
+}
+
+// The server sends a cancel once, so a message that was read counts even when its
+// grant ends before there is room for it.
+func TestAMessageThatWasReadIsHandled(t *testing.T) {
+	for name, fill := range map[string]int{"with room": 0, "in a full queue": deliveryQueueSize} {
+		t.Run(name, func(t *testing.T) {
+			useWSPath(t, newKeepaliveServer(t, func(_ int, conn *websocket.Conn) {
+				for i := range fill + 1 {
+					_ = conn.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, "work %d", i))
+				}
+				for i := range 20 {
+					_ = conn.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, "cancel %d", i))
+				}
+				_ = readUntilError(conn)
+			}))
+			shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
+			link := &fakeLink{grant: useLease(t, true).Install("", "", agentlease.Now().Add(time.Minute))}
+			client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Hour, time.Hour)}
+			client.SetPrimaryLink(link)
+			release := make(chan struct{})
+			handled := make(chan string, fill+21)
+			if fill == 0 {
+				link.grant.End()
+			}
+			stop := startReadLoop(t, client, func(ctx context.Context) {
+				client.Serve(ctx, func(message []byte) bool {
+					if string(message) == "work 0" {
+						<-release
+					}
+					handled <- string(message)
+					return false
+				})
+			})
+			require.Eventually(t, func() bool {
+				link.mu.Lock()
+				defer link.mu.Unlock()
+				return slices.Contains(link.calls, "receive cancel 0")
+			}, 5*time.Second, time.Millisecond)
+			link.grant.End()
+			close(release)
+			got := map[string]bool{}
+			for range fill + 21 {
+				got[receive(t, handled, "a message")] = true
+			}
+			assert.Len(t, got, fill+21)
+			stop()
+		})
+	}
 }
 
 func TestAnUnprotectedClientHandlesEveryMessageItself(t *testing.T) {
