@@ -169,6 +169,11 @@ func (s *Store) Binding(ctx context.Context, serverID string) (Binding, error) {
 		if err := json.Unmarshal([]byte(row.RecoveryHost), &result.Recovery.Host); err != nil {
 			return Binding{}, errors.Join(errCorruptStore, err)
 		}
+		record, err := s.client.IdentityRecord.Get(ctx, row.RecoveryRecord)
+		if err != nil {
+			return Binding{}, err
+		}
+		result.Recovery.Host.Evidence = decodeEvidence(record.HostEvidence)
 	}
 	if row.Unconfigured {
 		record, err := s.client.IdentityRecord.Get(ctx, row.ActiveRecord)
@@ -270,6 +275,13 @@ func (s *Store) NewRecoveryKey(ctx context.Context, serverID string, host Finger
 	record, _, err := s.prepareKey(ctx, "incumbent/"+uuid.NewString())
 	if err != nil {
 		return err
+	}
+	evidence, err := host.Evidence.encode()
+	if err != nil {
+		return err
+	}
+	if err := s.client.IdentityRecord.UpdateOneID(record).SetHostEvidence(evidence).Exec(ctx); err != nil {
+		return fmt.Errorf("save the host of the recovery key: %w", err)
 	}
 	if err := row.Update().SetRecoveryRecord(record).SetRecoveryHost(string(fingerprint)).Exec(ctx); err != nil {
 		return fmt.Errorf("commit recovery key: %w", err)

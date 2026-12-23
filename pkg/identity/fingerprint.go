@@ -32,6 +32,8 @@ type Fingerprint struct {
 	OSInstall string `json:"os_install,omitempty"`
 	Cloud     string `json:"cloud,omitempty"`
 	MAC       string `json:"mac,omitempty"`
+	// Evidence is never part of what is sent.
+	Evidence Evidence `json:"-"`
 }
 
 func (f *Fingerprint) UnmarshalJSON(data []byte) error {
@@ -128,6 +130,7 @@ func CollectFingerprint(ctx context.Context, salt []byte, skipCloud bool) (Finge
 		OSInstall: fingerprintDigest(salt, "os_install", canonicalOSInstall(runtime.GOOS, osInstall)),
 		Cloud:     fingerprintDigest(salt, "cloud", cloudObservation(ctx, skipCloud)),
 		MAC:       fingerprintDigest(salt, "mac", primaryMAC()),
+		Evidence:  collectEvidence(),
 	}, nil
 }
 
@@ -151,7 +154,12 @@ func SameHost(a, b Fingerprint) (same, known bool) {
 	case strong, a.OSInstall == "", b.OSInstall == "":
 		return false, false
 	}
-	return a.OSInstall == b.OSInstall, true
+	if a.OSInstall != b.OSInstall {
+		return false, true
+	}
+	// A copied disk has the same OS installation.
+	same = a.Evidence.sameHost(b.Evidence)
+	return same, same
 }
 
 func cloudObservation(ctx context.Context, skipCloud bool) []byte {

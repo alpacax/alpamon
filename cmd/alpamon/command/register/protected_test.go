@@ -774,6 +774,66 @@ func TestACopyNeverFinishesTheRegistrationOfItsSource(t *testing.T) {
 	}
 }
 
+// onBareHost runs register on a host with a machine ID only.
+func onBareHost(evidence identity.Evidence) {
+	inContainer("", "machine")
+	collect := collectFingerprintFn
+	collectFingerprintFn = func(ctx context.Context, salt []byte, skipCloud bool) (identity.Fingerprint, error) {
+		host, err := collect(ctx, salt, skipCloud)
+		host.Firmware, host.Evidence = "", evidence
+		return host, err
+	}
+}
+
+func TestACopyWithoutAFirmwareIDNeverFinishesTheRegistration(t *testing.T) {
+	source := identity.Evidence{BootID: "boot-1", Global: []string{"dc:a6:32:00:00:01"}}
+	other := identity.Evidence{BootID: "boot-2", Global: []string{"dc:a6:32:00:00:02"}}
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%t", configured), func(t *testing.T) {
+			server := newIdentityServer(t)
+			started := startsAgent(t)
+			start := startServiceFn
+			startServiceFn = func() error { return errors.New("no service manager") }
+			onBareHost(source)
+			if !configured {
+				writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") }
+			}
+			assert.Equal(t, configured, runRegister(testCmd(), nil) == nil)
+			created := server.only()
+			writeConfigFileFn, startServiceFn = writeConfigFile, start
+
+			onBareHost(other)
+			require.ErrorContains(t, runRegister(testCmd(), nil), "use --force to register this host as a new server")
+			assert.Zero(t, *started)
+			assert.Same(t, created, server.only())
+			force = true
+			require.NoError(t, runRegister(testCmd(), nil))
+			assert.Len(t, server.servers, 2)
+			conf, err := config.ReadServer(configPath)
+			require.NoError(t, err)
+			assert.NotEqual(t, created.id, conf.ID)
+			assert.NotEqual(t, created.token, conf.Key)
+		})
+	}
+}
+
+// A container can have no address at all.
+func TestAHostWithoutAFirmwareIDFinishesItsRegistration(t *testing.T) {
+	server := newIdentityServer(t)
+	onBareHost(identity.Evidence{BootID: "boot-1"})
+	writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") }
+	require.Error(t, runRegister(testCmd(), nil))
+	created := server.only()
+	writeConfigFileFn = writeConfigFile
+	startServiceFn = func() error { return errors.New("no service manager") }
+	require.NoError(t, runRegister(testCmd(), nil))
+	started := startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Same(t, created, server.only())
+	assertProtected(t, created)
+	assert.Equal(t, 1, *started)
+}
+
 // The configuration can be copied before the first start as well.
 func TestACopyNeverStartsTheRegistrationOfItsSource(t *testing.T) {
 	server := newIdentityServer(t)

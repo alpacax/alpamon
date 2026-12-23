@@ -155,7 +155,7 @@ func TestSameHost(t *testing.T) {
 		"same instance, firmware unreadable": {Fingerprint{Firmware: "a", Cloud: "1"}, Fingerprint{Cloud: "1"}, true, true},
 		"firmware unreadable":                {Fingerprint{Firmware: "a", OSInstall: "x"}, Fingerprint{OSInstall: "x"}, false, false},
 		"nothing in common":                  {Fingerprint{Firmware: "a"}, Fingerprint{Cloud: "1"}, false, false},
-		"same installation":                  {Fingerprint{OSInstall: "x", MAC: "m"}, Fingerprint{OSInstall: "x", MAC: "n"}, true, true},
+		"same installation only":             {Fingerprint{OSInstall: "x", MAC: "m"}, Fingerprint{OSInstall: "x", MAC: "m"}, false, false},
 		"other installation":                 {Fingerprint{OSInstall: "x", MAC: "m"}, Fingerprint{OSInstall: "y", MAC: "m"}, false, true},
 		"only a network card":                {Fingerprint{MAC: "m"}, Fingerprint{MAC: "m"}, false, false},
 	} {

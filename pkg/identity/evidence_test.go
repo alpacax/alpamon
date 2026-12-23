@@ -1,0 +1,136 @@
+package identity
+
+import (
+	"bytes"
+	"net"
+	"os"
+	"runtime"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const testBoot, testNextBoot = "6b1f0c1e-3f0a-4b59-9a53-0f3a2f0e7c11", "d2a9a1c4-7d53-4a0e-8f0f-52b1c8f3e922"
+
+// Without a firmware or cloud ID, a copied disk looks like its source.
+func TestTheSameOSInstallationNeedsEvidence(t *testing.T) {
+	addresses := func(boot string, global, local []string) Evidence {
+		return Evidence{BootID: boot, Global: global, Local: local}
+	}
+	list := func(values ...string) []string { return values }
+	for name, tc := range map[string]struct {
+		a, b Evidence
+		same bool
+	}{
+		"one boot, no address":              {addresses(testBoot, nil, nil), addresses(testBoot, nil, nil), true},
+		"one boot, no address on one side":  {addresses(testBoot, list("g1"), nil), addresses(testBoot, nil, nil), true},
+		"one boot, a common global address": {addresses(testBoot, list("g1", "g2"), nil), addresses(testBoot, list("g2", "g3"), nil), true},
+		"one boot, a common local address":  {addresses(testBoot, list("g1"), list("l1")), addresses(testBoot, nil, list("l1", "l2")), true},
+		"one boot, other local addresses":   {addresses(testBoot, nil, list("l1")), addresses(testBoot, nil, list("l2")), false},
+		"one boot, other global addresses":  {addresses(testBoot, list("g1"), nil), addresses(testBoot, list("g2"), list("l1")), false},
+		"another boot, a common global one": {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g1"), list("l1")), true},
+		"another boot, a common local one":  {addresses(testBoot, nil, list("l1")), addresses(testNextBoot, nil, list("l1")), false},
+		"another boot, other addresses":     {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g2"), nil), false},
+		"another boot, no address":          {addresses(testBoot, nil, nil), addresses(testNextBoot, nil, nil), false},
+		"boot unreadable, a common global":  {addresses("", list("g1"), nil), addresses(testBoot, list("g1"), nil), true},
+		"no boot on either side, local":     {addresses("", nil, list("l1")), addresses("", nil, list("l1")), false},
+		"nothing readable":                  {Evidence{}, Evidence{}, false},
+		"nothing saved":                     {Evidence{}, addresses(testBoot, list("g1"), list("l1")), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, pair := range [][2]Evidence{{tc.a, tc.b}, {tc.b, tc.a}} {
+				a, b := Fingerprint{OSInstall: "x", Evidence: pair[0]}, Fingerprint{OSInstall: "x", Evidence: pair[1]}
+				same, known := SameInstallation(a, b)
+				assert.Equal(t, tc.same, same)
+				assert.Equal(t, tc.same, known, "it can be unknown, and never another host")
+
+				b.OSInstall = "y"
+				same, known = SameInstallation(a, b)
+				assert.False(t, same || known, "another OS installation")
+				a.Firmware, b.Firmware, b.OSInstall = "f", "f", "x"
+				same, known = SameInstallation(a, b)
+				assert.True(t, same && known, "the firmware ID decides")
+				b.Firmware = "g"
+				same, known = SameInstallation(a, b)
+				assert.True(t, !same && known, "the firmware ID decides")
+				b.Firmware = ""
+				same, known = SameInstallation(a, b)
+				assert.False(t, same || known, "the firmware ID was not readable once")
+			}
+		})
+	}
+}
+
+func TestAddressesAreSortedByWhoAdministersThem(t *testing.T) {
+	var evidence Evidence
+	for _, text := range []string{
+		"dc:a6:32:01:02:03", "02:42:ac:11:00:02", "dc:a6:32:01:02:03", "52:54:00:01:02:03",
+		"00:00:5e:00:01:0a", "01:00:5e:00:00:01", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "00:11:22:33:44:55:66:77",
+	} {
+		address, err := net.ParseMAC(text)
+		require.NoError(t, err)
+		evidence.add(address)
+	}
+	evidence.add(nil)
+	assert.Equal(t, Evidence{Global: []string{"dc:a6:32:01:02:03"}, Local: []string{"02:42:ac:11:00:02", "52:54:00:01:02:03"}}, evidence)
+}
+
+func TestTheEvidenceOfARunningHostStays(t *testing.T) {
+	first, err := CollectFingerprint(t.Context(), make([]byte, 32), true)
+	require.NoError(t, err)
+	second, err := CollectFingerprint(t.Context(), make([]byte, 32), true)
+	require.NoError(t, err)
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat("/proc/sys/kernel/random/boot_id"); err == nil {
+			assert.NotEmpty(t, first.Evidence.BootID)
+		}
+		assert.True(t, first.Evidence.sameHost(second.Evidence))
+	}
+}
+
+// The server does not know this evidence, so it stays out of every request.
+func TestEvidenceIsSavedAndNeverSent(t *testing.T) {
+	store, path := emptyStore(t)
+	evidence := Evidence{BootID: testBoot, Global: []string{"dc:a6:32:01:02:03"}, Local: []string{"02:42:ac:11:00:02"}}
+	host := Fingerprint{Version: 1, Platform: "linux", Evidence: evidence}
+	plain := host
+	plain.Evidence = Evidence{}
+	attempt, err := store.NewRegistration(t.Context())
+	require.NoError(t, err)
+	registration := testRegistration
+	registration.WorkspaceID, registration.Fingerprint = testWorkspace, host
+	attempt, err = store.SealRegistration(t.Context(), attempt.ID, registration)
+	require.NoError(t, err)
+
+	body, err := store.RegistrationBody(t.Context(), attempt.ID)
+	require.NoError(t, err)
+	for _, value := range []string{testBoot, "dc:a6", "02:42", "vidence", "boot"} {
+		assert.False(t, bytes.Contains(body, []byte(value)), value)
+	}
+	header, err := host.Header()
+	require.NoError(t, err)
+	want, err := plain.Header()
+	require.NoError(t, err)
+	assert.Equal(t, want, header)
+
+	store = reopen(t, store, path)
+	pending, found, err := store.PendingRegistration(t.Context(), testWorkspace)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, host, pending.Fingerprint)
+	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, testWorkspace, testServer, true))
+	require.NoError(t, store.NewRecoveryKey(t.Context(), testServer, host))
+	store = reopen(t, store, path)
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.Equal(t, host, *binding.RegisteredOn)
+	assert.Equal(t, host, binding.Recovery.Host)
+
+	// What cannot be read counts as missing.
+	require.NoError(t, store.client.IdentityRecord.Update().SetHostEvidence("{").Exec(t.Context()))
+	binding, err = store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.Equal(t, plain, *binding.RegisteredOn)
+	assert.Equal(t, plain, binding.Recovery.Host)
+}

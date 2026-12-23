@@ -85,6 +85,76 @@ func TestAGivenUpRegistrationStaysOnItsHost(t *testing.T) {
 	require.Eventually(t, func() bool { return bindingOf(t, agent).RegisteredOn == nil }, 5*time.Second, time.Millisecond)
 }
 
+// bareHost has neither a firmware nor a cloud ID.
+func bareHost(evidence identity.Evidence) identity.Fingerprint {
+	return identity.Fingerprint{Version: 1, Platform: "linux", OSInstall: hostID(1), Evidence: evidence}
+}
+
+func onTestHost(t *testing.T, host identity.Fingerprint) {
+	t.Helper()
+	previous := testHost
+	t.Cleanup(func() { testHost = previous })
+	testHost = host
+}
+
+var (
+	firstBoot = identity.Evidence{BootID: "boot-1"}
+	cardA     = identity.Evidence{BootID: "boot-1", Global: []string{"dc:a6:32:00:00:01"}}
+	cardB     = identity.Evidence{BootID: "boot-2", Global: []string{"dc:a6:32:00:00:02"}}
+	rebootedA = identity.Evidence{BootID: "boot-3", Global: []string{"dc:a6:32:00:00:01"}}
+)
+
+func TestAHostWithoutAFirmwareIDConnects(t *testing.T) {
+	for name, tc := range map[string]struct{ registered, connects identity.Evidence }{
+		"in the same boot without an address": {firstBoot, firstBoot},
+		"after a restart of the host":         {cardA, rebootedA},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onTestHost(t, bareHost(tc.registered))
+			path, owner := newInstallation(t)
+			startAgent(t, newTestAlpacon(t, owner), path, onHost(bareHost(tc.connects))).admitted(nil)
+		})
+	}
+}
+
+func TestACopyWithoutAFirmwareIDNeverConnects(t *testing.T) {
+	onTestHost(t, bareHost(cardA))
+	path, owner := newInstallation(t)
+	copied := copyInstallation(t, path)
+	alpacon := newTestAlpacon(t, owner)
+	clone := startAgent(t, alpacon, copied, onHost(bareHost(cardB)))
+	require.Eventually(t, func() bool { return len(clone.failures()) > 1 }, 5*time.Second, time.Millisecond)
+	assert.Empty(t, alpacon.attempts())
+	for _, err := range clone.failures() {
+		require.ErrorIs(t, err, errUnclearHost)
+	}
+	assert.NotNil(t, bindingOf(t, clone).RegisteredOn)
+	startAgent(t, alpacon, path).admitted(nil)
+	assert.Equal(t, []string{owner}, alpacon.attempts())
+}
+
+func TestTheNewKeyOfAHostWithoutAFirmwareID(t *testing.T) {
+	onTestHost(t, bareHost(cardA))
+	alpacon, path := refusedInstallation(t)
+	agent := startAgent(t, alpacon, path)
+	offered := waitForAttempts(t, alpacon, 2)[1]
+	agent.stop()
+	alpacon.mu.Lock()
+	alpacon.owner = offered
+	alpacon.mu.Unlock()
+
+	copied := copyInstallation(t, path)
+	before := len(alpacon.attempts())
+	clone := startAgent(t, alpacon, copied, onHost(bareHost(cardB)))
+	assert.NotContains(t, waitForAttempts(t, alpacon, before+3)[before:], offered)
+	require.NotEmpty(t, clone.failures())
+	for _, err := range clone.failures() {
+		require.ErrorIs(t, err, errUnclearHost)
+	}
+	clone.stop()
+	startAgent(t, alpacon, path, onHost(bareHost(rebootedA))).admitted(nil)
+}
+
 // After the first admission the server decides, so a host can change its hardware.
 func TestAnAdmittedServerCanMove(t *testing.T) {
 	path, owner := newInstallation(t)

@@ -17,6 +17,11 @@ func platformIdentifiers(context.Context) (string, string) {
 	return string(firmware), string(machine)
 }
 
+func bootID() string {
+	id, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return string(id)
+}
+
 func eligibleAdapter(iface *net.Interface) bool {
 	// Hardware and hypervisor-provided adapters have a backing kernel device.
 	_, err := os.Stat(filepath.Join("/sys/class/net", iface.Name, "device"))

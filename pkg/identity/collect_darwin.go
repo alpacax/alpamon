@@ -25,6 +25,9 @@ func platformIdentifiers(ctx context.Context) (string, string) {
 	return string(parts[1]), ""
 }
 
+// bootID is empty: the firmware ID tells these hosts apart.
+func bootID() string { return "" }
+
 func eligibleAdapter(iface *net.Interface) bool {
 	// Darwin's en interfaces represent Ethernet and Wi-Fi, including the
 	// virtual NICs that a hypervisor exposes as hardware to the guest.
