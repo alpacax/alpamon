@@ -265,7 +265,7 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 	if s.lock == nil {
 		return Handoff{}, false, ErrStoreClosed
 	}
-	if serverID == "" {
+	if serverID == "" || s.unusable {
 		return Handoff{}, false, nil
 	}
 	row, err := s.client.IdentityBinding.Query().Where(identitybinding.ReplacesServerEQ(serverID)).Only(ctx)
@@ -290,6 +290,9 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 func (s *Store) binding(ctx context.Context, serverID string) (*ent.IdentityBinding, error) {
 	if s.lock == nil {
 		return nil, ErrStoreClosed
+	}
+	if s.unusable {
+		return nil, ErrNotBound
 	}
 	row, err := s.client.IdentityBinding.Get(ctx, serverID)
 	if ent.IsNotFound(err) {

@@ -75,8 +75,9 @@ func RunMigration(path string, ctx context.Context) error {
 		_, failedBefore := appliedVersions[mf.Version]
 		if err := applyMigration(ctx, db, mf); err != nil {
 			log.Error().Err(err).Msgf("Failed to apply migration: %s", mf.Filename)
-			// The agent has already run without this migration, so it still can.
-			if failedBefore && ctx.Err() == nil {
+			// The agent has already run without this migration, so it still can. The
+			// identity store finds out by itself whether it can do without its tables.
+			if ctx.Err() == nil && (failedBefore || strings.Contains(mf.Description, "identity")) {
 				continue
 			}
 			return fmt.Errorf("migration %s failed: %w", mf.Version, err)
