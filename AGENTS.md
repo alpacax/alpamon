@@ -160,6 +160,7 @@ Commands from the Alpacon console flow through:
 - `Store` holds the installation keys next to the database, under a lock that one process owns. `Binding` names the keys of a protected server: try them in order, and make a key active (`AcceptKey`) only after Alpacon admitted it. Save a key before you send it
 - `primary/` implements `runner.PrimaryLink`: it proves the key for each backhaul connection, renews its grant, answers probes on the exact socket that received them, and waits on a claim. Retire a connection before opening the next one
 - A server without a binding is unprotected. It sends no identity header, waits for no grant and starts as before
+- `alpamon register` asks for a `register` challenge first. Only a clear 404 leads to an unprotected registration; any other unclear answer is retried and then fails. `Store` keeps a sent attempt as pending until the agent starts with its server, so a rerun sends the same bytes or finishes the configuration. Never unregister a protected server or the one it replaces: a copied disk may hold the credential
 
 **Internal packages (`internal/`)**
 - `agentlease/`: The grant of the current backhaul connection. Every request or socket that carries the server credentials takes its headers from `agentlease.Agent` and ends with that grant. Never hand the lease to a process that runs as another user, by argument, environment, stdin or file. Deadlines are `agentlease.Instant`, which also runs while the machine is suspended. Unprotected agents get an empty one
