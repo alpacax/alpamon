@@ -258,7 +258,7 @@ func TestCandidateKeyIsStableUntilAnAdmissionOrADroppedClaim(t *testing.T) {
 func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	ctx := t.Context()
 	store, path := boundStore(t)
-	require.Error(t, store.CommitHandoff(ctx, testServer, testTarget), "there is no claim yet")
+	require.Error(t, store.CommitHandoff(ctx, "https://alpacon.example.com", testServer, testTarget), "there is no claim yet")
 	candidate, err := store.ProposeCandidate(ctx, testServer, uuid.NewString())
 	require.NoError(t, err)
 	require.NoError(t, store.SetCase(ctx, testServer, testAssignment))
@@ -275,7 +275,7 @@ func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	require.NoError(t, store.client.AccessEventOutbox.Create().SetID("event").SetPayload([]byte("{}")).
 		SetCreatedAt(time.Now()).SetNextAttemptAt(time.Now()).Exec(ctx))
 	require.NoError(t, store.client.CPU.Create().SetTimestamp(time.Now()).SetUsage(1).Exec(ctx))
-	require.NoError(t, store.CommitHandoff(ctx, testServer, testTarget))
+	require.NoError(t, store.CommitHandoff(ctx, "https://alpacon.example.com", testServer, testTarget))
 	store = reopen(t, store, path)
 	_, err = store.Binding(ctx, testServer)
 	require.ErrorIs(t, err, ErrReplaced)
@@ -290,6 +290,7 @@ func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, pending)
 	assert.Equal(t, testTarget, handoff.ServerID)
+	assert.Equal(t, "https://alpacon.example.com", handoff.ServerURL)
 	assert.True(t, secret == handoff.Secret)
 	binding, err := store.Binding(ctx, testTarget)
 	require.NoError(t, err)
@@ -323,13 +324,13 @@ func TestHandoffCanReplaceTheInstallationOfTheSameServer(t *testing.T) {
 	require.NoError(t, store.SetCase(ctx, testServer, testAssignment))
 	secret, err := store.PrepareHandoff(ctx, testAssignment)
 	require.NoError(t, err)
-	require.NoError(t, store.CommitHandoff(ctx, testServer, testServer))
+	require.NoError(t, store.CommitHandoff(ctx, "https://alpacon.example.com", testServer, testServer))
 	store = reopen(t, store, path)
 	assert.Equal(t, []string{candidate.PublicKey}, publicKeys(t, store, testServer))
 	handoff, pending, err := store.PendingHandoff(ctx, testServer)
 	require.NoError(t, err)
 	assert.True(t, pending)
-	assert.True(t, handoff == Handoff{ServerID: testServer, Secret: secret})
+	assert.True(t, handoff == Handoff{ServerURL: "https://alpacon.example.com", ServerID: testServer, Secret: secret})
 }
 
 func TestClosedStoreGivesNoKeys(t *testing.T) {

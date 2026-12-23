@@ -24,6 +24,9 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// errOtherServer means that a handoff does not belong in the configuration.
+var errOtherServer = errors.New("the configuration names another server now")
+
 // protectInstallation reports whether the configured server is bound to an
 // installation key. From then on no request leaves without a lease. A server and
 // credential from an approved claim go into settings and the configuration first,
@@ -43,6 +46,9 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 			log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
 		}
 	} else if found {
+		if !sameServer(settings.ServerURL, handoff) {
+			return false, keptApart(*settings, handoff)
+		}
 		if err := adopt(ctx, store, *settings, handoff); err != nil {
 			// The store still has them, so the next start can save them.
 			log.Error().Err(err).Msg("Failed to save the new server identity.")
@@ -77,22 +83,30 @@ func saveCredentials(settings config.Settings, handoff identity.Handoff) error {
 	if err != nil {
 		return err
 	}
-	sameURL := config.NormalizeServerURL(current.URL) == config.NormalizeServerURL(settings.ServerURL)
+	sameURL := sameServer(current.URL, handoff)
 	if sameURL && current.ID == handoff.ServerID && current.Key == handoff.Secret {
 		return nil
 	}
 	if !sameURL || current.ID != settings.ID {
-		return fmt.Errorf("%s changed and names another server now, so it keeps its credential. This host still stores the new one. "+
-			"To use it, put the file with url = %s and id = %s back and start Alpamon again", path, settings.ServerURL, settings.ID)
+		return keptApart(settings, handoff)
 	}
 	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
+}
+
+func sameServer(url string, handoff identity.Handoff) bool {
+	return config.NormalizeServerURL(url) == config.NormalizeServerURL(handoff.ServerURL)
+}
+
+func keptApart(settings config.Settings, handoff identity.Handoff) error {
+	return fmt.Errorf("%w: %s keeps its credential, and this host still stores the new one. "+
+		"To use it, put the file with url = %s and id = %s back and start Alpamon again", errOtherServer, settings.ConfigPath, handoff.ServerURL, settings.ID)
 }
 
 // startupExitCode keeps systemd from restarting the agent into a failure that only
 // an operator can clear. launchd (KeepAlive) and Windows have no exit code for that,
 // so there the service manager still restarts it.
 func startupExitCode(err error) int {
-	if errors.Is(err, identity.ErrReplaced) {
+	if errors.Is(err, identity.ErrReplaced) || errors.Is(err, errOtherServer) {
 		return utils.ConfigErrorExitCode
 	}
 	return utils.StartupExitCode(err)

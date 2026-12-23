@@ -33,6 +33,8 @@ func (IdentityBinding) Fields() []ent.Field {
 		field.String("replaced_by").Optional(),
 		// The credential that a claim gave, until the configuration holds it.
 		field.String("secret_record").Optional(),
+		// The URL of the server that gave it. It belongs in no other configuration.
+		field.String("handoff_url").Optional(),
 		field.Bool("skip_cloud").Default(false).Immutable(),
 	}
 }

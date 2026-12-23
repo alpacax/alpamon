@@ -111,7 +111,7 @@ func TestAHandoffReachesTheConfiguration(t *testing.T) {
 			require.NoError(t, store.SetCase(ctx, source, claim))
 			secret, err := store.PrepareHandoff(ctx, claim)
 			require.NoError(t, err)
-			require.NoError(t, store.CommitHandoff(ctx, source, target))
+			require.NoError(t, store.CommitHandoff(ctx, testURL, source, target))
 
 			// A configuration that cannot be written does not stop the agent.
 			writable := settings.ConfigPath
@@ -153,7 +153,7 @@ func handOff(t *testing.T, store *identity.Store, source, target string) (secret
 	require.NoError(t, store.SetCase(ctx, source, claim))
 	secret, err = store.PrepareHandoff(ctx, claim)
 	require.NoError(t, err)
-	require.NoError(t, store.CommitHandoff(ctx, source, target))
+	require.NoError(t, store.CommitHandoff(ctx, testURL, source, target))
 	return secret
 }
 
@@ -217,28 +217,44 @@ func TestAHandoffMatchesItsConfiguration(t *testing.T) {
 				}
 				conf := testConf(other.url, other.id)
 				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(conf), 0o600))
-				err := adopt(t.Context(), store, *settings, identity.Handoff{ServerID: target, Secret: secret})
+				handoff := identity.Handoff{ServerURL: testURL, ServerID: target, Secret: secret}
+				err := adopt(t.Context(), store, *settings, handoff)
 				require.Error(t, err)
-				assert.NotContains(t, err.Error(), secret)
+				refusal := err.Error()
+				assert.NotContains(t, refusal, secret)
 				for _, want := range []string{settings.ConfigPath, "url = " + testURL, "id = " + source, "start Alpamon again"} {
-					assert.ErrorContains(t, err, want)
+					assert.Contains(t, refusal, want)
 				}
 				saved, err := os.ReadFile(settings.ConfigPath)
 				require.NoError(t, err)
 				assert.Equal(t, conf, string(saved))
 
-				if other.id != source { // the next start uses the file as it is
-					next := &config.Settings{ServerURL: other.url, ConfigPath: settings.ConfigPath, ID: other.id, Key: "old-key"}
-					before := *next
-					protected, err := protectInstallation(t.Context(), store, next)
+				// The next start reads the file again.
+				next := &config.Settings{ServerURL: other.url, ConfigPath: settings.ConfigPath, ID: other.id, Key: "old-key"}
+				before := *next
+				config.InitSettings(before)
+				protected, err := protectInstallation(t.Context(), store, next)
+				assert.False(t, protected)
+				assert.Equal(t, before, *next)
+				assert.Equal(t, before, config.GlobalSettings)
+				if other.id == source {
+					require.Error(t, err)
+					assert.Equal(t, refusal, err.Error())
+					assert.Equal(t, utils.ConfigErrorExitCode, startupExitCode(err), "a restart cannot help")
+				} else {
 					require.NoError(t, err)
-					assert.False(t, protected)
-					assert.Equal(t, before, *next)
 				}
+				saved, err = os.ReadFile(settings.ConfigPath)
+				require.NoError(t, err)
+				assert.Equal(t, conf, string(saved))
+				stored, found, err := store.PendingHandoff(t.Context(), source)
+				require.NoError(t, err)
+				assert.True(t, found)
+				assert.True(t, stored == handoff)
 
 				// The operator puts the file back.
 				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(testConf(testURL, source)), 0o600))
-				protected, err := protectInstallation(t.Context(), store, settings)
+				protected, err = protectInstallation(t.Context(), store, settings)
 				require.NoError(t, err)
 				assert.True(t, protected)
 				assert.Equal(t, target, settings.ID)
@@ -253,7 +269,7 @@ func TestAHandoffFindsItsOwnResult(t *testing.T) {
 	source, target := uuid.NewString(), uuid.NewString()
 	store, settings := protectFixture(t, source)
 	bindServer(t, store, source)
-	handoff := identity.Handoff{ServerID: target, Secret: handOff(t, store, source, target)}
+	handoff := identity.Handoff{ServerURL: testURL, ServerID: target, Secret: handOff(t, store, source, target)}
 	for range 2 {
 		require.NoError(t, adopt(t.Context(), store, *settings, handoff))
 		saved, err := config.ReadServer(settings.ConfigPath)
@@ -289,7 +305,7 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 	// Until the last credential is saved, any older configuration gets it.
 	secret := handOff(t, store, second, third)
 	for _, old := range []string{source, second} {
-		restored = &config.Settings{ConfigPath: filepath.Join(t.TempDir(), "missing"), ID: old, Key: "old-key"}
+		restored = &config.Settings{ServerURL: testURL, ConfigPath: filepath.Join(t.TempDir(), "missing"), ID: old, Key: "old-key"}
 		protected, err := protectInstallation(t.Context(), store, restored)
 		require.NoError(t, err)
 		assert.True(t, protected)
@@ -307,7 +323,7 @@ func TestASavedCredentialIsNotSavedAgain(t *testing.T) {
 			return err
 		},
 		"at the handoff": func(store *identity.Store, settings *config.Settings, secret string) error {
-			return adopt(t.Context(), store, *settings, identity.Handoff{ServerID: settings.ID, Secret: secret})
+			return adopt(t.Context(), store, *settings, identity.Handoff{ServerURL: testURL, ServerID: settings.ID, Secret: secret})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

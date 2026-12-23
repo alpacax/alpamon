@@ -49,8 +49,10 @@ type Binding struct {
 // Handoff is the server and credential that an approved claim gave to this
 // installation, until FinishHandoff.
 type Handoff struct {
-	ServerID string
-	Secret   string
+	// ServerURL is where the claim was approved.
+	ServerURL string
+	ServerID  string
+	Secret    string
 }
 
 // BindRegistration completes a sealed registration and binds its key to the
@@ -250,7 +252,7 @@ func (s *Store) DropClaim(ctx context.Context, serverID string) error {
 // in place of the source. That is a new server, or the source itself when this
 // installation replaces the previous one. The same write clears the work buffered
 // for the source. The configuration is written after it, from PendingHandoff.
-func (s *Store) CommitHandoff(ctx context.Context, sourceID, targetID string) error {
+func (s *Store) CommitHandoff(ctx context.Context, serverURL, sourceID, targetID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row, err := s.binding(ctx, sourceID)
@@ -267,11 +269,12 @@ func (s *Store) CommitHandoff(ctx context.Context, sourceID, targetID string) er
 	return s.inTx(ctx, func(tx *ent.Tx) error {
 		source := tx.IdentityBinding.UpdateOneID(sourceID).SetProposedRecords([]string{}).ClearCandidateRecord().ClearCaseID()
 		if targetID == sourceID {
-			source.SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID)
+			source.SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID).SetHandoffURL(serverURL)
 		} else {
-			source.SetActiveRecord("").ClearSecretRecord().SetReplacedBy(targetID)
+			source.SetActiveRecord("").ClearSecretRecord().ClearHandoffURL().SetReplacedBy(targetID)
 			err := tx.IdentityBinding.Create().SetID(targetID).SetWorkspaceID(row.WorkspaceID).
-				SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID).SetSkipCloud(row.SkipCloud).Exec(ctx)
+				SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID).SetHandoffURL(serverURL).
+				SetSkipCloud(row.SkipCloud).Exec(ctx)
 			if err != nil {
 				return err
 			}
@@ -322,7 +325,7 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 		return Handoff{}, false, err
 	}
 	defer clear(material)
-	return Handoff{ServerID: row.ID, Secret: base64.RawURLEncoding.EncodeToString(material)}, true, nil
+	return Handoff{ServerURL: row.HandoffURL, ServerID: row.ID, Secret: base64.RawURLEncoding.EncodeToString(material)}, true, nil
 }
 
 // FinishHandoff deletes the credential from PendingHandoff. Call it only when
@@ -334,7 +337,7 @@ func (s *Store) FinishHandoff(ctx context.Context, serverID string) error {
 	if err != nil {
 		return err
 	}
-	if err := row.Update().ClearSecretRecord().Exec(ctx); err != nil {
+	if err := row.Update().ClearSecretRecord().ClearHandoffURL().Exec(ctx); err != nil {
 		return err
 	}
 	return s.purge(ctx)

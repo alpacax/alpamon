@@ -7,5 +7,6 @@ CREATE TABLE identity_bindings (
   case_id TEXT,
   replaced_by TEXT,
   secret_record TEXT,
+  handoff_url TEXT,
   skip_cloud BOOL NOT NULL DEFAULT false
 );
