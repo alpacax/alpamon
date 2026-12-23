@@ -613,6 +613,60 @@ func TestUnregisterLeavesAProtectedServerInTheConsole(t *testing.T) {
 	assert.NoFileExists(t, configPath)
 }
 
+// The agent does not start in this state, so the commands say what to put back. None
+// sends the credential to the other server.
+func TestTheCommandsTellThatACredentialBelongsToAnotherServer(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := effectiveUID
+	t.Cleanup(func() { effectiveUID = previous })
+	effectiveUID = func() int { return 0 }
+	startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	id, claim := server.only().id, uuid.NewString()
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	_, err = store.ProposeCandidate(t.Context(), id, uuid.NewString())
+	require.NoError(t, err)
+	require.NoError(t, store.SetCase(t.Context(), id, claim))
+	secret, err := store.PrepareHandoff(t.Context(), claim)
+	require.NoError(t, err)
+	target := uuid.NewString()
+	require.NoError(t, store.CommitHandoff(t.Context(), serverURL, id, target))
+	require.NoError(t, store.Close())
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a request went to the other server") }))
+	t.Cleanup(other.Close)
+
+	for _, conf := range [][3]string{{other.URL, id, "old-key"}, {other.URL, target, "old-key"}, {other.URL, target, secret}, {serverURL, target, "old-key"}} {
+		writeConf(t, configPath, conf[0], conf[1], conf[2])
+		var out strings.Builder
+		err = showCode(t.Context(), &out)
+		require.ErrorIs(t, err, identity.ErrOtherServer)
+		assert.Empty(t, out.String())
+		text := outputOf(t, func() { require.NoError(t, runUnregister(testCmd(), nil)) })
+		for _, said := range []string{err.Error(), text} {
+			assert.Contains(t, said, "url = "+serverURL+" and id = "+id+" back")
+			assert.NotContains(t, said, secret)
+		}
+		assert.NoFileExists(t, configPath)
+	}
+	assert.Empty(t, server.deleted)
+
+	// The file as it was, and one that holds the new credential, are as usual.
+	writeConf(t, configPath, serverURL, id, "old-key")
+	var out strings.Builder
+	require.ErrorIs(t, showCode(t.Context(), &out), identity.ErrReplaced)
+	writeConf(t, configPath, serverURL, target, secret)
+	require.NoError(t, showCode(t.Context(), &out))
+	store, err = identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	_, found, err := store.PendingHandoff(t.Context(), id)
+	require.NoError(t, err)
+	assert.True(t, found, "the credential stays stored")
+	require.NoError(t, store.Close())
+}
+
 // The reader may sit at a copy, so the host comes before the key.
 func TestShowCodeOfAServerThatAcceptsNoKey(t *testing.T) {
 	server := newIdentityServer(t)

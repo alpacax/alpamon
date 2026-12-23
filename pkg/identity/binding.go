@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -69,6 +70,29 @@ type Handoff struct {
 	SourceID string
 	ServerID string
 	Secret   string
+}
+
+// ErrOtherServer means that a handoff does not belong in the configuration.
+var ErrOtherServer = errors.New("the configuration names another server now")
+
+// SavedIn decides what conf, the configuration at path, means for this handoff. It
+// holds the credential already, or it is the one to put it into. Any other is of
+// another server and gets KeptApart.
+func (h Handoff) SavedIn(path string, conf config.ServerConfig) (bool, error) {
+	switch {
+	case config.NormalizeServerURL(conf.URL) != h.ServerURL:
+	case conf.ID == h.ServerID && conf.Key == h.Secret:
+		return true, nil
+	case conf.ID == h.SourceID:
+		return false, nil
+	}
+	return false, h.KeptApart(path)
+}
+
+// KeptApart is the error for a configuration at path that names another server.
+func (h Handoff) KeptApart(path string) error {
+	return fmt.Errorf("%w: %s keeps its credential, and this host still stores the new one. "+
+		"To use it, put the file with url = %s and id = %s back and start Alpamon again", ErrOtherServer, path, h.ServerURL, h.SourceID)
 }
 
 // BindRegistration completes a sealed registration and binds its key to the

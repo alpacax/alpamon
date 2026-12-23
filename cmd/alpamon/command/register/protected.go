@@ -109,6 +109,15 @@ func isProtected(ctx context.Context, server *config.ServerConfig) (protected bo
 	return protected, err
 }
 
+// checkHandoff fails when this host stores a credential that does not belong in
+// the configuration.
+func checkHandoff(ctx context.Context, server *config.ServerConfig) error {
+	if server == nil {
+		return nil
+	}
+	return withView(func(view *identity.View) error { return view.CheckHandoff(ctx, configPath, server) })
+}
+
 // neverStarted reports whether the configuration holds a protected registration
 // that the server has not admitted yet.
 func neverStarted(ctx context.Context) (*config.ServerConfig, bool) {

@@ -2,6 +2,7 @@ package register
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
@@ -101,6 +103,9 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	protected = protected || err != nil
 	if srv != nil {
 		prompt = fmt.Sprintf("Unregister server %s from %s and remove local state?", srv.ID, srv.URL)
+	}
+	if misplaced := checkHandoff(cmd.Context(), srv); errors.Is(misplaced, identity.ErrOtherServer) {
+		fmt.Printf("Warning: %v. Without that, the stored credential stays unused.\n", misplaced)
 	}
 	if protected {
 		prompt = fmt.Sprintf("Remove server %s from this host? It stays in Alpacon until you remove it there.", srv.ID)

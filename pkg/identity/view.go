@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identitybinding"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
@@ -118,17 +119,44 @@ func (v *View) Binding(ctx context.Context, serverID string) (Binding, error) {
 	if !bound {
 		return Binding{}, ErrNotBound
 	}
-	if v.store.files == nil {
-		path, err := resolveInstallationPath(v.path)
-		if err != nil {
-			return Binding{}, fmt.Errorf("resolve installation path: %w", err)
-		}
-		if err := checkDatabaseFile(path); err != nil {
-			return Binding{}, err
-		}
-		if v.store.files, err = openExistingFiles(filepath.Dir(path)); err != nil {
-			return Binding{}, err
-		}
+	if err := v.openFiles(); err != nil {
+		return Binding{}, err
 	}
 	return v.store.Binding(ctx, serverID)
+}
+
+func (v *View) openFiles() error {
+	if v.store.files != nil {
+		return nil
+	}
+	path, err := resolveInstallationPath(v.path)
+	if err != nil {
+		return fmt.Errorf("resolve installation path: %w", err)
+	}
+	if err := checkDatabaseFile(path); err != nil {
+		return err
+	}
+	v.store.files, err = openExistingFiles(filepath.Dir(path))
+	return err
+}
+
+// CheckHandoff fails with ErrOtherServer when this host stores a new credential that
+// does not belong in the configuration at path, which holds server. The agent does
+// not start then.
+func (v *View) CheckHandoff(ctx context.Context, path string, server *config.ServerConfig) error {
+	bound, err := v.Protected(ctx, server.ID)
+	if err != nil || !bound {
+		return err
+	}
+	if err := v.openFiles(); err != nil {
+		return err
+	}
+	handoff, found, err := v.store.PendingHandoff(ctx, server.ID)
+	if errors.Is(err, ErrReplaced) {
+		return nil
+	}
+	if err == nil && found {
+		_, err = handoff.SavedIn(path, *server)
+	}
+	return err
 }

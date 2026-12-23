@@ -121,7 +121,7 @@ func init() {
 
 // refuseProtected keeps a server that has an installation key where it is. The key
 // belongs to its workspace, and the other one would register the host without it.
-func refuseProtected(ctx context.Context, current *config.ServerConfig) error {
+func refuseProtected(ctx context.Context, configPath string, current *config.ServerConfig) error {
 	path, err := identityPathFn()
 	if err != nil {
 		return err
@@ -131,7 +131,14 @@ func refuseProtected(ctx context.Context, current *config.ServerConfig) error {
 		return fmt.Errorf("read the identity of this installation: %w", err)
 	}
 	protected, err := view.Protected(ctx, current.ID)
-	if err := errors.Join(err, view.Close()); err != nil {
+	if err == nil {
+		err = view.CheckHandoff(ctx, configPath, current)
+	}
+	err = errors.Join(err, view.Close())
+	if errors.Is(err, identity.ErrOtherServer) {
+		return err
+	}
+	if err != nil {
 		return fmt.Errorf("read the identity of this installation: %w", err)
 	}
 	if protected {
@@ -180,13 +187,14 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("read current server from conf: %w", err)
 	}
-	if normalizeURL(current.URL) == normalizeURL(newURL) {
+	err = refuseProtected(cmd.Context(), configPath, current)
+	if normalizeURL(current.URL) == normalizeURL(newURL) && !errors.Is(err, identity.ErrOtherServer) {
 		return fmt.Errorf("already pointed at %s; nothing to migrate", current.URL)
 	}
-	oldURL := current.URL
-	if err := refuseProtected(cmd.Context(), current); err != nil {
+	if err != nil {
 		return err
 	}
+	oldURL := current.URL
 
 	// Pick the server name in this priority order:
 	//   1. --name <X>             (operator override; honored as-is)

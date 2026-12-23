@@ -57,6 +57,9 @@ func showCode(ctx context.Context, out io.Writer) error {
 		return fmt.Errorf("read %s: %w", configPath, err)
 	}
 	return withView(func(view *identity.View) error {
+		if err := view.CheckHandoff(ctx, configPath, server); err != nil {
+			return err
+		}
 		binding, err := view.Binding(ctx, server.ID)
 		if errors.Is(err, identity.ErrNotBound) {
 			_, err = fmt.Fprintln(out, "This server was registered without an installation key, so there is nothing to compare.")
