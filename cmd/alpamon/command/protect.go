@@ -43,7 +43,7 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 			log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
 		}
 	} else if found {
-		if err := adopt(ctx, store, settings.ConfigPath, handoff); err != nil {
+		if err := adopt(ctx, store, *settings, handoff); err != nil {
 			// The store still has them, so the next start can save them.
 			log.Error().Err(err).Msg("Failed to save the new server identity.")
 		}
@@ -61,7 +61,10 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 	return true, nil
 }
 
-func saveCredentials(path string, handoff identity.Handoff) error {
+// saveCredentials writes handoff into the configuration that settings came from.
+// The file can have changed since then, and another server's keeps its own.
+func saveCredentials(settings config.Settings, handoff identity.Handoff) error {
+	path := settings.ConfigPath
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("stat conf: %w", err)
@@ -69,6 +72,18 @@ func saveCredentials(path string, handoff identity.Handoff) error {
 	body, err := config.ReplaceCredentials(path, handoff.ServerID, handoff.Secret)
 	if err != nil {
 		return err
+	}
+	current, err := config.ReadServer(path)
+	if err != nil {
+		return err
+	}
+	sameURL := config.NormalizeServerURL(current.URL) == config.NormalizeServerURL(settings.ServerURL)
+	if sameURL && current.ID == handoff.ServerID && current.Key == handoff.Secret {
+		return nil
+	}
+	if !sameURL || current.ID != settings.ID {
+		return fmt.Errorf("%s changed and names another server now, so it keeps its credential. This host still stores the new one. "+
+			"To use it, put the file with url = %s and id = %s back and start Alpamon again", path, settings.ServerURL, settings.ID)
 	}
 	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
 }
@@ -86,11 +101,11 @@ func startupExitCode(err error) int {
 // adopt moves the credential of an approved claim from the store to the
 // configuration. The stored copy must not outlive the move: a later start would
 // put it over a newer credential.
-func adopt(ctx context.Context, store *identity.Store, path string, handoff identity.Handoff) error {
-	if err := saveCredentials(path, handoff); err != nil {
+func adopt(ctx context.Context, store *identity.Store, settings config.Settings, handoff identity.Handoff) error {
+	if err := saveCredentials(settings, handoff); err != nil {
 		return err
 	}
-	err := utils.SyncDirectory(filepath.Dir(path))
+	err := utils.SyncDirectory(filepath.Dir(settings.ConfigPath))
 	if err == nil {
 		err = store.FinishHandoff(ctx, handoff.ServerID)
 	}
@@ -106,7 +121,7 @@ func newPrimaryLink(store *identity.Store, session *scheduler.Session, settings 
 		ServerURL: session.BaseURL, ServerID: settings.ID, Authorization: session.Authorization,
 		Adopt: func(handoff identity.Handoff) error {
 			defer restart()
-			return adopt(context.Background(), store, settings.ConfigPath, handoff)
+			return adopt(context.Background(), store, settings, handoff)
 		},
 	})
 }

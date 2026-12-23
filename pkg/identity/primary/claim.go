@@ -199,7 +199,7 @@ func (r *Runtime) activate(ctx context.Context, binding identity.Binding, key id
 	}
 	log.Info().Str("claim", shortID(status.caseID)).Str("server_id", server).Msg("This installation now has its own server identity. Restarting.")
 	if err := r.config.Adopt(identity.Handoff{ServerID: server, Secret: secret}); err != nil {
-		log.Error().Err(err).Msg("Failed to save the new server identity. The next start tries again.")
+		log.Error().Err(err).Msg("Failed to save the new server identity. This host still stores it.")
 	}
 	return nil
 }
