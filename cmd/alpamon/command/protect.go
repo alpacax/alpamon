@@ -73,8 +73,9 @@ func saveCredentials(path string, handoff identity.Handoff) error {
 	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
 }
 
-// startupExitCode keeps the service from restarting into a failure that only an
-// operator can clear.
+// startupExitCode keeps systemd from restarting the agent into a failure that only
+// an operator can clear. launchd (KeepAlive) and Windows have no exit code for that,
+// so there the service manager still restarts it.
 func startupExitCode(err error) int {
 	if errors.Is(err, identity.ErrReplaced) {
 		return utils.ConfigErrorExitCode

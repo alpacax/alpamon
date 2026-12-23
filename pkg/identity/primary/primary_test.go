@@ -381,6 +381,38 @@ func TestAnEndedIdentityWithoutAClaimStops(t *testing.T) {
 	assert.Empty(t, agent.failures())
 }
 
+// Only Alpacon knows that there is no claim. A proxy in front of it can answer 404
+// for a while too.
+func TestAnotherNotFoundIsNotAnAnswerAboutTheClaim(t *testing.T) {
+	proxy := []testRefusal{{status: 404}, {status: 404, code: "something_else"}}
+	t.Run("a saved claim", func(t *testing.T) {
+		claim := uuid.NewString()
+		path, owner, candidate := claimedInstallation(t, claim)
+		alpacon := newTestAlpacon(t, owner)
+		alpacon.claims[candidate] = &testClaim{id: claim, state: "pending", refusals: proxy}
+		agent := startAgent(t, alpacon, path)
+		require.Eventually(t, func() bool { return len(agent.waited()) >= 4 || len(alpacon.attempts()) > 0 }, 5*time.Second, time.Millisecond)
+		assert.Empty(t, alpacon.attempts(), "the agent gave up its claim")
+		assert.Equal(t, seconds(60, 120, 240, 480), agent.waited()[:min(4, len(agent.waited()))])
+		binding, err := agent.store.Binding(t.Context(), testServer)
+		require.NoError(t, err)
+		assert.Equal(t, claim, binding.CaseID)
+	})
+	t.Run("an ended identity", func(t *testing.T) {
+		path, owner := newInstallation(t)
+		store, err := identity.OpenAt(t.Context(), path)
+		require.NoError(t, err)
+		candidate, err := store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
+		require.NoError(t, err)
+		require.NoError(t, store.Close())
+		alpacon := newTestAlpacon(t, owner)
+		alpacon.setRefusals(&testRefusal{closeCode: 4414, closeText: "identity_retired"})
+		alpacon.claims[candidate.PublicKey] = &testClaim{id: uuid.NewString(), state: "ready", target: testTarget, refusals: proxy}
+		agent := startAgent(t, alpacon, path)
+		require.Eventually(t, func() bool { return len(agent.handoffs()) == 1 }, 5*time.Second, time.Millisecond, "the agent stopped for good")
+	})
+}
+
 func TestPendingRefusalsWaitOnTheClaim(t *testing.T) {
 	for name, refusal := range map[string]testRefusal{
 		"pending before the upgrade": {status: 409, code: "agent_clone_pending"},

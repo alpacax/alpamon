@@ -192,3 +192,15 @@ func TestOtherMessagesAreNotIdentityMessages(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, parseByName(query, data), "a field of a later version must not break the exchange")
 }
+
+func TestAGrantStaysInItsRange(t *testing.T) {
+	for raw, want := range map[string]time.Duration{
+		"1": time.Millisecond, "45000": 45 * time.Second,
+		"0": 0, "-1": 0, "45001": 0, "1e3": 0,
+		"18446744073710": 0, // in nanoseconds this wraps to less than a millisecond
+	} {
+		got, err := members{"grant_ms": []byte(raw)}.grant("grant_ms")
+		assert.Equal(t, want, got, raw)
+		assert.Equal(t, want == 0, err != nil, raw)
+	}
+}

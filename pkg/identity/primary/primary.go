@@ -59,7 +59,8 @@ type Config struct {
 	ServerID      string
 	Authorization string
 	// Adopt puts a handed-off server into the configuration and restarts the
-	// agent. The store repeats the handoff after a restart until an admission.
+	// agent. Until the configuration is saved for good, the store keeps the
+	// credential, and the next start saves it.
 	Adopt func(identity.Handoff) error
 	// Fingerprint replaces identity.CollectFingerprint in tests.
 	Fingerprint func(ctx context.Context, salt []byte, skipCloud bool) (identity.Fingerprint, error)
@@ -152,7 +153,7 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 		case actionStop:
 			if binding.Candidate != nil {
 				claimed := r.claimAfter(ctx, err)
-				if refusal, ok := errors.AsType[*runner.HandshakeError](claimed); !ok || refusal.StatusCode != http.StatusNotFound {
+				if !isNoClaim(claimed) {
 					err = claimed
 					break
 				}

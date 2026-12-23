@@ -86,12 +86,11 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 			conflicts = 0
 		}
 		if err != nil {
-			refusal, refused := errors.AsType[*runner.HandshakeError](err)
 			_, asked = classify(err)
 			switch {
 			case ctx.Err() != nil:
 				return ctx.Err()
-			case refused && refusal.StatusCode == http.StatusNotFound:
+			case isNoClaim(err):
 				if err := r.config.Store.SetCase(ctx, r.config.ServerID, ""); err != nil {
 					return err
 				}
@@ -203,6 +202,13 @@ func (r *Runtime) activate(ctx context.Context, binding identity.Binding, key id
 		log.Error().Err(err).Msg("Failed to save the new server identity. The next start tries again.")
 	}
 	return nil
+}
+
+// isNoClaim reports whether Alpacon itself answered that there is no claim. Another
+// 404 can come from a proxy in front of it, and passes.
+func isNoClaim(err error) bool {
+	refusal, ok := errors.AsType[*runner.HandshakeError](err)
+	return ok && refusal.StatusCode == http.StatusNotFound && refusal.Code == "api_not_found"
 }
 
 func shortID(id string) string {

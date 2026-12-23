@@ -99,11 +99,10 @@ func (m members) bytes32(name string) (string, error) {
 func (m members) grant(name string) (time.Duration, error) {
 	raw := string(m[name])
 	ms, err := strconv.Atoi(raw)
-	grant := time.Duration(ms) * time.Millisecond
-	if err != nil || strconv.Itoa(ms) != raw || ms < 1 || grant > maxGrant {
+	if err != nil || strconv.Itoa(ms) != raw || ms < 1 || int64(ms) > maxGrant.Milliseconds() {
 		return 0, fmt.Errorf("%w: %s", errMalformed, name)
 	}
-	return grant, nil
+	return time.Duration(ms) * time.Millisecond, nil
 }
 
 // parseFrame returns the query of an identity message without its prefix. Every
