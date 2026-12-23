@@ -114,16 +114,35 @@ func TestFetchFromURL_FailuresNameOnlyTheHost(t *testing.T) {
 	})
 
 	t.Run("invalid redirect", func(t *testing.T) {
-		redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Location", "https://storage.example:port/secret-path?sig=secret-sig")
-			w.WriteHeader(http.StatusFound)
-		}))
-		t.Cleanup(redirect.Close)
+		const location = "Location: https://storage.example/secret-path?sig=secret-sig"
+		for name, reply := range map[string]string{
+			"address":           "HTTP/1.1 302 Found\r\nLocation: https://storage.example:port/secret-path?sig=secret-sig\r\n\r\n",
+			"control character": "HTTP/1.1 302 Found\r\n" + location + "\x01\r\n\r\n",
+			"first header":      "HTTP/1.1 302 Found\r\n " + location + "\r\n\r\n",
+			"scheme":            "HTTP/1.1 302 Found\r\nLocation: secret-path:sig\r\n\r\n",
+			"status line":       location + "\r\n\r\n",
+			"trailer":           "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + location + "\x01\r\n\r\n",
+		} {
+			redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if assert.NoError(t, err) {
+					_, _ = io.WriteString(conn, reply)
+					_ = conn.Close()
+				}
+			}))
+			t.Cleanup(redirect.Close)
 
-		_, err := h.fetchFromURL(context.Background(), redirect.URL+"/files/secret-path/?sig=secret-sig")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), strings.TrimPrefix(redirect.URL, "http://"))
-		assert.NotContains(t, err.Error(), "secret")
+			body, err := h.fetchFromURL(context.Background(), redirect.URL+"/files/secret-path/?sig=secret-sig")
+			if err == nil {
+				_, err = io.ReadAll(body)
+				_ = body.Close()
+			} else {
+				assert.Contains(t, err.Error(), strings.TrimPrefix(redirect.URL, "http://"), name)
+			}
+			require.Error(t, err, name)
+			assert.Contains(t, err.Error(), "the server gave no valid answer", name)
+			assert.NotContains(t, err.Error(), "secret", name)
+		}
 	})
 
 	t.Run("transport error", func(t *testing.T) {

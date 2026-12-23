@@ -1,5 +1,5 @@
 // Package leasetest runs every command of a handler on a protected installation and
-// ends its connection after each process it launches.
+// ends its connection after each process it launches and each change of its own.
 package leasetest
 
 import (
@@ -64,7 +64,8 @@ func onlyReads(line string) bool {
 type Run struct {
 	Handler common.Handler
 	Args    *common.CommandArgs
-	// State lists what the agent itself changed or could have changed. Optional.
+	// State lists what the agent itself changed or could have changed. It must not take
+	// a lock that the handler holds during a launch. Optional.
 	State func() []string
 	// Settle waits for work that goes on after the answer. Optional.
 	Settle func()
@@ -80,7 +81,8 @@ type Case struct {
 
 // Check requires that every command of handler is in cases, or in elsewhere with the
 // reason why it is not. While only reads ran, the end of the connection must keep the
-// command from any change. After a change, the command must go on to its end.
+// command from any change. After a change, the agent's own ones included, the command
+// must go on to its end.
 func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandType]string, cases []Case) {
 	t.Helper()
 	covered := maps.Clone(elsewhere)
@@ -95,7 +97,7 @@ func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandTyp
 	}
 	for _, c := range cases {
 		t.Run(string(c.Command)+" "+c.Name, func(t *testing.T) {
-			whole := c.run(t, "whole", -1)
+			whole := c.run(t, "whole", never, never)
 			require.Zero(t, whole.code, whole.answer)
 			require.True(t, !slices.Equal(whole.before, whole.after) ||
 				slices.ContainsFunc(whole.launches, func(l launch) bool { return !onlyReads(l.line) }), "the case changes nothing")
@@ -103,7 +105,7 @@ func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandTyp
 				assert.Equal(t, onlyReads(l.line), l.probe, "launched as a probe: %s", l.line)
 			}
 			for k := range len(whole.launches) + 1 {
-				got := c.run(t, fmt.Sprintf("connection ends after launch %d", k), k)
+				got := c.run(t, fmt.Sprintf("connection ends after launch %d", k), k, never)
 				begun := !slices.Equal(got.before, got.atEnd) ||
 					slices.ContainsFunc(whole.launches[:k], func(l launch) bool { return !onlyReads(l.line) })
 				if begun {
@@ -117,12 +119,21 @@ func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandTyp
 					assert.Contains(t, got.answer, agentlease.ErrEnded.Error(), "after launch %d", k)
 				}
 			}
+			for n := 1; n <= whole.changes; n++ {
+				got := c.run(t, fmt.Sprintf("connection ends after own change %d", n), never, n)
+				assert.Zero(t, got.code, "after own change %d: %s", n, got.answer)
+				assert.Equal(t, whole.lines(), got.lines(), "after own change %d the command goes on", n)
+				assert.Equal(t, whole.after, got.after, "after own change %d the command goes on", n)
+			}
 		})
 	}
 }
 
+const never = -1
+
 type result struct {
 	launches             []launch
+	changes              int // of the agent itself, before its last launch
 	before, atEnd, after []string
 	code                 int
 	answer               string
@@ -136,8 +147,9 @@ func (r result) lines() []string {
 	return lines
 }
 
-// run executes the command once. Its connection ends after endAfter launches, or never.
-func (c Case) run(t *testing.T, name string, endAfter int) (r result) {
+// run executes the command once. Its connection ends after that many launches or that
+// many changes of the agent itself.
+func (c Case) run(t *testing.T, name string, launches, changes int) (r result) {
 	t.Run(name, func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			lease := &agentlease.Lease{}
@@ -152,9 +164,21 @@ func (c Case) run(t *testing.T, name string, endAfter int) (r result) {
 				return run.State()
 			}
 			r.before, r.atEnd = state(), state()
+			var last []string
 			executor.launched = func(count int) {
-				if count == endAfter {
-					r.atEnd = state()
+				last = state()
+				if count == launches {
+					r.atEnd = last
+					grant.End()
+				}
+			}
+			executor.changed = func(sure bool) {
+				now := state()
+				if !sure && slices.Equal(last, now) {
+					return
+				}
+				last = now
+				if r.changes++; r.changes == changes {
 					grant.End()
 				}
 			}
@@ -183,12 +207,22 @@ type Executor struct {
 	mu       sync.Mutex
 	launches []launch
 	launched func(count int) // nil during Setup, whose processes do not count
+	changed  func(sure bool)
+}
+
+// Changed tells that the agent just made a change of its own. Without it, one that
+// State shows is found at the next launch.
+func (e *Executor) Changed() {
+	if e.changed != nil {
+		e.changed(true)
+	}
 }
 
 func (e *Executor) launch(ctx context.Context, start func() (int, string, error), name string, args ...string) (int, string, error) {
 	if e.launched == nil {
 		return start()
 	}
+	e.changed(false)
 	if err := agentlease.CheckStart(ctx); err != nil {
 		return 1, err.Error(), err
 	}

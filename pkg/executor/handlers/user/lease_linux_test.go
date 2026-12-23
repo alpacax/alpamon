@@ -42,7 +42,10 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 			require.NoError(t, os.Mkdir(home, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(home, "file"), []byte("saved"), 0o600))
 			setArchiveTestAccount(t, h, home)
-			h.chownHome = func(context.Context, int, string, int, int, int) (int, error) { return 0, nil }
+			h.chownHome = func(context.Context, int, string, int, int, int) (int, error) {
+				executor.Changed()
+				return 0, nil
+			}
 			locker := h.accountLocker.(*linuxAccountLocker)
 			locker.systemd = func() bool { return true }
 			locker.stat = func(string) (os.FileInfo, error) { return os.Stat("/bin/sh") }
@@ -65,7 +68,7 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 		require.Contains(t, output, "home archived")
 		mock.SetResult("/usr/sbin/userdel alice", 0, "", nil)
 	}
-	lock := func(name string, command common.CommandType, locked bool) leasetest.Case {
+	lock := func(name string, command common.CommandType, locked, cleaning bool) leasetest.Case {
 		return leasetest.Case{Name: name, Command: command, Setup: func(t *testing.T, executor *leasetest.Executor) leasetest.Run {
 			f := newLockFixture(t)
 			utils.PlatformLike = "debian"
@@ -82,6 +85,14 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 				code, output, err := f.h.Execute(t.Context(), "lockuser", args)
 				require.NoError(t, err)
 				require.Zero(t, code, output)
+			}
+			if cleaning { // an unlock that restored the account, but not yet the files
+				states, err := f.l.store.load()
+				require.NoError(t, err)
+				state := states["deploy"]
+				state.CleanupPending, state.MarkerPending = true, true
+				states["deploy"] = state
+				require.NoError(t, f.l.store.save(states))
 			}
 			return leasetest.Run{Handler: f.h, Args: args, State: func() []string {
 				return leasetest.Files(t, append([]string{f.l.store.path, f.l.files.markerDir}, f.l.files.unitDirs...)...)
@@ -104,12 +115,16 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 			interrupted(t, h, mock, args)
 			h.lookupUser = common.AbsentUserLookup
 		}),
+		remove("of a missing account", func(_ *testing.T, h *UserHandler, _ *common.MockCommandExecutor, _ *common.CommandArgs) {
+			h.lookupUser = common.AbsentUserLookup
+		}),
 		{Name: "groups", Command: common.ModUser, Setup: func(t *testing.T, executor *leasetest.Executor) leasetest.Run {
 			h, mock := newHomeTestHandler(t, "debian")
 			executor.Next, h.Executor = mock, executor
 			return leasetest.Run{Handler: h, Args: &common.CommandArgs{Username: "alice", Comment: strconv.Itoa(1), Groupnames: []string{"ops"}}}
 		}},
-		lock("a used account", common.LockUser, false),
-		lock("a locked account", common.UnlockUser, true),
+		lock("a used account", common.LockUser, false, false),
+		lock("a locked account", common.UnlockUser, true, false),
+		lock("an account to clean up", common.UnlockUser, true, true),
 	})
 }

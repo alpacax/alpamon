@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -486,7 +487,7 @@ func (s *NftablesBackend) Restore(ctx context.Context, backup string) error {
 		return err
 	}
 	// Write backup to temp file
-	tmpFile := fmt.Sprintf("/tmp/nft-backup-%d-%d.nft", os.Getpid(), time.Now().UnixNano())
+	tmpFile := filepath.Join(restoreDir, fmt.Sprintf("nft-backup-%d-%d.nft", os.Getpid(), time.Now().UnixNano()))
 	f, err := os.OpenFile(tmpFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)

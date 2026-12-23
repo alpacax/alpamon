@@ -1,10 +1,15 @@
 package utils
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
@@ -16,6 +21,8 @@ func IsServerURL(u, server *url.URL) bool {
 	return strings.EqualFold(u.Scheme, server.Scheme) && strings.EqualFold(u.Host, server.Host)
 }
 
+var errRedirects = errors.New("stopped after 10 redirects")
+
 // ServerOnlyAuthorization returns an http.Client CheckRedirect that follows up
 // to 10 redirects, as the default policy does, and drops the Authorization
 // header, the lease and the proofs from any hop that is not on server. Go's own
@@ -24,7 +31,7 @@ func IsServerURL(u, server *url.URL) bool {
 func ServerOnlyAuthorization(server *url.URL) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+			return errRedirects
 		}
 		if !IsServerURL(req.URL, server) {
 			req.Header.Del("Authorization")
@@ -57,14 +64,50 @@ func HostOnlyURLError(err error) error {
 	if u, perr := url.Parse(urlErr.URL); perr == nil && u.Host != "" {
 		host = u.Host
 	}
-	return fmt.Errorf("%s %s: %w", urlErr.Op, host, WithoutLocation(urlErr.Err))
+	return fmt.Errorf("%s %s: %w", urlErr.Op, host, withoutHeader(urlErr.Err))
 }
 
-// WithoutLocation replaces the error of net/http that quotes a Location header it
-// could not parse, whose path and query may carry a token or a signature.
-func WithoutLocation(err error) error {
-	if err != nil && strings.Contains(err.Error(), "Location header") {
-		return errors.New("the redirect of the server is not valid")
+// errReply stands for an error that may quote the server's reply. A redirect header in
+// it can hold a path and query that carry a token or a signature.
+var errReply = errors.New("the server gave no valid answer")
+
+// withoutHeader replaces an error of net/http that quotes a header of the reply.
+func withoutHeader(err error) error {
+	if _, ok := errors.AsType[textproto.ProtocolError](err); ok || strings.Contains(err.Error(), "failed to parse Location header") {
+		return errReply
 	}
 	return err
+}
+
+// DownloadFailure returns what may be shown of an error of net/http for a request of
+// ctx: that ctx ended, that the network, TLS or a proxy failed, or a fixed text. Any other
+// error may quote the server's reply, so errReply stands for it.
+func DownloadFailure(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+		return cause
+	}
+	text := err.Error()
+	if strings.HasPrefix(text, "tls: ") { // fails before there is a reply
+		return err
+	}
+	for code := http.StatusBadRequest; code < 600; code++ { // how a proxy refused
+		if text != "" && text == http.StatusText(code) {
+			return err
+		}
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if _, ok := cause.(*url.Error); ok { // names a whole address
+			return errReply
+		}
+		_, network := cause.(net.Error)
+		if !network && !slices.Contains([]error{io.EOF, io.ErrUnexpectedEOF, http.ErrSchemeMismatch, errRedirects}, cause) {
+			continue
+		}
+		switch strings.TrimSuffix(text, cause.Error()) {
+		case "", "net/http: HTTP/1.x transport connection broken: ", "net/http: Transport failed to read from server: ":
+			return err
+		}
+		return cause
+	}
+	return errReply
 }

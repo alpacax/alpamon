@@ -1,7 +1,12 @@
 package utils
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -101,10 +106,17 @@ func TestOriginOnlyAuthorization(t *testing.T) {
 }
 
 func TestHostOnlyURLError(t *testing.T) {
-	for _, location := range []string{"https://storage.example:port/secret-path?sig=secret-sig", "ftp://storage.example/secret-path?sig=secret-sig"} {
+	for _, location := range []string{
+		"https://storage.example:port/secret-path?sig=secret-sig",
+		"ftp://storage.example/secret-path?sig=secret-sig",
+		"https://storage.example/secret-path?sig=secret-sig\x01",
+	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Location", location)
-			w.WriteHeader(http.StatusFound)
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if assert.NoError(t, err) {
+				_, _ = io.WriteString(conn, "HTTP/1.1 302 Found\r\nLocation: "+location+"\r\n\r\n")
+				_ = conn.Close()
+			}
 		}))
 		t.Cleanup(server.Close)
 		_, err := server.Client().Get(server.URL + "/secret-path?sig=secret-sig")
@@ -115,5 +127,30 @@ func TestHostOnlyURLError(t *testing.T) {
 	}
 	err := errors.New("another error")
 	assert.Same(t, err, HostOnlyURLError(err))
-	assert.NoError(t, WithoutLocation(nil))
+}
+
+func TestDownloadFailure(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	idle := errors.New("no progress")
+	ended, end := context.WithCancelCause(t.Context())
+	end(idle)
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		"network":            {t.Context(), refused, refused.Error()},
+		"broken connection":  {t.Context(), fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", io.ErrUnexpectedEOF), "net/http: HTTP/1.x transport connection broken: unexpected EOF"},
+		"certificate":        {t.Context(), &tls.CertificateVerificationError{Err: errors.New("x509: unknown")}, "tls: failed to verify certificate: x509: unknown"},
+		"proxy":              {t.Context(), errors.New("Proxy Authentication Required"), "Proxy Authentication Required"},
+		"redirects":          {t.Context(), errRedirects, "stopped after 10 redirects"},
+		"timeout":            {t.Context(), context.DeadlineExceeded, "context deadline exceeded"},
+		"end of the command": {ended, idle, "no progress"},
+		"unknown":            {t.Context(), errors.New("secret"), errReply.Error()},
+		"unknown at the end": {ended, errors.New("secret"), errReply.Error()},
+		"wrapped address":    {t.Context(), fmt.Errorf("secret: %w", &url.Error{Op: "parse", URL: "secret", Err: refused}), errReply.Error()},
+		"wrapped network":    {t.Context(), fmt.Errorf("secret: %w", refused), refused.Error()},
+	} {
+		assert.EqualError(t, DownloadFailure(tc.ctx, tc.err), tc.want, name)
+	}
 }

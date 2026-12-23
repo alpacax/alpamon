@@ -12,6 +12,9 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 	previous := hasSystemd
 	hasSystemd = func() bool { return true }
 	t.Cleanup(func() { hasSystemd = previous })
+	previousDir := restoreDir
+	restoreDir = t.TempDir()
+	t.Cleanup(func() { restoreDir = previousDir })
 
 	rule := common.FirewallRule{Protocol: "tcp", PortStart: 443, RuleID: "rule-1", Chain: "INPUT"}
 	other := common.FirewallRule{Protocol: "tcp", PortStart: 80, RuleID: "rule-2", Chain: "INPUT"}
@@ -66,7 +69,9 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 						require.Zero(t, code, output)
 					}
 					args := tc.args
-					return leasetest.Run{Handler: h, Args: &args}
+					return leasetest.Run{Handler: h, Args: &args, State: func() []string {
+						return leasetest.Files(t, restoreDir)
+					}}
 				}})
 		}
 	}

@@ -105,6 +105,13 @@ func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
 		cases = append(cases, situation("all packages", manager, common.Update, common.CommandArgs{}),
 			situation("all other packages", manager, common.Update, common.CommandArgs{}, refused))
 	}
+	unknown := func(line string) prepare {
+		return func(_ *testing.T, h *pinnedHarness) { h.exec.SetResult(line, 1, "", nil) }
+	}
+	cases = append(cases,
+		situation("with unknown holds", utils.PkgApt, common.Update, common.CommandArgs{}, refused, unknown("apt-mark showhold")),
+		situation("with unknown holds", utils.PkgZypper, common.Update, common.CommandArgs{}, refused, unknown("zypper --non-interactive locks")),
+		situation("with unknown holds", utils.PkgBrew, common.Update, common.CommandArgs{}, refused, unknown("brew list --pinned")))
 	cases = append(cases, situation("without a hold", utils.PkgBrew, common.Update, common.CommandArgs{}, refused, func(_ *testing.T, h *pinnedHarness) {
 		h.exec.SetResult("brew pin alpamon", 1, "", nil)
 		h.exec.SetResult("sh -c brew outdated --quiet 2>/dev/null", 0, "alpamon\nother\n", nil)

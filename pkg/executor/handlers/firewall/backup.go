@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// restoreDir is where a rollback writes the rules for the tool that loads them.
+var restoreDir = "/tmp"
+
 // BackupManager manages firewall state backups for atomic operations with rollback
 type BackupManager struct {
 	backend    FirewallBackend

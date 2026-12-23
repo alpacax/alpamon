@@ -658,7 +658,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	if err != nil {
 		// The path and query may carry a token or a signature; name only the host.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, utils.WithoutLocation(urlErr.Err))
+			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, utils.DownloadFailure(ctx, urlErr.Err))
 		}
 		return nil, fmt.Errorf("failed to download content from URL: %w", err)
 	}
@@ -669,6 +669,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 		return nil, errors.New("downloading content failed")
 	}
 
+	body := &downloadBody{resp.Body, ctx}
 	// Apply size cap only when configured (0 = unlimited).
 	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 {
 		if resp.ContentLength > limit {
@@ -676,10 +677,24 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 			return nil, fmt.Errorf("download too large: %d bytes (max %d)", resp.ContentLength, limit)
 		}
 		// limitedReadCloser catches servers that lie in Content-Length or use chunked encoding.
-		return &limitedReadCloser{r: io.LimitReader(resp.Body, limit+1), rc: resp.Body, limit: limit}, nil
+		return &limitedReadCloser{r: io.LimitReader(body, limit+1), rc: body, limit: limit}, nil
 	}
 
-	return resp.Body, nil
+	return body, nil
+}
+
+// downloadBody is the body of a reply, without the text of the reply in its errors.
+type downloadBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *downloadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = utils.DownloadFailure(b.ctx, err)
+	}
+	return n, err
 }
 
 // statFileTransfer reports the file transfer status

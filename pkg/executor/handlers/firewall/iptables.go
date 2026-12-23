@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -467,7 +468,7 @@ func (s *IptablesBackend) Restore(ctx context.Context, backup string) error {
 		return err
 	}
 	// Write backup to temp file
-	tmpFile := fmt.Sprintf("/tmp/iptables-backup-%d-%d.rules", os.Getpid(), time.Now().UnixNano())
+	tmpFile := filepath.Join(restoreDir, fmt.Sprintf("iptables-backup-%d-%d.rules", os.Getpid(), time.Now().UnixNano()))
 	f, err := os.OpenFile(tmpFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
