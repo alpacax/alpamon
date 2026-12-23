@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -614,6 +615,13 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	}
 
 	if utils.IsServerURL(parsedRequestURL, parsedServerURL) {
+		waitCtx, cancel := context.WithTimeout(ctx, scheduler.DefaultRequestTimeout)
+		grant, err := agentlease.Agent.Wait(waitCtx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header = grant.Apply(req.Header)
 		req.Header.Set("Authorization", fmt.Sprintf(`id="%s", key="%s"`,
 			config.GlobalSettings.ID, config.GlobalSettings.Key))
 	}

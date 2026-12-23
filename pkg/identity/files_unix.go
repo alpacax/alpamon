@@ -3,7 +3,6 @@
 package identity
 
 import (
-	"errors"
 	"os"
 	"syscall"
 )
@@ -37,12 +36,4 @@ func checkProtected(file *os.File, before os.FileInfo, directory bool) error {
 
 func commitProtectedFile(root *os.Root, tmp, name string) error {
 	return root.Rename(tmp, name)
-}
-
-func syncDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
 }

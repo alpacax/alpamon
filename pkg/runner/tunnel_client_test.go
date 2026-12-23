@@ -336,7 +336,7 @@ func TestTunnelOpen_ReportsTheStatusOfARefusedHandshake(t *testing.T) {
 	err := tc.Open(t.Context())
 
 	require.EqualError(t, err, "failed to connect to tunnel server: websocket: bad handshake (HTTP 403)")
-	var handshake *handshakeError
+	var handshake *HandshakeError
 	require.ErrorAs(t, err, &handshake)
 	assert.Equal(t, http.StatusForbidden, handshake.StatusCode)
 	_, registered := GetActiveTunnel("handshake-refused")

@@ -19,7 +19,9 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -134,6 +136,9 @@ type Store struct {
 	lock   *installationLock
 	files  *os.Root
 	client *ent.Client
+	// unusable is set when the identity tables are broken and nothing was ever
+	// kept in them. No server is bound then, and none can be.
+	unusable bool
 }
 
 // Open resolves and locks the same installation database path as db.InitDB.
@@ -414,6 +419,9 @@ func (s *Store) prepare(ctx context.Context, scope string) (*ent.IdentityRecord,
 	if s.lock == nil {
 		return nil, nil, ErrStoreClosed
 	}
+	if s.unusable {
+		return nil, nil, errCorruptStore
+	}
 	row, err := s.client.IdentityRecord.Query().Where(identityrecord.ScopeEQ(scope)).Only(ctx)
 	if ent.IsNotFound(err) {
 		id, uuidErr := uuid.NewRandom()
@@ -447,7 +455,7 @@ func (s *Store) prepareReserved(ctx context.Context, row *ent.IdentityRecord) (*
 			clear(material)
 			return nil, nil, err
 		}
-	} else if err := syncDirectory(s.files.Name()); err != nil {
+	} else if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		clear(material)
 		return nil, nil, fmt.Errorf("sync recovered proof material: %w", err)
 	}
@@ -527,7 +535,7 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 }
 
 func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte) (*ent.IdentityRecord, error) {
-	if err := syncDirectory(s.files.Name()); err != nil {
+	if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		return nil, fmt.Errorf("sync registration body: %w", err)
 	}
 	digest := sha256.Sum256(body)
@@ -540,8 +548,17 @@ func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []
 
 func (s *Store) recover(ctx context.Context) error {
 	rows, err := s.client.IdentityRecord.Query().All(ctx)
+	if err == nil {
+		_, err = s.client.IdentityBinding.Query().All(ctx)
+	}
 	if err != nil {
-		return fmt.Errorf("read identity journal: %w", err)
+		err = fmt.Errorf("read identity journal: %w", err)
+		if used, usedErr := s.used(ctx); used || usedErr != nil {
+			return errors.Join(err, usedErr)
+		}
+		log.Error().Err(err).Msg("The identity tables are broken. No server is bound to this installation, so it runs without them.")
+		s.unusable = true
+		return nil
 	}
 	expected := make(map[string]bool, len(rows)*4)
 	for _, row := range rows {
@@ -587,6 +604,26 @@ func (s *Store) recover(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// used reports whether this installation has or had an identity, when its tables
+// cannot be read. A key always leaves a file.
+func (s *Store) used(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if bound, err := s.client.IdentityBinding.Query().Exist(ctx); err == nil && bound {
+		return true, nil
+	}
+	dir, err := s.files.Open(".")
+	if err != nil {
+		return true, fmt.Errorf("read protected directory: %w", err)
+	}
+	names, err := dir.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return len(names) > 0, errors.Join(err, dir.Close())
 }
 
 func (s *Store) recoverRecord(ctx context.Context, row *ent.IdentityRecord) error {

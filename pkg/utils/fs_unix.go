@@ -3,12 +3,22 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"strconv"
 	"syscall"
 )
+
+// SyncDirectory waits until the last rename or removal in dir is on disk.
+func SyncDirectory(dir string) error {
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
+}
 
 func GetFileInfo(info os.FileInfo, path string) (permString, permOctal, owner, group string, err error) {
 	permString = FormatPermissions(info.Mode())

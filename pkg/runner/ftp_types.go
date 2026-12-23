@@ -53,6 +53,8 @@ type FtpConfigData struct {
 	// CaCertPEM contains the trust bundle read by the agent.
 	CaCertPEM  []byte
 	Connection FtpConnectionConfig
+	// Header authorizes the session of a protected installation.
+	Header http.Header
 }
 
 type FtpData struct {
@@ -262,16 +264,24 @@ func readCACertLimited(r io.Reader) ([]byte, error) {
 
 // FtpConnectionConfig carries resolved agent connection settings over stdin.
 type FtpConnectionConfig struct {
-	ProxySocket    bool `json:",omitempty"`
+	ProxySocket bool `json:",omitempty"`
+	// AgentSocket means that the agent opened the session and passes its messages
+	// over an inherited socket.
+	AgentSocket    bool `json:",omitempty"`
 	ProxyURL       string
 	UseEnvironment bool `json:"-"`
 }
+
+// ftpAgentURL stands for the session that the agent opened.
+const ftpAgentURL = "ws://agent/"
 
 // FtpWorkerConfig is the private stdin payload shared by the agent and worker.
 type FtpWorkerConfig struct {
 	URL        string
 	CaCertPEM  []byte
 	Connection FtpConnectionConfig
+	// Header carries the lease to a worker that runs as the agent's own account.
+	Header http.Header `json:",omitempty"`
 }
 
 // ErrFtpProxyConfig reports an unusable proxy setting without its value, which can carry credentials.

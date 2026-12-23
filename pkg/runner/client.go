@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/safego"
@@ -36,6 +37,26 @@ type commandSubmitter interface {
 	Submit(context.Context, func() error) error
 }
 
+// PrimaryLink owns the backhaul connection of a protected installation. It
+// decides which connection may speak, and nothing writes to one that it retired.
+type PrimaryLink interface {
+	// Dial returns a connection that Alpacon admitted. It retires the previous
+	// one first and waits as long as Alpacon asks it to.
+	Dial(ctx context.Context, url string, header http.Header, dial DialFunc) (*websocket.Conn, error)
+	// Receive takes every message read from conn. It returns the grant that a
+	// message belongs to when that is work for the caller, and otherwise nil. After
+	// an error conn is of no more use.
+	Receive(ctx context.Context, conn *websocket.Conn, message []byte) (work *agentlease.Grant, err error)
+	Send(conn *websocket.Conn, data any) error
+	// Retire ends conn for good. With clean it says goodbye first.
+	Retire(conn *websocket.Conn, clean bool)
+	// Stop retires the current connection and refuses any later one.
+	Stop()
+}
+
+// DialFunc opens one connection.
+type DialFunc func(ctx context.Context, url string, header http.Header) (*websocket.Conn, error)
+
 type WebsocketClient struct {
 	// mu guards Conn, keepalive and readLimit: Connect writes Conn from the
 	// read loop; Close reads it on shutdown.
@@ -48,7 +69,15 @@ type WebsocketClient struct {
 	keepalive *connKeepalive
 
 	// dial opens a connection; nil means dialWebsocket. Tests swap in a dialer that wraps the socket.
-	dial func(ctx context.Context, url string, header http.Header) (*websocket.Conn, error)
+	dial DialFunc
+
+	// link is nil unless this installation is protected.
+	link PrimaryLink
+	// deliveredUnder is the grant of the message being handled, nil without a link.
+	// Only the goroutine that handles messages uses it.
+	deliveredUnder *agentlease.Grant
+	// reconnectAsked is the connection that a handled message asked to replace.
+	reconnectAsked atomic.Pointer[websocket.Conn]
 
 	// keepaliveEnabled makes Connect ping each connection; only Serve sets it,
 	// as only its loop acts on a timeout. Owned by the read loop goroutine.
@@ -228,6 +257,11 @@ func (wc *WebsocketClient) SetDispatcher(dispatcher CommandDispatcher) {
 	wc.dispatcher = dispatcher
 }
 
+// SetPrimaryLink makes link own every connection. Call it before RunForever.
+func (wc *WebsocketClient) SetPrimaryLink(link PrimaryLink) {
+	wc.link = link
+}
+
 // SetOnAuthenticated registers a callback invoked from Serve after
 // the first successful ReadMessage of each connection. Firing here rather
 // than at dial-time gives the migration watchdog a strong "the new
@@ -312,6 +346,49 @@ func (wc *WebsocketClient) RunForever(ctx context.Context) {
 	})
 }
 
+// deliveryQueueSize is how many messages of a protected installation can wait for
+// the one being handled. When it is full the read loop waits too, and the
+// connection ends if that outlasts its grant.
+const deliveryQueueSize = 64
+
+// delivery is a message that waits for its turn.
+type delivery struct {
+	conn    *websocket.Conn
+	grant   *agentlease.Grant
+	message []byte
+}
+
+// handleDeliveries runs handle for each message in the order they arrived, so that
+// a slow one does not keep the read loop from the messages that renew the grant.
+func (wc *WebsocketClient) handleDeliveries(ctx context.Context, queue <-chan delivery, handle func(message []byte) (reconnect bool)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case next := <-queue:
+			if ctx.Err() != nil {
+				return
+			}
+			func() {
+				defer safego.Recover("backhaul message", nil)
+				wc.deliveredUnder = next.grant
+				if handle(next.message) {
+					wc.reconnectAsked.Store(next.conn)
+					wc.link.Retire(next.conn, true)
+				}
+			}()
+		}
+	}
+}
+
+// reconnectAfterRead replaces conn, which can no longer be read.
+func (wc *WebsocketClient) reconnectAfterRead(ctx context.Context, conn *websocket.Conn) error {
+	if wc.reconnectAsked.CompareAndSwap(conn, nil) {
+		return wc.CloseAndReconnectOnRequest(ctx)
+	}
+	return wc.ReconnectAfterDrop(ctx)
+}
+
 // Serve passes each inbound message to handle until ctx ends, pinging and
 // redialling a silent connection; handle returns true to ask for a paced
 // reconnect. Run one Serve per client.
@@ -323,16 +400,39 @@ func (wc *WebsocketClient) Serve(
 	if err := wc.Connect(ctx); err != nil {
 		return
 	}
+	var queue chan delivery
+	if wc.link != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		queue = make(chan delivery, deliveryQueueSize)
+		safego.Go("backhaul messages", func() { wc.handleDeliveries(ctx, queue, handle) }, nil)
+	}
 	// authenticatedThisConn flips true after the first successful read on
 	// the current connection. Cleared by CloseAndReconnect so the next
 	// connection has to re-prove itself before onAuthenticated fires.
 	authenticatedThisConn := false
+	authenticate := func() {
+		if authenticatedThisConn {
+			return
+		}
+		authenticatedThisConn = true
+		if cb := wc.onAuthenticated.Load(); cb != nil {
+			(*cb)()
+		}
+		if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
+			safego.Go("refresh server capabilities", func() { publishServerData(ctx, wc.apiSession, true) }, nil)
+		}
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			if wc.link != nil {
+				authenticate() // the link returns only admitted connections
+			}
 			conn, ka := wc.connState()
 			if err := conn.SetReadDeadline(time.Now().Add(ka.readTimeout())); err != nil {
 				if err = wc.ReconnectAfterDrop(ctx); err != nil {
@@ -349,7 +449,7 @@ func (wc *WebsocketClient) Serve(
 				if ka.expired(err) {
 					err = wc.reconnectAfterSilence(ctx, conn, ka)
 				} else {
-					err = wc.ReconnectAfterDrop(ctx)
+					err = wc.reconnectAfterRead(ctx, conn)
 				}
 				if err != nil {
 					return
@@ -357,14 +457,24 @@ func (wc *WebsocketClient) Serve(
 				authenticatedThisConn = false
 				continue
 			}
-			if !authenticatedThisConn {
-				authenticatedThisConn = true
-				if cb := wc.onAuthenticated.Load(); cb != nil {
-					(*cb)()
+			authenticate()
+			if wc.link != nil {
+				grant, err := wc.link.Receive(ctx, conn, message)
+				if err != nil {
+					if err = wc.reconnectAfterRead(ctx, conn); err != nil {
+						return
+					}
+					authenticatedThisConn = false
+					continue
 				}
-				if wc.apiSession != nil && wc.dispatcher != nil && scheduler.Rqueue != nil {
-					safego.Go("refresh server capabilities", func() { publishServerData(ctx, wc.apiSession, true) }, nil)
+				if grant != nil {
+					// Also when the grant has ended since: the handler knows what still counts.
+					select {
+					case queue <- delivery{conn, grant, message}:
+					case <-ctx.Done():
+					}
 				}
+				continue
 			}
 			if handle(message) {
 				if err := wc.CloseAndReconnectOnRequest(ctx); err != nil {
@@ -413,6 +523,12 @@ func (wc *WebsocketClient) Connect(ctx context.Context) error {
 	dial := wc.dial
 	if dial == nil {
 		dial = dialWebsocket
+	}
+	if wc.link != nil {
+		open := dial
+		dial = func(ctx context.Context, url string, header http.Header) (*websocket.Conn, error) {
+			return wc.link.Dial(ctx, url, header, open)
+		}
 	}
 
 	return connectForever(ctx, wc.connectBackoff, config.GlobalSettings.WSPath, func() error {
@@ -502,6 +618,9 @@ func (wc *WebsocketClient) reconnectAfterSilence(ctx context.Context, conn *webs
 	}
 	log.Warn().Msgf("No response from Alpacon for %s; reconnecting.", keepaliveTimeout)
 
+	if wc.link != nil {
+		wc.link.Retire(conn, false)
+	}
 	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Debug().Err(err).Msg("Failed to close the unresponsive websocket connection.")
 	}
@@ -560,6 +679,9 @@ func (wc *WebsocketClient) CloseAndReconnectOnRequest(ctx context.Context) error
 // Close sends a close frame and closes the connection. It does not drain the
 // peer's reply: only the read loop may read, and Close runs outside it.
 func (wc *WebsocketClient) Close() {
+	if wc.link != nil {
+		wc.link.Stop()
+	}
 	wc.closeConn(false)
 }
 
@@ -577,6 +699,10 @@ func (wc *WebsocketClient) closeConn(drain bool) {
 	// Close leaves Conn in place, so the ping goroutine needs telling.
 	defer ka.stop()
 
+	if wc.link != nil {
+		wc.link.Retire(conn, true)
+		return
+	}
 	err := conn.WriteControl(
 		websocket.CloseMessage,
 		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
@@ -631,6 +757,16 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		log.Warn().Err(err).Int("size", len(message)).Str("preview", protocol.Preview(message)).
 			Msg("Inappropriate message.")
 		return outcomeContinue
+	}
+
+	if !wc.deliveredUnder.Live() {
+		// It was read in time, but its connection has ended since.
+		switch msg.Query {
+		case protocol.MessageTypeCommand, protocol.MessageTypePlanStep: // these still get their refusal
+		case protocol.MessageTypeCancel: // the server does not repeat it
+		default:
+			return outcomeContinue
+		}
 	}
 
 	switch msg.Query {
@@ -730,7 +866,11 @@ func (wc *WebsocketClient) WriteJSON(data any) error {
 	if conn == nil {
 		return net.ErrClosed
 	}
-	if err := writeJSONWithin(conn, data); err != nil {
+	write := writeJSONWithin
+	if wc.link != nil {
+		write = wc.link.Send
+	}
+	if err := write(conn, data); err != nil {
 		log.Debug().Err(err).Msgf("Failed to write json data to websocket.")
 		return err
 	}
@@ -792,18 +932,9 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 		return wc.cancellations.unregister(command.ID, state, plan == nil || plan.consumed)
 	}
 
-	err := wc.pool.Submit(baseCtx, func() error {
-		defer cancel()
-		// Run the command - it handles result notification internally via defer
-		return commandRunner.Run(ctx)
-	})
-
-	if err != nil {
-		cancel()
-		log.Error().Err(err).Msgf("Failed to submit command %s to pool", command.ID)
-		// Send failure notification
+	refuse := func(reason string) {
 		start := time.Now()
-		payload := protocol.NewCommandResponse(false, fmt.Sprintf("Failed to submit command: %v", err), time.Since(start).Seconds(), 1)
+		payload := protocol.NewCommandResponse(false, reason, time.Since(start).Seconds(), 1)
 		report := func() {
 			reportable := plan == nil || plan.canReportFailure(ctx, wc)
 			payload.Cancelled, payload.Survivors = commandRunner.finishCancellation()
@@ -823,5 +954,27 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 		} else {
 			report()
 		}
+	}
+
+	grant, grantErr := wc.deliveredUnder, error(nil)
+	if grant == nil {
+		grant, grantErr = agentlease.Agent.Current()
+	}
+	err := wc.pool.Submit(baseCtx, func() error {
+		defer cancel()
+		// A command belongs to the connection that delivered it.
+		if grantErr != nil || !grant.Live() {
+			log.Warn().Str("command_id", command.ID).Msg("Refused a command whose connection ended before it started.")
+			refuse("The connection that delivered the command ended before it started.")
+			return nil
+		}
+		// Run the command - it handles result notification internally via defer
+		return commandRunner.Run(ctx)
+	})
+
+	if err != nil {
+		cancel()
+		log.Error().Err(err).Msgf("Failed to submit command %s to pool", command.ID)
+		refuse(fmt.Sprintf("Failed to submit command: %v", err))
 	}
 }

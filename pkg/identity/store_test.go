@@ -2,6 +2,7 @@ package identity
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"os"
 	"os/exec"
@@ -230,4 +231,68 @@ func TestMissingDatabaseKeepsProtectedState(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 	assert.FileExists(t, filepath.Join(root, materialDirName, key.recordID+".material"))
 	assert.FileExists(t, filepath.Join(root, lockFilename))
+}
+
+// breakTables runs statements on the closed database at path.
+func breakTables(t *testing.T, path string, statements ...string) {
+	t.Helper()
+	database, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	for _, statement := range statements {
+		_, err := database.Exec(statement)
+		require.NoError(t, err)
+	}
+	require.NoError(t, database.Close())
+}
+
+// What the identity tables cannot say, the empty identity directory does: this
+// installation has no key, so no server is bound to it.
+func TestBrokenIdentityTablesDoNotStopAnUnboundInstallation(t *testing.T) {
+	for name, statements := range map[string][]string{
+		"records cannot be created":  {"CREATE TABLE identity_records (x TEXT)"},
+		"bindings cannot be created": {"CREATE TABLE identity_bindings (x TEXT)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "alpamon.db")
+			breakTables(t, path, statements...)
+			for range 2 {
+				store, err := OpenAt(t.Context(), path)
+				require.NoError(t, err)
+				_, err = store.Binding(t.Context(), testServer)
+				require.ErrorIs(t, err, ErrNotBound)
+				_, found, err := store.PendingHandoff(t.Context(), testServer)
+				require.NoError(t, err)
+				assert.False(t, found)
+				client, err := store.Client()
+				require.NoError(t, err)
+				_, err = client.CPU.Query().Count(t.Context())
+				require.NoError(t, err, "the rest of the database is in use")
+				require.NoError(t, store.Close())
+			}
+		})
+	}
+}
+
+func TestBrokenIdentityTablesStopABoundInstallation(t *testing.T) {
+	for name, statements := range map[string][]string{
+		"records are gone":        {"DROP TABLE identity_records"},
+		"records are unreadable":  {"ALTER TABLE identity_records RENAME COLUMN scope TO x"},
+		"bindings are gone":       {"DROP TABLE identity_bindings"},
+		"bindings are unreadable": {"ALTER TABLE identity_bindings RENAME COLUMN active_record TO x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, path := boundStore(t)
+			require.NoError(t, store.Close())
+			breakTables(t, path, statements...)
+			_, err := OpenAt(t.Context(), path)
+			require.Error(t, err)
+
+			// Without the files the binding alone still shows that there was a key.
+			if name == "bindings are unreadable" {
+				require.NoError(t, os.RemoveAll(filepath.Join(filepath.Dir(path), materialDirName)))
+				_, err := OpenAt(t.Context(), path)
+				require.Error(t, err)
+			}
+		})
+	}
 }

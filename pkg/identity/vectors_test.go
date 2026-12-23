@@ -9,6 +9,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -128,6 +129,42 @@ func TestFingerprintAndProofVectors(t *testing.T) {
 				assert.Equal(t, tc.Expected == "accept", ed25519.Verify(key, message, signature))
 			})
 		}
+	})
+	t.Run("enrollment", func(t *testing.T) {
+		var fixture struct {
+			Body, Public, Signature string
+			Fields                  []string
+		}
+		readVector(t, "enrollment", &fixture)
+		fields := make([][]byte, len(fixture.Fields))
+		for i, field := range fixture.Fields {
+			raw, err := hex.DecodeString(field)
+			require.NoError(t, err)
+			fields[i] = raw
+		}
+		id := func(raw []byte) string {
+			value, err := uuid.FromBytes(raw)
+			require.NoError(t, err)
+			return value.String()
+		}
+		var body registrationBody
+		require.NoError(t, json.Unmarshal([]byte(fixture.Body), &body))
+		assert.Equal(t, id(fields[3]), body.Attempt)
+		proof := Proof{
+			Purpose: "register", WorkspaceID: id(fields[2]), SubjectID: body.Attempt, ChallengeID: id(fields[4]),
+			Nonce: base64.RawURLEncoding.EncodeToString(fields[5]), Method: "POST", Path: "/api/servers/servers/register/",
+			Fingerprint: body.Fingerprint, RegistrationBody: []byte(fixture.Body),
+		}
+		key, err := decodeBase64(fixture.Public, ed25519.PublicKeySize)
+		require.NoError(t, err)
+		want, err := lengthPrefixed(fields...)
+		require.NoError(t, err)
+		message, err := proof.Transcript(key)
+		require.NoError(t, err)
+		assert.Equal(t, want, message)
+		signature, err := decodeBase64(fixture.Signature, ed25519.SignatureSize)
+		require.NoError(t, err)
+		assert.True(t, ed25519.Verify(key, message, signature))
 	})
 	t.Run("prospective secret commitment", func(t *testing.T) {
 		var fixture struct {
