@@ -82,6 +82,12 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	return e != nil && e.Value.(recentCommand).cancelled
 }
 
+func (c *commandCancellations) running(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.active[id]) > 0
+}
+
 func (c *commandCancellations) cancel(id string) {
 	if id == "" || len(id) > 128 {
 		return

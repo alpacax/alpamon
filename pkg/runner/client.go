@@ -76,6 +76,11 @@ type WebsocketClient struct {
 	// deliveredUnder is the grant of the message being handled, nil without a link.
 	// Only the goroutine that handles messages uses it.
 	deliveredUnder *agentlease.Grant
+	// journal records commands before they start, nil when not protected.
+	journal DispatchJournal
+	// unrecorded are the commands refused because the journal failed. Only the
+	// goroutine that handles messages uses it.
+	unrecorded map[string]struct{}
 	// reconnectAsked is the connection that a handled message asked to replace.
 	reconnectAsked atomic.Pointer[websocket.Conn]
 
@@ -759,6 +764,15 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		return outcomeContinue
 	}
 
+	if msg.Query == protocol.MessageTypeCommand || msg.Query == protocol.MessageTypeCancel {
+		id := ""
+		if msg.Command != nil {
+			id = msg.Command.ID
+		}
+		if !meantForAgent(wc.deliveredUnder, message, "command", string(msg.Query), id) {
+			return outcomeContinue
+		}
+	}
 	if !wc.deliveredUnder.Live() {
 		// It was read in time, but its connection has ended since.
 		switch msg.Query {
@@ -782,6 +796,13 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 	case protocol.MessageTypePlanStep:
 		wc.handlePlanStep(message)
 	case protocol.MessageTypeCommand:
+		var unrecorded error
+		if msg.Command != nil {
+			var ignore bool
+			if ignore, unrecorded = wc.acceptCommand(msg.Command.ID); ignore {
+				return outcomeContinue
+			}
+		}
 		if hasPlanStepFields(message) {
 			if msg.Command != nil && msg.Command.ID != "" {
 				wc.rejectCommand(msg.Command.ID, "plan_step operands on command envelope", "")
@@ -817,6 +838,12 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 			10,
 			time.Time{},
 		)
+
+		if unrecorded != nil {
+			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, msg.Command.ID),
+				protocol.NewCommandResponse(false, unrecorded.Error(), 0, 1), 11, time.Time{})
+			return outcomeContinue
+		}
 
 		if wc.cancellations.wasCancelled(msg.Command.ID) {
 			payload := protocol.NewCommandResponse(false, "Command cancelled before execution", 0, 1)
@@ -960,6 +987,7 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 	if grant == nil {
 		grant, grantErr = agentlease.Agent.Current()
 	}
+	commandRunner.grant = grant
 	err := wc.pool.Submit(baseCtx, func() error {
 		defer cancel()
 		// A command belongs to the connection that delivered it.

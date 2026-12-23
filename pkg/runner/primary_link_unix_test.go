@@ -23,46 +23,62 @@ import (
 func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 	dispatcher := &cancelTestDispatcher{}
 	lease := useLease(t, true)
-	client, reports := cancelTestClient(t, dispatcher)
-	delivered := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+	delivered := admitted(lease, connectionA, "1")
+	client := newBoundClient(t, delivered, &memJournal{}, dispatcher)
 	release := make(chan struct{})
 	require.NoError(t, client.pool.Submit(t.Context(), func() error { <-release; return nil }))
-	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"queued","shell":"system","line":"ignored"}}`))
-	lease.Install("", "", "1", agentlease.Now().Add(time.Minute)) // the agent reconnected while the command waited
+	client.command("queued", "1", connectionA)
+	next := admitted(lease, connectionB, "1") // the agent reconnected while the command waited
 	require.False(t, delivered.Live())
 	close(release)
-	report := receiveCancelReport(t, reports)
+	report := receiveCancelReport(t, client.reports)
 	assert.Equal(t, false, report["success"])
 	assert.Zero(t, dispatcher.calls.Load())
 
 	// The next connection is already there when the command gets its turn.
-	client.deliveredUnder = delivered
 	client.commandRequestHandler([]byte(`{"query":"quit"}`))
-	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"late","shell":"system","line":"ignored"}}`))
-	report = receiveCancelReport(t, reports)
+	client.command("late", "1", connectionA)
+	report = receiveCancelReport(t, client.reports)
 	assert.Equal(t, false, report["success"])
 	assert.Zero(t, dispatcher.calls.Load())
-	client.deliveredUnder = nil
 
-	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"live","shell":"system","line":"ignored"}}`))
-	report = receiveCancelReport(t, reports)
+	client.deliveredUnder = next
+	client.command("live", "1", connectionB)
+	report = receiveCancelReport(t, client.reports)
 	assert.Equal(t, true, report["success"])
 	assert.EqualValues(t, 1, dispatcher.calls.Load())
 }
 
 // The server sends a cancel once. It counts when it was read in time, even if its
-// connection ends before its turn.
+// connection ends before its turn. One that is meant for another connection never does.
 func TestACancelOutlivesItsConnection(t *testing.T) {
 	lease := useLease(t, true)
-	delivered := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
-	client, reports := cancelTestClient(t, &cancelTestDispatcher{})
-	client.deliveredUnder = delivered
-	delivered.End()
-	client.commandRequestHandler([]byte(`{"query":"cancel","command":{"id":"cancelled"}}`))
-	client.deliveredUnder = lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
-	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"cancelled","shell":"system","line":"ignored"}}`))
-	report := receiveCancelReport(t, reports)
-	assert.Equal(t, true, report["cancelled"])
+	delivered := admitted(lease, connectionA, "1")
+	dispatcher := &cancelTestDispatcher{started: make(chan struct{}), block: true}
+	client := newBoundClient(t, delivered, &memJournal{}, dispatcher)
+	cancel := func(id string, target [2]any) {
+		client.commandRequestHandler(meantFor(t, []byte(`{"query":"cancel","command":{"id":"`+id+`"}}`), "command", target[0], target[1]))
+	}
+	client.command("running", "1", connectionA)
+	receive(t, dispatcher.started, "the start")
+	for _, ended := range []bool{false, true} {
+		if ended {
+			admitted(lease, connectionB, "1")
+		}
+		require.Equal(t, ended, !delivered.Live())
+		for name, target := range wrongTargets {
+			cancel("running", target)
+			cancel("next", target)
+			assert.False(t, client.cancellations.wasCancelled("running"), name)
+		}
+	}
+	assert.Equal(t, []string{"/api/events/commands/running/ack/"}, client.sent(), "the command still runs")
+
+	cancel("running", [2]any{"1", connectionA})
+	assert.Equal(t, true, receiveCancelReport(t, client.reports)["cancelled"])
+	cancel("late", [2]any{"1", connectionA})
+	assert.True(t, client.cancellations.wasCancelled("late"))
+	assert.False(t, client.cancellations.wasCancelled("next"))
 }
 
 // fakeLink records what the client asks of its link.
