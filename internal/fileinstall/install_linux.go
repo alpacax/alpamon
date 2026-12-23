@@ -206,6 +206,14 @@ func removeTemporary(dir int, name string) error {
 	return unix.Unlinkat(dir, name, unix.AT_REMOVEDIR)
 }
 
+// isTemporary reports whether replace could have made name for this prefix. A
+// copy that somebody made of such a directory has another name.
+func isTemporary(name, prefix string) bool {
+	random, found := strings.CutPrefix(name, prefix)
+	return found && len(random) == len(rand.Text()) &&
+		strings.Trim(random, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == ""
+}
+
 // removeLeftovers removes what interrupted runs for the same target left. If
 // one is still running, it fails and reports that nothing changed.
 func removeLeftovers(dir int, prefix string) {
@@ -217,7 +225,7 @@ func removeLeftovers(dir int, prefix string) {
 	defer func() { _ = list.Close() }()
 	names, _ := list.Readdirnames(-1)
 	for _, name := range names {
-		if strings.HasPrefix(name, prefix) {
+		if isTemporary(name, prefix) {
 			_ = removeTemporary(dir, name)
 		}
 	}

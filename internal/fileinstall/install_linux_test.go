@@ -2,6 +2,7 @@ package fileinstall
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -411,11 +412,12 @@ func TestInstallRefusesUnknownAccounts(t *testing.T) {
 
 func TestInstallRemovesLeftoversForItsTarget(t *testing.T) {
 	h, dir := testHost(t)
-	other := temporaryPrefix("other") + "LEFT"
-	for _, name := range []string{temporaryPrefix("config") + "LEFT", temporaryPrefix("config") + "EMPTY", other} {
+	interrupted := temporaryPrefix("config") + rand.Text()
+	other := temporaryPrefix("other") + rand.Text()
+	for _, name := range []string{interrupted, temporaryPrefix("config") + rand.Text(), other} {
 		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0o700))
 	}
-	leftover := filepath.Join(dir, temporaryPrefix("config")+"LEFT", newFile)
+	leftover := filepath.Join(dir, interrupted, newFile)
 	write(t, leftover, "partial")
 	open, err := os.OpenFile(leftover, os.O_WRONLY, 0)
 	require.NoError(t, err)
@@ -427,6 +429,24 @@ func TestInstallRemovesLeftoversForItsTarget(t *testing.T) {
 
 	require.NoError(t, os.Remove(filepath.Join(dir, other)), "it belongs to another target")
 	assert.Equal(t, map[string]string{"config": "new\n"}, files(t, dir))
+}
+
+func TestInstallKeepsCopiesOfLeftovers(t *testing.T) {
+	h, dir := testHost(t)
+	temporary := temporaryPrefix("config") + rand.Text()
+	kept := map[string]string{"config": "new\n"}
+	for _, name := range []string{temporary + ".bak", temporary + "2", strings.ToLower(temporary), temporaryPrefix("config") + "backup"} {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0o700))
+		write(t, filepath.Join(dir, name, newFile), "backup")
+		kept[filepath.Join(name, newFile)] = "backup"
+	}
+
+	require.NoError(t, h.install(h.request(t, "new\n")))
+	for name, content := range kept {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
+	}
 }
 
 func TestInstallAlwaysShowsOneWholeFile(t *testing.T) {
