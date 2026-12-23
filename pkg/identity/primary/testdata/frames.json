@@ -1,0 +1,901 @@
+{
+  "socket_path": "/ws/servers/backhaul/",
+  "frames": {
+    "admitted": {
+      "message": "IdentityAdmitted",
+      "direction": "backhaul_to_agent",
+      "socket": "primary",
+      "envelope": {
+        "query": "identity.admitted",
+        "data": {
+          "server_id": "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3",
+          "host_generation": "1",
+          "connection_id": "01234567-89ab-cdef-0123-456789abcdef",
+          "connection_secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+          "grant_ms": 45000
+        }
+      },
+      "wire_hex": "0a2462306662643937382d306439362d346661382d393231342d31626431666133396664633310011a2430313233343536372d383961622d636465662d303132332d3435363738396162636465662220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f28c8df02"
+    },
+    "grant_renew": {
+      "message": "IdentityGrantRenew",
+      "direction": "agent_to_backhaul",
+      "socket": "primary",
+      "envelope": {
+        "query": "identity.grant_renew",
+        "data": {
+          "connection_id": "01234567-89ab-cdef-0123-456789abcdef",
+          "host_generation": "1",
+          "nonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
+        }
+      },
+      "wire_hex": "0a2430313233343536372d383961622d636465662d303132332d34353637383961626364656610011a20202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+    },
+    "grant_renewed": {
+      "message": "IdentityGrantRenewed",
+      "direction": "backhaul_to_agent",
+      "socket": "primary",
+      "envelope": {
+        "query": "identity.grant_renewed",
+        "data": {
+          "connection_id": "01234567-89ab-cdef-0123-456789abcdef",
+          "host_generation": "1",
+          "nonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+          "grant_ms": 30000
+        }
+      },
+      "wire_hex": "0a2430313233343536372d383961622d636465662d303132332d34353637383961626364656610011a20202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f20b0ea01"
+    },
+    "liveness_challenge": {
+      "message": "IdentityLivenessChallenge",
+      "direction": "backhaul_to_agent",
+      "socket": "primary",
+      "envelope": {
+        "query": "identity.liveness_challenge",
+        "data": {
+          "probe_id": "546ba4d2-bdd3-4a14-b347-b352dfbb1ef3",
+          "connection_id": "01234567-89ab-cdef-0123-456789abcdef",
+          "host_generation": "1",
+          "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+        }
+      },
+      "wire_hex": "0a2435343662613464322d626464332d346131342d623334372d623335326466626231656633122430313233343536372d383961622d636465662d303132332d34353637383961626364656618012220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    },
+    "liveness_response": {
+      "message": "IdentityLivenessResponse",
+      "direction": "agent_to_backhaul",
+      "socket": "primary",
+      "envelope": {
+        "query": "identity.liveness_response",
+        "data": {
+          "probe_id": "546ba4d2-bdd3-4a14-b347-b352dfbb1ef3",
+          "connection_id": "01234567-89ab-cdef-0123-456789abcdef",
+          "host_generation": "1",
+          "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+          "claim_public_key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+        }
+      },
+      "wire_hex": "0a2435343662613464322d626464332d346131342d623334372d623335326466626231656633122430313233343536372d383961622d636465662d303132332d34353637383961626364656618012220404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2a20ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+    },
+    "overlap_challenge": {
+      "message": "IdentityOverlapChallenge",
+      "direction": "backhaul_to_agent",
+      "socket": "restricted",
+      "envelope": {
+        "query": "identity.overlap_challenge",
+        "data": {
+          "probe_id": "546ba4d2-bdd3-4a14-b347-b352dfbb1ef3",
+          "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8="
+        }
+      },
+      "wire_hex": "0a2435343662613464322d626464332d346131342d623334372d6233353264666262316566331220606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+    },
+    "overlap_ack": {
+      "message": "IdentityOverlapAck",
+      "direction": "agent_to_backhaul",
+      "socket": "restricted",
+      "envelope": {
+        "query": "identity.overlap_ack",
+        "data": {
+          "probe_id": "546ba4d2-bdd3-4a14-b347-b352dfbb1ef3",
+          "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+          "claim_public_key": "Zs1gi5KLiOUODv6qM/rxxDzv4HKUsLh+n+CrpqPPdjM="
+        }
+      },
+      "wire_hex": "0a2435343662613464322d626464332d346131342d623334372d6233353264666262316566331220606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f1a2066cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633"
+    }
+  },
+  "renewals": [
+    {
+      "name": "matching_renewal",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "name": "duplicate_nonce",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "grant_renewed",
+          "at_ms": 17000,
+          "socket": "incumbent",
+          "accepted": false
+        }
+      ]
+    },
+    {
+      "name": "delayed_previous_nonce",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+          }
+        }
+      ]
+    },
+    {
+      "name": "response_timeout",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 25000,
+          "socket": "incumbent",
+          "accepted": false
+        }
+      ]
+    },
+    {
+      "name": "expiry_while_waiting",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 18000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 18000,
+          "socket": "incumbent",
+          "accepted": false
+        }
+      ]
+    },
+    {
+      "name": "proposed_deadline_elapsed",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "grant_ms": 1000
+          }
+        }
+      ]
+    },
+    {
+      "name": "stale_generation",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "host_generation": "2"
+          }
+        }
+      ]
+    },
+    {
+      "name": "different_socket",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "replacement",
+          "accepted": false
+        }
+      ]
+    },
+    {
+      "name": "malformed_grant_retires_authority",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "nonce": "Zg=="
+          }
+        },
+        {
+          "frame": "grant_renewed",
+          "at_ms": 17000,
+          "socket": "incumbent",
+          "accepted": false
+        }
+      ]
+    },
+    {
+      "name": "malformed_replacement_leaves_incumbent_outstanding",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "replacement",
+          "accepted": false,
+          "overrides": {
+            "nonce": "Zg=="
+          }
+        },
+        {
+          "frame": "grant_renewed",
+          "at_ms": 17000,
+          "socket": "incumbent",
+          "accepted": true
+        }
+      ]
+    },
+    {
+      "name": "wrong_renewal_connection_id",
+      "request_sent_ms": 15000,
+      "old_deadline_ms": 45000,
+      "events": [
+        {
+          "frame": "grant_renewed",
+          "at_ms": 16000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "connection_id": "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3"
+          }
+        }
+      ]
+    }
+  ],
+  "overlaps": [
+    {
+      "name": "direct_overlap",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true
+        }
+      ],
+      "comparison": "different",
+      "expected": {
+        "case_kind": "fingerprint_different",
+        "incumbent_pin": true,
+        "candidate_pin": true
+      }
+    },
+    {
+      "name": "ack_before_incumbent",
+      "events": [
+        {
+          "frame": "overlap_ack",
+          "at_ms": 2000,
+          "socket": "candidate",
+          "accepted": false
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_incumbent_socket",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "replacement",
+          "accepted": false
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_candidate_socket",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "replacement",
+          "accepted": false
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "shared_deadline",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 19000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 20000,
+          "socket": "candidate",
+          "accepted": false
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "replayed_ack",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 9000,
+          "socket": "candidate",
+          "accepted": false
+        }
+      ],
+      "comparison": "different",
+      "expected": {
+        "case_kind": "fingerprint_different",
+        "incumbent_pin": true,
+        "candidate_pin": true
+      }
+    },
+    {
+      "name": "wrong_candidate_nonce",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": false,
+          "overrides": {
+            "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "identical_fingerprint_independent_keys",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": true,
+        "candidate_pin": true,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "identical_fingerprint_duplicate_fresh_key",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true,
+          "overrides": {
+            "claim_public_key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+          }
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true,
+          "overrides": {
+            "claim_public_key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
+          }
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": false,
+        "candidate_pin": false,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "identical_fingerprint_copied_key_on_both_legs",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true,
+          "overrides": {
+            "claim_public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+          }
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true,
+          "overrides": {
+            "claim_public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+          }
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": false,
+        "candidate_pin": false,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "copied_candidate_key_preserves_independent_incumbent_pin",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true,
+          "overrides": {
+            "claim_public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+          }
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": true,
+        "candidate_pin": false,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "missing_incumbent_key_does_not_prevent_case",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true,
+          "omit": [
+            "claim_public_key"
+          ]
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": false,
+        "candidate_pin": true,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "missing_candidate_key_does_not_prevent_case",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true,
+          "omit": [
+            "claim_public_key"
+          ]
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": true,
+        "candidate_pin": false,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "revision4_replies_confirm_different_fingerprint",
+      "comparison": "different",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true,
+          "omit": [
+            "claim_public_key"
+          ]
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": true,
+          "omit": [
+            "claim_public_key"
+          ]
+        }
+      ],
+      "expected": {
+        "case_kind": "fingerprint_different",
+        "incumbent_pin": false,
+        "candidate_pin": false,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "candidate_ack_before_20s_after_admission_timeout",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 19999,
+          "socket": "candidate",
+          "accepted": true
+        }
+      ],
+      "expected": {
+        "case_kind": "concurrent_identical",
+        "incumbent_pin": true,
+        "candidate_pin": true,
+        "hold_reason": "verify_installation"
+      }
+    },
+    {
+      "name": "malformed_key_invalidates_reply",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": false,
+          "overrides": {
+            "claim_public_key": "AA=="
+          }
+        }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "retired_incumbent_cannot_answer_reconnect_probe",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": false
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": false
+        }
+      ],
+      "expected": {
+        "reconnect": true
+      },
+      "incumbent_retired_at_ms": 3000,
+      "prior_authority_ended": true
+    },
+    {
+      "name": "release_required_when_previous_authority_survives",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": false
+        }
+      ],
+      "expected": {},
+      "incumbent_retired_at_ms": 6000,
+      "prior_authority_ended": false
+    },
+    {
+      "name": "missing_candidate_ack_keeps_incumbent",
+      "comparison": "same",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "wrong_liveness_response_probe_id",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "probe_id": "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3"
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_liveness_response_connection_id",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "connection_id": "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3"
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_liveness_response_host_generation",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "host_generation": "2"
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_liveness_response_nonce",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": false,
+          "overrides": {
+            "nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8="
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    },
+    {
+      "name": "wrong_overlap_ack_probe_id",
+      "events": [
+        {
+          "frame": "liveness_response",
+          "at_ms": 5000,
+          "socket": "incumbent",
+          "accepted": true
+        },
+        {
+          "frame": "overlap_ack",
+          "at_ms": 8000,
+          "socket": "candidate",
+          "accepted": false,
+          "overrides": {
+            "probe_id": "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3"
+          }
+        }
+      ],
+      "comparison": "different",
+      "expected": {}
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing_nonce",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "null_nonce",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":null,\"grant_ms\":30000}}"
+    },
+    {
+      "name": "short_nonce",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"Zg==\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "unpadded_nonce",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "nil_connection",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"00000000-0000-0000-0000-000000000000\",\"host_generation\":\"1\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "numeric_generation",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":1,\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "noncanonical_generation",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"01\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "zero_generation",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"0\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "quoted_grant",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":\"30000\"}}"
+    },
+    {
+      "name": "out_of_range_grant",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":45001}}"
+    },
+    {
+      "name": "duplicate_generation",
+      "frame": "grant_renewed",
+      "packet": "{\"query\":\"identity.grant_renewed\",\"data\":{\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"2\",\"host_generation\":\"1\",\"nonce\":\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\",\"grant_ms\":30000}}"
+    },
+    {
+      "name": "short_incumbent_claim_public_key",
+      "frame": "liveness_response",
+      "packet": "{\"query\":\"identity.liveness_response\",\"data\":{\"probe_id\":\"546ba4d2-bdd3-4a14-b347-b352dfbb1ef3\",\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\",\"claim_public_key\":\"AA==\"}}"
+    },
+    {
+      "name": "null_incumbent_claim_public_key",
+      "frame": "liveness_response",
+      "packet": "{\"query\":\"identity.liveness_response\",\"data\":{\"probe_id\":\"546ba4d2-bdd3-4a14-b347-b352dfbb1ef3\",\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"host_generation\":\"1\",\"nonce\":\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\",\"claim_public_key\":null}}"
+    },
+    {
+      "name": "unpadded_candidate_claim_public_key",
+      "frame": "overlap_ack",
+      "packet": "{\"query\":\"identity.overlap_ack\",\"data\":{\"probe_id\":\"546ba4d2-bdd3-4a14-b347-b352dfbb1ef3\",\"nonce\":\"YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=\",\"claim_public_key\":\"Zs1gi5KLiOUODv6qM/rxxDzv4HKUsLh+n+CrpqPPdjM\"}}"
+    },
+    {
+      "name": "wrong_encoding_candidate_claim_public_key",
+      "frame": "overlap_ack",
+      "packet": "{\"query\":\"identity.overlap_ack\",\"data\":{\"probe_id\":\"546ba4d2-bdd3-4a14-b347-b352dfbb1ef3\",\"nonce\":\"YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=\",\"claim_public_key\":\"Zs1gi5KLiOUODv6qM_rxxDzv4HKUsLh-n-CrpqPPdjM=\"}}"
+    },
+    {
+      "name": "empty_candidate_claim_public_key",
+      "frame": "overlap_ack",
+      "packet": "{\"query\":\"identity.overlap_ack\",\"data\":{\"probe_id\":\"546ba4d2-bdd3-4a14-b347-b352dfbb1ef3\",\"nonce\":\"YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=\",\"claim_public_key\":\"\"}}"
+    },
+    {
+      "name": "uppercase_uuid",
+      "frame": "admitted",
+      "packet": "{\"query\":\"identity.admitted\",\"data\":{\"server_id\":\"B0FBD978-0D96-4FA8-9214-1BD1FA39FDC3\",\"host_generation\":\"1\",\"connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"connection_secret\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"grant_ms\":45000}}"
+    }
+  ],
+  "copied_claim_public_key": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg="
+}
