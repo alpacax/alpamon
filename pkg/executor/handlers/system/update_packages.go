@@ -136,8 +136,9 @@ func skipNotice(refusal error) string {
 // If pinning is unavailable, name the remaining packages explicitly. An
 // empty argument list would upgrade everything, including Alpamon.
 func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context, refusal error) (int, string, error) {
-	// RunAsUser combines both streams. Only stdout contains package names.
-	code, out, err := h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
+	// RunAsUser combines both streams. Only stdout contains package names. It is no
+	// probe, because Homebrew may update itself first.
+	code, out, err := h.Executor.RunAsUser(ctx, "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
 	if code != 0 || err != nil {
 		if ctx.Err() != nil {
 			return 1, refusal.Error(), ctx.Err()
