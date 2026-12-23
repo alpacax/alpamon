@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	errRetired      = errors.New("the connection has been retired")
-	errProofRefused = errors.New("the identity proof was refused")
+	errRetired = errors.New("the connection has been retired")
+	// Only a challenge for a new connection shows whether the credential is good.
+	errCredentialRefused = errors.New("the server credential was refused")
 )
 
 // link is one socket. Once retired it writes nothing, whatever still holds it.
@@ -31,8 +32,9 @@ type link struct {
 	connection string
 	generation string
 	grant      *agentlease.Grant
-	// lastProbe is owned by the read loop.
+	// lastProbe and expiry are owned by the read loop.
 	lastProbe time.Time
+	expiry    *time.Timer
 
 	renewing sync.Mutex // guards the fields below
 	pending  *pendingRenewal

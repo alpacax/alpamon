@@ -32,8 +32,7 @@ const (
 	// admissionLimit bounds the first grant and each renewal.
 	admissionLimit = 10 * time.Second
 	renewInterval  = 15 * time.Second
-	// probeWindow is the lifetime of a probe. Probes closer than this can overlap.
-	probeWindow = 20 * time.Second
+	probeWindow    = 20 * time.Second
 	// restrictedLimit leaves a probe time to end after the connection opened.
 	restrictedLimit = probeWindow + 5*time.Second
 	writeLimit      = 10 * time.Second
@@ -71,6 +70,8 @@ type Runtime struct {
 	config Config
 	sleep  func(context.Context, time.Duration) error
 	random func() float64
+	// probeWindow is the lifetime of a probe. Probes closer than this can overlap.
+	probeWindow time.Duration
 
 	mu      sync.Mutex
 	link    *link
@@ -90,12 +91,24 @@ func New(config Config) *Runtime {
 	if config.Fingerprint == nil {
 		config.Fingerprint = identity.CollectFingerprint
 	}
-	return &Runtime{config: config, sleep: sleep, random: rand.Float64, discover: true}
+	return &Runtime{config: config, sleep: sleep, random: rand.Float64, probeWindow: probeWindow, discover: true}
 }
 
 // Dial implements runner.PrimaryLink. It returns an error only when an ordinary
-// backoff should come before the next attempt.
+// backoff should come before the next attempt. The caller slows down for as long as
+// the error is a *runner.HandshakeError that refuses the credential, so nothing
+// else leaves here as one.
 func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial runner.DialFunc) (*websocket.Conn, error) {
+	conn, err := r.dial(ctx, url, header, dial)
+	if err != nil && !errors.Is(err, errCredentialRefused) {
+		if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok {
+			err = fmt.Errorf("%w (HTTP %d)", refusal.Err, refusal.StatusCode)
+		}
+	}
+	return conn, err
+}
+
+func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial runner.DialFunc) (*websocket.Conn, error) {
 	r.retireCurrent(false)
 	refused := 0 // how many keys the server does not accept
 	for {
@@ -112,7 +125,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 		if binding.CaseID != "" || (binding.Candidate != nil && r.discover) {
 			r.discover = false
 			if err := r.waitForClaim(ctx, false); err != nil {
-				return nil, withoutStatus(err)
+				return nil, err
 			}
 			continue
 		}
@@ -127,7 +140,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 		case actionWait:
 			err = r.sleep(ctx, r.later(wait))
 		case actionClaim:
-			err = withoutStatus(r.claimAfter(ctx, err))
+			err = r.claimAfter(ctx, err)
 		case actionNextKey:
 			refused++
 			if refused < len(binding.Keys) {
@@ -140,7 +153,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 			if binding.Candidate != nil {
 				claimed := r.claimAfter(ctx, err)
 				if refusal, ok := errors.AsType[*runner.HandshakeError](claimed); !ok || refusal.StatusCode != http.StatusNotFound {
-					err = withoutStatus(claimed)
+					err = claimed
 					break
 				}
 			}
@@ -163,6 +176,10 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 		return nil, err
 	}
 	issued, err := r.requestChallenge(ctx, binding.WorkspaceID, "connect", nonce, map[string]string{"Authorization": r.config.Authorization})
+	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok && refusal.Code != "agent_lease_required" &&
+		(refusal.StatusCode == http.StatusUnauthorized || refusal.StatusCode == http.StatusForbidden) {
+		return nil, fmt.Errorf("%w: %w", errCredentialRefused, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -178,10 +195,6 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 	dialCtx, cancel := context.WithDeadline(ctx, sent.Add(admissionLimit))
 	conn, err := dial(dialCtx, url, header)
 	cancel()
-	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok && refusal.StatusCode == http.StatusUnauthorized {
-		// The credential just got a challenge, so it is the proof that was refused.
-		return nil, fmt.Errorf("%w: %w", errProofRefused, withoutStatus(err))
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -333,16 +346,25 @@ func (r *Runtime) answerLiveness(ctx context.Context, current *link, data member
 		return errors.New("the probe is for another connection")
 	}
 	now := time.Now()
-	fresh := current.lastProbe.IsZero() || now.Sub(current.lastProbe) >= probeWindow
+	fresh := current.lastProbe.IsZero() || now.Sub(current.lastProbe) >= r.probeWindow
 	current.lastProbe = now
-	key, err := r.config.Store.ProposeIncumbent(ctx, r.config.ServerID, probe.Probe, fresh)
+	key, last, err := r.config.Store.ProposeIncumbent(ctx, r.config.ServerID, probe.Probe, fresh)
+	if errors.Is(err, identity.ErrTooManyProposals) {
+		current.retire(true)
+	}
 	if err != nil {
 		return fmt.Errorf("save the proposed key: %w", err)
 	}
 	if probe.Key, err = wireKey(key); err != nil {
 		return err
 	}
-	return current.write(frame("liveness_response", probe), now.Add(writeLimit), nil)
+	err = current.write(frame("liveness_response", probe), now.Add(writeLimit), nil)
+	if last && current.expiry == nil {
+		// The next probe would need a key that the list has no room for, and the
+		// admission of a new connection ends the list. Overlapping probes get this key.
+		current.expiry = time.AfterFunc(r.probeWindow, func() { current.retire(true) })
+	}
+	return err
 }
 
 // Send implements runner.PrimaryLink.
@@ -477,18 +499,9 @@ func parseWait(text string) time.Duration {
 	return wait
 }
 
-// withoutStatus keeps the text of a refusal that says nothing about the
-// credential, so that the reconnect backoff does not count it as one that does.
-func withoutStatus(err error) error {
-	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok {
-		return fmt.Errorf("%w (HTTP %d)", refusal.Err, refusal.StatusCode)
-	}
-	return err
-}
-
 func isUnauthorized(err error) bool {
 	refusal, ok := errors.AsType[*runner.HandshakeError](err)
-	return errors.Is(err, errProofRefused) || ok && slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden}, refusal.StatusCode)
+	return ok && slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden}, refusal.StatusCode)
 }
 
 // halt blocks until ctx ends.

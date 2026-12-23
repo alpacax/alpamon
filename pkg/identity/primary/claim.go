@@ -17,6 +17,10 @@ import (
 
 const claimsPath = apiPrefix + "claims/"
 
+// maxConflicts is how many times in a row the server has to call a claim key
+// ambiguous before it is given up. An approval can meet a single conflict.
+const maxConflicts = 3
+
 var claimIntervals = []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute}
 
 type claimStatus struct {
@@ -40,7 +44,7 @@ func (r *Runtime) claimAfter(ctx context.Context, refusal error) error {
 // returns nil when the next connection attempt may follow at once. With delayed
 // the first poll waits for its interval too.
 func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
-	last := ""
+	last, conflicts := "", 0
 	var asked time.Duration // the wait that the last refusal named
 	for attempt := 0; ; attempt++ {
 		if delayed || attempt > 0 {
@@ -73,6 +77,11 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 			}
 		}
 		asked = 0
+		if refusal, refused := errors.AsType[*runner.HandshakeError](err); refused && refusal.StatusCode == http.StatusConflict && refusal.Code == "clone_identity_changed" {
+			conflicts++
+		} else {
+			conflicts = 0
+		}
 		if err != nil {
 			refusal, refused := errors.AsType[*runner.HandshakeError](err)
 			_, asked = classify(err)
@@ -87,7 +96,8 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 					return err // the connection was refused, so do not hurry back
 				}
 				return nil
-			case refused && refusal.StatusCode == http.StatusConflict && refusal.Code == "clone_identity_changed":
+			case conflicts > 0 && (conflicts < maxConflicts || binding.Activating):
+			case conflicts > 0:
 				// More than one installation proved this key. The next probe gets a new one.
 				if err := r.config.Store.DropClaim(ctx, r.config.ServerID); err != nil {
 					return err

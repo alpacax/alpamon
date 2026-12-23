@@ -273,10 +273,36 @@ func TestARefusedProofIsNotARefusedCredential(t *testing.T) {
 		assert.ErrorContains(t, err, "HTTP 401")
 	}
 
-	_, err := agent.runtime.requestChallenge(t.Context(), testWorkspace, "connect", random32(base64.RawURLEncoding), map[string]string{"Authorization": "revoked"})
-	refusal, counted := errors.AsType[*runner.HandshakeError](err)
-	require.True(t, counted, "%v", err)
-	assert.Equal(t, http.StatusUnauthorized, refusal.StatusCode)
+}
+
+func TestOnlyTheCredentialItselfSlowsTheAgentDown(t *testing.T) {
+	path, _ := newInstallation(t)
+	noKey := &testRefusal{status: 403, code: "agent_lease_required"}
+	for name, tc := range map[string]struct {
+		challenge, connect *testRefusal
+		counted            bool
+	}{
+		"credential refused":                 {challenge: &testRefusal{status: 401, code: "auth_authentication_failed"}, counted: true},
+		"credential forbidden":               {challenge: &testRefusal{status: 403, code: "auth_permission_denied"}, counted: true},
+		"no identity route":                  {challenge: &testRefusal{status: 404, code: "api_not_found"}},
+		"no key accepted for the challenge":  {challenge: noKey},
+		"no key accepted for the connection": {connect: noKey},
+		"no such connection route":           {connect: &testRefusal{status: 404}},
+		"another refusal of the connection":  {connect: &testRefusal{status: 403, code: "something_new"}},
+		"identity unavailable":               {challenge: &testRefusal{status: 503}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			alpacon := newTestAlpacon(t, "")
+			alpacon.challengeRefusal = tc.challenge
+			alpacon.refuse = func(string) *testRefusal { return tc.connect }
+			agent := startAgent(t, alpacon, copyInstallation(t, path))
+			require.Eventually(t, func() bool { return len(agent.failures()) >= 2 }, 5*time.Second, time.Millisecond)
+			for _, err := range agent.failures()[:2] {
+				_, counted := errors.AsType[*runner.HandshakeError](err)
+				assert.Equal(t, tc.counted, counted, "%v", err)
+			}
+		})
+	}
 }
 
 func TestAClaimSurvivesAWait(t *testing.T) {
@@ -421,22 +447,97 @@ func TestARestartedCopyAsksForItsClaimFirst(t *testing.T) {
 	assert.Empty(t, agent.waited(), "an agent without a claim connects at once")
 }
 
-func TestAnAmbiguousClaimGetsANewKey(t *testing.T) {
-	path, owner := newInstallation(t)
+// claimedInstallation has a candidate key and knows its claim.
+func claimedInstallation(t *testing.T, claim string) (path, owner, candidate string) {
+	t.Helper()
+	path, owner = newInstallation(t)
 	store, err := identity.OpenAt(t.Context(), path)
 	require.NoError(t, err)
-	candidate, err := store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
+	key, err := store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
 	require.NoError(t, err)
-	require.NoError(t, store.SetCase(t.Context(), testServer, uuid.NewString()))
+	require.NoError(t, store.SetCase(t.Context(), testServer, claim))
 	require.NoError(t, store.Close())
+	return path, owner, key.PublicKey
+}
+
+func TestAnAmbiguousClaimGetsANewKey(t *testing.T) {
+	claim := uuid.NewString()
+	path, owner, candidate := claimedInstallation(t, claim)
 	alpacon := newTestAlpacon(t, owner)
-	alpacon.claims[candidate.PublicKey] = &testClaim{id: uuid.NewString(), state: "pending", conflict: true}
+	alpacon.claims[candidate] = &testClaim{id: claim, state: "pending", conflict: true}
 	agent := startAgent(t, alpacon, path)
 	agent.admitted(nil)
-	assert.Equal(t, seconds(132), agent.waited())
+	assert.Equal(t, seconds(60, 120, 132), agent.waited(), "one conflict can still pass")
 	binding, err := agent.store.Binding(t.Context(), testServer)
 	require.NoError(t, err)
 	assert.Nil(t, binding.Candidate)
+}
+
+func TestAPassingConflictKeepsTheClaim(t *testing.T) {
+	conflict := testRefusal{status: 409, code: "clone_identity_changed"}
+	for name, state := range map[string]string{"pending": "pending", "ready": "ready"} {
+		t.Run(name, func(t *testing.T) {
+			claim := uuid.NewString()
+			path, owner, candidate := claimedInstallation(t, claim)
+			alpacon := newTestAlpacon(t, owner)
+			refusals := []testRefusal{conflict, conflict, {}, conflict, conflict, {}}
+			if state == "ready" { // the activation after the first answer meets a conflict too
+				refusals = []testRefusal{{}, conflict, conflict, conflict, conflict, conflict}
+			}
+			alpacon.claims[candidate] = &testClaim{id: claim, state: state, target: testTarget, refusals: refusals}
+			agent := startAgent(t, alpacon, path)
+			if state == "ready" {
+				require.Eventually(t, func() bool { return len(agent.waited()) >= 2 }, 5*time.Second, time.Millisecond)
+				agent.stop()
+				agent = startAgent(t, alpacon, path)
+				require.Eventually(t, func() bool { return len(agent.handoffs()) == 1 }, 5*time.Second, time.Millisecond)
+				return
+			}
+			require.Eventually(t, func() bool { return len(agent.waited()) >= 7 }, 5*time.Second, time.Millisecond)
+			binding, err := agent.store.Binding(t.Context(), testServer)
+			require.NoError(t, err)
+			require.NotNil(t, binding.Candidate)
+			assert.Equal(t, candidate, binding.Candidate.PublicKey)
+			assert.Equal(t, claim, binding.CaseID)
+			assert.Empty(t, alpacon.attempts())
+		})
+	}
+}
+
+func TestAFullListOfProposalsEndsWithTheNextAdmission(t *testing.T) {
+	path, owner := newInstallation(t)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	for range 16 {
+		_, _, err := store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
+		require.NoError(t, err)
+	}
+	_, _, err = store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
+	assert.ErrorIs(t, err, identity.ErrTooManyProposals)
+	require.NoError(t, store.Close())
+	alpacon := newTestAlpacon(t, owner)
+	agent := startAgent(t, alpacon, path, func(r *Runtime) { r.probeWindow = time.Millisecond })
+	first := agent.admitted(nil)
+	require.Len(t, agent.keys(), 1)
+
+	// The server never pins what it hears here, so the list grows with each probe.
+	socket := alpacon.current()
+	seen := map[string]bool{}
+	for grant := first; grant.Live(); {
+		if reply := alpacon.probeIncumbent(socket, uuid.NewString()); reply != nil {
+			key := reply["claim_public_key"].(string)
+			assert.False(t, seen[key], "a proposal was used for two probes")
+			seen[key] = true
+		}
+		time.Sleep(2 * time.Millisecond) // the next probe is a later one
+	}
+	assert.Len(t, seen, 16, "every probe got an answer before the connection was replaced")
+	agent.admitted(first)
+	assert.Equal(t, []string{owner}, agent.keys())
+	assert.Empty(t, agent.failures())
+	reply := alpacon.probeIncumbent(alpacon.current(), uuid.NewString())
+	require.NotNil(t, reply)
+	assert.False(t, seen[reply["claim_public_key"].(string)])
 }
 
 func TestAnApprovedClaimIsActivatedOnce(t *testing.T) {
@@ -551,9 +652,7 @@ func TestIdentityRequestsStayOnTheServer(t *testing.T) {
 		t.Error("dialled without a challenge")
 		return nil, nil
 	})
-	var refusal *runner.HandshakeError
-	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, http.StatusTemporaryRedirect, refusal.StatusCode)
+	require.ErrorContains(t, err, "HTTP 307")
 	assert.Empty(t, other.challenges)
 	assert.NotContains(t, err.Error(), testBearer)
 }

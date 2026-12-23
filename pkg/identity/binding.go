@@ -14,9 +14,12 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
 )
 
-// maxProposals bounds the keys kept between two admissions. Later probes reuse
-// the newest one.
+// maxProposals bounds the keys kept between two admissions.
 const maxProposals = 16
+
+// ErrTooManyProposals means that the list of proposed keys is full until an
+// admission ends it.
+var ErrTooManyProposals = errors.New("too many proposed keys since the last admission")
 
 // ErrNotBound means the store holds no identity for that server.
 var ErrNotBound = errors.New("no identity is bound to this server")
@@ -36,7 +39,10 @@ type Binding struct {
 	// connection. It only recovers a claim and never opens a connection.
 	Candidate *Key
 	CaseID    string
-	SkipCloud bool
+	// Activating is set once the claim was approved and this installation began to
+	// take over its server. The candidate key must stay then.
+	Activating bool
+	SkipCloud  bool
 }
 
 // Handoff is the server and credential that an approved claim gave to this
@@ -111,34 +117,46 @@ func (s *Store) Binding(ctx context.Context, serverID string) (Binding, error) {
 		}
 		result.Candidate = &key
 	}
+	if row.CaseID != "" {
+		result.Activating, err = s.client.IdentityRecord.Query().Where(identityrecord.ScopeEQ("handoff/" + row.CaseID)).Exist(ctx)
+		if err != nil {
+			return Binding{}, err
+		}
+	}
 	return result, nil
 }
 
 // ProposeIncumbent journals the key to propose in answer to one probe. Without
 // fresh it returns the newest proposal, which concurrent probes share. A copy of
 // this store may already hold an older proposal, so other probes need a new key.
-func (s *Store) ProposeIncumbent(ctx context.Context, serverID, probe string, fresh bool) (Key, error) {
+// The server may have accepted any key on the list, so none is dropped before an
+// admission. With last the list is full, and a fresh probe gets ErrTooManyProposals.
+func (s *Store) ProposeIncumbent(ctx context.Context, serverID, probe string, fresh bool) (key Key, last bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row, err := s.binding(ctx, serverID)
 	if err != nil {
-		return Key{}, err
+		return Key{}, false, err
 	}
 	if !validID(probe) {
-		return Key{}, errors.New("invalid probe ID")
+		return Key{}, false, errors.New("invalid probe ID")
 	}
 	count := len(row.ProposedRecords)
-	if count > 0 && (!fresh || count >= maxProposals) {
-		return s.recordKey(ctx, row.ProposedRecords[count-1])
+	if count > 0 && !fresh {
+		key, err = s.recordKey(ctx, row.ProposedRecords[count-1])
+		return key, count >= maxProposals, err
+	}
+	if count >= maxProposals {
+		return Key{}, true, ErrTooManyProposals
 	}
 	record, key, err := s.prepareKey(ctx, "incumbent/"+probe)
 	if err != nil || slices.Contains(row.ProposedRecords, record) {
-		return key, err
+		return key, false, err
 	}
 	if err := row.Update().AppendProposedRecords([]string{record}).Exec(ctx); err != nil {
-		return Key{}, fmt.Errorf("commit proposed key: %w", err)
+		return Key{}, false, fmt.Errorf("commit proposed key: %w", err)
 	}
-	return key, nil
+	return key, count+1 >= maxProposals, nil
 }
 
 // ProposeCandidate journals the key to propose on a restricted connection. It

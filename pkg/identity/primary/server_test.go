@@ -71,7 +71,8 @@ type testAlpacon struct {
 	grant      time.Duration
 	primary    *testSocket
 	// halfOpen keeps a primary that went away until a probe finds it silent.
-	halfOpen bool
+	halfOpen         bool
+	challengeRefusal *testRefusal // answers every connect challenge
 	// refuse can answer a connection attempt with key before anything else does.
 	refuse func(key string) *testRefusal
 	// skipRenewal leaves renewals without an answer.
@@ -93,7 +94,7 @@ type testClaim struct {
 	secrets           []string
 	loseReply         bool
 	conflict          bool
-	refusals          []testRefusal // answered before the state
+	refusals          []testRefusal // answered before the state, a zero one with it
 }
 
 type testSocket struct {
@@ -155,6 +156,10 @@ func (s *testAlpacon) serveChallenge(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Header.Get("Authorization") != testBearer {
 			refuseJSON(w, http.StatusUnauthorized, "auth_authentication_failed")
+			return
+		}
+		if s.challengeRefusal != nil {
+			s.challengeRefusal.write(w)
 			return
 		}
 	case "recover":
@@ -368,8 +373,10 @@ func (s *testAlpacon) serveClaim(w http.ResponseWriter, r *http.Request) {
 	if len(claim.refusals) > 0 {
 		next := claim.refusals[0]
 		claim.refusals = claim.refusals[1:]
-		next.write(w)
-		return
+		if next != (testRefusal{}) {
+			next.write(w)
+			return
+		}
 	}
 	reply := map[string]string{"state": claim.state}
 	switch id := r.PathValue("claim"); {
@@ -511,7 +518,7 @@ func copyInstallation(t *testing.T, path string) string {
 	return filepath.Join(to, filepath.Base(path))
 }
 
-func startAgent(t *testing.T, alpacon *testAlpacon, path string) *testAgent {
+func startAgent(t *testing.T, alpacon *testAlpacon, path string, options ...func(*Runtime)) *testAgent {
 	t.Helper()
 	store, err := identity.OpenAt(t.Context(), path)
 	require.NoError(t, err)
@@ -540,6 +547,9 @@ func startAgent(t *testing.T, alpacon *testAlpacon, path string) *testAgent {
 		a.waits = append(a.waits, d)
 		a.mu.Unlock()
 		return sleep(ctx, 5*time.Millisecond)
+	}
+	for _, option := range options {
+		option(a.runtime)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel

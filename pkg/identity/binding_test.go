@@ -103,20 +103,20 @@ func TestKeysSurviveACrashAfterEachStep(t *testing.T) {
 	store.client.IdentityBinding.Use(func(ent.Mutator) ent.Mutator {
 		return ent.MutateFunc(func(context.Context, ent.Mutation) (ent.Value, error) { return nil, failure })
 	})
-	_, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
+	_, _, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
 	require.ErrorIs(t, err, failure, "an unsaved key must not be proposed")
 	store = reopen(t, store, path)
 	assert.Equal(t, []string{active}, publicKeys(t, store, testServer))
 
-	first, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
+	first, _, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
 	require.NoError(t, err)
 	store = reopen(t, store, path)
 	assert.Equal(t, []string{first.PublicKey, active}, publicKeys(t, store, testServer))
 
-	shared, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), false)
+	shared, _, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), false)
 	require.NoError(t, err)
 	assert.Equal(t, first.PublicKey, shared.PublicKey, "concurrent probes share a proposal")
-	second, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
+	second, _, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
 	require.NoError(t, err)
 	store = reopen(t, store, path)
 	want := []string{second.PublicKey, first.PublicKey, active}
@@ -149,7 +149,7 @@ func TestKeysSurviveACrashAfterEachStep(t *testing.T) {
 func TestPurgeSurvivesACrashAfterEachStep(t *testing.T) {
 	ctx := t.Context()
 	store, path := boundStore(t)
-	proposed, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
+	proposed, _, err := store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
 	require.NoError(t, err)
 	binding, err := store.Binding(ctx, testServer)
 	require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestPurgeSurvivesACrashAfterEachStep(t *testing.T) {
 
 	store = reopen(t, store, path)
 	assert.Equal(t, []string{binding.Keys[1].PublicKey}, publicKeys(t, store, testServer))
-	_, err = store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
+	_, _, err = store.ProposeIncumbent(ctx, testServer, uuid.NewString(), true)
 	require.NoError(t, err)
 	binding, err = store.Binding(ctx, testServer)
 	require.NoError(t, err)
@@ -204,13 +204,20 @@ func TestARecordStaysUntilItsFileIsKnownToBeGone(t *testing.T) {
 func TestProposalsAreBounded(t *testing.T) {
 	store, _ := boundStore(t)
 	var newest Key
-	for range maxProposals + 3 {
-		key, err := store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
+	for i := range maxProposals {
+		key, last, err := store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
 		require.NoError(t, err)
+		assert.Equal(t, i == maxProposals-1, last)
 		newest = key
 	}
+	_, last, err := store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
+	require.ErrorIs(t, err, ErrTooManyProposals, "a key that a copy may hold is not proposed again")
+	assert.True(t, last)
+	shared, _, err := store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), false)
+	require.NoError(t, err)
+	assert.Equal(t, newest.PublicKey, shared.PublicKey)
 	keys := publicKeys(t, store, testServer)
-	assert.Len(t, keys, maxProposals+1)
+	assert.Len(t, keys, maxProposals+1, "the server may have accepted any of them")
 	assert.Equal(t, newest.PublicKey, keys[0])
 }
 
@@ -330,7 +337,7 @@ func TestClosedStoreGivesNoKeys(t *testing.T) {
 	require.NoError(t, store.Close())
 	_, err := store.Binding(t.Context(), testServer)
 	require.ErrorIs(t, err, ErrStoreClosed)
-	_, err = store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
+	_, _, err = store.ProposeIncumbent(t.Context(), testServer, uuid.NewString(), true)
 	require.ErrorIs(t, err, ErrStoreClosed)
 	_, err = store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
 	require.ErrorIs(t, err, ErrStoreClosed)
