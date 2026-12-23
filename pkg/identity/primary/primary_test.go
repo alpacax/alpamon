@@ -828,6 +828,7 @@ func TestACloseAfterTheAdmissionIsFollowed(t *testing.T) {
 			agent := startAgent(t, alpacon, path)
 			grant := agent.admitted(nil)
 			socket := alpacon.current()
+			alpacon.release(socket)
 			require.NoError(t, socket.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(tc.code, tc.text), time.Now().Add(time.Second)))
 			if tc.stops {
 				<-grant.Done()

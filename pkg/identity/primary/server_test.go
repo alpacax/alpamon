@@ -281,13 +281,19 @@ func (s *testAlpacon) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// drop loses a connection that the server already knows is gone.
-func (s *testAlpacon) drop(socket *testSocket) {
+// release makes the server give up a connection. Until then a new one counts as a
+// second host.
+func (s *testAlpacon) release(socket *testSocket) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.primary == socket {
 		s.primary = nil
 	}
-	s.mu.Unlock()
+}
+
+// drop loses a connection that the server already knows is gone.
+func (s *testAlpacon) drop(socket *testSocket) {
+	s.release(socket)
 	_ = socket.conn.Close()
 }
 
