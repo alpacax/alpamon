@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -90,7 +91,11 @@ func (d *FirewallDetector) Detect(ctx context.Context) *DetectionResult {
 	result.IptablesAvailable = result.Backend == BackendIptables
 	result.Disabled = result.Backend == BackendNone
 
-	d.result = result
+	// Every check was refused if the command may no longer start, so there is
+	// nothing to remember for the next one.
+	if agentlease.CheckStart(ctx) == nil {
+		d.result = result
+	}
 	return result
 }
 

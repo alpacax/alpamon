@@ -27,7 +27,7 @@ var (
 	// ErrEnded refuses a command that has not started.
 	ErrEnded = errors.New("the connection that delivered the command ended before it started")
 	// errEndedSince refuses a request of a command that has started.
-	errEndedSince = errors.New("the connection that delivered the command has ended")
+	errEndedSince = errors.New("the connection that delivered the command has ended; try again")
 )
 
 // Agent is the lease of this process.

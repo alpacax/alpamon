@@ -3,7 +3,9 @@ package firewall
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -329,4 +331,26 @@ func TestFirewallDetector_SuSEfirewall2DisablesManagement(t *testing.T) {
 	assert.Equal(t, HighLevelSuSEfirewall2, result.HighLevel)
 	assert.True(t, result.Disabled, "an active high-level firewall must disable Alpacon firewall management")
 	assert.Equal(t, BackendNone, result.Backend, "expected no backend")
+}
+
+func TestADetectionThatCouldNotStartIsNotRemembered(t *testing.T) {
+	orig := hasSystemd
+	hasSystemd = func() bool { return false }
+	t.Cleanup(func() { hasSystemd = orig })
+
+	lease := &agentlease.Lease{}
+	lease.Protect()
+	ended := agentlease.WithGrant(t.Context(), lease.Install("", "first", "1", agentlease.Now().Add(time.Minute)))
+	live := agentlease.WithGrant(t.Context(), lease.Install("", "second", "2", agentlease.Now().Add(time.Minute)))
+
+	mockExec := common.NewMockCommandExecutor(t)
+	detector := NewFirewallDetector(mockExec)
+	for _, probe := range []string{"ufw status", "firewall-cmd --state", "iptables-save", "iptables -S", "which nft"} {
+		mockExec.SetResult(probe, 1, "", agentlease.ErrEnded)
+	}
+	assert.Equal(t, BackendNone, detector.Detect(ended).Backend)
+
+	mockExec.SetResult("iptables-save", 0, "-A INPUT -j ACCEPT", nil)
+	assert.Equal(t, BackendIptables, detector.Detect(live).Backend)
+	assert.Same(t, detector.GetResult(), detector.Detect(live))
 }
