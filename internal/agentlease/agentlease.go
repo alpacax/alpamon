@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"sync"
-	"time"
 )
 
 const (
@@ -48,7 +47,7 @@ type Grant struct {
 	mu          sync.Mutex
 	fingerprint string
 	lease       string
-	deadline    time.Time
+	deadline    Instant
 	done        chan struct{}
 	ended       bool
 	next        int
@@ -73,7 +72,7 @@ func (l *Lease) Protected() bool {
 }
 
 // Install makes a new grant current and ends the previous one.
-func (l *Lease) Install(fingerprint, lease string, deadline time.Time) *Grant {
+func (l *Lease) Install(fingerprint, lease string, deadline Instant) *Grant {
 	grant := &Grant{
 		fingerprint: fingerprint, lease: lease, deadline: deadline,
 		done: make(chan struct{}), onEnd: make(map[int]func()),
@@ -130,14 +129,14 @@ func (g *Grant) Live() bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return !g.ended && time.Now().Before(g.deadline)
+	return !g.ended && !g.deadline.Passed()
 }
 
 // Extend moves the deadline of a grant that is still live.
-func (g *Grant) Extend(deadline time.Time) bool {
+func (g *Grant) Extend(deadline Instant) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.ended || !time.Now().Before(g.deadline) {
+	if g.ended || g.deadline.Passed() {
 		return false
 	}
 	g.deadline = deadline

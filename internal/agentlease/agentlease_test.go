@@ -43,7 +43,7 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 			waited <- grant
 		}()
 		synctest.Wait()
-		first := lease.Install("vector", "id.secret", time.Now().Add(10*time.Second))
+		first := lease.Install("vector", "id.secret", Now().Add(10*time.Second))
 		assert.Same(t, first, <-waited)
 		shared := http.Header{"Origin": {"server"}}
 		assert.Equal(t, http.Header{
@@ -52,12 +52,12 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 		assert.Len(t, shared, 1, "a header that other connections share must not change")
 
 		time.Sleep(9 * time.Second)
-		require.True(t, first.Extend(time.Now().Add(10*time.Second)))
+		require.True(t, first.Extend(Now().Add(10*time.Second)))
 		time.Sleep(9 * time.Second)
 		assert.True(t, first.Live())
 		time.Sleep(time.Second)
 		assert.False(t, first.Live())
-		assert.False(t, first.Extend(time.Now().Add(time.Hour)), "a late renewal must not revive a grant")
+		assert.False(t, first.Extend(Now().Add(time.Hour)), "a late renewal must not revive a grant")
 		_, err = lease.Current()
 		require.ErrorIs(t, err, ErrNoGrant)
 	})
@@ -66,11 +66,11 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 func TestEndRunsEachCallbackOnce(t *testing.T) {
 	var lease Lease
 	lease.Protect()
-	first := lease.Install("vector", "one", time.Now().Add(time.Hour))
+	first := lease.Install("vector", "one", Now().Add(time.Hour))
 	var ended, forgotten, late int
 	first.OnEnd(func() { ended++ })
 	first.OnEnd(func() { forgotten++ })()
-	second := lease.Install("vector", "two", time.Now().Add(time.Hour))
+	second := lease.Install("vector", "two", Now().Add(time.Hour))
 	assert.Equal(t, 1, ended, "a new grant ends the previous one")
 	assert.Zero(t, forgotten)
 	first.OnEnd(func() { late++ })
@@ -79,7 +79,7 @@ func TestEndRunsEachCallbackOnce(t *testing.T) {
 	first.End()
 	assert.Equal(t, 1, ended)
 	assert.True(t, second.Live())
-	assert.False(t, first.Extend(time.Now().Add(time.Hour)))
+	assert.False(t, first.Extend(Now().Add(time.Hour)))
 }
 
 func TestStripRemovesEveryProof(t *testing.T) {
@@ -90,4 +90,45 @@ func TestStripRemovesEveryProof(t *testing.T) {
 	header.Set("User-Agent", "alpamon")
 	Strip(header)
 	assert.Equal(t, http.Header{"User-Agent": {"alpamon"}}, header)
+}
+
+func TestADeadlineRunsWhileTheMachineIsSuspended(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var away time.Duration
+		previous := suspended
+		defer func() { suspended = previous }()
+		suspended = func() time.Duration { return away }
+
+		var lease Lease
+		lease.Protect()
+		sent := Now()
+		grant := lease.Install("vector", "id.secret", sent.Add(30*time.Second))
+		time.Sleep(time.Second)
+		away = 28 * time.Second
+		assert.True(t, grant.Live())
+		assert.Equal(t, time.Second, sent.Add(30*time.Second).Until())
+		away += time.Second
+		assert.False(t, grant.Live(), "the grant ended while the machine was suspended")
+		assert.False(t, grant.Extend(Now().Add(time.Minute)))
+		_, err := lease.Current()
+		require.ErrorIs(t, err, ErrNoGrant)
+		assert.True(t, sent.Add(30*time.Second).Passed(), "a reply after the suspension is late too")
+
+		// Where the system does not tell, the wall clock does.
+		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant.deadline.wall = grant.deadline.wall.Add(-time.Hour)
+		assert.False(t, grant.Live())
+		// A wall clock that was set back gives no more time.
+		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant.deadline.wall = grant.deadline.wall.Add(time.Hour)
+		assert.True(t, grant.Live())
+		time.Sleep(30 * time.Second)
+		assert.False(t, grant.Live())
+	})
+}
+
+func TestTheSystemTellsHowLongItWasSuspended(t *testing.T) {
+	first := suspended()
+	assert.GreaterOrEqual(t, first, time.Duration(0))
+	assert.InDelta(t, first, suspended(), float64(time.Second))
 }

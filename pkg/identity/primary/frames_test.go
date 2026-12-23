@@ -129,8 +129,8 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 	for _, tc := range fixture.Renewals {
 		t.Run(tc.Name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				start := time.Now()
-				at := func(ms int) time.Time { return start.Add(time.Duration(ms) * time.Millisecond) }
+				start := agentlease.Now()
+				at := func(ms int) agentlease.Instant { return start.Add(time.Duration(ms) * time.Millisecond) }
 				var lease agentlease.Lease
 				lease.Protect()
 				current := &link{
@@ -139,12 +139,12 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 				}
 				current.pending = &pendingRenewal{
 					nonce: request["nonce"].(string), sent: at(tc.RequestSentMS), accepted: make(chan time.Duration, 1),
-					expires: earlier(at(tc.OldDeadlineMS), at(tc.RequestSentMS).Add(admissionLimit)),
+					expires: agentlease.Earlier(at(tc.OldDeadlineMS), at(tc.RequestSentMS).Add(admissionLimit)),
 				}
 				pending := current.pending
 				replacement := &link{connection: "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3", generation: "1"}
 				for _, event := range tc.Events {
-					time.Sleep(time.Until(at(event.AtMS)))
+					time.Sleep(at(event.AtMS).Until())
 					data := maps.Clone(fixture.Frames["grant_renewed"].Envelope.Data)
 					maps.Copy(data, event.Overrides)
 					raw, err := json.Marshal(data)
@@ -152,10 +152,10 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 					fields, err := parseMembers(raw)
 					require.NoError(t, err)
 					if event.Socket == "replacement" {
-						_ = replacement.renewed(fields, time.Now())
+						_ = replacement.renewed(fields)
 						continue
 					}
-					if err := current.renewed(fields, time.Now()); err != nil {
+					if err := current.renewed(fields); err != nil {
 						current.grant.End()
 					}
 					select {

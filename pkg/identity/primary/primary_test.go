@@ -71,7 +71,7 @@ func TestARetiredConnectionStaysSilent(t *testing.T) {
 	assert.NotSame(t, socket, alpacon.current())
 	doubles, _, _ := alpacon.state()
 	assert.Zero(t, doubles, "one agent must not answer as two")
-	require.ErrorIs(t, old.write(frame("liveness_response", liveness{}), time.Now().Add(time.Second), nil), errRetired)
+	require.ErrorIs(t, old.write(frame("liveness_response", liveness{}), agentlease.Now().Add(time.Second), nil), errRetired)
 	require.ErrorIs(t, agent.runtime.Send(old.conn, map[string]string{"query": "pong"}), errRetired)
 	work, err := agent.runtime.Receive(t.Context(), old.conn, []byte(`{"query":"command"}`))
 	assert.Nil(t, work)
@@ -623,17 +623,17 @@ func TestBadAdmissionsAreRefused(t *testing.T) {
 	lease := &agentlease.Lease{}
 	lease.Protect()
 	runtime := New(Config{Store: store, Lease: lease, ServerID: testServer})
-	admit := func(data members, sent, received time.Time) error {
-		return runtime.admit(t.Context(), newLink(nil), binding.Keys[0], "", data, sent, received)
+	admit := func(data members, sent agentlease.Instant) error {
+		return runtime.admit(t.Context(), newLink(nil), binding.Keys[0], "", data, sent)
 	}
-	now := time.Now()
+	now := agentlease.Now()
 	other := valid()
 	other["server_id"] = quoted(testTarget)
-	require.Error(t, admit(other, now, now), "a grant for another server")
-	require.Error(t, admit(valid(), now.Add(-admissionLimit), now), "a grant after ten seconds")
+	require.Error(t, admit(other, now), "a grant for another server")
+	require.Error(t, admit(valid(), now.Add(-admissionLimit)), "a grant after ten seconds")
 	short := valid()
 	short["grant_ms"] = []byte("1000")
-	require.Error(t, admit(short, now.Add(-2*time.Second), now), "a grant that ended on the way")
+	require.Error(t, admit(short, now.Add(-2*time.Second)), "a grant that ended on the way")
 	_, err = lease.Current()
 	require.ErrorIs(t, err, agentlease.ErrNoGrant)
 }

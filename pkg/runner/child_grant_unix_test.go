@@ -114,7 +114,7 @@ func TestConnectionsCarryTheLeaseOnlyWhenProtected(t *testing.T) {
 		}
 		t.Run(name+" protected", func(t *testing.T) {
 			lease := useLease(t, true)
-			grant := lease.Install("vector", "id.secret", time.Now().Add(time.Minute))
+			grant := lease.Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
 			open(t)
 			header := receive(t, headers, "the request")
 			assert.Equal(t, "vector", header.Get(agentlease.FingerprintHeader))
@@ -132,7 +132,7 @@ func TestConnectionsCarryTheLeaseOnlyWhenProtected(t *testing.T) {
 func TestATerminalReturnsUnderTheNextGrant(t *testing.T) {
 	server := newWshServer(t)
 	lease := useLease(t, true)
-	first := lease.Install("", "", time.Now().Add(time.Minute))
+	first := lease.Install("", "", agentlease.Now().Add(time.Minute))
 	client := newTestPtyClient(t, server)
 	defer client.close()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -150,18 +150,18 @@ func TestATerminalReturnsUnderTheNextGrant(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 	assert.Zero(t, server.recoveryPosts.Load())
-	second := lease.Install("", "", time.Now().Add(time.Minute))
+	second := lease.Install("", "", agentlease.Now().Add(time.Minute))
 	waitRecovered(t, done, 1)
 
 	done = client.awaitRecovery()
 	second.End()
-	lease.Install("", "", time.Now().Add(time.Minute))
+	lease.Install("", "", agentlease.Now().Add(time.Minute))
 	waitRecovered(t, done, 2)
 }
 
 func TestAnFtpWorkerEndsWithItsGrant(t *testing.T) {
 	lease := useLease(t, true)
-	grant := lease.Install("", "", time.Now().Add(time.Minute))
+	grant := lease.Install("", "", agentlease.Now().Add(time.Minute))
 	cmd := exec.CommandContext(t.Context(), "sleep", "60")
 	require.NoError(t, cmd.Start())
 	done := RegisterFtpWorker("grant", cmd)

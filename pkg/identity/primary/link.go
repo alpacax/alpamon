@@ -38,13 +38,13 @@ type link struct {
 
 	renewing sync.Mutex // guards the fields below
 	pending  *pendingRenewal
-	deadline time.Time
+	deadline agentlease.Instant
 }
 
 type pendingRenewal struct {
 	nonce    string
-	sent     time.Time
-	expires  time.Time
+	sent     agentlease.Instant
+	expires  agentlease.Instant
 	accepted chan time.Duration
 }
 
@@ -79,7 +79,7 @@ func (l *link) retire(clean bool) {
 }
 
 // admit gives the link its grant, unless it was retired meanwhile.
-func (l *link) admit(message admitted, deadline time.Time, install func() *agentlease.Grant) bool {
+func (l *link) admit(message admitted, deadline agentlease.Instant, install func() *agentlease.Grant) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.retired() {
@@ -92,16 +92,16 @@ func (l *link) admit(message admitted, deadline time.Time, install func() *agent
 
 // write sends data by the deadline, if the link may still speak. before runs
 // just ahead of the write, under the same check.
-func (l *link) write(data any, deadline time.Time, before func()) error {
+func (l *link) write(data any, deadline agentlease.Instant, before func()) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.retired() || (l.grant != nil && !l.grant.Live()) || !time.Now().Before(deadline) {
+	if l.retired() || (l.grant != nil && !l.grant.Live()) || deadline.Passed() {
 		return errRetired
 	}
 	if before != nil {
 		before()
 	}
-	if err := l.conn.SetWriteDeadline(deadline); err != nil {
+	if err := l.conn.SetWriteDeadline(time.Now().Add(deadline.Until())); err != nil {
 		return err
 	}
 	if err := l.conn.WriteJSON(data); err != nil {
@@ -112,14 +112,11 @@ func (l *link) write(data any, deadline time.Time, before func()) error {
 }
 
 // renew keeps the grant alive until the link retires or a renewal fails.
-func (l *link) renew(issued time.Duration, sent time.Time, limit time.Duration) error {
+func (l *link) renew(issued time.Duration, sent agentlease.Instant, limit time.Duration) error {
 	for {
-		timer := time.NewTimer(time.Until(sent.Add(min(renewInterval, issued/2))))
-		select {
-		case <-l.done:
-			timer.Stop()
+		l.waitUntil(sent.Add(min(renewInterval, issued/2)), nil)
+		if l.retired() {
 			return nil
-		case <-timer.C:
 		}
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
@@ -129,34 +126,53 @@ func (l *link) renew(issued time.Duration, sent time.Time, limit time.Duration) 
 		l.renewing.Lock()
 		deadline := l.deadline
 		l.renewing.Unlock()
-		deadline = earlier(deadline, time.Now().Add(limit))
+		deadline = agentlease.Earlier(deadline, agentlease.Now().Add(limit))
 		err := l.write(frame("grant_renew", renewal{l.connection, l.generation, request.nonce}), deadline, func() {
-			request.sent = time.Now()
+			request.sent = agentlease.Now()
 			l.renewing.Lock()
 			defer l.renewing.Unlock()
-			request.expires = earlier(l.deadline, request.sent.Add(limit))
+			request.expires = agentlease.Earlier(l.deadline, request.sent.Add(limit))
 			l.pending = request
 		})
 		if err != nil {
 			return fmt.Errorf("send grant renewal: %w", err)
 		}
-		timer = time.NewTimer(time.Until(request.expires))
-		select {
-		case <-l.done:
-			timer.Stop()
+		accepted, answered := l.waitUntil(request.expires, request.accepted)
+		switch {
+		case answered:
+			issued, sent = accepted, request.sent
+		case l.retired():
 			return nil
-		case issued = <-request.accepted:
-			timer.Stop()
-			sent = request.sent
-		case <-timer.C:
+		default:
 			return errors.New("the grant was not renewed in time")
 		}
 	}
 }
 
-// renewed applies one grant_renewed message received at now. An answer to
+// waitUntil waits for a value from accepted, for the end of the link or until end.
+// A timer stands still while the machine is suspended, so it looks at the clock
+// every second.
+func (l *link) waitUntil(end agentlease.Instant, accepted <-chan time.Duration) (value time.Duration, answered bool) {
+	for {
+		timer := time.NewTimer(min(max(end.Until(), 0), time.Second))
+		select {
+		case <-l.done:
+			timer.Stop()
+			return 0, false
+		case value = <-accepted:
+			timer.Stop()
+			return value, true
+		case <-timer.C:
+			if end.Passed() {
+				return 0, false
+			}
+		}
+	}
+}
+
+// renewed applies one grant_renewed message that just arrived. An answer to
 // another request is ignored. An error ends the authority of the link.
-func (l *link) renewed(data members, now time.Time) error {
+func (l *link) renewed(data members) error {
 	reply, grant, err := parseRenewed(data)
 	if err != nil {
 		return err
@@ -169,17 +185,10 @@ func (l *link) renewed(data members, now time.Time) error {
 	}
 	l.pending = nil
 	deadline := request.sent.Add(grant)
-	if !now.Before(request.expires) || !now.Before(deadline) || !l.grant.Extend(deadline) {
+	if request.expires.Passed() || deadline.Passed() || !l.grant.Extend(deadline) {
 		return errors.New("the grant was renewed too late")
 	}
 	l.deadline = deadline
 	request.accepted <- grant
 	return nil
-}
-
-func earlier(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }

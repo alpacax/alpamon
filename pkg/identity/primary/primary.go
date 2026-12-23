@@ -191,8 +191,8 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 	for name, value := range proof {
 		header.Set(name, value)
 	}
-	sent := time.Now()
-	dialCtx, cancel := context.WithDeadline(ctx, sent.Add(admissionLimit))
+	sent := agentlease.Now()
+	dialCtx, cancel := context.WithTimeout(ctx, admissionLimit)
 	conn, err := dial(dialCtx, url, header)
 	cancel()
 	if err != nil {
@@ -213,9 +213,9 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 
 // awaitAdmission reads the first identity messages of a new connection. Until
 // the admission it may only answer a probe.
-func (r *Runtime) awaitAdmission(ctx context.Context, current *link, key identity.Key, fingerprint string, sent time.Time) error {
+func (r *Runtime) awaitAdmission(ctx context.Context, current *link, key identity.Key, fingerprint string, sent agentlease.Instant) error {
 	current.conn.SetReadLimit(maxFrameSize)
-	if err := current.conn.SetReadDeadline(sent.Add(restrictedLimit)); err != nil {
+	if err := current.conn.SetReadDeadline(time.Now().Add(sent.Add(restrictedLimit).Until())); err != nil {
 		return err
 	}
 	answered := false
@@ -224,7 +224,6 @@ func (r *Runtime) awaitAdmission(ctx context.Context, current *link, key identit
 		if err != nil {
 			return err
 		}
-		received := time.Now()
 		query, data, err := parseFrame(message)
 		if err != nil {
 			return err
@@ -239,14 +238,14 @@ func (r *Runtime) awaitAdmission(ctx context.Context, current *link, key identit
 				return err
 			}
 		case "admitted":
-			return r.admit(ctx, current, key, fingerprint, data, sent, received)
+			return r.admit(ctx, current, key, fingerprint, data, sent)
 		case "":
 			return errors.New("the connection carried work before it was admitted")
 		}
 	}
 }
 
-func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fingerprint string, data members, sent, received time.Time) error {
+func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fingerprint string, data members, sent agentlease.Instant) error {
 	message, err := parseAdmitted(data)
 	if err != nil {
 		return err
@@ -255,7 +254,7 @@ func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fi
 		return errors.New("the grant is for another server")
 	}
 	deadline := sent.Add(message.grant)
-	if !received.Before(sent.Add(admissionLimit)) || !received.Before(deadline) {
+	if sent.Add(admissionLimit).Passed() || deadline.Passed() {
 		return errors.New("the grant arrived too late")
 	}
 	// A failure keeps every key, and the next connection tries them all again.
@@ -284,7 +283,7 @@ func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fi
 	return nil
 }
 
-func (r *Runtime) answerOverlap(ctx context.Context, current *link, data members, deadline time.Time) error {
+func (r *Runtime) answerOverlap(ctx context.Context, current *link, data members, deadline agentlease.Instant) error {
 	probe, err := parseOverlap(data)
 	if err != nil {
 		return err
@@ -298,7 +297,7 @@ func (r *Runtime) answerOverlap(ctx context.Context, current *link, data members
 		return err
 	}
 	r.discover = true
-	return current.write(frame("overlap_ack", probe), earlier(deadline, time.Now().Add(writeLimit)), nil)
+	return current.write(frame("overlap_ack", probe), agentlease.Earlier(deadline, agentlease.Now().Add(writeLimit)), nil)
 }
 
 // Receive implements runner.PrimaryLink.
@@ -317,7 +316,7 @@ func (r *Runtime) Receive(ctx context.Context, conn *websocket.Conn, message []b
 		return current.grant, nil
 	case "grant_renewed":
 		if err == nil {
-			err = current.renewed(data, time.Now())
+			err = current.renewed(data)
 		}
 		if err != nil {
 			current.retire(false)
@@ -358,7 +357,7 @@ func (r *Runtime) answerLiveness(ctx context.Context, current *link, data member
 	if probe.Key, err = wireKey(key); err != nil {
 		return err
 	}
-	err = current.write(frame("liveness_response", probe), now.Add(writeLimit), nil)
+	err = current.write(frame("liveness_response", probe), agentlease.Now().Add(writeLimit), nil)
 	if last && current.expiry == nil {
 		// The next probe would need a key that the list has no room for, and the
 		// admission of a new connection ends the list. Overlapping probes get this key.
@@ -373,7 +372,7 @@ func (r *Runtime) Send(conn *websocket.Conn, data any) error {
 	if current == nil {
 		return errRetired
 	}
-	return current.write(data, time.Now().Add(writeLimit), nil)
+	return current.write(data, agentlease.Now().Add(writeLimit), nil)
 }
 
 // Retire implements runner.PrimaryLink.
