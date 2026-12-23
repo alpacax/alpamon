@@ -350,7 +350,7 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 			}
 		}
 		switch {
-		case known && same && !(inConfig && p.failed.refused()):
+		case known && same && (!inConfig || !p.failed.refused()):
 			fmt.Println("Finishing the registration that an earlier run started.")
 			printKept(pending, request.Name, request.Tags)
 		case inConfig:
