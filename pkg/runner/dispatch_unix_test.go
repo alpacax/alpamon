@@ -340,9 +340,15 @@ func TestNothingStartsWithoutARecord(t *testing.T) {
 	assert.Zero(t, dispatcher.calls.Load())
 
 	// Without a look at the journal, the agent cannot rule out an earlier result.
+	var logged bytes.Buffer
+	previous := log.Logger
+	t.Cleanup(func() { log.Logger = previous })
+	log.Logger = zerolog.New(zerolog.SyncWriter(&logged)).Level(zerolog.ErrorLevel)
 	answered := client.sent()
 	journal.blind = true
 	client.command("unknown", "1", connectionA)
+	assert.Contains(t, logged.String(), "gets no answer", "the log is the only trace")
+	assert.Contains(t, logged.String(), `"command_id":"unknown"`)
 	client.start(grant, nil, dispatcher)
 	client.command("none", "1", connectionA)
 	assert.Equal(t, answered, client.sent())

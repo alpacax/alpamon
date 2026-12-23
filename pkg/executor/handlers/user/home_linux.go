@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/archiveopen"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -86,6 +87,9 @@ func (l *linuxAccountLocker) archiveHome(ctx context.Context, account *user.User
 		}
 		_ = unix.Close(probeFD)
 
+		if err := agentlease.CheckStart(ctx); err != nil {
+			return "", err
+		}
 		archiveFD, err = l.openArchiveParent(homeFD)
 	} else {
 		archiveFD, err = unix.Openat(homeFD, "deleted_users", archiveDirFlags, 0)
@@ -118,6 +122,9 @@ func (l *linuxAccountLocker) archiveHome(ctx context.Context, account *user.User
 		switch {
 		case err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && uint64(st.Dev) == pending.Device && st.Ino == pending.Inode:
 			if err := l.checkArchiveActivity(ctx, uid); err != nil {
+				return "", archivedDeleteFailure(destination, err)
+			}
+			if err := agentlease.Begin(ctx); err != nil {
 				return "", archivedDeleteFailure(destination, err)
 			}
 			if err := l.finishArchive(ctx, homeFD, archiveFD, pending.Base, destination, uid); err != nil {
@@ -202,6 +209,9 @@ func (l *linuxAccountLocker) archiveHome(ctx context.Context, account *user.User
 	}
 	if parent.Dev != st.Dev {
 		return "", archiveRenameError(destination, unix.EXDEV)
+	}
+	if err := agentlease.Begin(ctx); err != nil {
+		return "", err
 	}
 	if err := probeArchiveRename(archiveFD); err != nil {
 		return "", archiveRenameError(destination, err)

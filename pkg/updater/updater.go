@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -158,6 +159,9 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 	}
 	log.Debug().Msg("Binary format validated.")
 
+	if err := agentlease.Begin(ctx); err != nil { // the download may have taken long
+		return err
+	}
 	if err := replaceBinary(extractedPath, currentPath); err != nil {
 		return fmt.Errorf("failed to replace binary: %w", err)
 	}

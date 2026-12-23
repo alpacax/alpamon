@@ -57,7 +57,7 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 		return 0, withTLSNotice(ctx, fmt.Sprintf("Already running %s.", tag)), nil
 	}
 
-	if err := agentlease.Begin(ctx); err != nil {
+	if err := agentlease.CheckStart(ctx); err != nil {
 		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
 	}
 	log.Info().Str("target", tag).Str("attempt_id", target.AttemptID).Msg("Pinned upgrade requested.")
@@ -162,6 +162,9 @@ func (h *SystemHandler) pinnedPackageUpgrade(ctx context.Context, report updater
 	env := packageProxyEnv(packageProxy)
 
 	previous := h.installedAlpamonVersion(ctx)
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
+	}
 	if !updater.PackageVersionRe.MatchString(previous) {
 		err := fmt.Errorf("the package database does not report a usable installed alpamon version (%q), so a rollback would be impossible", previous)
 		return h.failPinned(report, updater.Classify(updater.ClassPackageManager, err), "")

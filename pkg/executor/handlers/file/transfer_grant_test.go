@@ -111,6 +111,50 @@ func TestATransferStaysWithTheConnectionOfItsCommand(t *testing.T) {
 		assert.EqualValues(t, 1, hits.Load())
 		assert.NoFileExists(t, filepath.Join(dir, "three"))
 	})
+	t.Run("a failed file before the last one", func(t *testing.T) {
+		h, ctx, reconnect, dir := setup(t)
+		during = reconnect
+		files := []common.File{
+			download(dir, "one", "text", "content"),
+			download(dir, "two", "url", storage),
+			download(dir, "three", "url", "/file"),
+			download(dir, "four", "text", "content"),
+			download(dir, "one", "text", "again"),
+			download(dir, "five", "text", "content"),
+		}
+		code, message, err := h.Execute(ctx, "download", &common.CommandArgs{Files: files})
+		require.NoError(t, err)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, message, "2 of 6 files failed: ")
+		assert.Contains(t, message, files[2].Path+": ")
+		assert.Contains(t, message, files[4].Path+": ")
+		assert.Contains(t, message, "already exists")
+		assert.NotContains(t, message, files[3].Path)
+		assert.FileExists(t, filepath.Join(dir, "five"), "the others go on")
+
+		// Without an installation key the last file decides, as before.
+		dir = t.TempDir()
+		dir, err = filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		code, message, err = h.Execute(t.Context(), "download", &common.CommandArgs{Files: []common.File{
+			download(dir, "one", "text", "content"), download(dir, "one", "text", "again"), download(dir, "two", "text", "content"),
+		}})
+		require.NoError(t, err)
+		assert.Zero(t, code)
+		assert.Equal(t, "Successfully downloaded files.", message)
+	})
+	t.Run("a refused file does not start the command", func(t *testing.T) {
+		h, ctx, reconnect, dir := setup(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "old"), nil, 0o600))
+		during = reconnect
+		code, message, err := h.Execute(ctx, "download", &common.CommandArgs{Files: []common.File{
+			download(dir, "old", "text", "content"), download(dir, "late", "url", storage),
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, 1, code)
+		assert.Contains(t, message, agentlease.ErrEnded.Error())
+		assert.NoFileExists(t, filepath.Join(dir, "late"))
+	})
 	for name, blob := range map[string]bool{"the server": false, "storage": true} {
 		t.Run("upload to "+name, func(t *testing.T) {
 			h, ctx, reconnect, dir := setup(t)

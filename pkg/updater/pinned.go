@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/rs/zerolog/log"
 )
 
@@ -243,6 +244,9 @@ func PinnedSelfUpdate(ctx context.Context, req PinnedRequest, opts Options) erro
 		return err
 	}
 
+	if err := agentlease.Begin(ctx); err != nil { // the download may have taken long
+		return Classify(ClassUnknown, err)
+	}
 	// Only now, with a verified binary in hand, touch state outside the temp
 	// directory: on Windows the preflight may repair the service's recovery
 	// actions, and the cleanup removes the previous update's ".old" binary.

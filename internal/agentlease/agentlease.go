@@ -256,8 +256,10 @@ func Started(ctx context.Context) {
 	}
 }
 
-// Begin starts the work of ctx. Call it right before a change to the host that no
-// process start guard checks.
+// Begin starts the work of ctx. Call it right before the first change that the agent
+// makes itself, and only on a path that makes one: after it, a process of the command
+// starts even if the connection has ended. A path that only starts processes leaves
+// the check to their start.
 func Begin(ctx context.Context) error {
 	if err := CheckStart(ctx); err != nil {
 		return err

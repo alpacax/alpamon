@@ -87,9 +87,12 @@ func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 
 // journalCommand records a command that a live grant delivered. Nothing about the
 // command may be sent before. A repeated command is ignored without an answer: only
-// its first delivery may report on it. So is one that the agent cannot look up,
-// because it may have a result. Alpacon ends a command without an answer itself.
-// Without a table no command has a result, so each one is refused with an answer.
+// its first delivery may report on it.
+//
+// When the lookup fails, the agent cannot tell whether the command already ran, and a
+// failure could contradict its real result. So it only logs an error, and Alpacon ends
+// the command itself. A command that is known to be new but cannot be recorded, or that
+// arrives while the journal has no table, has no result yet: it fails with an answer.
 func (wc *WebsocketClient) journalCommand(grant *agentlease.Grant, id string) (ignore bool, err error) {
 	known, err := wc.knowsCommand(id)
 	if errors.Is(err, fs.ErrNotExist) {

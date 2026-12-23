@@ -175,7 +175,7 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 		return 1, err.Error()
 	}
 
-	if err := agentlease.Begin(ctx); err != nil {
+	if err := agentlease.CheckStart(ctx); err != nil {
 		return 1, err.Error()
 	}
 	paths, bulk, recursive, err := h.parsePaths(ctx, homeDirectory, args.Paths, sysProcAttr)
@@ -184,6 +184,9 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 		return 1, err.Error()
 	}
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return 1, err.Error()
+	}
 	name, cleanupPath, skipped, err := h.makeArchive(ctx, paths, bulk, recursive, sysProcAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to create archive")
@@ -252,6 +255,7 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 		// per file to get the correct sysProcAttr and home directory
 		// for that entry. Reusing the outer args.Username's demotion
 		// would mix up ownership and containment roots on Unix.
+		var failed []string
 		for _, file := range args.Files {
 			if ctx.Err() != nil {
 				return 1, "", ctx.Err()
@@ -273,10 +277,19 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 				code = 1
 				message = err.Error()
 				h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+				failed = append(failed, fmt.Sprintf("%s: %s", file.Path, message))
 				continue
 			}
 			code, message = h.fileDownload(ctx, cmdArgs, sysProcAttr)
 			h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+			if code != 0 {
+				failed = append(failed, fmt.Sprintf("%s: %s", file.Path, message))
+			}
+		}
+		// Without an installation key the last file decides, as it always has.
+		if len(failed) > 0 && agentlease.FromContext(ctx) != nil {
+			code = 1
+			message = fmt.Sprintf("%d of %d files failed: %s", len(failed), len(args.Files), strings.Join(failed, "; "))
 		}
 	}
 
@@ -304,9 +317,6 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		return 1, err.Error()
 	}
 	defer func() { _ = src.Close() }()
-	if err := agentlease.Begin(ctx); err != nil { // the request may have taken long
-		return 1, err.Error()
-	}
 
 	// Paths arrive in wire format from the web client.
 	downloadPath, err := utils.SanitizePath(native)
@@ -328,6 +338,9 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		}
 	}
 
+	if err := agentlease.Begin(ctx); err != nil { // the request may have taken long
+		return 1, err.Error()
+	}
 	// Write file, preserving privilege demotion on Unix when available.
 	if err := writeFileAs(ctx, args.Path, src, sysProcAttr, args.AllowOverwrite); err != nil {
 		if !args.AllowOverwrite && errors.Is(err, os.ErrExist) {

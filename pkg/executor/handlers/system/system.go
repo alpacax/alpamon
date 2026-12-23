@@ -458,7 +458,7 @@ func (h *SystemHandler) unmovedPackages(ctx context.Context, versionsBefore map[
 }
 
 func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string, opts updater.Options) (int, string, error) {
-	if err := agentlease.Begin(ctx); err != nil {
+	if err := agentlease.CheckStart(ctx); err != nil {
 		return 1, err.Error(), err
 	}
 	if err := h.selfUpdateFn(ctx, latestVersion, opts); err != nil {
