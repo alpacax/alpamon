@@ -18,6 +18,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/rs/zerolog/log"
 )
 
@@ -36,7 +37,8 @@ type protectedRegistration struct {
 	registrar *primary.Registrar
 	workspace *primary.Workspace
 	store     *identity.Store
-	stopped   bool // the running agent was stopped for this
+	stopped   bool            // the running agent was stopped for this
+	failed    *uncheckedError // of the registration in the configuration
 }
 
 // findProtection asks whether the workspace registers servers with an installation
@@ -133,6 +135,31 @@ func neverStarted(ctx context.Context) (*config.ServerConfig, bool) {
 	return server, err == nil && found
 }
 
+// uncheckedError means that Alpacon did not answer the check of an earlier
+// registration.
+type uncheckedError struct{ err error }
+
+func (e *uncheckedError) Unwrap() error { return e.err }
+
+// refused reports whether Alpacon itself refuses the server, as it does once the
+// server is deleted. A proxy gives no code.
+func (e *uncheckedError) refused() bool {
+	if e == nil {
+		return false
+	}
+	answer, ok := errors.AsType[*runner.HandshakeError](e.err)
+	return ok && answer.Code != "" && (answer.StatusCode == http.StatusUnauthorized || answer.StatusCode == http.StatusForbidden)
+}
+
+func (e *uncheckedError) Error() string {
+	if e.refused() {
+		return fmt.Sprintf("%s holds a registration that never connected, and Alpacon refuses its server; "+
+			"use --force to register this host as a new server: %v", configPath, e.err)
+	}
+	return fmt.Sprintf("%s holds a registration that never connected, and it could not be checked that this host made it; "+
+		"run the same command again later, or use --force to go on without this check: %v", configPath, e.err)
+}
+
 // checkRegisteredHere returns the registration of server. It refuses one that came
 // with a copied disk, since its server belongs to the host that registered it.
 func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) (registered identity.PendingRegistration, err error) {
@@ -151,8 +178,7 @@ func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) (regi
 			Authorization: fmt.Sprintf(`id="%s", key="%s"`, server.ID, server.Key), Fingerprint: collectFingerprintFn,
 		}).HostFingerprint(ctx, binding)
 		if err != nil {
-			return fmt.Errorf("%s holds a registration that never connected, and it could not be checked that this host made it; "+
-				"run the same command again later, or use --force to register this host as a new server: %w", configPath, err)
+			return &uncheckedError{err}
 		}
 		if same, known := identity.SameInstallation(registered.Fingerprint, current); !known || !same {
 			return fmt.Errorf("%s holds a registration that never connected, and this host does not look like the one that made it; "+
@@ -303,17 +329,31 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 		return nil, errors.New("this workspace needs a way to recognize this host, and it has no firmware ID, cloud instance ID or machine ID; " +
 			"create /etc/machine-id (for example with systemd-machine-id-setup) and run the same command again")
 	}
+	if _, known := identity.SameInstallation(fingerprint, fingerprint); !known {
+		return nil, errors.New("this workspace needs a way to recognize this host, and its machine ID alone is not enough; " +
+			"it has no firmware ID or cloud instance ID, and Alpamon can read neither its boot ID (/proc/sys/kernel/random/boot_id on Linux) " +
+			"nor a globally administered network address; make one of them available and run the same command again")
+	}
 	pending, found, err := p.store.PendingRegistration(ctx, p.workspace.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read the earlier registration: %w", err)
 	}
 	if found {
 		same, known := identity.SameInstallation(pending.Fingerprint, fingerprint)
+		inConfig := prior != nil && pending.ServerID == prior.ID
+		if inConfig && p.failed != nil {
+			if p.failed.refused() {
+				fmt.Printf("Alpacon refuses the server %s of the earlier registration, so this host is registered as a new one. "+
+					"If the earlier one is still in Alpacon, remove it there.\n", prior.ID)
+			} else if known && same {
+				fmt.Printf("It is not clear whether Alpacon still has the server %s of the earlier registration: %v\n", prior.ID, p.failed.err)
+			}
+		}
 		switch {
-		case known && same:
+		case known && same && !(inConfig && p.failed.refused()):
 			fmt.Println("Finishing the registration that an earlier run started.")
 			printKept(pending, request.Name, request.Tags)
-		case prior != nil && pending.ServerID == prior.ID:
+		case inConfig:
 			// The configuration names that server, and --force gives it up. Its binding
 			// stays with the host that registered.
 			err, found = p.store.FinishRegistration(ctx, prior.ID), false

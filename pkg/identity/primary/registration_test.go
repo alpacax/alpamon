@@ -128,7 +128,6 @@ func TestOnlyAClear404MeansNoProtection(t *testing.T) {
 				assert.Equal(t, !tc.unclear, answered)
 				if tc.found {
 					assert.Equal(t, testWorkspace, workspace.ID)
-					assert.Equal(t, "https://alpacon.example.com", workspace.origin)
 				}
 			})
 		})
@@ -177,7 +176,7 @@ func TestAnAttemptIsSentUntilTheAnswerIsClear(t *testing.T) {
 			body, err := store.RegistrationBody(t.Context(), attempt.ID)
 			require.NoError(t, err)
 			server := &scriptedServer{challenges: []answer{{status: 200}}, registers: tc.answers}
-			workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32), origin: "https://alpacon.example.com"}
+			workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32)}
 			result, err := server.registrar().Register(t.Context(), store, workspace, attempt, tc.earlier)
 			require.Len(t, server.sent, tc.sent)
 			seen := map[string]bool{}
@@ -216,7 +215,7 @@ func TestARegistrationStaysWithItsWorkspace(t *testing.T) {
 	})
 	require.NoError(t, err)
 	server := &scriptedServer{challenges: []answer{{status: 200, body: issuedChallenge(testTarget)}}, registers: []answer{{status: 201, body: testRegistered}}}
-	workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32), origin: "https://alpacon.example.com"}
+	workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32)}
 	_, err = server.registrar().Register(t.Context(), store, workspace, attempt, false)
 	require.ErrorContains(t, err, "another workspace")
 	assert.Empty(t, server.sent)
@@ -267,20 +266,55 @@ func TestARedirectNeverLeavesTheEnteredAddress(t *testing.T) {
 		}
 	}
 
-	var same *httptest.Server
-	same = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/alpacon") {
-			http.Redirect(w, r, same.URL+"/alpacon"+r.URL.Path, http.StatusPermanentRedirect)
+	reached = 0
+	moved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/alpacon") {
+			final(w, r)
 			return
 		}
-		final(w, r)
+		http.Redirect(w, r, "/alpacon"+r.URL.Path, http.StatusPermanentRedirect)
 	}))
-	defer same.Close()
-	workspace, answered, err := (&Registrar{Client: client, ServerURL: same.URL}).Workspace(t.Context())
+	defer moved.Close()
+	workspace, answered, err := (&Registrar{Client: client, ServerURL: moved.URL}).Workspace(t.Context())
 	require.NoError(t, err)
-	require.NotNil(t, workspace)
-	assert.True(t, answered)
-	assert.Equal(t, same.URL+"/alpacon", workspace.origin)
+	assert.Nil(t, workspace)
+	assert.False(t, answered)
+	assert.Zero(t, reached, "the challenge went to another path")
+}
+
+func TestARedirectedAttemptNamesOnlyTheAddress(t *testing.T) {
+	for target, want := range map[string]string{
+		"https://other.example.com:8443/chosen?by=target": "--url https://other.example.com:8443",
+		"http://alpacon.example.com/chosen":               "http://alpacon.example.com, an address without TLS, and that is refused",
+		"/chosen":                                         "another path on https://alpacon.example.com;",
+		"":                                                "the server redirected the request",
+	} {
+		redirect := answer{status: 307, body: `<a href="` + target + `">`, header: http.Header{}}
+		if target != "" {
+			redirect.header.Set("Location", target)
+		}
+		for step, server := range map[string]*scriptedServer{
+			"challenge": {challenges: []answer{redirect}},
+			"attempt":   {challenges: []answer{{status: 200}}, registers: []answer{redirect}},
+		} {
+			t.Run(step+" to "+target, func(t *testing.T) {
+				store, err := identity.OpenAt(t.Context(), filepath.Join(t.TempDir(), "alpamon.db"))
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, store.Close()) }()
+				attempt, err := store.NewRegistration(t.Context())
+				require.NoError(t, err)
+				attempt, err = store.SealRegistration(t.Context(), attempt.ID, identity.Registration{
+					Name: "web-1", Platform: "debian", Fingerprint: identity.Fingerprint{Version: 1, Platform: "linux"}, WorkspaceID: testWorkspace,
+				})
+				require.NoError(t, err)
+				_, err = server.registrar().Register(t.Context(), store, &Workspace{ID: testWorkspace, Salt: make([]byte, 32)}, attempt, false)
+				require.ErrorContains(t, err, "registration failed (status 307): ")
+				require.ErrorContains(t, err, want)
+				assert.NotContains(t, err.Error(), "chosen")
+				assert.Len(t, server.sent, map[string]int{"challenge": 0, "attempt": 1}[step])
+			})
+		}
+	}
 }
 
 func TestSameOrigin(t *testing.T) {

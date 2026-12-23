@@ -104,7 +104,8 @@ func (s *Store) sealed(row *ent.IdentityRecord, material []byte) (Registration, 
 }
 
 // AbandonRegistration gives up a pending registration. Its record stays, but it
-// is never sent or configured again.
+// is never sent or configured again. A server that it has still belongs to the host
+// that registered.
 func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,8 +113,8 @@ func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 		return ErrStoreClosed
 	}
 	return s.inTx(ctx, func(tx *ent.Tx) error {
-		_, err := tx.IdentityBinding.Delete().
-			Where(identitybinding.ActiveRecordEQ(attempt), pendingBinding).Exec(ctx)
+		err := tx.IdentityBinding.Update().
+			Where(identitybinding.ActiveRecordEQ(attempt), pendingBinding).SetGivenUp(true).Exec(ctx)
 		if err != nil {
 			return err
 		}

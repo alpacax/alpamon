@@ -23,7 +23,6 @@ const (
 	registerRetryInitial = time.Second
 	registerRetryMax     = 15 * time.Second
 	registerRetryLimit   = time.Minute
-	maxRedirects         = 10
 	// registerWaitLimit replaces registerRetryLimit once the server names a wait,
 	// as it does when many servers register from one address.
 	registerWaitLimit = 10 * time.Minute
@@ -40,8 +39,6 @@ type Registrar struct {
 type Workspace struct {
 	ID   string
 	Salt []byte
-	// origin is where the challenge came from. A redirect changes only its path.
-	origin string
 }
 
 // Registered is the server that a registration created.
@@ -61,39 +58,34 @@ type RefusedError struct {
 	// Unsure means that an earlier send of the attempt had no clear answer, so its
 	// server may exist.
 	Unsure bool
+	// redirect replaces Body in the text. Such a body can hold the whole target.
+	redirect string
 }
 
 func (e *RefusedError) Error() string {
+	if e.redirect != "" {
+		return fmt.Sprintf("registration failed (status %d): %s", e.StatusCode, e.redirect)
+	}
 	return fmt.Sprintf("registration failed (status %d): %s", e.StatusCode, e.Body)
 }
 
 // Workspace asks the server for its protected registration. It returns nil when
 // there is none. Without answered it was not clearly Alpacon that said so, but maybe
 // a proxy or a server from before this feature. It asks only at the entered address,
-// so a redirect to another one is no answer either.
+// so a redirect is no answer either.
 func (r *Registrar) Workspace(ctx context.Context) (found *Workspace, answered bool, err error) {
 	nonce, err := randomNonce()
 	if err != nil {
 		return nil, false, err
 	}
-	entered, err := url.Parse(r.ServerURL)
-	if err != nil {
-		return nil, false, err
-	}
 	err = r.retry(ctx, func() error {
-		left := false
-		resp, body, err := r.challenge(ctx, func(next *http.Request, via []*http.Request) error {
-			if !SameOrigin(entered, next.URL) {
-				left = true
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= maxRedirects {
-				return errors.New("too many redirects")
-			}
-			return nil
-		}, r.ServerURL, nonce)
-		if err != nil || left {
+		resp, body, err := r.challenge(ctx, nonce)
+		if err != nil {
 			return err
+		}
+		if isRedirect(resp) {
+			answered = false
+			return nil
 		}
 		answered = true
 		code := runner.NewHandshakeError(resp, nil).Code
@@ -114,12 +106,7 @@ func (r *Registrar) Workspace(ctx context.Context) (found *Workspace, answered b
 		if err != nil {
 			return err
 		}
-		final := resp.Request.URL
-		prefix, ok := strings.CutSuffix(final.Path, challengePath)
-		if !ok || resp.Request.Method != http.MethodPost || final.RawQuery != "" {
-			return retry.Permanent(errors.New("the server redirected the registration; use its final URL"))
-		}
-		found = &Workspace{ID: id, Salt: issued.salt, origin: (&url.URL{Scheme: final.Scheme, Host: final.Host, Path: prefix}).String()}
+		found = &Workspace{ID: id, Salt: issued.salt}
 		return nil
 	})
 	return found, answered, err
@@ -136,6 +123,37 @@ func SameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
+func isRedirect(resp *http.Response) bool { return resp.StatusCode >= 300 && resp.StatusCode < 400 }
+
+// redirectText is RedirectText for an answer that was not followed.
+func redirectText(resp *http.Response) string {
+	if !isRedirect(resp) {
+		return ""
+	}
+	if target, err := resp.Location(); err == nil && resp.Request != nil {
+		if text := RedirectText(resp.Request.URL, target); text != "" {
+			return text
+		}
+	}
+	return "the server redirected the request"
+}
+
+// RedirectText tells the operator where a redirect of sent leads. It names only the
+// address, since the redirect chooses the rest. It is empty when sent stays as it is.
+func RedirectText(sent, target *url.URL) string {
+	address := (&url.URL{Scheme: target.Scheme, Host: target.Host}).String()
+	switch {
+	case SameOrigin(sent, target):
+		if sent.Path == target.Path {
+			return ""
+		}
+		return fmt.Sprintf("the server redirected the request to another path on %s; run the command again with the full address of your workspace, including its path", address)
+	case strings.EqualFold(sent.Scheme, "https") && !strings.EqualFold(target.Scheme, "https"):
+		return fmt.Sprintf("the server redirected the request to %s, an address without TLS, and that is refused", address)
+	}
+	return fmt.Sprintf("the server redirected the request. If %s is the address of your workspace, run the command again with --url %[1]s", address)
+}
+
 // Register sends a sealed attempt until the server answers clearly. It repeats
 // the same bytes each time, so a lost answer never leads to a second server.
 // unsure tells that an earlier run may have sent it.
@@ -147,7 +165,7 @@ func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspa
 	defer clear(body)
 	var result Registered
 	err = r.retry(ctx, func() error {
-		resp, reply, err := r.challenge(ctx, noRedirect, workspace.origin, attempt.ClientNonce)
+		resp, reply, err := r.challenge(ctx, attempt.ClientNonce)
 		if err != nil {
 			return err
 		}
@@ -169,7 +187,7 @@ func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspa
 		if err != nil {
 			return retry.Permanent(fmt.Errorf("sign identity proof: %w", err))
 		}
-		resp, reply, err = send(ctx, r.Client, noRedirect, workspace.origin+registerPath, map[string]string{
+		resp, reply, err = send(ctx, r.Client, noRedirect, r.ServerURL+registerPath, map[string]string{
 			"Authorization":            r.Authorization,
 			agentlease.ChallengeHeader: issued.id,
 			agentlease.KeyHeader:       attempt.PublicKey,
@@ -196,8 +214,8 @@ func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspa
 	return result, err
 }
 
-func (r *Registrar) challenge(ctx context.Context, redirect func(*http.Request, []*http.Request) error, origin, nonce string) (*http.Response, []byte, error) {
-	return send(ctx, r.Client, redirect, origin+challengePath, map[string]string{"Authorization": r.Authorization},
+func (r *Registrar) challenge(ctx context.Context, nonce string) (*http.Response, []byte, error) {
+	return send(ctx, r.Client, noRedirect, r.ServerURL+challengePath, map[string]string{"Authorization": r.Authorization},
 		[]byte(`{"purpose":"register","client_nonce":"`+nonce+`"}`))
 }
 
@@ -235,7 +253,7 @@ func refuse(resp *http.Response, body []byte, sent bool) error {
 	}
 	ended := sent && (status == http.StatusBadRequest || status == http.StatusForbidden ||
 		status == http.StatusConflict && refusal.Code == "server_tags_required_policy_key_missing")
-	return retry.Permanent(&RefusedError{StatusCode: status, Code: refusal.Code, Body: body, Ended: ended})
+	return retry.Permanent(&RefusedError{StatusCode: status, Code: refusal.Code, Body: body, Ended: ended, redirect: redirectText(resp)})
 }
 
 // retry repeats try until its error is permanent or the time is up. It waits as

@@ -49,11 +49,18 @@ func (e *Evidence) add(address net.HardwareAddr) {
 
 // sameHost reports whether both were read on one host. If not, it is unknown.
 func (e Evidence) sameHost(other Evidence) bool {
-	if share(e.Global, other.Global) {
-		return true
+	shared := share(e.Global, other.Global)
+	if e.BootID != "" && e.BootID == other.BootID {
+		return shared || share(e.Local, other.Local) || !e.hasAddress() || !other.hasAddress()
 	}
-	return e.BootID != "" && e.BootID == other.BootID &&
-		(share(e.Local, other.Local) || !e.hasAddress() || !other.hasAddress())
+	// Some software and modems have the same global address on every host. When each
+	// side also has one that the other lacks, the common one can be such an address.
+	return shared && (contains(e.Global, other.Global) || contains(other.Global, e.Global))
+}
+
+// contains reports whether all contains each of some.
+func contains(all, some []string) bool {
+	return !slices.ContainsFunc(some, func(address string) bool { return !slices.Contains(all, address) })
 }
 
 func (e Evidence) hasAddress() bool { return len(e.Global)+len(e.Local) > 0 }

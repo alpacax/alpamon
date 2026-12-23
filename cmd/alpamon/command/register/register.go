@@ -195,6 +195,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// --force, which intentionally replaces an existing registration). An earlier
 	// run that stopped before the first connection only has the start left, also
 	// with --force: another registration would leave its server behind.
+	var failed *uncheckedError
 	if server, found := neverStarted(cmd.Context()); found {
 		kept, err := checkRegisteredHere(cmd.Context(), server)
 		if err == nil {
@@ -203,6 +204,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		if !force {
 			return err
 		}
+		failed, _ = errors.AsType[*uncheckedError](err)
 	}
 	if !force {
 		if err := ensureNotAlreadyRegistered(); err != nil {
@@ -223,7 +225,9 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if protected == nil {
+	if protected != nil {
+		protected.failed = failed
+	} else {
 		if err := checkUnprotected(cmd.Context(), priorReg); err != nil {
 			return err
 		}
@@ -343,7 +347,9 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// 8b. --force: now that the new registration is committed, retire the old one.
 	if force {
 		if keepPrior && priorReg != nil && priorReg.ID != resp.ID {
-			fmt.Printf("--force: the previous server record %s stays in Alpacon; remove it there if this host no longer uses it.\n", priorReg.ID)
+			if !failed.refused() {
+				fmt.Printf("--force: the previous server record %s stays in Alpacon; remove it there if this host no longer uses it.\n", priorReg.ID)
+			}
 			priorReg = nil
 		}
 		retirePriorRegistration(priorReg, resp.ID, oldSSLVerify, oldCACert)
@@ -621,8 +627,15 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 	if err != nil {
 		return nil, err
 	}
+	client.CheckRedirect = staysOnTLS
 
 	httpResp, err := client.Do(httpReq)
+	if refused, ok := errors.AsType[*withoutTLSError](err); ok {
+		return nil, refused
+	}
+	if failed, ok := errors.AsType[*url.Error](err); ok && failed.URL != httpReq.URL.String() {
+		err = utils.HostOnlyURLError(err) // it failed after a redirect
+	}
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -639,15 +652,18 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 		}
 		var refusal struct{ Code string }
 		if !answered && httpResp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &refusal) == nil && refusal.Code == "clone_invalid_request" {
-			if final := redirectedTo(httpReq.URL, httpResp.Request.URL); final != "" {
+			if final := primary.RedirectText(httpReq.URL, httpResp.Request.URL); final != "" {
+				if httpResp.Request.URL.Scheme != "https" {
+					return nil, errUnverified("use an https:// URL")
+				}
 				return nil, errors.New("this workspace registers servers with an installation key, and that needs its final address; " + final)
 			}
 			return nil, errors.New("this workspace registers servers with an installation key, but the request for it did not reach Alpacon; " +
 				"a proxy or load balancer in front of it has to let /api/servers/agent-identity/ through")
 		}
 		err := fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
-		if final := redirectedTo(httpReq.URL, httpResp.Request.URL); final != "" {
-			err = fmt.Errorf("%w\n%s", err, final)
+		if final := httpResp.Request.URL; !primary.SameOrigin(httpReq.URL, final) {
+			err = fmt.Errorf("%w\n%s", err, primary.RedirectText(httpReq.URL, final))
 		}
 		return nil, err
 	}
@@ -660,21 +676,20 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 	return &resp, nil
 }
 
-// redirectedTo tells the operator which address a request for sent ended at. It is
-// empty when that is the one that the operator entered.
-func redirectedTo(sent, final *url.URL) string {
-	if primary.SameOrigin(sent, final) {
-		return ""
+// withoutTLSError refuses a redirect that leaves TLS.
+type withoutTLSError struct{ text string }
+
+func (e *withoutTLSError) Error() string { return e.text }
+
+// staysOnTLS is the default redirect policy, except that it never leaves TLS.
+func staysOnTLS(next *http.Request, via []*http.Request) error {
+	if last := via[len(via)-1].URL; last.Scheme == "https" && next.URL.Scheme != "https" {
+		return &withoutTLSError{primary.RedirectText(last, next.URL)}
 	}
-	if sent.Scheme == "https" && final.Scheme != "https" {
-		return "the server redirected the request to an address without TLS"
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
 	}
-	path, ok := strings.CutSuffix(final.Path, registerPath)
-	if !ok {
-		path = ""
-	}
-	address := url.URL{Scheme: final.Scheme, Host: final.Host, Path: path}
-	return fmt.Sprintf("the server redirected the request. If %s is the address of your workspace, run the command again with --url %[1]s", &address)
+	return nil
 }
 
 func createHTTPClient() (*http.Client, error) { return newHTTPClient(sslVerify, caCert) }

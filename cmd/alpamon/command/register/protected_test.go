@@ -52,6 +52,10 @@ type identityServer struct {
 	// server is created first.
 	answer func(w http.ResponseWriter)
 	after  bool
+	// prefix is where the workspace is. Every other path redirects there.
+	prefix string
+	// redirect replaces every answer.
+	redirect func(w http.ResponseWriter, r *http.Request)
 	// refuse replaces the answer to every challenge.
 	refuse func(w http.ResponseWriter)
 }
@@ -103,6 +107,16 @@ func outputOf(t *testing.T, run func()) string {
 func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.redirect != nil {
+		s.redirect(w, r)
+		return
+	}
+	path, moved := strings.CutPrefix(r.URL.Path, s.prefix)
+	if !moved {
+		http.Redirect(w, r, s.prefix+r.URL.Path, http.StatusPermanentRedirect)
+		return
+	}
+	r.URL.Path = path
 	body, err := io.ReadAll(r.Body)
 	assert.NoError(s.t, err)
 	refuse := func(status int, code string) {
@@ -768,8 +782,13 @@ func TestACopyNeverFinishesTheRegistrationOfItsSource(t *testing.T) {
 			assert.NotEqual(t, source.id, conf.ID)
 			assert.NotEqual(t, source.token, conf.Key)
 			assert.Len(t, server.servers, 2)
-			_, err = binding(t, source.id)
-			require.ErrorIs(t, err, identity.ErrNotBound)
+			bound, err := binding(t, source.id)
+			if name == "answer lost" {
+				require.ErrorIs(t, err, identity.ErrNotBound)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotNil(t, bound.RegisteredOn, "the configuration of the source can come back")
 		})
 	}
 }
@@ -885,6 +904,61 @@ func TestACopyNeverConnectsWithARegistrationItGaveUp(t *testing.T) {
 	assert.NotNil(t, bound.RegisteredOn)
 }
 
+// Alpacon can have deleted the server before its first connection.
+func TestForceGivesUpAServerThatAlpaconRefuses(t *testing.T) {
+	answer := func(status int, body string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { w.WriteHeader(status); _, _ = io.WriteString(w, body) }
+	}
+	for name, tc := range map[string]struct {
+		answer func(http.ResponseWriter)
+		gone   bool
+	}{
+		"401":               {answer(401, `{"code":"auth_authentication_failed"}`), true},
+		"403":               {answer(403, `{"code":"agent_identity_retired"}`), true},
+		"401 of a proxy":    {answer(401, "<h1>Unauthorized</h1>"), false},
+		"403 of a proxy":    {answer(403, ""), false},
+		"503":               {answer(503, `{"code":"unavailable"}`), false},
+		"closed the socket": {drop, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			startServiceFn = func() error { return errors.New("no service manager") }
+			require.NoError(t, runRegister(testCmd(), nil))
+			old := server.only()
+			started := startsAgent(t)
+			refuse := func() {
+				server.refuse = func(w http.ResponseWriter) {
+					server.refuse = nil
+					tc.answer(w)
+				}
+			}
+			refuse()
+			next := map[bool]string{true: "use --force to register this host as a new server", false: "run the same command again later, or use --force to go on"}[tc.gone]
+			require.ErrorContains(t, runRegister(testCmd(), nil), next)
+
+			force = true
+			refuse()
+			text := outputOf(t, func() { require.NoError(t, runRegister(testCmd(), nil)) })
+			conf, err := config.ReadServer(configPath)
+			require.NoError(t, err)
+			t.Logf("servers=%d still-old-id=%t", len(server.servers), conf.ID == old.id)
+			assert.Equal(t, tc.gone, conf.ID != old.id)
+			assert.Equal(t, !tc.gone, strings.Contains(text, "not clear whether Alpacon still has"), text)
+			assert.Equal(t, 1, *started)
+			if !tc.gone {
+				assert.Same(t, old, server.only())
+				assert.Len(t, server.bodies, 1)
+				return
+			}
+			assert.Len(t, server.servers, 2)
+			bound, err := binding(t, old.id)
+			require.NoError(t, err)
+			assert.NotNil(t, bound.RegisteredOn)
+			assert.Contains(t, text, "Alpacon refuses")
+		})
+	}
+}
+
 // A check that failed for a moment says nothing about the host.
 func TestForceAfterAFailedCheckFinishesTheRegistration(t *testing.T) {
 	server := newIdentityServer(t)
@@ -922,10 +996,47 @@ func TestAProtectedRegistrationNeedsTheFinalAddress(t *testing.T) {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			server := newIdentityServer(t)
 			final := serverURL
-			serverURL = redirectsTo(t, final, code)
-			require.ErrorContains(t, runRegister(testCmd(), nil), "--url "+final)
+			serverURL = redirectsTo(t, final+"/chosen", code)
+			server.prefix = "/chosen"
+			err := runRegister(testCmd(), nil)
+			require.ErrorContains(t, err, "--url "+final)
+			assert.NotContains(t, err.Error(), "chosen")
 			assert.Empty(t, server.servers)
 			assert.Empty(t, server.challenges, "the question went to another address")
+			assert.NoFileExists(t, configPath)
+		})
+	}
+}
+
+func TestAProtectedRegistrationNeedsTheFinalPath(t *testing.T) {
+	server := newIdentityServer(t)
+	server.prefix = "/chosen"
+	err := runRegister(testCmd(), nil)
+	require.ErrorContains(t, err, "another path on "+serverURL)
+	assert.NotContains(t, err.Error(), "chosen")
+	assert.Empty(t, server.servers)
+	assert.Empty(t, server.challenges)
+}
+
+func TestARegistrationNeverLeavesTLS(t *testing.T) {
+	reached := 0
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached++
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(RegisterResponse{ID: "new-id", Key: "key", Name: "test-server"})
+	}))
+	defer plain.Close()
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := newIdentityServer(t)
+			server.redirect = func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, plain.URL+"/chosen?by=target", code)
+			}
+			err := runRegister(testCmd(), nil)
+			require.ErrorContains(t, err, plain.URL+", an address without TLS")
+			assert.NotContains(t, err.Error(), "chosen")
+			assert.NotContains(t, err.Error(), "--url")
+			assert.Zero(t, reached)
 			assert.NoFileExists(t, configPath)
 		})
 	}
@@ -940,6 +1051,21 @@ func TestAnOrdinaryRegistrationStillFollowsARedirect(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "new-id", conf.ID)
 	assert.Equal(t, serverURL, conf.URL)
+}
+
+// Such a host would never be allowed to connect.
+func TestAHostThatCannotRecognizeItselfIsNotRegistered(t *testing.T) {
+	server := newIdentityServer(t)
+	for _, evidence := range []identity.Evidence{{}, {Local: []string{"02:42:ac:11:00:02"}}} {
+		onBareHost(evidence)
+		err := runRegister(testCmd(), nil)
+		require.ErrorContains(t, err, "/proc/sys/kernel/random/boot_id")
+		require.ErrorContains(t, err, "globally administered")
+	}
+	assert.Empty(t, server.bodies)
+	assert.NoFileExists(t, configPath)
+	onBareHost(identity.Evidence{Global: []string{"dc:a6:32:00:00:01"}})
+	require.NoError(t, runRegister(testCmd(), nil))
 }
 
 func TestAnUnrecognizedHostIsNotRegistered(t *testing.T) {

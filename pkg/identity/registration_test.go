@@ -95,13 +95,20 @@ func TestABoundRegistrationStaysPendingUntilItIsConfigured(t *testing.T) {
 	require.ErrorIs(t, store.FinishRegistration(t.Context(), testTarget), ErrNotBound)
 }
 
-func TestAnAbandonedBindingIsGone(t *testing.T) {
-	store, _ := emptyStore(t)
+// Its server exists, so it still belongs to the host that registered.
+func TestAnAbandonedBindingKeepsItsHost(t *testing.T) {
+	store, path := emptyStore(t)
 	attempt := sealedAttempt(t, store, testWorkspace)
 	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, testWorkspace, testServer, true))
 	require.NoError(t, store.AbandonRegistration(t.Context(), attempt.ID))
-	_, err := store.Binding(t.Context(), testServer)
-	require.ErrorIs(t, err, ErrNotBound)
+	store = reopen(t, store, path)
+	_, found, err := store.PendingRegistration(t.Context(), testWorkspace)
+	require.NoError(t, err)
+	assert.False(t, found)
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.NotNil(t, binding.RegisteredOn)
+	sealedAttempt(t, store, testWorkspace)
 }
 
 // A disk can be copied at any time, so what was never sent is not used again.

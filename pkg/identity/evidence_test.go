@@ -23,20 +23,23 @@ func TestTheSameOSInstallationNeedsEvidence(t *testing.T) {
 		a, b Evidence
 		same bool
 	}{
-		"one boot, no address":              {addresses(testBoot, nil, nil), addresses(testBoot, nil, nil), true},
-		"one boot, no address on one side":  {addresses(testBoot, list("g1"), nil), addresses(testBoot, nil, nil), true},
-		"one boot, a common global address": {addresses(testBoot, list("g1", "g2"), nil), addresses(testBoot, list("g2", "g3"), nil), true},
-		"one boot, a common local address":  {addresses(testBoot, list("g1"), list("l1")), addresses(testBoot, nil, list("l1", "l2")), true},
-		"one boot, other local addresses":   {addresses(testBoot, nil, list("l1")), addresses(testBoot, nil, list("l2")), false},
-		"one boot, other global addresses":  {addresses(testBoot, list("g1"), nil), addresses(testBoot, list("g2"), list("l1")), false},
-		"another boot, a common global one": {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g1"), list("l1")), true},
-		"another boot, a common local one":  {addresses(testBoot, nil, list("l1")), addresses(testNextBoot, nil, list("l1")), false},
-		"another boot, other addresses":     {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g2"), nil), false},
-		"another boot, no address":          {addresses(testBoot, nil, nil), addresses(testNextBoot, nil, nil), false},
-		"boot unreadable, a common global":  {addresses("", list("g1"), nil), addresses(testBoot, list("g1"), nil), true},
-		"no boot on either side, local":     {addresses("", nil, list("l1")), addresses("", nil, list("l1")), false},
-		"nothing readable":                  {Evidence{}, Evidence{}, false},
-		"nothing saved":                     {Evidence{}, addresses(testBoot, list("g1"), list("l1")), false},
+		"one boot, no address":                {addresses(testBoot, nil, nil), addresses(testBoot, nil, nil), true},
+		"one boot, no address on one side":    {addresses(testBoot, list("g1"), nil), addresses(testBoot, nil, nil), true},
+		"one boot, a common global address":   {addresses(testBoot, list("g1", "g2"), nil), addresses(testBoot, list("g2", "g3"), nil), true},
+		"one boot, a common local address":    {addresses(testBoot, list("g1"), list("l1")), addresses(testBoot, nil, list("l1", "l2")), true},
+		"one boot, other local addresses":     {addresses(testBoot, nil, list("l1")), addresses(testBoot, nil, list("l2")), false},
+		"one boot, other global addresses":    {addresses(testBoot, list("g1"), nil), addresses(testBoot, list("g2"), list("l1")), false},
+		"another boot, a common global one":   {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g1"), list("l1")), true},
+		"another boot, one side has more":     {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g1", "g2"), nil), true},
+		"another boot, each side has another": {addresses(testBoot, list("g1", "g2"), nil), addresses(testNextBoot, list("g1", "g3"), nil), false},
+		"boot unreadable, each has another":   {addresses("", list("g1", "g2"), nil), addresses("", list("g1", "g3"), nil), false},
+		"another boot, a common local one":    {addresses(testBoot, nil, list("l1")), addresses(testNextBoot, nil, list("l1")), false},
+		"another boot, other addresses":       {addresses(testBoot, list("g1"), nil), addresses(testNextBoot, list("g2"), nil), false},
+		"another boot, no address":            {addresses(testBoot, nil, nil), addresses(testNextBoot, nil, nil), false},
+		"boot unreadable, a common global":    {addresses("", list("g1"), nil), addresses(testBoot, list("g1"), nil), true},
+		"no boot on either side, local":       {addresses("", nil, list("l1")), addresses("", nil, list("l1")), false},
+		"nothing readable":                    {Evidence{}, Evidence{}, false},
+		"nothing saved":                       {Evidence{}, addresses(testBoot, list("g1"), list("l1")), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, pair := range [][2]Evidence{{tc.a, tc.b}, {tc.b, tc.a}} {
