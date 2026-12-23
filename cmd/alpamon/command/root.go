@@ -16,6 +16,7 @@ import (
 	migratecmd "github.com/alpacax/alpamon/v2/cmd/alpamon/command/migrate"
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/register"
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/setup"
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/collector"
@@ -141,6 +142,15 @@ func runAgent(ready chan<- struct{}) {
 		reportInstallationError(err)
 		os.Exit(1)
 	}
+	protected, err := protectInstallation(ctx, installation, &settings)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			finishDaemon(func() bool { _ = os.Remove(pidFilePath); return false }, installation, nil)
+			return
+		}
+		log.Error().Err(err).Msg("Alpamon cannot start with this configuration.")
+		os.Exit(startupExitCode(err))
+	}
 
 	// Create global worker pool for the entire application using config settings
 	workerPool := pool.NewPool(settings.PoolMaxWorkers, settings.PoolQueueSize)
@@ -151,7 +161,7 @@ func runAgent(ready chan<- struct{}) {
 	session := scheduler.InitSession()
 	controlClient := runner.NewControlClient()
 	authManager := runner.GetAuthManager(controlClient, session)
-	commissioned := session.CheckSession(ctx)
+	commissioned := !protected && session.CheckSession(ctx)
 
 	// Reporter - pass context manager for centralized context management
 	reporters := scheduler.StartReporters(session, ctxManager)
@@ -168,18 +178,19 @@ func runAgent(ready chan<- struct{}) {
 
 	log.Info().Msgf("%s initialized and running.", name)
 
-	// Collector - pass context manager for centralized context management
-	metricCollector := collector.InitCollector(session, client, ctxManager)
-	if metricCollector != nil {
-		metricCollector.Start()
-	}
-
 	// Websocket Client - pass context manager and worker pool for centralized management
 	wsClient := runner.NewWebsocketClient(session, ctxManager, workerPool)
 
+	metricCollector := startCollector(session, client, ctxManager, wsClient)
+
 	controlClient.SetWorkSessions(wsClient.WorkSessions())
 	// Commit - pass context manager for coordinated lifecycle management
-	runner.CommitAsync(session, commissioned, ctxManager)
+	if protected {
+		wsClient.SetPrimaryLink(newPrimaryLink(installation, session, settings, wsClient.Restart))
+		commitOnceAdmitted(session, ctxManager)
+	} else {
+		runner.CommitAsync(session, commissioned, ctxManager)
+	}
 
 	if client != nil { // a store on a nil client would pass the nil check and panic
 		authManager.UseAccessEventStore(db.NewAccessEventOutboxStore(client))
@@ -241,6 +252,7 @@ func runAgent(ready chan<- struct{}) {
 		}, installation, restart)
 	}
 
+	starts := newCollectorStarts(session, client, ctxManager, wsClient)
 	for {
 		select {
 		case <-ctx.Done():
@@ -258,20 +270,8 @@ func runAgent(ready chan<- struct{}) {
 			shutdown(restartAgent)
 			return
 		case <-wsClient.CollectorRestartChan:
-			log.Info().Msg("Collector restart command received. Restarting Collector...")
-			// Initialize the replacement before touching the running one: a
-			// bad config (e.g. a check type this build does not know about)
-			// must not leave the agent without a collector.
-			newCollector := collector.InitCollector(session, client, ctxManager)
-			if newCollector == nil {
-				log.Error().Msg("Failed to reinitialize collector with the new config. Keeping the previous collector running.")
-				continue
-			}
-			if metricCollector != nil {
-				metricCollector.Stop()
-			}
-			metricCollector = newCollector
-			metricCollector.Start()
+			log.Info().Msg("Starting the collector with the current config...")
+			metricCollector = starts.replace(metricCollector)
 		}
 	}
 }
@@ -321,7 +321,10 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 	if collector != nil {
 		timedOut = collector.StopAndReportTimeout()
 	}
-	if wsClient != nil {
+	// The grant of a protected agent ends with this connection, so it closes after
+	// everything that still sends. No new command starts: the root context has ended.
+	closeLast := wsClient != nil && agentlease.Agent.Protected()
+	if wsClient != nil && !closeLast {
 		wsClient.Close()
 	}
 	if controlClient != nil {
@@ -340,6 +343,9 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 			timedOut = true
 			log.Error().Err(err).Msg("Failed to shutdown reporters gracefully")
 		}
+	}
+	if closeLast {
+		wsClient.Close()
 	}
 	// Shutdown the global worker pool
 	if workerPool != nil {

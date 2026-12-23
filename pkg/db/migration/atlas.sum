@@ -1,5 +1,6 @@
-h1:SskKRKDxCrZ998CopEi5fOa7+SXuYunrUq6Jh7KwUcY=
+h1:2ISvSz+aBflyH45AcN1qjU6VTO++/NWHvm+zz1FWahc=
 20250116061438_init_schemas.sql h1:/JHZWxaROODWtCQJJ9qOVEsCWR2xt3dnOH+0KrRZInw=
 20250313082232_alter_disk_usage_fields.sql h1:ojWzahPUgpQVscOC8acU7FWUJPLLUK9mvvg7ZrZOPEI=
 20261005042722_add_access_event_outbox.sql h1:l5t/TyXpnZeRM9a0ith0+jGWRDADRv5eTgXZLLgQUJQ=
 20261204000000_add_identity_records.sql h1:LHccWw7M3e99yyAkIQrIQkAdwdUTK4RYnhZOIcKII9g=
+20261222000000_add_identity_bindings.sql h1:j+Mh3kBTc0S0EV1Ti9h6lGhxTHt62p+kKvih7KEDHww=

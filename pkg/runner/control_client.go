@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/gorilla/websocket"
@@ -31,8 +32,9 @@ type ControlClient struct {
 	dataWriter    *sync.Mutex
 	writerConn    *websocket.Conn
 
-	// keepalive belongs to Conn and is replaced with it.
-	keepalive *connKeepalive
+	// keepalive and forgetGrant belong to Conn and are replaced with it.
+	keepalive   *connKeepalive
+	forgetGrant func()
 
 	// connectBackoff outlives a single Connect call: the escalation after
 	// repeated rejections is only visible across reconnects.
@@ -169,8 +171,17 @@ func (cc *ControlClient) Connect(ctx context.Context) error {
 	log.Info().Msgf("Connecting to control websocket at %s...", wsPath)
 
 	return connectForever(ctx, cc.connectBackoff, wsPath, func() error {
-		conn, err := dialWebsocket(ctx, wsPath, cc.requestHeader)
+		grant, err := agentlease.Agent.Wait(ctx)
 		if err != nil {
+			return err
+		}
+		conn, err := dialWebsocket(ctx, wsPath, grant.Apply(cc.requestHeader))
+		if err != nil {
+			var handshake *HandshakeError
+			if grant != nil && errors.As(err, &handshake) && handshake.StatusCode == http.StatusForbidden {
+				// The lease was refused, not the credentials. The next one can pass.
+				return handshake.Err
+			}
 			return err
 		}
 
@@ -185,6 +196,7 @@ func (cc *ControlClient) Connect(ctx context.Context) error {
 		cc.Conn = conn
 		cc.keepalive = ka
 		cc.connected = true
+		cc.forgetGrant = grant.OnEnd(func() { _ = conn.Close() })
 		cc.mu.Unlock()
 
 		goPingConn(ctx, "control keepalive", conn, ka, cc.conn)
@@ -235,6 +247,10 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence
 	conn, keepalive := cc.Conn, cc.keepalive
 	cc.Conn, cc.keepalive, cc.writerConn, cc.dataWriter = nil, nil, nil, nil
 	cc.connected = false
+	if cc.forgetGrant != nil {
+		cc.forgetGrant()
+		cc.forgetGrant = nil
+	}
 	if fence && cc.workSessions != nil {
 		cc.workSessions.invalidateAll()
 	}

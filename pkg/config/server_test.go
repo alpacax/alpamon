@@ -8,6 +8,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/ini.v1"
 )
 
 func writeServerConf(t *testing.T, body string) string {
@@ -118,4 +119,25 @@ func TestRenderConf_OmitsCACertWhenEmpty(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, out, "ca_cert")
 	assert.Contains(t, out, "verify = false")
+}
+
+func TestReplaceCredentialsKeepsTheRest(t *testing.T) {
+	path := writeServerConf(t, "# managed by hand\n[server]\nurl = https://x/\nid = old\nkey = old-key\n\n[ssl]\nverify = true\nca_cert = /etc/ca#1.pem\n\n[pool]\nmax_workers = 7\n")
+	before, err := ini.Load(path)
+	require.NoError(t, err)
+	conf, err := OpenServer(path)
+	require.NoError(t, err)
+	body, err := conf.ReplaceCredentials("new", "new_key-1")
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "# managed by hand")
+	after, err := ini.Load(body)
+	require.NoError(t, err)
+	before.Section("server").Key("id").SetValue("new")
+	before.Section("server").Key("key").SetValue("new_key-1")
+	for _, section := range before.Sections() {
+		assert.Equal(t, section.KeysHash(), after.Section(section.Name()).KeysHash(), section.Name())
+	}
+
+	_, err = OpenServer(writeServerConf(t, "[ssl]\nverify = true\n"))
+	require.Error(t, err)
 }

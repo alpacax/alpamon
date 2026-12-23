@@ -20,7 +20,7 @@ import (
 )
 
 func rejection(status int) error {
-	return &handshakeError{StatusCode: status, Err: websocket.ErrBadHandshake}
+	return &HandshakeError{StatusCode: status, Err: websocket.ErrBadHandshake}
 }
 
 // newTestBackoff returns a backoff on a clock the caller advances and with
@@ -245,7 +245,7 @@ func TestDialWebsocket_SurfacesHandshakeStatus(t *testing.T) {
 			assert.Nil(t, conn)
 			require.ErrorIs(t, err, websocket.ErrBadHandshake)
 
-			var handshake *handshakeError
+			var handshake *HandshakeError
 			require.ErrorAs(t, err, &handshake)
 			assert.Equal(t, tt.status, handshake.StatusCode)
 			assert.ErrorContains(t, err, fmt.Sprintf("HTTP %d", tt.status))
@@ -262,7 +262,7 @@ func TestDialWebsocket_SurfacesHandshakeStatus(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, conn)
 
-		var handshake *handshakeError
+		var handshake *HandshakeError
 		assert.False(t, errors.As(err, &handshake), "a server that never answered has no status to report")
 		assert.False(t, isAuthRejection(err))
 	})

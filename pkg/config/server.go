@@ -45,11 +45,26 @@ func NormalizeServerURL(url string) string {
 	return strings.TrimSuffix(url, "/")
 }
 
+// ServerFile is a configuration as it was read once.
+type ServerFile struct {
+	ServerConfig
+	file *ini.File
+}
+
 // ReadServer parses path as INI and returns the [server] url/id/key. Unlike
 // LoadConfig it returns a normal error (no log.Fatal) so callers on recovery
 // paths (migrate, unregister) can degrade gracefully—e.g. treat a missing or
 // malformed config as "nothing to clean up".
 func ReadServer(path string) (*ServerConfig, error) {
+	f, err := OpenServer(path)
+	if err != nil {
+		return nil, err
+	}
+	return &f.ServerConfig, nil
+}
+
+// OpenServer is ReadServer for a caller that also changes the configuration.
+func OpenServer(path string) (*ServerFile, error) {
 	f, err := ini.Load(path)
 	if err != nil {
 		return nil, fmt.Errorf("parse conf: %w", err)
@@ -65,7 +80,7 @@ func ReadServer(path string) (*ServerConfig, error) {
 		}
 		return strings.TrimSpace(k.String())
 	}
-	s := &ServerConfig{URL: get("url"), ID: get("id"), Key: get("key")}
+	s := &ServerFile{ServerConfig: ServerConfig{URL: get("url"), ID: get("id"), Key: get("key")}, file: f}
 	if s.URL == "" {
 		return nil, errors.New("url not found in [server] section")
 	}
@@ -159,4 +174,17 @@ func RenderConf(s ServerConfig, sslVerify bool, caCertPath string) (string, erro
 		return "", fmt.Errorf("render conf: %w", err)
 	}
 	return buf.String(), nil
+}
+
+// ReplaceCredentials returns the configuration with another server id and key.
+// Everything else in it stays.
+func (s *ServerFile) ReplaceCredentials(id, key string) ([]byte, error) {
+	section := s.file.Section("server")
+	section.Key("id").SetValue(id)
+	section.Key("key").SetValue(key)
+	var buf bytes.Buffer
+	if _, err := s.file.WriteTo(&buf); err != nil {
+		return nil, fmt.Errorf("render conf: %w", err)
+	}
+	return buf.Bytes(), nil
 }

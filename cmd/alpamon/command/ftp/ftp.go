@@ -90,6 +90,7 @@ func configData(cmd *cobra.Command, args []string, stdin io.Reader) (runner.FtpC
 		SkipSSLVerify: !sslVerify,
 		CaCertPEM:     settings.CaCertPEM,
 		Connection:    settings.Connection,
+		Header:        settings.Header,
 	}, nil
 }
 

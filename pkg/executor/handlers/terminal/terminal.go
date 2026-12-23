@@ -193,7 +193,18 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 		homeDirectory,
 		config.GlobalSettings.SSLVerify,
 	))
-	if runtime.GOOS != "windows" && settings.Connection.ProxyURL != "" {
+	grant, err := runner.ChildGrant(ctx)
+	if err != nil {
+		return 1, fmt.Sprintf("openftp: Failed to prepare connection settings. %v", err), nil
+	}
+	started := func(bool) {}
+	if grant != nil {
+		settings, started, err = runner.LeaseFtpWorker(ctx, cmd, settings, grant)
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to open the session for the ftp worker")
+			return 1, fmt.Sprintf("openftp: Failed to open the session. %v", err), nil
+		}
+	} else if runtime.GOOS != "windows" && settings.Connection.ProxyURL != "" {
 		socket, err := runner.OpenFtpProxySocket(ctx, settings.URL, config.GlobalSettings.ServerURL, settings.Connection.ProxyURL)
 		if err != nil {
 			return 1, fmt.Sprintf("openftp: %v", err), nil
@@ -209,6 +220,7 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 	cmd.Stderr = os.Stderr
 
 	err = cmd.Start()
+	started(err == nil)
 	if err != nil {
 		log.Debug().Err(err).Msg("Failed to start ftp worker process")
 		return 1, fmt.Sprintf("openftp: Failed to start ftp worker process. %v", err), nil
@@ -218,8 +230,10 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 	// signals only the main agent, so without this an `alpamon ftp` child would be
 	// orphaned across a restart.
 	done := runner.RegisterFtpWorker(args.SessionID, cmd)
+	forget := runner.StopFtpWorkerWithGrant(grant, args.SessionID, cmd)
 	go func() {
 		_ = cmd.Wait()
+		forget()
 		close(done)
 		runner.UnregisterFtpWorker(args.SessionID, cmd)
 	}()
