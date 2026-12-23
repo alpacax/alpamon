@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -56,6 +57,9 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 		return 0, withTLSNotice(ctx, fmt.Sprintf("Already running %s.", tag)), nil
 	}
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
+	}
 	log.Info().Str("target", tag).Str("attempt_id", target.AttemptID).Msg("Pinned upgrade requested.")
 
 	switch utils.PackageManager {

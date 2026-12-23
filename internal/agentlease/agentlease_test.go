@@ -132,3 +132,34 @@ func TestTheSystemTellsHowLongItWasSuspended(t *testing.T) {
 	assert.GreaterOrEqual(t, first, time.Duration(0))
 	assert.InDelta(t, first, suspended(), float64(time.Second))
 }
+
+func TestWorkStartsOnlyUnderItsOwnGrant(t *testing.T) {
+	previous := Agent
+	t.Cleanup(func() { Agent = previous })
+	Agent = &Lease{}
+	require.NoError(t, Begin(t.Context()), "unprotected")
+	grant, err := ForRequest(WithGrant(t.Context(), nil))
+	require.NoError(t, err)
+	assert.Nil(t, grant)
+
+	Agent.Protect()
+	first := Agent.Install("", "first", "1", Now().Add(time.Minute))
+	waiting, running := WithGrant(t.Context(), first), WithGrant(t.Context(), first)
+	require.NoError(t, CheckStart(waiting))
+	require.NoError(t, Begin(running))
+	grant, err = ForRequest(running)
+	require.NoError(t, err)
+	assert.Same(t, first, grant)
+
+	second := Agent.Install("", "second", "1", Now().Add(time.Minute))
+	assert.ErrorIs(t, Begin(waiting), ErrEnded)
+	assert.ErrorIs(t, CheckStart(waiting), ErrEnded, "a refused start is not a start")
+	assert.NoError(t, Begin(running))
+	_, err = ForRequest(waiting)
+	assert.ErrorIs(t, err, ErrEnded)
+	_, err = ForRequest(running)
+	assert.ErrorIs(t, err, errEndedSince)
+	grant, err = ForRequest(t.Context()) // not the work of a command
+	require.NoError(t, err)
+	assert.Same(t, second, grant)
+}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/executor/services"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -80,6 +81,9 @@ func (h *UserHandler) Execute(ctx context.Context, cmd string, args *common.Comm
 		defer func() { <-accountLockGate }()
 	case <-ctx.Done():
 		return 1, "account_command_failed: " + ctx.Err().Error(), nil
+	}
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error(), nil
 	}
 
 	var exitCode int
@@ -407,6 +411,9 @@ func (h *UserHandler) handleDelUser(ctx context.Context, args *common.CommandArg
 			return 1, fmt.Sprintf("archive_refused: unable to look up user %q: %v", data.Username, lookupErr), nil
 		}
 		return 1, fmt.Sprintf("unable to look up user %q: %v", data.Username, lookupErr), lookupErr
+	}
+	if err := agentlease.Begin(ctx); err != nil {
+		return 1, err.Error(), nil
 	}
 	if !exists {
 		if err := h.accountLocker.clearPendingArchive(data.Username); err != nil {

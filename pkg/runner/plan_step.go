@@ -283,7 +283,7 @@ func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketC
 // committedRefusal reports whether err refuses a plan step whose nonce was consumed.
 func committedRefusal(err error) bool {
 	return errors.Is(err, planstep.ErrQuarantine) || errors.Is(err, planstep.ErrClock) || errors.Is(err, planstep.ErrExpired) ||
-		errors.Is(err, errNotRecorded) || errors.Is(err, errGrantEnded)
+		errors.Is(err, errNotRecorded) || errors.Is(err, errNoRecord) || errors.Is(err, errGrantEnded)
 }
 
 func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {

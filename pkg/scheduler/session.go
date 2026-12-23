@@ -332,7 +332,7 @@ func (session *Session) MultipartRequest(ctx context.Context, rawURL string, bod
 	req.ContentLength = contentLength
 
 	if utils.IsServerURL(target, server) {
-		grant, err := agentlease.Agent.Wait(ctx)
+		grant, err := agentlease.ForRequest(ctx)
 		if err != nil {
 			return nil, 0, err
 		}

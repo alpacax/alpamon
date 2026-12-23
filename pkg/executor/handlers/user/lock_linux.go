@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -116,7 +117,10 @@ func (l *linuxAccountLocker) change(ctx context.Context, cmd string, args *commo
 		l.toolsResolved = true
 	}
 
-	states, stateErr := l.store.load()
+	if err := agentlease.Begin(ctx); err != nil {
+		return "", err
+	}
+	states, stateErr := l.store.load() // may move a damaged file aside
 	if stateErr != nil && cmd == common.UnlockUser.String() {
 		return "", fmt.Errorf("lock_state_failed: %w", stateErr)
 	}

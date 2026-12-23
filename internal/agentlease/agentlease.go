@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -21,6 +22,13 @@ const (
 
 // ErrNoGrant means a protected installation has no live primary connection.
 var ErrNoGrant = errors.New("the primary connection to Alpacon has no live grant")
+
+var (
+	// ErrEnded refuses a command that has not started.
+	ErrEnded = errors.New("the connection that delivered the command ended before it started")
+	// errEndedSince refuses a request of a command that has started.
+	errEndedSince = errors.New("the connection that delivered the command has ended")
+)
 
 // Agent is the lease of this process.
 var Agent = &Lease{}
@@ -211,15 +219,65 @@ func (g *Grant) Apply(header http.Header) http.Header {
 	return header
 }
 
-type grantKey struct{}
+type workKey struct{}
+
+// work is what one command does under its grant.
+type work struct {
+	grant   *Grant
+	started atomic.Bool
+}
 
 // WithGrant returns ctx for work that belongs to the connection of grant.
 func WithGrant(ctx context.Context, grant *Grant) context.Context {
-	return context.WithValue(ctx, grantKey{}, grant)
+	return context.WithValue(ctx, workKey{}, &work{grant: grant})
 }
 
 // FromContext returns the grant that the work of ctx belongs to, nil without one.
 func FromContext(ctx context.Context) *Grant {
-	grant, _ := ctx.Value(grantKey{}).(*Grant)
-	return grant
+	if w, _ := ctx.Value(workKey{}).(*work); w != nil {
+		return w.grant
+	}
+	return nil
+}
+
+// CheckStart returns ErrEnded if the work of ctx has not started and its grant has
+// ended. Work that has started runs to its end.
+func CheckStart(ctx context.Context) error {
+	if w, _ := ctx.Value(workKey{}).(*work); w != nil && !w.started.Load() && !w.grant.Live() {
+		return ErrEnded
+	}
+	return nil
+}
+
+// Started records that the work of ctx has started.
+func Started(ctx context.Context) {
+	if w, _ := ctx.Value(workKey{}).(*work); w != nil {
+		w.started.Store(true)
+	}
+}
+
+// Begin starts the work of ctx. Call it right before a change to the host that no
+// process start guard checks.
+func Begin(ctx context.Context) error {
+	if err := CheckStart(ctx); err != nil {
+		return err
+	}
+	Started(ctx)
+	return nil
+}
+
+// ForRequest returns the grant for a request to Alpacon. A command keeps the grant it
+// came under, even after it has started. Anything else waits for the current one.
+func ForRequest(ctx context.Context) (*Grant, error) {
+	grant := FromContext(ctx)
+	if grant == nil {
+		return Agent.Wait(ctx)
+	}
+	if grant.Live() {
+		return grant, nil
+	}
+	if err := CheckStart(ctx); err != nil {
+		return nil, err
+	}
+	return nil, errEndedSince
 }

@@ -23,7 +23,7 @@ var migrations embed.FS
 // is not protected runs without them, so a database that cannot take them now, such
 // as on a full disk, must not stop it. The identity store finds out by itself
 // whether it can do without its tables, and a protected agent without a journal
-// starts no command.
+// starts no command and says so.
 var protectionMigrations = map[string]bool{
 	"20261204000000": true, // identity records
 	"20261222000000": true, // identity bindings

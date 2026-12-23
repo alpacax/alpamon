@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,29 @@ func TestDispatchJournalAcceptsACommandOnceAcrossRestarts(t *testing.T) {
 	accepted, err = journal.AcceptCommand("after", "two")
 	assert.Error(t, err)
 	assert.False(t, accepted)
+}
+
+func TestDispatchJournalSaysWhenItHasNoTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "alpamon.db")
+	journal, stop := openTestJournal(t, path)
+	known, err := journal.KnowsCommand("command")
+	require.NoError(t, err)
+	assert.False(t, known)
+	stop()
+	_, err = journal.KnowsCommand("command")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, fs.ErrNotExist, "a failure says nothing about the table")
+
+	raw, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	_, err = raw.Exec("DROP TABLE " + commandjournal.Table)
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+	client, err := Open(t.Context(), path) // the recorded migration does not run again
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	_, err = NewDispatchJournal(client).KnowsCommand("command")
+	assert.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 func TestDispatchJournalTrimsOnlyWhatCannotComeBack(t *testing.T) {

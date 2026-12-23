@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -40,6 +42,7 @@ type memJournal struct {
 	receipts map[string][]byte
 	broken   bool // it cannot be written
 	blind    bool // a command cannot be looked up
+	missing  bool // there is no table
 	calls    int
 	hold     chan struct{} // while not nil, a write waits for it, whatever its context says
 }
@@ -60,6 +63,9 @@ func (j *memJournal) use() error {
 func (j *memJournal) KnowsCommand(commandID string) (bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.missing {
+		return false, fmt.Errorf("%w: no such table", fs.ErrNotExist)
+	}
 	if j.blind {
 		return false, errors.New("disk I/O error")
 	}
@@ -343,6 +349,33 @@ func TestNothingStartsWithoutARecord(t *testing.T) {
 	assert.Zero(t, dispatcher.calls.Load())
 }
 
+func TestAnAgentWithoutACommandRecordSaysSo(t *testing.T) {
+	var logged bytes.Buffer
+	previous := log.Logger
+	t.Cleanup(func() { log.Logger = previous })
+	log.Logger = zerolog.New(zerolog.SyncWriter(&logged)).Level(zerolog.ErrorLevel)
+
+	grant := admitted(useLease(t, true), connectionA, "1")
+	journal, dispatcher := &memJournal{missing: true}, &cancelTestDispatcher{}
+	client := newBoundClient(t, grant, journal, dispatcher)
+	assert.Contains(t, logged.String(), "restart Alpamon", "the log names the next step before any command arrives")
+
+	client.command("first", "1", connectionA)
+	report := receiveCancelReport(t, client.reports)
+	assert.Equal(t, false, report["success"])
+	assert.Contains(t, report["result"], "no command record, not started")
+	client.command("first", "1", connectionA)
+	assert.Equal(t, []string{"/api/events/commands/first/ack/", "/api/events/commands/first/fin/"}, client.sent())
+
+	// Too many refusals must not bring the silence back.
+	for i := range cancelledCommandLimit {
+		client.rememberRefused(strconv.Itoa(i))
+	}
+	client.command("last", "1", connectionA)
+	assert.Contains(t, receiveCancelReport(t, client.reports)["result"], "no command record")
+	assert.Zero(t, dispatcher.calls.Load())
+}
+
 func TestAnAcceptedCommandDoesNotStartAfterARestart(t *testing.T) {
 	lease := useLease(t, true)
 	journal, dispatcher := &memJournal{}, &cancelTestDispatcher{}
@@ -445,6 +478,22 @@ func TestTheGrantIsCheckedRightBeforeTheStart(t *testing.T) {
 		client.command("preparing", "1", connectionA)
 		assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"])
 	})
+	t.Run("after a process that could not start", func(t *testing.T) {
+		grant := admitted(lease, connectionA, "1")
+		client := newBoundClient(t, grant, &memJournal{}, funcDispatcher(func(ctx context.Context) error {
+			guard, check := common.ProcessStartGuardFromContext(ctx), common.ProcessLaunchCheckFromContext(ctx)
+			release, err := guard()
+			require.NoError(t, err)
+			require.NoError(t, check())
+			release() // its program does not exist
+			admitted(lease, connectionB, "1")
+			_, err = guard()
+			assert.ErrorIs(t, err, errGrantEnded)
+			return err
+		}))
+		client.command("missing", "1", connectionA)
+		assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"])
+	})
 	t.Run("not between the processes of a started command", func(t *testing.T) {
 		grant := admitted(lease, connectionA, "1")
 		client := newBoundClient(t, grant, &memJournal{}, funcDispatcher(func(ctx context.Context) error {
@@ -453,6 +502,7 @@ func TestTheGrantIsCheckedRightBeforeTheStart(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			common.ProcessObserverFromContext(ctx)("two steps", 4242)
 			release()
 			admitted(lease, connectionB, "1")
 			release, err = guard()

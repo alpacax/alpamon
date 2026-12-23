@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,7 +22,8 @@ import (
 // database holds it, so nothing that must go on waits for one without a limit.
 type DispatchJournal interface {
 	// KnowsCommand reports whether a command was accepted before, by this process or
-	// an earlier one. It works while another writer holds the database.
+	// an earlier one. It works while another writer holds the database. The error is an
+	// fs.ErrNotExist if the journal has no table, so that no command was ever accepted.
 	KnowsCommand(commandID string) (bool, error)
 	// AcceptCommand records a command before it starts. It reports false when the
 	// command was accepted before.
@@ -40,11 +42,13 @@ const (
 )
 
 var (
-	errGrantEnded = errors.New("the connection that delivered the command ended before it started")
+	errGrantEnded = agentlease.ErrEnded
 	errNoJournal  = errors.New("no journal")
 	errSlow       = errors.New("the journal is slow")
 	// errNotRecorded is what Alpacon hears about a command that cannot be recorded.
 	errNotRecorded = errors.New("not started: the agent could not record the command")
+	// errNoRecord is what it hears while the journal has no table.
+	errNoRecord = errors.New("no command record, not started: see the log of the agent")
 )
 
 // SetDispatchJournal gives a protected installation its journal, without which it
@@ -52,6 +56,10 @@ var (
 func (wc *WebsocketClient) SetDispatchJournal(journal DispatchJournal) {
 	wc.journal = journal
 	wc.workSessions.useJournal(journal)
+	if _, err := wc.knowsCommand(""); errors.Is(err, fs.ErrNotExist) {
+		log.Error().Err(err).Msg("The agent has no command record, so it starts no command. " +
+			"Check that the disk of its database has free space and is writable, then restart Alpamon.")
+	}
 }
 
 // meantForAgent reports whether the work in the named member of message is meant
@@ -81,8 +89,14 @@ func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 // command may be sent before. A repeated command is ignored without an answer: only
 // its first delivery may report on it. So is one that the agent cannot look up,
 // because it may have a result. Alpacon ends a command without an answer itself.
+// Without a table no command has a result, so each one is refused with an answer.
 func (wc *WebsocketClient) journalCommand(grant *agentlease.Grant, id string) (ignore bool, err error) {
 	known, err := wc.knowsCommand(id)
+	if errors.Is(err, fs.ErrNotExist) {
+		log.Error().Err(err).Str("command_id", id).Msg("The agent has no command record, so a command does not start.")
+		wc.rememberRefused(id)
+		return false, errNoRecord
+	}
 	if err != nil {
 		log.Error().Err(err).Str("command_id", id).Msg("Could not look up a command, so it does not start and gets no answer.")
 		return true, nil
@@ -184,30 +198,30 @@ func waitForJournal[T any](slow *atomic.Bool, use func() (T, error)) (value T, e
 	}
 }
 
-// startWhileLive checks the grant again before the first process of a command is
-// prepared and right before each attempt to launch it. A command that has started
-// runs to its end.
+// startWhileLive checks the grant again before a process of a command is prepared
+// and right before each attempt to launch it. Once one runs, the command has started
+// and runs to its end.
 func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Context {
 	if grant == nil {
 		return ctx
 	}
 	ctx = agentlease.WithGrant(ctx, grant)
 	guard, check := common.ProcessStartGuardFromContext(ctx), common.ProcessLaunchCheckFromContext(ctx)
-	var started, refused atomic.Bool
-	live := func() error {
-		if !started.Load() && !grant.Live() {
-			refused.Store(true)
-			return errGrantEnded
+	observe := common.ProcessObserverFromContext(ctx)
+	work := ctx
+	ctx = common.WithProcessObserver(ctx, func(commandID string, pid int) {
+		agentlease.Started(work)
+		if observe != nil {
+			observe(commandID, pid)
 		}
-		return nil
-	}
+	})
 	ctx = common.WithProcessLaunchCheck(ctx, func() error {
 		if check != nil {
 			if err := check(); err != nil {
 				return err
 			}
 		}
-		return live()
+		return agentlease.CheckStart(work)
 	})
 	return common.WithProcessStartGuard(ctx, func() (func(), error) {
 		release := func() {}
@@ -217,16 +231,11 @@ func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Contex
 				return nil, err
 			}
 		}
-		if err := live(); err != nil {
+		if err := agentlease.CheckStart(work); err != nil {
 			release()
 			return nil, err
 		}
-		return func() { // the start is over
-			if !refused.Load() {
-				started.Store(true)
-			}
-			release()
-		}, nil
+		return release, nil
 	})
 }
 

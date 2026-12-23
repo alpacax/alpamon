@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -824,4 +825,40 @@ func TestSystemHandler_PinnedUpgrade_YumUndoDisablesTheReposTheInstallDisabled(t
 	marker, err := updater.LoadPending()
 	require.NoError(t, err)
 	assert.Nil(t, marker, "the reinstall restored the previous version")
+}
+
+func TestSystemHandler_AnUpdateDoesNotStartAfterItsConnection(t *testing.T) {
+	const ended = "the connection that delivered the command ended before it started"
+	lease := &agentlease.Lease{}
+	lease.Protect()
+	for name, tc := range map[string]struct {
+		packageManager string
+		target         *common.UpgradeTarget
+	}{
+		"latest release":            {utils.PkgNone, nil},
+		"pinned release":            {utils.PkgNone, &common.UpgradeTarget{TargetVersion: "2.5.0", AttemptID: "att-9"}},
+		"pinned release, a package": {utils.PkgApt, &common.UpgradeTarget{TargetVersion: "2.5.0", AttemptID: "att-9"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPinnedHarness(t, tc.packageManager) // its update functions fail the test
+			if tc.packageManager == utils.PkgNone {
+				h.handler.pinnedUpdateFn = func(context.Context, updater.PinnedRequest, updater.Options) error {
+					t.Error("the update started")
+					return nil
+				}
+			}
+			grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+			grant.End()
+			code, output, err := h.handler.Execute(agentlease.WithGrant(t.Context(), grant), common.Upgrade.String(),
+				&common.CommandArgs{Upgrade: tc.target})
+			require.Error(t, err)
+			assert.Equal(t, 1, code)
+			assert.Contains(t, output, ended)
+			assert.False(t, h.ws.RestartCalled)
+			assert.Empty(t, h.exec.GetExecutedCommands())
+			if tc.target != nil {
+				assert.Equal(t, updater.OutcomeFailed, h.lastReport(t).Outcome)
+			}
+		})
+	}
 }

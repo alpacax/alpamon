@@ -145,6 +145,7 @@ func TestAPlanStepAsksTheJournalBeforeAnyAnswer(t *testing.T) {
 		"repeated":                     {"system", workSessionActive, "has it", nil},
 		"cannot be recorded":           {"system", workSessionActive, "broken", []string{base + "fin/"}},
 		"cannot be looked up":          {"system", workSessionActive, "blind", nil},
+		"no journal":                   {"system", workSessionActive, "missing", []string{base + "fin/"}},
 		"new, paused session":          {"system", workSessionPaused, "", []string{base + "fin/"}},
 		"repeated, paused session":     {"system", workSessionPaused, "has it", nil},
 		"new, without file steps":      {"file", workSessionActive, "", []string{base + "reject/"}},
@@ -153,7 +154,7 @@ func TestAPlanStepAsksTheJournalBeforeAnyAnswer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store, db := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonce.sqlite3"), 0)
 			localPlanStepStore = func() *planstep.Store { return store }
-			journal := &memJournal{broken: tc.journal == "broken", blind: tc.journal == "blind"}
+			journal := &memJournal{broken: tc.journal == "broken", blind: tc.journal == "blind", missing: tc.journal == "missing"}
 			if tc.journal == "has it" {
 				_, err := journal.AcceptCommand("c1", connectionB)
 				require.NoError(t, err)

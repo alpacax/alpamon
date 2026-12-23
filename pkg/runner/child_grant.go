@@ -16,15 +16,9 @@ import (
 // primary connection that is being replaced. A Windows terminal does not reconnect:
 // it ends with its connection. The grant is nil when unprotected.
 func ChildGrant(ctx context.Context) (*agentlease.Grant, error) {
-	if grant := agentlease.FromContext(ctx); grant != nil {
-		if !grant.Live() {
-			return nil, errGrantEnded
-		}
-		return grant, nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, scheduler.DefaultRequestTimeout)
 	defer cancel()
-	return agentlease.Agent.Wait(ctx)
+	return agentlease.ForRequest(ctx)
 }
 
 // closeWithGrant closes conn when the grant it was opened under ends, unless

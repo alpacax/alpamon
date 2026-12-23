@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -144,7 +145,7 @@ func (h *SystemHandler) Execute(ctx context.Context, cmd string, args *common.Co
 	case common.ByeBye.String():
 		ctx, cancel := common.WithHandlerTimeout(ctx, common.SystemCmdTimeout)
 		defer cancel()
-		exitCode, output, err := h.handleUninstall()
+		exitCode, output, err := h.handleUninstall(ctx)
 		if err != nil && common.IsTimeout(ctx) {
 			return common.TimeoutError(common.SystemCmdTimeout)
 		}
@@ -457,6 +458,9 @@ func (h *SystemHandler) unmovedPackages(ctx context.Context, versionsBefore map[
 }
 
 func (h *SystemHandler) selfUpdate(ctx context.Context, latestVersion string, opts updater.Options) (int, string, error) {
+	if err := agentlease.Begin(ctx); err != nil {
+		return 1, err.Error(), err
+	}
 	if err := h.selfUpdateFn(ctx, latestVersion, opts); err != nil {
 		var refusal *updater.TLSPreflightError
 		if errors.As(err, &refusal) {
@@ -556,13 +560,14 @@ func (h *SystemHandler) unregisterFromConsole() {
 
 // handleUninstall handles the byebye command; see handleRestart for the fire-and-forget pattern.
 // executeUninstall uses context.Background() since uninstall must finish after shutdown begins.
-func (h *SystemHandler) handleUninstall() (int, string, error) {
+func (h *SystemHandler) handleUninstall(ctx context.Context) (int, string, error) {
 	log.Info().Msg("Uninstall request received.")
 
 	// Execute uninstall after a delay (1 second in production) to ensure the
 	// response is sent first.
+	grant := agentlease.FromContext(ctx)
 	time.AfterFunc(h.uninstallDelay, func() {
-		h.executeUninstall()
+		h.executeUninstall(grant)
 		if h.uninstallDone != nil {
 			close(h.uninstallDone)
 		}
@@ -573,8 +578,12 @@ func (h *SystemHandler) handleUninstall() (int, string, error) {
 
 // executeUninstall: (1) best effort console unregister so a network blip cannot block the rest,
 // (2) schedules package removal so it survives our shutdown, (3) shuts the agent down.
-func (h *SystemHandler) executeUninstall() {
-	h.unregisterFromConsole()
+func (h *SystemHandler) executeUninstall(grant *agentlease.Grant) {
+	if grant.Live() {
+		h.unregisterFromConsole()
+	} else {
+		log.Warn().Msg("The connection of the uninstall request has ended, so the server record stays in the console.")
+	}
 
 	var cmd string
 

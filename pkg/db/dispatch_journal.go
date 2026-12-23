@@ -2,6 +2,9 @@ package db
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,12 +38,16 @@ func NewDispatchJournal(client *ent.Client) *DispatchJournal {
 }
 
 // KnowsCommand reports whether a command was accepted before. A writer that has not
-// begun to commit does not hold it up.
+// begun to commit does not hold it up. The error is an fs.ErrNotExist if the
+// migration that adds the table has not succeeded yet.
 func (j *DispatchJournal) KnowsCommand(commandID string) (known bool, err error) {
 	err = whileBusy(func() (err error) {
 		known, err = j.client.CommandJournal.Query().Where(commandjournal.ID(commandID)).Exist(context.Background())
 		return err
 	})
+	if err != nil && strings.Contains(err.Error(), "no such table: "+commandjournal.Table) {
+		err = fmt.Errorf("%w: %w", fs.ErrNotExist, err)
+	}
 	return known, err
 }
 

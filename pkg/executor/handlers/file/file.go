@@ -107,6 +107,9 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 	case common.Download.String():
 		code, message, err = h.handleDownload(ctx, args)
 	case common.Rm.String():
+		if err := agentlease.Begin(ctx); err != nil {
+			return 1, err.Error(), nil
+		}
 		code, message = h.handleRm(args)
 	default:
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
@@ -172,6 +175,9 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 		return 1, err.Error()
 	}
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return 1, err.Error()
+	}
 	paths, bulk, recursive, err := h.parsePaths(ctx, homeDirectory, args.Paths, sysProcAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to parse paths")
@@ -290,11 +296,17 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 	if err != nil {
 		return 1, err.Error()
 	}
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error()
+	}
 	src, err := h.getFileData(ctx, args)
 	if err != nil {
 		return 1, err.Error()
 	}
 	defer func() { _ = src.Close() }()
+	if err := agentlease.Begin(ctx); err != nil { // the request may have taken long
+		return 1, err.Error()
+	}
 
 	// Paths arrive in wire format from the web client.
 	downloadPath, err := utils.SanitizePath(native)
@@ -616,7 +628,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 
 	if utils.IsServerURL(parsedRequestURL, parsedServerURL) {
 		waitCtx, cancel := context.WithTimeout(ctx, scheduler.DefaultRequestTimeout)
-		grant, err := agentlease.Agent.Wait(waitCtx)
+		grant, err := agentlease.ForRequest(waitCtx)
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)

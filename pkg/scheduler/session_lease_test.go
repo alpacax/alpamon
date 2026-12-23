@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,6 +81,25 @@ func TestSessionCarriesTheLeaseOnlyToTheServer(t *testing.T) {
 			assert.Equal(t, released, protected, "nothing else may differ")
 		})
 	}
+}
+
+func TestAnUploadUsesTheLeaseOfItsCommand(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(server.Close)
+	previous := config.GlobalSettings
+	t.Cleanup(func() { config.GlobalSettings = previous })
+	config.GlobalSettings = config.Settings{ServerURL: server.URL, ID: "agent-id", Key: "agent-key"}
+	session, lease := InitSession(), useLease(t, true)
+	ctx := agentlease.WithGrant(t.Context(), lease.Install("", "first", "1", agentlease.Now().Add(time.Minute)))
+	upload := func() error {
+		_, _, err := session.MultipartRequest(ctx, "/here", strings.NewReader("x"), "text/plain", 1)
+		return err
+	}
+	require.NoError(t, upload())
+	lease.Install("", "second", "1", agentlease.Now().Add(time.Minute))
+	require.Error(t, upload())
+	assert.EqualValues(t, 1, hits.Load())
 }
 
 func TestReporterKeepsItsRetriesWhileThereIsNoGrant(t *testing.T) {
