@@ -324,8 +324,8 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 	return Handoff{ServerID: row.ID, Secret: base64.RawURLEncoding.EncodeToString(material)}, true, nil
 }
 
-// FinishHandoff deletes the credential from PendingHandoff. Call it only after the
-// agent has started from a configuration that holds it.
+// FinishHandoff deletes the credential from PendingHandoff. Call it only when
+// the configuration holds it for good.
 func (s *Store) FinishHandoff(ctx context.Context, serverID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

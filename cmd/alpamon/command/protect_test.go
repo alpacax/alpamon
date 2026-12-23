@@ -2,6 +2,7 @@ package command
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
@@ -105,8 +107,18 @@ func TestAHandoffReachesTheConfiguration(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, store.CommitHandoff(ctx, source, target))
 
-			// The process ended before it could write the configuration.
+			// A configuration that cannot be written does not stop the agent.
+			writable := settings.ConfigPath
+			settings.ConfigPath = filepath.Join(t.TempDir(), "missing")
 			protected, err := protectInstallation(ctx, store, settings)
+			require.NoError(t, err)
+			assert.True(t, protected)
+			assert.Equal(t, target, settings.ID)
+			assert.True(t, settings.Key == secret)
+
+			// The process ended before it could write the configuration.
+			settings.ID, settings.Key, settings.ConfigPath = source, "old-key", writable
+			protected, err = protectInstallation(ctx, store, settings)
 			require.NoError(t, err)
 			assert.True(t, protected)
 			assert.Equal(t, target, settings.ID)
@@ -120,14 +132,6 @@ func TestAHandoffReachesTheConfiguration(t *testing.T) {
 			info, err := os.Stat(settings.ConfigPath)
 			require.NoError(t, err)
 			assert.Zero(t, info.Mode().Perm()&0o077)
-
-			// A configuration that cannot be written does not stop the agent.
-			settings.ID, settings.Key, settings.ConfigPath = source, "old-key", filepath.Join(t.TempDir(), "missing")
-			protected, err = protectInstallation(ctx, store, settings)
-			require.NoError(t, err)
-			assert.True(t, protected)
-			assert.Equal(t, target, settings.ID)
-			assert.True(t, settings.Key == secret)
 		})
 	}
 }
@@ -188,7 +192,7 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 	store, settings := protectFixture(t, source)
 	bindServer(t, store, source)
 	handOff(t, store, source, second)
-	for range 2 { // the first start saves the configuration, the second one finds it saved
+	for range 2 { // the first start saves the configuration, the second one starts from it
 		_, err := protectInstallation(t.Context(), store, settings)
 		require.NoError(t, err)
 	}
@@ -200,15 +204,46 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 	assert.ErrorContains(t, err, second)
 	assert.Equal(t, source, restored.ID)
 
-	// While the store still has the last credential, any older configuration gets it.
+	// Until the last credential is saved, any older configuration gets it.
 	secret := handOff(t, store, second, third)
 	for _, old := range []string{source, second} {
-		restored = &config.Settings{ConfigPath: settings.ConfigPath, ID: old, Key: "old-key"}
+		restored = &config.Settings{ConfigPath: filepath.Join(t.TempDir(), "missing"), ID: old, Key: "old-key"}
 		protected, err := protectInstallation(t.Context(), store, restored)
 		require.NoError(t, err)
 		assert.True(t, protected)
 		assert.Equal(t, third, restored.ID)
 		assert.True(t, restored.Key == secret)
+	}
+}
+
+// The configuration is the only place of the credential once it was saved there. A
+// newer one that is written to it stays.
+func TestASavedCredentialIsNotSavedAgain(t *testing.T) {
+	for name, save := range map[string]func(*identity.Store, *config.Settings, string) error{
+		"at the start": func(store *identity.Store, settings *config.Settings, _ string) error {
+			_, err := protectInstallation(t.Context(), store, settings)
+			return err
+		},
+		"at the handoff": func(store *identity.Store, settings *config.Settings, secret string) error {
+			return adopt(t.Context(), store, settings.ConfigPath, identity.Handoff{ServerID: settings.ID, Secret: secret})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := uuid.NewString()
+			store, settings := protectFixture(t, server)
+			bindServer(t, store, server)
+			secret := handOff(t, store, server, server)
+			require.NoError(t, save(store, settings, secret))
+			saved, err := config.ReadServer(settings.ConfigPath)
+			require.NoError(t, err)
+			require.True(t, saved.Key == secret)
+
+			settings = &config.Settings{ConfigPath: settings.ConfigPath, ID: server, Key: "newer-key"}
+			protected, err := protectInstallation(t.Context(), store, settings)
+			require.NoError(t, err)
+			assert.True(t, protected)
+			assert.True(t, settings.Key == "newer-key", "an old credential replaced a newer one")
+		})
 	}
 }
 
@@ -245,6 +280,61 @@ func TestMetricsStartWithTheFirstAdmission(t *testing.T) {
 	case <-client.CollectorRestartChan:
 	case <-time.After(5 * time.Second):
 		t.Fatal("nothing starts the metrics")
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMetricsStartAfterAFailedFetch(t *testing.T) {
+	for name, protected := range map[string]bool{"protected": true, "unprotected": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				previous := agentlease.Agent
+				t.Cleanup(func() { agentlease.Agent = previous })
+				agentlease.Agent = &agentlease.Lease{}
+				if protected {
+					agentlease.Agent.Protect()
+					agentlease.Agent.Install("", "", agentlease.Now().Add(time.Hour))
+				}
+				failures := 3
+				session := &scheduler.Session{BaseURL: "http://alpacon.example.com", Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+					status := http.StatusOK
+					if failures > 0 {
+						failures, status = failures-1, http.StatusServiceUnavailable
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("[]")), Request: r}, nil
+				})}}
+				ctxManager := agent.NewContextManager()
+				defer ctxManager.Shutdown()
+				client := runner.NewWebsocketClient(nil, nil, nil)
+				starts := newCollectorStarts(session, nil, ctxManager, client)
+				begin := time.Now()
+				running := starts.replace(nil)
+				require.Nil(t, running)
+				for range 3 {
+					select {
+					case <-client.CollectorRestartChan:
+						running = starts.replace(running)
+					case <-time.After(time.Hour):
+					}
+				}
+				if !protected {
+					assert.Nil(t, running, "without a key the agent waits for a request, as before")
+					assert.Equal(t, 2, failures)
+					return
+				}
+				require.NotNil(t, running, "nothing tried again")
+				assert.Greater(t, time.Since(begin), collectorRetryInitial*3)
+				same := running
+				failures = 1
+				assert.Same(t, same, starts.replace(running), "a running collector stays")
+				time.Sleep(time.Hour)
+				assert.Empty(t, client.CollectorRestartChan)
+				running.Stop()
+			})
+		})
 	}
 }
 

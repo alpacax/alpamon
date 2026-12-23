@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/collector"
@@ -23,8 +26,8 @@ import (
 // protectInstallation reports whether the configured server is bound to an
 // installation key. From then on no request leaves without a lease. A server and
 // credential from an approved claim go into settings and the configuration first,
-// and the store keeps the credential until a start reads it from there. Call it
-// before anything reads the server credentials.
+// and the store keeps the credential until it is safe there. Call it before
+// anything reads the server credentials.
 func protectInstallation(ctx context.Context, store *identity.Store, settings *config.Settings) (bool, error) {
 	handoff, found, err := store.PendingHandoff(ctx, settings.ID)
 	if errors.Is(err, identity.ErrReplaced) {
@@ -38,7 +41,7 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 			log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
 		}
 	} else if found {
-		if err := saveCredentials(settings.ConfigPath, handoff); err != nil {
+		if err := adopt(ctx, store, settings.ConfigPath, handoff); err != nil {
 			// The store still has them, so the next start can save them.
 			log.Error().Err(err).Msg("Failed to save the new server identity.")
 		}
@@ -68,13 +71,40 @@ func saveCredentials(path string, handoff identity.Handoff) error {
 	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
 }
 
+// adopt moves the credential of an approved claim from the store to the
+// configuration. The stored copy must not outlive the move: a later start would
+// put it over a newer credential.
+func adopt(ctx context.Context, store *identity.Store, path string, handoff identity.Handoff) error {
+	if err := saveCredentials(path, handoff); err != nil {
+		return err
+	}
+	err := syncDirectory(filepath.Dir(path))
+	if err == nil {
+		err = store.FinishHandoff(ctx, handoff.ServerID)
+	}
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
+	}
+	return nil
+}
+
+// syncDirectory makes the last rename in dir last. Windows has no such call, so
+// there the next start confirms the file by reading it.
+func syncDirectory(dir string) error {
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
+}
+
 func newPrimaryLink(store *identity.Store, session *scheduler.Session, settings config.Settings, restart func()) *primary.Runtime {
 	return primary.New(primary.Config{
 		Store: store, Lease: agentlease.Agent, Client: session.Client,
 		ServerURL: session.BaseURL, ServerID: settings.ID, Authorization: session.Authorization,
 		Adopt: func(handoff identity.Handoff) error {
 			defer restart()
-			return saveCredentials(settings.ConfigPath, handoff)
+			return adopt(context.Background(), store, settings.ConfigPath, handoff)
 		},
 	})
 }
@@ -91,6 +121,47 @@ func startCollector(session *scheduler.Session, client *ent.Client, ctxManager *
 		metricCollector.Start()
 	}
 	return metricCollector
+}
+
+const (
+	collectorRetryInitial = 5 * time.Second
+	collectorRetryMax     = 10 * time.Minute
+)
+
+// collectorStarts starts the collector again when wsClient asks for it.
+type collectorStarts struct {
+	session    *scheduler.Session
+	client     *ent.Client
+	ctxManager *agent.ContextManager
+	wsClient   *runner.WebsocketClient
+	backoff    retry.ExponentialBackoff
+}
+
+func newCollectorStarts(session *scheduler.Session, client *ent.Client, ctxManager *agent.ContextManager, wsClient *runner.WebsocketClient) *collectorStarts {
+	return &collectorStarts{
+		session: session, client: client, ctxManager: ctxManager, wsClient: wsClient,
+		backoff: retry.ExponentialBackoff{InitialInterval: collectorRetryInitial, MaxInterval: collectorRetryMax},
+	}
+}
+
+// replace starts a collector with the current config and returns the one that runs
+// then. The replacement comes first: a bad config (e.g. a check type this build does
+// not know about) must not leave the agent without a collector.
+func (s *collectorStarts) replace(running *collector.Collector) *collector.Collector {
+	next := collector.InitCollector(s.session, s.client, s.ctxManager)
+	if next == nil {
+		log.Error().Msg("Failed to initialize the collector with the current config. A collector that was running keeps running.")
+		if running == nil && agentlease.Agent.Protected() {
+			// This was the first start, and nobody asks for another one.
+			time.AfterFunc(s.backoff.NextBackOff(), s.wsClient.RestartCollector)
+		}
+		return running
+	}
+	if running != nil {
+		running.Stop()
+	}
+	next.Start()
+	return next
 }
 
 // commitOnceAdmitted reports the system as soon as a connection gives the lease

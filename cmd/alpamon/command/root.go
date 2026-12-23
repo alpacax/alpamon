@@ -251,6 +251,7 @@ func runAgent(ready chan<- struct{}) {
 		}, installation, restart)
 	}
 
+	starts := newCollectorStarts(session, client, ctxManager, wsClient)
 	for {
 		select {
 		case <-ctx.Done():
@@ -269,19 +270,7 @@ func runAgent(ready chan<- struct{}) {
 			return
 		case <-wsClient.CollectorRestartChan:
 			log.Info().Msg("Starting the collector with the current config...")
-			// Initialize the replacement before touching the running one: a
-			// bad config (e.g. a check type this build does not know about)
-			// must not leave the agent without a collector.
-			newCollector := collector.InitCollector(session, client, ctxManager)
-			if newCollector == nil {
-				log.Error().Msg("Failed to initialize the collector with the current config. A collector that was running keeps running.")
-				continue
-			}
-			if metricCollector != nil {
-				metricCollector.Stop()
-			}
-			metricCollector = newCollector
-			metricCollector.Start()
+			metricCollector = starts.replace(metricCollector)
 		}
 	}
 }
