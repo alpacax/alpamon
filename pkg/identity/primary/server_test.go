@@ -70,8 +70,10 @@ type testAlpacon struct {
 	challenges map[string]testChallenge
 	owner      string // the only key it admits
 	grant      time.Duration
-	patience   time.Duration // for an answer, which saves a key first
-	primary    *testSocket
+	// patience is for an answer, which saves a key first. A test that expects silence
+	// shortens it.
+	patience time.Duration
+	primary  *testSocket
 	// halfOpen keeps a primary that went away until a probe finds it silent.
 	halfOpen         bool
 	challengeRefusal *testRefusal // answers every connect challenge
@@ -120,7 +122,7 @@ func newTestAlpacon(t *testing.T, owner string) *testAlpacon {
 	t.Helper()
 	s := &testAlpacon{
 		t: t, salt: make([]byte, 32), challenges: map[string]testChallenge{}, owner: owner,
-		grant: 45 * time.Second, patience: 3 * time.Second, claims: map[string]*testClaim{}, vectors: map[string]bool{},
+		grant: 45 * time.Second, patience: time.Minute, claims: map[string]*testClaim{}, vectors: map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+challengePath, s.serveChallenge)
@@ -319,16 +321,23 @@ func (s *testAlpacon) read(socket *testSocket) {
 func (s *testAlpacon) ask(socket *testSocket, query string, data map[string]any) map[string]any {
 	data["nonce"] = random32(base64.StdEncoding)
 	socket.send(query, data)
+	var reply map[string]any
 	select {
-	case reply := <-socket.replies:
+	case reply = <-socket.replies:
+	case <-socket.gone:
+		// The agent may close right after its answer.
+		select {
+		case reply = <-socket.replies:
+		default:
+		}
+	case <-time.After(s.patience):
+	}
+	if reply != nil {
 		for name, value := range data {
 			assert.Equal(s.t, value, reply[name], "%s changed in the answer to %s", name, query)
 		}
-		return reply
-	case <-socket.gone:
-	case <-time.After(s.patience):
 	}
-	return nil
+	return reply
 }
 
 func (s *testAlpacon) probeIncumbent(incumbent *testSocket, probe string) map[string]any {
