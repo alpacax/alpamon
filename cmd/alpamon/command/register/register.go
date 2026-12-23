@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
@@ -119,7 +121,8 @@ Options:
   --ca-cert         CA certificate path
   --tag             Server tags in key=value format (repeatable, or comma-separated: "k1=v1,k2=v2")
   --no-cloud-probe  Skip cloud metadata IMDS probe
-  --force           Recover a stuck server: register anew, then retire the previous registration
+  --force           Recover a stuck server: register anew, then retire the previous registration.
+                    With an installation key, the previous server stays in Alpacon; remove it there
   --no-rollback     On failure, leave partial state in place instead of cleaning it up (debug)`,
 	RunE: runRegister,
 }
@@ -136,7 +139,8 @@ func init() {
 	RegisterCmd.Flags().StringVar(&caCert, "ca-cert", "", "CA certificate path")
 	RegisterCmd.Flags().StringToStringVar(&tags, "tag", nil, "Server tags in key=value format (repeatable, or comma-separated: \"k1=v1,k2=v2\")")
 	RegisterCmd.Flags().BoolVar(&noCloudProbe, "no-cloud-probe", false, "Skip cloud metadata IMDS probe at registration")
-	RegisterCmd.Flags().BoolVar(&force, "force", false, "Recover a stuck server: register anew, then retire the previous registration once the new one is committed")
+	RegisterCmd.Flags().BoolVar(&force, "force", false, "Recover a stuck server: register anew, then retire the previous registration once the new one is committed.\n"+
+		"With an installation key, the previous server stays in Alpacon; remove it there.")
 	RegisterCmd.Flags().BoolVar(&noRollback, "no-rollback", false, "On failure, leave partial state in place instead of cleaning it up (for debugging)")
 
 	_ = RegisterCmd.MarkFlagRequired("url")
@@ -592,6 +596,8 @@ func normalizeServerName(value string) string {
 // without a key. Every other server ignores it.
 const protocolHeader = "Alpacon-Identity-Protocol"
 
+const registerPath = "/api/servers/servers/register/"
+
 // sendRegisterRequest registers without an installation key. Without answered it is
 // not known whether the workspace allows that, and the server has to decide.
 func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse, error) {
@@ -600,8 +606,7 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/servers/servers/register/", config.NormalizeServerURL(serverURL))
-	httpReq, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
+	httpReq, err := http.NewRequest("POST", config.NormalizeServerURL(serverURL)+registerPath, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
@@ -634,10 +639,17 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 		}
 		var refusal struct{ Code string }
 		if !answered && httpResp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &refusal) == nil && refusal.Code == "clone_invalid_request" {
+			if final := redirectedTo(httpReq.URL, httpResp.Request.URL); final != "" {
+				return nil, errors.New("this workspace registers servers with an installation key, and that needs its final address; " + final)
+			}
 			return nil, errors.New("this workspace registers servers with an installation key, but the request for it did not reach Alpacon; " +
 				"a proxy or load balancer in front of it has to let /api/servers/agent-identity/ through")
 		}
-		return nil, fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
+		err := fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
+		if final := redirectedTo(httpReq.URL, httpResp.Request.URL); final != "" {
+			err = fmt.Errorf("%w\n%s", err, final)
+		}
+		return nil, err
 	}
 
 	var resp RegisterResponse
@@ -646,6 +658,23 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 	}
 
 	return &resp, nil
+}
+
+// redirectedTo tells the operator which address a request for sent ended at. It is
+// empty when that is the one that the operator entered.
+func redirectedTo(sent, final *url.URL) string {
+	if primary.SameOrigin(sent, final) {
+		return ""
+	}
+	if sent.Scheme == "https" && final.Scheme != "https" {
+		return "the server redirected the request to an address without TLS"
+	}
+	path, ok := strings.CutSuffix(final.Path, registerPath)
+	if !ok {
+		path = ""
+	}
+	address := url.URL{Scheme: final.Scheme, Host: final.Host, Path: path}
+	return fmt.Sprintf("the server redirected the request. If %s is the address of your workspace, run the command again with --url %[1]s", &address)
 }
 
 func createHTTPClient() (*http.Client, error) { return newHTTPClient(sslVerify, caCert) }

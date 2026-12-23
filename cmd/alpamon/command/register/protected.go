@@ -310,12 +310,13 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 	if found {
 		same, known := identity.SameInstallation(pending.Fingerprint, fingerprint)
 		switch {
-		case prior != nil && pending.ServerID == prior.ID:
-			// That server is in the configuration, and it did not pass checkRegisteredHere.
-			err, found = p.store.FinishRegistration(ctx, prior.ID), false
 		case known && same:
 			fmt.Println("Finishing the registration that an earlier run started.")
 			printKept(pending, request.Name, request.Tags)
+		case prior != nil && pending.ServerID == prior.ID:
+			// The configuration names that server, and --force gives it up. Its binding
+			// stays with the host that registered.
+			err, found = p.store.FinishRegistration(ctx, prior.ID), false
 		case !known && !force:
 			return nil, errors.New("an earlier registration is not finished, and it is not clear that it was made on this host; " +
 				"use --force to register this host as a new server")

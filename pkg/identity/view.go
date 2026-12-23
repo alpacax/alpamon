@@ -65,13 +65,13 @@ func (v *View) Protected(ctx context.Context, serverID string) (bool, error) {
 }
 
 // Unconfigured reports whether the server never admitted the registration of
-// serverID.
+// serverID, and it can still be finished.
 func (v *View) Unconfigured(ctx context.Context, serverID string) (bool, error) {
 	if v.store == nil {
 		return false, nil
 	}
 	return v.known(v.store.client.IdentityBinding.Query().
-		Where(identitybinding.IDEQ(serverID), identitybinding.Unconfigured(true)).Exist(ctx))
+		Where(identitybinding.IDEQ(serverID), pendingBinding).Exist(ctx))
 }
 
 // Unfinished reports whether a registration in some workspace is pending.
@@ -84,7 +84,7 @@ func (v *View) Unfinished(ctx context.Context) (bool, error) {
 	if sent || err != nil {
 		return sent, err
 	}
-	return v.known(v.store.client.IdentityBinding.Query().Where(identitybinding.Unconfigured(true)).Exist(ctx))
+	return v.known(v.store.client.IdentityBinding.Query().Where(pendingBinding).Exist(ctx))
 }
 
 // Registration returns the binding of a server that was never admitted, and its

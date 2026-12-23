@@ -713,6 +713,10 @@ func TestShowCodeOfAServerThatAcceptsNoKey(t *testing.T) {
 	text = show()
 	assert.NotContains(t, text, key, "a copy must not show the key of its source")
 	assert.Contains(t, text, "no key of its own yet")
+	inContainer("host-a", "host-b")
+	var unclear strings.Builder
+	require.ErrorContains(t, showCode(t.Context(), &unclear), "not clear that this host made its key")
+	assert.Empty(t, unclear.String())
 	server.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
 	var out strings.Builder
 	require.ErrorContains(t, showCode(t.Context(), &out), "the key is not shown")
@@ -789,6 +793,93 @@ func TestACopyNeverStartsTheRegistrationOfItsSource(t *testing.T) {
 	assert.NotEqual(t, source.token, conf.Key)
 	assert.Equal(t, 1, *started)
 	assert.Empty(t, server.deleted)
+}
+
+// A copy that gave the registration up can end with the configuration of its source.
+func TestACopyNeverConnectsWithARegistrationItGaveUp(t *testing.T) {
+	server := newIdentityServer(t)
+	startServiceFn = func() error { return errors.New("no service manager") }
+	require.NoError(t, runRegister(testCmd(), nil))
+	source := server.only()
+	copied, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+
+	onHost("host-b")
+	force = true
+	server.answer = func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }
+	require.ErrorContains(t, runRegister(testCmd(), nil), "status 403")
+	kept, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, copied, kept)
+	bound, err := binding(t, source.id)
+	require.NoError(t, err)
+	assert.NotNil(t, bound.RegisteredOn, "the agent would connect without a check of the host")
+
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Len(t, server.servers, 2)
+	require.NoError(t, os.WriteFile(configPath, copied, 0o600))
+	force = false
+	require.ErrorContains(t, runRegister(testCmd(), nil), "already registered")
+	bound, err = binding(t, source.id)
+	require.NoError(t, err)
+	assert.NotNil(t, bound.RegisteredOn)
+}
+
+// A check that failed for a moment says nothing about the host.
+func TestForceAfterAFailedCheckFinishesTheRegistration(t *testing.T) {
+	server := newIdentityServer(t)
+	startServiceFn = func() error { return errors.New("no service manager") }
+	require.NoError(t, runRegister(testCmd(), nil))
+	created := server.only()
+	started := startsAgent(t)
+
+	force = true
+	server.refuse = func(w http.ResponseWriter) {
+		server.refuse = nil
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Nil(t, server.refuse)
+	assert.Same(t, created, server.only())
+	assert.Len(t, server.bodies, 1, "a second registration was sent")
+	assertProtected(t, created)
+	assert.Equal(t, 1, *started)
+	assert.Empty(t, server.deleted)
+}
+
+// redirectsTo puts a server that redirects every request in front of target.
+func redirectsTo(t *testing.T, target string, code int) string {
+	t.Helper()
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target+r.URL.Path, code)
+	}))
+	t.Cleanup(front.Close)
+	return front.URL
+}
+
+func TestAProtectedRegistrationNeedsTheFinalAddress(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := newIdentityServer(t)
+			final := serverURL
+			serverURL = redirectsTo(t, final, code)
+			require.ErrorContains(t, runRegister(testCmd(), nil), "--url "+final)
+			assert.Empty(t, server.servers)
+			assert.Empty(t, server.challenges, "the question went to another address")
+			assert.NoFileExists(t, configPath)
+		})
+	}
+}
+
+// The released versions follow such a redirect.
+func TestAnOrdinaryRegistrationStillFollowsARedirect(t *testing.T) {
+	withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
+	serverURL = redirectsTo(t, serverURL, http.StatusPermanentRedirect)
+	require.NoError(t, runRegister(testCmd(), nil))
+	conf, err := config.ReadServer(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "new-id", conf.ID)
+	assert.Equal(t, serverURL, conf.URL)
 }
 
 func TestAnUnrecognizedHostIsNotRegistered(t *testing.T) {

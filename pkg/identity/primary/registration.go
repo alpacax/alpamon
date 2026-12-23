@@ -23,6 +23,7 @@ const (
 	registerRetryInitial = time.Second
 	registerRetryMax     = 15 * time.Second
 	registerRetryLimit   = time.Minute
+	maxRedirects         = 10
 	// registerWaitLimit replaces registerRetryLimit once the server names a wait,
 	// as it does when many servers register from one address.
 	registerWaitLimit = 10 * time.Minute
@@ -39,7 +40,7 @@ type Registrar struct {
 type Workspace struct {
 	ID   string
 	Salt []byte
-	// origin is where the challenge came from, after any redirect.
+	// origin is where the challenge came from. A redirect changes only its path.
 	origin string
 }
 
@@ -68,15 +69,30 @@ func (e *RefusedError) Error() string {
 
 // Workspace asks the server for its protected registration. It returns nil when
 // there is none. Without answered it was not clearly Alpacon that said so, but maybe
-// a proxy or a server from before this feature.
+// a proxy or a server from before this feature. It asks only at the entered address,
+// so a redirect to another one is no answer either.
 func (r *Registrar) Workspace(ctx context.Context) (found *Workspace, answered bool, err error) {
 	nonce, err := randomNonce()
 	if err != nil {
 		return nil, false, err
 	}
+	entered, err := url.Parse(r.ServerURL)
+	if err != nil {
+		return nil, false, err
+	}
 	err = r.retry(ctx, func() error {
-		resp, body, err := r.challenge(ctx, r.Client.CheckRedirect, r.ServerURL, nonce)
-		if err != nil {
+		left := false
+		resp, body, err := r.challenge(ctx, func(next *http.Request, via []*http.Request) error {
+			if !SameOrigin(entered, next.URL) {
+				left = true
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= maxRedirects {
+				return errors.New("too many redirects")
+			}
+			return nil
+		}, r.ServerURL, nonce)
+		if err != nil || left {
 			return err
 		}
 		answered = true
@@ -103,13 +119,21 @@ func (r *Registrar) Workspace(ctx context.Context) (found *Workspace, answered b
 		if !ok || resp.Request.Method != http.MethodPost || final.RawQuery != "" {
 			return retry.Permanent(errors.New("the server redirected the registration; use its final URL"))
 		}
-		if strings.HasPrefix(strings.ToLower(r.ServerURL), "https:") && final.Scheme != "https" {
-			return retry.Permanent(errors.New("the server redirected the registration to a URL without TLS"))
-		}
 		found = &Workspace{ID: id, Salt: issued.salt, origin: (&url.URL{Scheme: final.Scheme, Host: final.Host, Path: prefix}).String()}
 		return nil
 	})
 	return found, answered, err
+}
+
+// SameOrigin reports whether two URLs have the same scheme, host and port.
+func SameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if u.Port() == "" {
+			return map[string]string{"http": "80", "https": "443"}[strings.ToLower(u.Scheme)]
+		}
+		return u.Port()
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
 // Register sends a sealed attempt until the server answers clearly. It repeats

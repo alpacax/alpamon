@@ -3,13 +3,14 @@ package primary
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -221,29 +222,82 @@ func TestARegistrationStaysWithItsWorkspace(t *testing.T) {
 	assert.Empty(t, server.sent)
 }
 
-func TestARedirectNeverLeavesTLS(t *testing.T) {
-	final := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
+// The token goes only to the address that the operator entered.
+func TestARedirectNeverLeavesTheEnteredAddress(t *testing.T) {
+	reached := 0
+	final := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached++
 		_, _ = io.WriteString(w, issuedChallenge(testWorkspace))
 	})
 	plain, secure := httptest.NewServer(final), httptest.NewTLSServer(final)
 	defer plain.Close()
 	defer secure.Close()
-	redirect := func(target string, code int) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target+r.URL.Path, code) })
+	client := &http.Client{Transport: secure.Client().Transport}
+	for name, tc := range map[string]struct {
+		tls    bool
+		target string
+	}{
+		"to TLS":                {false, secure.URL},
+		"to another TLS server": {true, secure.URL},
+		"away from TLS":         {true, plain.URL},
+	} {
+		for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("%s with %d", name, code), func(t *testing.T) {
+				reached = 0
+				from := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !strings.HasPrefix(r.URL.Path, "/moved") {
+						http.Redirect(w, r, "/moved"+r.URL.Path, http.StatusTemporaryRedirect)
+						return
+					}
+					http.Redirect(w, r, tc.target+strings.TrimPrefix(r.URL.Path, "/moved"), code)
+				}))
+				if tc.tls {
+					from.TLS = secure.TLS.Clone()
+					from.StartTLS()
+				} else {
+					from.Start()
+				}
+				defer from.Close()
+				workspace, answered, err := (&Registrar{Client: client, ServerURL: from.URL, Authorization: `token="t"`}).Workspace(t.Context())
+				require.NoError(t, err)
+				assert.Nil(t, workspace)
+				assert.False(t, answered)
+				assert.Zero(t, reached, "the challenge went to another address")
+			})
+		}
 	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: secure.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}}}
 
-	from := httptest.NewServer(redirect(secure.URL, http.StatusPermanentRedirect))
-	defer from.Close()
-	workspace, _, err := (&Registrar{Client: client, ServerURL: from.URL}).Workspace(t.Context())
+	var same *httptest.Server
+	same = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/alpacon") {
+			http.Redirect(w, r, same.URL+"/alpacon"+r.URL.Path, http.StatusPermanentRedirect)
+			return
+		}
+		final(w, r)
+	}))
+	defer same.Close()
+	workspace, answered, err := (&Registrar{Client: client, ServerURL: same.URL}).Workspace(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, secure.URL, workspace.origin, "the registration goes straight to the final server")
+	require.NotNil(t, workspace)
+	assert.True(t, answered)
+	assert.Equal(t, same.URL+"/alpacon", workspace.origin)
+}
 
-	down := httptest.NewUnstartedServer(redirect(plain.URL, http.StatusPermanentRedirect))
-	down.TLS = secure.TLS
-	down.StartTLS()
-	defer down.Close()
-	_, _, err = (&Registrar{Client: client, ServerURL: down.URL}).Workspace(t.Context())
-	require.ErrorContains(t, err, "without TLS")
+func TestSameOrigin(t *testing.T) {
+	for other, want := range map[string]bool{
+		"https://alpacon.example.com":       true,
+		"HTTPS://Alpacon.Example.com:443/a": true,
+		"http://alpacon.example.com":        false,
+		"http://alpacon.example.com:443":    false,
+		"https://alpacon.example.com:8443":  false,
+		"https://www.alpacon.example.com":   false,
+		"https://alpacon.example.com.test":  false,
+	} {
+		a, err := url.Parse("https://alpacon.example.com/")
+		require.NoError(t, err)
+		b, err := url.Parse(other)
+		require.NoError(t, err)
+		assert.Equal(t, want, SameOrigin(a, b), other)
+		assert.Equal(t, want, SameOrigin(b, a), other)
+	}
 }

@@ -106,7 +106,12 @@ func showRecoveryKey(ctx context.Context, out io.Writer, server *config.ServerCo
 		return fmt.Errorf("it could not be checked that this host made its key, so the key is not shown; run the command again later: %w", err)
 	}
 	host, address := thisHost(server.URL)
-	if same, _ := identity.SameInstallation(binding.Recovery.Host, current); !same {
+	same, known := identity.SameInstallation(binding.Recovery.Host, current)
+	if !known {
+		return errors.New("it is not clear that this host made its key, so the key is not shown; run the command again later, " +
+			"or run 'alpamon register --force' to register this host as a new server")
+	}
+	if !same {
 		_, err = fmt.Fprintf(out, "This host is %s, with the IP address %s.\n"+
 			"Alpacon accepts no key of this host, and it has no key of its own yet. The agent makes one when it connects next; run this command again in a few minutes.\n", host, address)
 		return err

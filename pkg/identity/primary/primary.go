@@ -231,7 +231,9 @@ func checkHost(binding identity.Binding, key identity.Key, host identity.Fingerp
 		}
 	}
 	if binding.Recovery != nil && key.PublicKey == binding.Recovery.PublicKey {
-		if same, _ := identity.SameInstallation(binding.Recovery.Host, host); !same {
+		if same, known := identity.SameInstallation(binding.Recovery.Host, host); !known {
+			return errUnclearHost
+		} else if !same {
 			return errCopiedKey
 		}
 	}

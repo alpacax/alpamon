@@ -21,6 +21,10 @@ type PendingRegistration struct {
 	ServerID    string
 }
 
+// pendingBinding selects the registrations that the server never admitted and that
+// can still be finished.
+var pendingBinding = identitybinding.And(identitybinding.Unconfigured(true), identitybinding.GivenUp(false))
+
 // NewRegistration prepares an attempt that shares nothing with an earlier one. An
 // attempt that was never sent can sit in every copy of a disk, so it is not reused.
 func (s *Store) NewRegistration(ctx context.Context) (Attempt, error) {
@@ -60,7 +64,7 @@ func (s *Store) PendingRegistration(ctx context.Context, workspaceID string) (Pe
 	var result PendingRegistration
 	var row *ent.IdentityRecord
 	binding, err := s.client.IdentityBinding.Query().
-		Where(identitybinding.WorkspaceIDEQ(workspaceID), identitybinding.Unconfigured(true)).First(ctx)
+		Where(identitybinding.WorkspaceIDEQ(workspaceID), pendingBinding).First(ctx)
 	switch {
 	case err == nil:
 		result.ServerID = binding.ID
@@ -108,7 +112,7 @@ func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 	}
 	return s.inTx(ctx, func(tx *ent.Tx) error {
 		_, err := tx.IdentityBinding.Delete().
-			Where(identitybinding.ActiveRecordEQ(attempt), identitybinding.Unconfigured(true)).Exec(ctx)
+			Where(identitybinding.ActiveRecordEQ(attempt), pendingBinding).Exec(ctx)
 		if err != nil {
 			return err
 		}
@@ -116,7 +120,8 @@ func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 	})
 }
 
-// FinishRegistration ends a pending registration that the server never admitted.
+// FinishRegistration ends a pending registration that the server never admitted. Its
+// binding stays, and still belongs to the host that registered.
 func (s *Store) FinishRegistration(ctx context.Context, serverID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -124,7 +129,7 @@ func (s *Store) FinishRegistration(ctx context.Context, serverID string) error {
 	if err != nil || !row.Unconfigured {
 		return err
 	}
-	return row.Update().SetUnconfigured(false).Exec(ctx)
+	return row.Update().SetGivenUp(true).Exec(ctx)
 }
 
 // RegistrationSecret returns the credential that a sealed attempt registers.

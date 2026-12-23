@@ -48,6 +48,9 @@ Reads the existing config, best-effort deletes the server record on the Alpacon
 console, stops and removes the OS service, and deletes the local config file.
 Data/log directories and the agent binary are left in place.
 
+A server that was registered with an installation key stays in Alpacon;
+remove it there.
+
 Run this on the server itself (locally or via an out-of-band console such as
 RDP / cloud serial console / SSM)—not over Websh, since stopping the service
 would terminate the Websh session before the command finishes.

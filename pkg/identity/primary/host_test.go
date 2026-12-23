@@ -66,6 +66,25 @@ func TestACopyThatStartsFirstNeverTakesARegistration(t *testing.T) {
 	}
 }
 
+// Giving up a registration does not let another host connect with it.
+func TestAGivenUpRegistrationStaysOnItsHost(t *testing.T) {
+	path, owner := newInstallation(t)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	require.NoError(t, store.FinishRegistration(t.Context(), testServer))
+	require.NoError(t, store.Close())
+	alpacon := newTestAlpacon(t, owner)
+	for range 2 {
+		clone := startAgent(t, alpacon, path, onHost(fingerprint(2, 1)))
+		time.Sleep(200 * time.Millisecond)
+		assert.Empty(t, alpacon.attempts(), "another host connected with the registration")
+		clone.stop()
+	}
+	agent := startAgent(t, alpacon, path)
+	agent.admitted(nil)
+	require.Eventually(t, func() bool { return bindingOf(t, agent).RegisteredOn == nil }, 5*time.Second, time.Millisecond)
+}
+
 // After the first admission the server decides, so a host can change its hardware.
 func TestAnAdmittedServerCanMove(t *testing.T) {
 	path, owner := newInstallation(t)
@@ -124,8 +143,8 @@ func TestARefusedHostOffersOneNewKey(t *testing.T) {
 
 func TestACopyNeverUsesTheNewKeyOfItsSource(t *testing.T) {
 	for name, host := range map[string]identity.Fingerprint{
-		"another machine":   fingerprint(2, 2),
-		"another container": fingerprint(1, 2),
+		"another machine":         fingerprint(2, 2),
+		"an image of the machine": fingerprint(2, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			alpacon, path := refusedInstallation(t)
@@ -139,6 +158,40 @@ func TestACopyNeverUsesTheNewKeyOfItsSource(t *testing.T) {
 			assert.NotContains(t, attempts, offered)
 			assert.Equal(t, bindingOf(t, clone).Recovery.PublicKey, attempts[1])
 			assert.Equal(t, host, bindingOf(t, clone).Recovery.Host)
+		})
+	}
+}
+
+// A host that cannot be recognized now may be the one that made the key.
+func TestTheNewKeyStaysWhileTheHostIsUnclear(t *testing.T) {
+	for name, host := range map[string]identity.Fingerprint{
+		"no identifiers":    {Version: 1, Platform: "linux"},
+		"no firmware":       {Version: 1, Platform: "linux", OSInstall: hostID(1)},
+		"another container": fingerprint(1, 2),
+	} {
+		t.Run(name, func(t *testing.T) {
+			alpacon, path := refusedInstallation(t)
+			agent := startAgent(t, alpacon, path)
+			offered := waitForAttempts(t, alpacon, 2)[1]
+			agent.stop()
+
+			before := len(alpacon.attempts())
+			agent = startAgent(t, alpacon, path, onHost(host))
+			attempts := waitForAttempts(t, alpacon, before+3)[before:]
+			assert.Len(t, slices.Compact(attempts), 1, "only the old key was tried")
+			assert.NotContains(t, attempts, offered)
+			require.NotNil(t, bindingOf(t, agent).Recovery)
+			assert.Equal(t, offered, bindingOf(t, agent).Recovery.PublicKey)
+			require.NotEmpty(t, agent.failures())
+			for _, err := range agent.failures() {
+				require.ErrorIs(t, err, errUnclearHost)
+			}
+			agent.stop()
+
+			alpacon.mu.Lock()
+			alpacon.owner = offered
+			alpacon.mu.Unlock()
+			startAgent(t, alpacon, path).admitted(nil)
 		})
 	}
 }
