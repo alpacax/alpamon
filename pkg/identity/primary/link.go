@@ -10,6 +10,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/gorilla/websocket"
+	"github.com/rs/zerolog/log"
 )
 
 var (
@@ -39,6 +40,7 @@ type link struct {
 	renewing sync.Mutex // guards the fields below
 	pending  *pendingRenewal
 	deadline agentlease.Instant
+	end      *time.Timer // retires the link at the deadline
 }
 
 type pendingRenewal struct {
@@ -85,22 +87,39 @@ func (l *link) admit(message admitted, deadline agentlease.Instant, install func
 	if l.retired() {
 		return false
 	}
-	l.connection, l.generation, l.deadline = message.connection, message.generation, deadline
-	l.grant = install()
+	l.connection, l.generation, l.grant = message.connection, message.generation, install()
+	l.renewing.Lock()
+	defer l.renewing.Unlock()
+	l.deadline = deadline
+	l.end = time.AfterFunc(untilCheck(deadline), l.endOnTime)
 	return true
 }
 
-// write sends data by the deadline, if the link may still speak. It never runs
-// past the grant, because the renewal and the end of the link wait for it. before
-// runs just ahead of the write, under the same check.
+// endOnTime retires the link once its grant has run out, also while a write hangs.
+func (l *link) endOnTime() {
+	l.renewing.Lock()
+	ended := l.deadline.Passed()
+	if !ended && !l.retired() {
+		l.end.Reset(untilCheck(l.deadline))
+	}
+	l.renewing.Unlock()
+	if ended && !l.retired() {
+		log.Warn().Msg("The grant of the backhaul connection ran out; reconnecting.")
+		l.retire(false)
+	}
+}
+
+// untilCheck is how long a timer for end may run. A timer stands still while the
+// machine is suspended, so the clock is checked every second.
+func untilCheck(end agentlease.Instant) time.Duration {
+	return min(max(end.Until(), 0), time.Second)
+}
+
+// write sends data by the deadline, if the link may still speak. before runs
+// just ahead of the write, under the same check.
 func (l *link) write(data any, deadline agentlease.Instant, before func()) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.grant != nil {
-		l.renewing.Lock()
-		deadline = agentlease.Earlier(deadline, l.deadline)
-		l.renewing.Unlock()
-	}
 	if l.retired() || (l.grant != nil && !l.grant.Live()) || deadline.Passed() {
 		return errRetired
 	}
@@ -140,6 +159,9 @@ func (l *link) renew(issued time.Duration, sent agentlease.Instant, limit time.D
 			request.expires = agentlease.Earlier(l.deadline, request.sent.Add(limit))
 			l.pending = request
 		})
+		if l.retired() {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("send grant renewal: %w", err)
 		}
@@ -156,11 +178,9 @@ func (l *link) renew(issued time.Duration, sent agentlease.Instant, limit time.D
 }
 
 // waitUntil waits for a value from accepted, for the end of the link or until end.
-// A timer stands still while the machine is suspended, so it looks at the clock
-// every second.
 func (l *link) waitUntil(end agentlease.Instant, accepted <-chan time.Duration) (value time.Duration, answered bool) {
 	for {
-		timer := time.NewTimer(min(max(end.Until(), 0), time.Second))
+		timer := time.NewTimer(untilCheck(end))
 		select {
 		case <-l.done:
 			timer.Stop()
@@ -195,6 +215,7 @@ func (l *link) renewed(data members) error {
 		return errors.New("the grant was renewed too late")
 	}
 	l.deadline = deadline
+	l.end.Reset(untilCheck(deadline))
 	request.accepted <- grant
 	return nil
 }

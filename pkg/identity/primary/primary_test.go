@@ -3,6 +3,7 @@ package primary
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -841,39 +842,59 @@ func TestACloseAfterTheAdmissionIsFollowed(t *testing.T) {
 
 // A write that hangs must not keep what was opened under the grant alive.
 func TestAStuckWriteEndsWithTheGrant(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		<-t.Context().Done() // reads nothing
-	}))
-	t.Cleanup(server.Close)
-	conn, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
-	require.NoError(t, err)
-	const issued = time.Second
-	lease, current, sent := &agentlease.Lease{}, newLink(conn), agentlease.Now()
-	var grant *agentlease.Grant
-	require.True(t, current.admit(admitted{}, sent.Add(issued), func() *agentlease.Grant {
-		grant = lease.Install("", "", sent.Add(issued))
-		return grant
-	}))
-	written := make(chan error, 1)
-	go func() {
-		written <- current.write(strings.Repeat("x", 64<<20), agentlease.Now().Add(writeLimit), nil)
-	}()
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		if err := current.renew(issued, sent, admissionLimit); err != nil {
-			current.retire(false)
-		}
-	}()
-	select {
-	case <-grant.Done():
-	case <-time.After(3 * issued):
-		t.Error("the children of the grant are still open")
-		current.retire(false)
+	const left = time.Second
+	for name, shortened := range map[string]bool{"first grant": false, "shorter renewal": true} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				<-t.Context().Done() // reads nothing
+			}))
+			t.Cleanup(server.Close)
+			conn, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			require.NoError(t, err)
+			issued := left
+			if shortened {
+				issued = 45 * time.Second
+			}
+			lease, current, sent := &agentlease.Lease{}, newLink(conn), agentlease.Now()
+			t.Cleanup(func() { current.retire(false) })
+			message := admitted{connection: uuid.NewString(), generation: "7"}
+			var grant *agentlease.Grant
+			require.True(t, current.admit(message, sent.Add(issued), func() *agentlease.Grant {
+				grant = lease.Install("", "", sent.Add(issued))
+				return grant
+			}))
+			written := make(chan error, 1)
+			go func() {
+				written <- current.write(strings.Repeat("x", 64<<20), agentlease.Now().Add(writeLimit), nil)
+			}()
+			time.Sleep(100 * time.Millisecond)
+			if shortened {
+				request := &pendingRenewal{nonce: random32(base64.StdEncoding), sent: sent, expires: sent.Add(admissionLimit), accepted: make(chan time.Duration, 1)}
+				current.renewing.Lock()
+				current.pending = request
+				current.renewing.Unlock()
+				raw, err := json.Marshal(map[string]any{
+					"connection_id": message.connection, "host_generation": message.generation, "nonce": request.nonce, "grant_ms": left.Milliseconds(),
+				})
+				require.NoError(t, err)
+				data, err := parseMembers(raw)
+				require.NoError(t, err)
+				require.NoError(t, current.renewed(data))
+				require.Equal(t, left, <-request.accepted)
+			}
+			select {
+			case <-grant.Done():
+				assert.True(t, sent.Add(left).Passed(), "the grant ended early")
+			case <-time.After(3 * left):
+				t.Error("the children of the grant are still open")
+				current.retire(false)
+			}
+			require.Error(t, <-written)
+		})
 	}
-	require.Error(t, <-written)
 }

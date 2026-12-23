@@ -136,6 +136,7 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 				current := &link{
 					connection: request["connection_id"].(string), generation: request["host_generation"].(string),
 					deadline: at(tc.OldDeadlineMS), grant: lease.Install("", "", at(tc.OldDeadlineMS)),
+					end: time.AfterFunc(time.Hour, func() {}),
 				}
 				current.pending = &pendingRenewal{
 					nonce: request["nonce"].(string), sent: at(tc.RequestSentMS), accepted: make(chan time.Duration, 1),
