@@ -104,8 +104,11 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	if srv != nil {
 		prompt = fmt.Sprintf("Unregister server %s from %s and remove local state?", srv.ID, srv.URL)
 	}
-	if misplaced := checkHandoff(cmd.Context(), srv); errors.Is(misplaced, identity.ErrOtherServer) {
-		fmt.Printf("Warning: %v. Without that, the stored credential stays unused.\n", misplaced)
+	switch err := checkHandoff(cmd.Context(), srv); {
+	case errors.Is(err, identity.ErrOtherServer):
+		fmt.Printf("Warning: %v. Without that, the stored credential stays unused.\n", err)
+	case err != nil:
+		fmt.Printf("Warning: it is not clear whether this host stores a new credential for another server: %v\n", err)
 	}
 	if protected {
 		prompt = fmt.Sprintf("Remove server %s from this host? It stays in Alpacon until you remove it there.", srv.ID)

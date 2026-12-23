@@ -665,6 +665,14 @@ func TestTheCommandsTellThatACredentialBelongsToAnotherServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, found, "the credential stays stored")
 	require.NoError(t, store.Close())
+
+	// A check that fails says so too.
+	require.NoError(t, os.Chmod(path, 0o666))
+	text := outputOf(t, func() { require.NoError(t, runUnregister(testCmd(), nil)) })
+	assert.Contains(t, text, "Warning: it is not clear whether this host stores a new credential")
+	assert.NotContains(t, text, secret)
+	assert.NoFileExists(t, configPath)
+	assert.Empty(t, server.deleted)
 }
 
 // The reader may sit at a copy, so the host comes before the key.
