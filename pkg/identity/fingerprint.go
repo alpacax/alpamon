@@ -307,7 +307,8 @@ func SameInstallation(a, b Fingerprint) (same, known bool) {
 	return false, known && !same
 }
 
-// Recognizable reports whether the fingerprint can tell this host from another.
+// Recognizable reports whether a later fingerprint of this host can match this one.
 func (f Fingerprint) Recognizable() bool {
-	return f.Firmware != "" || f.Cloud != "" || f.OSInstall != ""
+	_, known := SameInstallation(f, f)
+	return known
 }

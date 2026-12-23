@@ -3,6 +3,7 @@ package primary
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,6 +274,43 @@ func TestAnUnrecognizableHostOffersNoKey(t *testing.T) {
 	attempts := waitForAttempts(t, alpacon, 3)
 	assert.Len(t, slices.Compact(attempts), 1)
 	assert.Nil(t, bindingOf(t, agent).Recovery)
+}
+
+// A key is of no use on a host that could not be recognized later.
+func TestAHostOffersAKeyOnceItCanBeRecognized(t *testing.T) {
+	onTestHost(t, bareHost(firstBoot))
+	alpacon, path := refusedInstallation(t)
+	var host atomic.Pointer[identity.Fingerprint]
+	set := func(evidence identity.Evidence) {
+		current := bareHost(evidence)
+		host.Store(&current)
+	}
+	changing := func(r *Runtime) {
+		r.config.Fingerprint = func(context.Context, []byte, bool) (identity.Fingerprint, error) { return *host.Load(), nil }
+	}
+	set(identity.Evidence{})
+	agent := startAgent(t, alpacon, path, changing)
+	assert.Len(t, slices.Compact(waitForAttempts(t, alpacon, 3)), 1, "only the old key was tried")
+	assert.Nil(t, bindingOf(t, agent).Recovery)
+
+	set(firstBoot)
+	require.Eventually(t, func() bool { return bindingOf(t, agent).Recovery != nil }, 5*time.Second, time.Millisecond)
+	recovery := bindingOf(t, agent).Recovery
+	same, known := identity.SameInstallation(recovery.Host, *host.Load())
+	assert.True(t, same && known, "show-code would not print the key")
+	before := len(alpacon.attempts())
+	attempts := waitForAttempts(t, alpacon, before+4)
+	agent.stop()
+	slices.Sort(attempts)
+	assert.Len(t, slices.Compact(attempts), 2, "one new key was made")
+	assert.Contains(t, attempts, recovery.PublicKey)
+
+	alpacon.mu.Lock()
+	alpacon.owner = recovery.PublicKey
+	alpacon.mu.Unlock()
+	agent = startAgent(t, alpacon, path, changing)
+	agent.admitted(nil)
+	assert.Equal(t, []string{recovery.PublicKey}, agent.keys())
 }
 
 // The server takes a key for the one of a copy once it saw it beside the source.

@@ -187,7 +187,11 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 			}
 			// The claim may have ended with another server for this installation.
 			r.discover = binding.Candidate != nil
-			if binding.Recovery != nil || renewed || r.host == nil || !r.host.Recognizable() {
+			if binding.Recovery != nil || renewed || r.host == nil {
+				return nil, err
+			}
+			if !r.host.Recognizable() {
+				log.Warn().Msg("Alpacon accepts no key of this host. The agent makes no new key yet, because it could not recognize this host later. It checks again later.")
 				return nil, err
 			}
 			renewed = true
@@ -596,6 +600,20 @@ func parseWait(text string) time.Duration {
 		return defaultWait
 	}
 	return wait
+}
+
+// RefusesServer reports whether err is an answer of Alpacon that it does not accept
+// this server any more, whatever key the host has. Any other refusal can pass.
+func RefusesServer(err error) bool {
+	refusal, ok := errors.AsType[*runner.HandshakeError](err)
+	if !ok {
+		return false
+	}
+	if refusal.StatusCode == http.StatusUnauthorized {
+		return refusal.Code == "auth_authentication_failed"
+	}
+	next, _ := classify(refusal)
+	return next == actionStop
 }
 
 func isUnauthorized(err error) bool {

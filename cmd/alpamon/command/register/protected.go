@@ -18,7 +18,6 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
-	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/rs/zerolog/log"
 )
 
@@ -142,14 +141,8 @@ type uncheckedError struct{ err error }
 func (e *uncheckedError) Unwrap() error { return e.err }
 
 // refused reports whether Alpacon itself refuses the server, as it does once the
-// server is deleted. A proxy gives no code.
-func (e *uncheckedError) refused() bool {
-	if e == nil {
-		return false
-	}
-	answer, ok := errors.AsType[*runner.HandshakeError](e.err)
-	return ok && answer.Code != "" && (answer.StatusCode == http.StatusUnauthorized || answer.StatusCode == http.StatusForbidden)
-}
+// server is deleted.
+func (e *uncheckedError) refused() bool { return e != nil && primary.RefusesServer(e.err) }
 
 func (e *uncheckedError) Error() string {
 	if e.refused() {
@@ -329,7 +322,7 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 		return nil, errors.New("this workspace needs a way to recognize this host, and it has no firmware ID, cloud instance ID or machine ID; " +
 			"create /etc/machine-id (for example with systemd-machine-id-setup) and run the same command again")
 	}
-	if _, known := identity.SameInstallation(fingerprint, fingerprint); !known {
+	if !fingerprint.Recognizable() {
 		return nil, errors.New("this workspace needs a way to recognize this host, and its machine ID alone is not enough; " +
 			"it has no firmware ID or cloud instance ID, and Alpamon can read neither its boot ID (/proc/sys/kernel/random/boot_id on Linux) " +
 			"nor a globally administered network address; make one of them available and run the same command again")

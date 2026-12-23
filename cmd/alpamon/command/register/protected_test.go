@@ -737,6 +737,29 @@ func TestShowCodeOfAServerThatAcceptsNoKey(t *testing.T) {
 	assert.Empty(t, out.String())
 }
 
+func TestShowCodeOnAHostWithOnlyAMachineID(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := effectiveUID
+	t.Cleanup(func() { effectiveUID = previous })
+	effectiveUID = func() int { return 0 }
+	onBareHost(identity.Evidence{BootID: "boot-1"})
+	startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	host, err := collectFingerprintFn(t.Context(), nil, true)
+	require.NoError(t, err)
+	require.NoError(t, store.NewRecoveryKey(t.Context(), server.only().id, host))
+	bound, err := store.Binding(t.Context(), server.only().id)
+	require.NoError(t, err)
+	var out strings.Builder
+	require.NoError(t, showCode(t.Context(), &out))
+	assert.Contains(t, out.String(), bound.Recovery.PublicKey)
+}
+
 func TestForceGivesUpAKeyInUse(t *testing.T) {
 	server := newIdentityServer(t)
 	conflict := func(w http.ResponseWriter) {
@@ -915,6 +938,10 @@ func TestForceGivesUpAServerThatAlpaconRefuses(t *testing.T) {
 	}{
 		"401":               {answer(401, `{"code":"auth_authentication_failed"}`), true},
 		"403":               {answer(403, `{"code":"agent_identity_retired"}`), true},
+		"403 for this key":  {answer(403, `{"code":"agent_lease_required"}`), false},
+		"403 unknown code":  {answer(403, `{"code":"something_new"}`), false},
+		"401 unknown code":  {answer(401, `{"code":"something_new"}`), false},
+		"403 blocked":       {answer(403, `{"code":"agent_clone_blocked"}`), true},
 		"401 of a proxy":    {answer(401, "<h1>Unauthorized</h1>"), false},
 		"403 of a proxy":    {answer(403, ""), false},
 		"503":               {answer(503, `{"code":"unavailable"}`), false},
