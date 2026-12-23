@@ -70,6 +70,9 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 			key = *binding.Candidate
 		}
 		status, err := r.claimStatus(ctx, binding, key)
+		if err == nil {
+			conflicts = 0
+		}
 		if err == nil && status.state == "ready" {
 			err = r.activate(ctx, binding, key, status)
 			if err == nil {
@@ -96,8 +99,13 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 					return err // the connection was refused, so do not hurry back
 				}
 				return nil
-			case conflicts > 0 && (conflicts < maxConflicts || binding.Activating):
 			case conflicts > 0:
+				if binding, err = r.config.Store.Binding(ctx, r.config.ServerID); err != nil {
+					return err
+				}
+				if conflicts < maxConflicts || binding.Activating {
+					break
+				}
 				// More than one installation proved this key. The next probe gets a new one.
 				if err := r.config.Store.DropClaim(ctx, r.config.ServerID); err != nil {
 					return err

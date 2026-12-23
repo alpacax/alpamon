@@ -73,9 +73,11 @@ func TestARetiredConnectionStaysSilent(t *testing.T) {
 	assert.Zero(t, doubles, "one agent must not answer as two")
 	require.ErrorIs(t, old.write(frame("liveness_response", liveness{}), agentlease.Now().Add(time.Second), nil), errRetired)
 	require.ErrorIs(t, agent.runtime.Send(old.conn, map[string]string{"query": "pong"}), errRetired)
-	work, err := agent.runtime.Receive(t.Context(), old.conn, []byte(`{"query":"command"}`))
-	assert.Nil(t, work)
-	require.ErrorIs(t, err, errRetired)
+	for _, query := range []string{"command", "cancel"} {
+		work, err := agent.runtime.Receive(t.Context(), old.conn, []byte(`{"query":"`+query+`"}`))
+		assert.Nil(t, work)
+		require.ErrorIs(t, err, errRetired)
+	}
 	assert.False(t, first.Live())
 }
 
@@ -504,6 +506,22 @@ func TestAPassingConflictKeepsTheClaim(t *testing.T) {
 			assert.Empty(t, alpacon.attempts())
 		})
 	}
+}
+
+// Conflicts from before the approval say nothing about the approved key.
+func TestAnApprovedClaimKeepsItsKey(t *testing.T) {
+	conflict := testRefusal{status: 409, code: "clone_identity_changed"}
+	claim := uuid.NewString()
+	path, owner, candidate := claimedInstallation(t, claim)
+	alpacon := newTestAlpacon(t, owner)
+	alpacon.claims[candidate] = &testClaim{
+		id: claim, state: "ready", target: testTarget, refusals: []testRefusal{conflict, conflict, {}, conflict},
+	}
+	agent := startAgent(t, alpacon, path)
+	require.Eventually(t, func() bool { return len(agent.handoffs()) == 1 || len(alpacon.attempts()) > 0 }, 5*time.Second, time.Millisecond)
+	assert.Empty(t, alpacon.attempts(), "the agent gave up the approved key")
+	require.Len(t, agent.handoffs(), 1)
+	assert.Equal(t, testTarget, agent.handoffs()[0].ServerID)
 }
 
 func TestAFullListOfProposalsEndsWithTheNextAdmission(t *testing.T) {
