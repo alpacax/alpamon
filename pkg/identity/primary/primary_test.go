@@ -804,6 +804,40 @@ func TestSlowWorkDoesNotDelayIdentityMessages(t *testing.T) {
 	}
 }
 
+func TestACloseAfterTheAdmissionIsFollowed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code  int
+		text  string
+		waits []time.Duration
+		stops bool
+	}{
+		"wait":          {closeIdentityWait, "identity_wait 45", seconds(49.5), false},
+		"clone pending": {closeClonePending, "", seconds(60), false},
+		"unbound":       {closeIdentityUnbound, "", seconds(60), false},
+		"retired":       {closeIdentityRetired, "identity_retired", nil, true},
+		"blocked":       {closeCloneBlocked, "clone_blocked", nil, true},
+		"ordinary":      {websocket.CloseTryAgainLater, "identity_authority_unavailable", nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, owner := newInstallation(t)
+			alpacon := newTestAlpacon(t, owner)
+			agent := startAgent(t, alpacon, path)
+			grant := agent.admitted(nil)
+			socket := alpacon.current()
+			require.NoError(t, socket.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(tc.code, tc.text), time.Now().Add(time.Second)))
+			if tc.stops {
+				<-grant.Done()
+				time.Sleep(100 * time.Millisecond)
+				assert.Len(t, alpacon.attempts(), 1)
+			} else {
+				agent.admitted(grant)
+				assert.Len(t, alpacon.attempts(), 2)
+			}
+			assert.Equal(t, tc.waits, agent.waited())
+		})
+	}
+}
+
 // A write that hangs must not keep what was opened under the grant alive.
 func TestAStuckWriteEndsWithTheGrant(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

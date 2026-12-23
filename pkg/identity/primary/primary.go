@@ -83,6 +83,9 @@ type Runtime struct {
 	// discover asks for the state of a claim before the next connection. It is
 	// set when a candidate key exists whose last probe may have opened one.
 	discover bool
+	// closed is the close code of the last admitted connection, if it says how
+	// to go on.
+	closed error
 }
 
 var _ runner.PrimaryLink = (*Runtime)(nil)
@@ -112,6 +115,8 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial runner.DialFunc) (*websocket.Conn, error) {
 	r.retireCurrent(false)
 	refused := 0 // how many keys the server does not accept
+	closed := r.closed
+	r.closed = nil
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -131,9 +136,12 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 			continue
 		}
 		key := binding.Keys[min(refused, len(binding.Keys)-1)]
-		conn, err := r.connect(ctx, binding, key, url, header, dial)
+		err, closed = closed, nil
 		if err == nil {
-			return conn, nil
+			var conn *websocket.Conn
+			if conn, err = r.connect(ctx, binding, key, url, header, dial); err == nil {
+				return conn, nil
+			}
 		}
 		action, wait := classify(err)
 		log.Debug().Err(err).Msg("The protected connection was not admitted.")
@@ -275,6 +283,14 @@ func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fi
 		return errRetired
 	}
 	r.discover = false
+	reply := current.conn.CloseHandler()
+	current.conn.SetCloseHandler(func(code int, text string) error {
+		closed := &websocket.CloseError{Code: code, Text: text}
+		if next, _ := classify(closed); next != actionBackoff {
+			r.closed = closed
+		}
+		return reply(code, text)
+	})
 	safego.Go("identity grant renewal", func() {
 		if err := current.renew(message.grant, sent, admissionLimit); err != nil {
 			log.Warn().Err(err).Msg("Lost the grant of the backhaul connection; reconnecting.")
