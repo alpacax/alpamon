@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,4 +231,13 @@ func TestFilesHostReportAttempts(t *testing.T) {
 	syncServerData(session)
 	check(report{http.MethodPatch, "/api/servers/servers/-/sync/", reachable})
 	require.Equal(t, int32(3), probes.Load())
+}
+
+func TestAgentCapabilitiesNameInstallFileWhereItRuns(t *testing.T) {
+	old := installFileAvailable
+	t.Cleanup(func() { installFileAvailable = old })
+	for _, available := range []bool{true, false} {
+		installFileAvailable = func() bool { return available }
+		assert.Equal(t, available, slices.Contains(agentCapabilities(), "install_file"))
+	}
 }

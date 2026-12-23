@@ -61,7 +61,8 @@ Typical usage:
 After 'register' completes, the agent runs as a system service and operates
 on its own. Other subcommands (archive, extract, ftp, setup, tunnel-daemon)
 are internal workers spawned by the agent itself and are not meant to be
-invoked by users.
+invoked by users. 'install-file' replaces one file with the content of
+another; run it without arguments to see its form.
 
 Run 'alpamon <command> --help' for details. See https://alpacon.io for the
 control plane and https://github.com/alpacax/alpacon-cli for the CLI.`,
