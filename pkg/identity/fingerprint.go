@@ -286,3 +286,20 @@ func fingerprintDigest(salt []byte, dimension string, observation []byte) string
 	mac.Write(observation)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
+
+// SameInstallation is SameHost for what must not move to a copy. Containers on one
+// machine share its firmware, so when the OS installations differ, it is unknown
+// whether a host that looks the same is the same.
+func SameInstallation(a, b Fingerprint) (same, known bool) {
+	if a.OSInstall == "" || b.OSInstall == "" || a.OSInstall == b.OSInstall {
+		return SameHost(a, b)
+	}
+	a.OSInstall, b.OSInstall = "", ""
+	same, known = SameHost(a, b)
+	return false, known && !same
+}
+
+// Recognizable reports whether the fingerprint can tell this host from another.
+func (f Fingerprint) Recognizable() bool {
+	return f.Firmware != "" || f.Cloud != "" || f.OSInstall != ""
+}

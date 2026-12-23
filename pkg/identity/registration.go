@@ -12,9 +12,11 @@ import (
 )
 
 // PendingRegistration is a registration whose result is unknown, or that the
-// agent has not started with. ServerID is empty until the result is known.
+// server has not admitted yet. ServerID is empty until the result is known.
 type PendingRegistration struct {
 	Attempt
+	Name        string
+	Tags        map[string]string
 	Fingerprint Fingerprint
 	ServerID    string
 }
@@ -77,17 +79,23 @@ func (s *Store) PendingRegistration(ctx context.Context, workspaceID string) (Pe
 		return PendingRegistration{}, false, err
 	}
 	defer clear(material)
-	body, fingerprint, err := s.readBody(row, material)
+	registration, err := s.sealed(row, material)
 	if err != nil {
 		return PendingRegistration{}, false, err
 	}
-	if body == nil {
-		return PendingRegistration{}, false, errCorruptStore
-	}
-	clear(body)
-	result.Fingerprint = fingerprint
+	result.Name, result.Tags, result.Fingerprint = registration.Name, registration.Tags, registration.Fingerprint
 	result.Attempt = s.attemptFrom(row.ID, material, true)
 	return result, true, nil
+}
+
+// sealed returns what a sealed attempt registers.
+func (s *Store) sealed(row *ent.IdentityRecord, material []byte) (Registration, error) {
+	body, registration, err := s.readBody(row, material)
+	if err == nil && body == nil {
+		err = errCorruptStore
+	}
+	clear(body)
+	return registration, err
 }
 
 // AbandonRegistration gives up a pending registration. Its record stays, but it
@@ -108,8 +116,7 @@ func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 	})
 }
 
-// FinishRegistration records that the agent started with the bound server, or
-// never will. Until then the registration is pending.
+// FinishRegistration ends a pending registration that the server never admitted.
 func (s *Store) FinishRegistration(ctx context.Context, serverID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

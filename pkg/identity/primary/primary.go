@@ -86,6 +86,8 @@ type Runtime struct {
 	// closed is the close code of the last admitted connection, if it says how
 	// to go on.
 	closed error
+	// host is the last fingerprint that the current Dial took.
+	host *identity.Fingerprint
 }
 
 var _ runner.PrimaryLink = (*Runtime)(nil)
@@ -114,9 +116,11 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 
 func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial runner.DialFunc) (*websocket.Conn, error) {
 	r.retireCurrent(false)
+	r.host = nil
 	refused := 0 // how many keys the server does not accept
 	closed := r.closed
 	r.closed = nil
+	renewed := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -135,13 +139,37 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 			}
 			continue
 		}
-		key := binding.Keys[min(refused, len(binding.Keys)-1)]
+		keys := binding.Keys
+		if binding.Recovery != nil {
+			keys = append(slices.Clip(keys), binding.Recovery.Key)
+		}
+		refused = min(refused, len(keys)-1)
 		err, closed = closed, nil
 		if err == nil {
 			var conn *websocket.Conn
-			if conn, err = r.connect(ctx, binding, key, url, header, dial); err == nil {
+			if conn, err = r.connect(ctx, binding, keys[refused], url, header, dial); err == nil {
 				return conn, nil
 			}
+		}
+		if errors.Is(err, errCopiedRegistration) {
+			log.Error().Msgf("This server was registered on another host, and this disk is a copy of that one. The agent does not connect. "+
+				"To register this host as a new server, run: alpamon register --force --url %s --token <token>", r.config.ServerURL)
+			return nil, halt(ctx)
+		}
+		if errors.Is(err, errCopiedKey) {
+			if renewed {
+				return nil, err
+			}
+			renewed = true
+			if err := r.newRecoveryKey(ctx); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if errors.Is(err, errUnclearHost) {
+			log.Error().Msgf("It is not clear that this host is the one that was registered, so the agent does not connect. It checks again later. "+
+				"To register this host as a new server, run: alpamon register --force --url %s --token <token>", r.config.ServerURL)
+			return nil, err
 		}
 		action, wait := classify(err)
 		log.Debug().Err(err).Msg("The protected connection was not admitted.")
@@ -152,12 +180,21 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 			err = r.claimAfter(ctx, err)
 		case actionNextKey:
 			refused++
-			if refused < len(binding.Keys) {
+			if refused < len(keys) {
 				continue
 			}
 			// The claim may have ended with another server for this installation.
 			r.discover = binding.Candidate != nil
-			return nil, err
+			if binding.Recovery != nil || renewed || r.host == nil || !r.host.Recognizable() {
+				return nil, err
+			}
+			renewed = true
+			if err := r.newRecoveryKey(ctx); err != nil {
+				return nil, err
+			}
+			log.Warn().Msg("Alpacon accepts no key of this host. If this host is the original server, an administrator has to say so in Alpacon. " +
+				"Run 'alpamon identity show-code' on this host for the next step.")
+			continue
 		case actionStop:
 			if binding.Candidate != nil {
 				claimed := r.claimAfter(ctx, err)
@@ -165,6 +202,9 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 					err = claimed
 					break
 				}
+			}
+			if err := r.config.Store.DropRecoveryKey(ctx, r.config.ServerID); err != nil {
+				log.Warn().Err(err).Msg("Failed to drop the recovery key.")
 			}
 			log.Error().Err(err).Msg("Alpacon ended the use of this server identity. The agent stops reconnecting.")
 			return nil, halt(ctx)
@@ -176,6 +216,33 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 			return nil, err
 		}
 	}
+}
+
+// checkHost refuses to connect with a registration or a recovery key that came to
+// this host on a copied disk.
+func checkHost(binding identity.Binding, key identity.Key, host identity.Fingerprint) error {
+	if binding.RegisteredOn != nil {
+		if same, known := identity.SameInstallation(*binding.RegisteredOn, host); !known {
+			return errUnclearHost
+		} else if !same {
+			return errCopiedRegistration
+		}
+	}
+	if binding.Recovery != nil && key.PublicKey == binding.Recovery.PublicKey {
+		if same, _ := identity.SameInstallation(binding.Recovery.Host, host); !same {
+			return errCopiedKey
+		}
+	}
+	return nil
+}
+
+// newRecoveryKey saves a key that only this host uses. The server accepts it once
+// an administrator entered it for the original server.
+func (r *Runtime) newRecoveryKey(ctx context.Context) error {
+	if err := r.config.Store.NewRecoveryKey(ctx, r.config.ServerID, *r.host); err != nil {
+		return fmt.Errorf("save the recovery key: %w", err)
+	}
+	return nil
 }
 
 // connect opens one connection with key. It returns only an admitted one.
@@ -192,7 +259,15 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 	if err != nil {
 		return nil, err
 	}
-	proof, err := r.prove(ctx, binding, key, issued, "connect", http.MethodGet, connectPath)
+	host, err := r.config.Fingerprint(ctx, issued.salt, binding.SkipCloud)
+	if err != nil {
+		return nil, err
+	}
+	r.host = &host
+	if err := checkHost(binding, key, host); err != nil {
+		return nil, err
+	}
+	proof, err := prove(ctx, binding, key, host, issued, "connect", http.MethodGet, connectPath)
 	if err != nil {
 		return nil, err
 	}
@@ -312,6 +387,10 @@ func (r *Runtime) answerOverlap(ctx context.Context, current *link, data members
 	}
 	if probe.Key, err = wireKey(key); err != nil {
 		return err
+	}
+	// Another host is connected, so Alpacon takes a key that connects now for a copy's.
+	if err := r.config.Store.DropRecoveryKey(ctx, r.config.ServerID); err != nil {
+		return fmt.Errorf("drop the recovery key: %w", err)
 	}
 	r.discover = true
 	return current.write(frame("overlap_ack", probe), agentlease.Earlier(deadline, agentlease.Now().Add(writeLimit)), nil)

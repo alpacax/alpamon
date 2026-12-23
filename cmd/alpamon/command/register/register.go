@@ -22,6 +22,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
@@ -188,14 +189,18 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// 1. Reject a re-register when a live config already exists (skipped under
 	// --force, which intentionally replaces an existing registration). An earlier
-	// run that stopped before the first start only has that start left.
-	if !force {
-		if server, found := neverStarted(cmd.Context()); found {
-			if err := checkRegisteredHere(cmd.Context(), server); err != nil {
-				return err
-			}
-			return startRegistered(server)
+	// run that stopped before the first connection only has the start left, also
+	// with --force: another registration would leave its server behind.
+	if server, found := neverStarted(cmd.Context()); found {
+		kept, err := checkRegisteredHere(cmd.Context(), server)
+		if err == nil {
+			return startRegistered(cmd, server, kept)
 		}
+		if !force {
+			return err
+		}
+	}
+	if !force {
 		if err := ensureNotAlreadyRegistered(); err != nil {
 			return err
 		}
@@ -235,6 +240,19 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// start is recoverable, and tearing it down would be hostile).
 	var rollbacks []func() error
 	committed := false
+	ctx := cmd.Context()
+	if protected != nil {
+		var release context.CancelFunc
+		ctx, release = untilSignal(ctx)
+		defer release()
+		// Also with --no-rollback: that is about what this run leaves behind, and the
+		// agent ran before it.
+		defer func() {
+			if !committed {
+				protected.restart(ctx)
+			}
+		}()
+	}
 	defer func() {
 		if committed || noRollback {
 			return
@@ -255,18 +273,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	var resp *RegisterResponse
 	if protected != nil {
 		keepPrior = true
-		defer protected.close()
-		rollbacks = append(rollbacks, func() error {
-			protected.close()
-			if protected.stopped && oldConf != nil {
-				return startServiceFn()
-			}
-			return nil
-		})
-		if err := protected.open(cmd.Context()); err != nil {
-			return err
+		if err = protected.open(ctx); err == nil {
+			resp, err = protected.create(ctx, reqBody, priorReg)
 		}
-		resp, err = protected.create(cmd.Context(), reqBody, priorReg)
+		if err != nil && ctx.Err() != nil {
+			err = errors.New("the registration was interrupted; run the same command again to finish it")
+		}
 	} else {
 		resp, err = sendRegisterRequest(reqBody)
 	}
@@ -329,28 +341,41 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	// 9. Start service
-	startRegisteredService()
+	startRegisteredService(ctx)
 
 	// 10. Success message
 	printRegisterSuccess(resp)
 	return nil
 }
 
-func startRegisteredService() {
+func startRegisteredService(ctx context.Context) {
 	fmt.Println("\nStarting alpamon service...")
-	if err := startServiceFn(); err != nil {
+	if err := startStopped(ctx); err != nil {
 		fmt.Printf("Warning: Failed to start service: %v\n", err)
 		printManualStartHint()
 	}
 }
 
 // startRegistered ends an earlier run that wrote the configuration and stopped.
-func startRegistered(server *config.ServerConfig) error {
+func startRegistered(cmd *cobra.Command, server *config.ServerConfig, kept identity.PendingRegistration) error {
+	ctx, release := untilSignal(cmd.Context())
+	defer release()
 	if err := sudopolicy.RevokeWriter(localSudoPolicyPath, policyRetryPath); err != nil {
 		return fmt.Errorf("retire previous registration's sudo policy writer: %w", err)
 	}
-	fmt.Println("An earlier run registered this server and did not start it.")
-	startRegisteredService()
+	fmt.Println("An earlier run registered this server, and it has not connected yet. To register a new server instead, run 'alpamon unregister' first.")
+	name := kept.Name
+	if serverName != "" {
+		name = normalizeServerName(serverName)
+	}
+	printKept(kept, name, mergeCloudAndUserTags(kept.Tags, tags))
+	if force {
+		// The agent may still run with an earlier configuration.
+		if err := stopServiceFn(); err != nil {
+			fmt.Printf("Warning: failed to stop the previous service: %v\n", err)
+		}
+	}
+	startRegisteredService(ctx)
 	printRegisterSuccess(&RegisterResponse{ID: server.ID})
 	return nil
 }

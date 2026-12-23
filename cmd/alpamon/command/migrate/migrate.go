@@ -40,6 +40,8 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/db"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -69,6 +71,7 @@ var (
 
 	// Test seam mirroring register's: no side effect, and it lets a detection failure be injected on any host.
 	detectPlatformFn = utils.DetectRegistrationPlatform
+	identityPathFn   = db.Path
 )
 
 // Cmd is the migrate subcommand exported for registration in root.go.
@@ -116,6 +119,29 @@ func init() {
 	_ = Cmd.MarkFlagRequired("token")
 }
 
+// refuseProtected keeps a server that has an installation key where it is. The key
+// belongs to its workspace, and the other one would register the host without it.
+func refuseProtected(ctx context.Context, current *config.ServerConfig) error {
+	path, err := identityPathFn()
+	if err != nil {
+		return err
+	}
+	view, err := identity.OpenView(path)
+	if err != nil {
+		return fmt.Errorf("read the identity of this installation: %w", err)
+	}
+	protected, err := view.Protected(ctx, current.ID)
+	if err := errors.Join(err, view.Close()); err != nil {
+		return fmt.Errorf("read the identity of this installation: %w", err)
+	}
+	if protected {
+		return fmt.Errorf("this server is registered with an installation key, which belongs to %s, so it cannot migrate; "+
+			"to register this host in the other workspace as a new server, run: alpamon register --force --url %s --token <token>",
+			current.URL, newURL)
+	}
+	return nil
+}
+
 func runMigrate(cmd *cobra.Command, _ []string) error {
 	if !utils.HasSystemd() {
 		return errors.New(
@@ -158,6 +184,9 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("already pointed at %s; nothing to migrate", current.URL)
 	}
 	oldURL := current.URL
+	if err := refuseProtected(cmd.Context(), current); err != nil {
+		return err
+	}
 
 	// Pick the server name in this priority order:
 	//   1. --name <X>             (operator override; honored as-is)

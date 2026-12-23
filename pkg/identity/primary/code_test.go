@@ -62,7 +62,8 @@ func TestACodeIsShownOnlyAfterItWasAccepted(t *testing.T) {
 		"shared key":         {true, testClaim{state: "pending", conflict: true}, Claim{State: "pending"}, false, nil},
 		"decided":            {true, testClaim{state: "ready", target: testTarget}, Claim{State: "ready"}, false, nil},
 		"blocked":            {false, testClaim{state: "blocked"}, Claim{State: "blocked"}, false, nil},
-		"unknown":            {true, testClaim{refusals: []testRefusal{{status: http.StatusNotFound}}}, Claim{}, false, ErrNoClaim},
+		"unknown":            {true, testClaim{refusals: []testRefusal{{status: http.StatusNotFound, code: "api_not_found"}}}, Claim{}, false, ErrNoClaim},
+		"not found by proxy": {true, testClaim{refusals: []testRefusal{{status: http.StatusNotFound}}}, Claim{}, false, errors.New("refused")},
 		"server unavailable": {true, testClaim{state: "pending", refusals: []testRefusal{{status: http.StatusServiceUnavailable}}}, Claim{}, false, errors.New("refused")},
 	} {
 		t.Run(name, func(t *testing.T) {

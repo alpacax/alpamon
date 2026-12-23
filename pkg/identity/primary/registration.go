@@ -57,6 +57,9 @@ type RefusedError struct {
 	Body       []byte
 	// Ended means that the attempt can never succeed.
 	Ended bool
+	// Unsure means that an earlier send of the attempt had no clear answer, so its
+	// server may exist.
+	Unsure bool
 }
 
 func (e *RefusedError) Error() string {
@@ -102,7 +105,8 @@ func (r *Registrar) Workspace(ctx context.Context) (*Workspace, error) {
 
 // Register sends a sealed attempt until the server answers clearly. It repeats
 // the same bytes each time, so a lost answer never leads to a second server.
-func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspace *Workspace, attempt identity.Attempt) (Registered, error) {
+// unsure tells that an earlier run may have sent it.
+func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspace *Workspace, attempt identity.Attempt, unsure bool) (Registered, error) {
 	body, err := store.RegistrationBody(ctx, attempt.ID)
 	if err != nil {
 		return Registered{}, err
@@ -139,12 +143,21 @@ func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspa
 			agentlease.ProofHeader:     proof,
 		}, body)
 		if err != nil {
+			unsure = true
 			return err
 		}
 		if resp.StatusCode != http.StatusCreated {
-			return refuse(resp, reply, true)
+			err := refuse(resp, reply, true)
+			if refusal, ok := errors.AsType[*RefusedError](err); ok {
+				refusal.Unsure, refusal.Ended = unsure, refusal.Ended && !unsure
+			} else if status := resp.StatusCode; status >= 500 || status < 300 || status == http.StatusRequestTimeout {
+				unsure = true
+			}
+			return err
 		}
-		result, err = parseRegistered(reply)
+		if result, err = parseRegistered(reply); err != nil {
+			unsure = true
+		}
 		return err
 	})
 	return result, err

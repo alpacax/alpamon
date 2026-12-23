@@ -9,13 +9,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,21 +58,45 @@ type identityServer struct {
 func newIdentityServer(t *testing.T) *identityServer {
 	t.Helper()
 	s := &identityServer{t: t, salt: make([]byte, 32), challenges: map[string][2]string{}, servers: map[string]*storedServer{}}
-	server := httptest.NewServer(s)
+	server := httptest.NewTLSServer(s)
 	withRecoveryTestEnv(t, func(http.ResponseWriter, *http.Request) { t.Error("the request went to another server") })
 	t.Cleanup(server.Close)
 	serverURL = server.URL
+	caCert = filepath.Join(t.TempDir(), "ca.pem")
+	authority := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	require.NoError(t, os.WriteFile(caCert, authority, 0o600))
 	previous := collectFingerprintFn
 	t.Cleanup(func() { collectFingerprintFn = previous })
 	onHost("host-a")
 	return s
 }
 
-func onHost(id string) {
-	collectFingerprintFn = func(context.Context, []byte, bool) (identity.Fingerprint, error) {
-		digest := sha256.Sum256([]byte(id))
-		return identity.Fingerprint{Version: 1, Platform: "linux", OSInstall: base64.RawURLEncoding.EncodeToString(digest[:])}, nil
+func onHost(id string) { inContainer(id, id) }
+
+// inContainer runs register in one of several OS installations on a machine.
+func inContainer(machine, id string) {
+	digest := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return base64.RawURLEncoding.EncodeToString(sum[:])
 	}
+	collectFingerprintFn = func(context.Context, []byte, bool) (identity.Fingerprint, error) {
+		return identity.Fingerprint{Version: 1, Platform: "linux", Firmware: digest(machine), OSInstall: digest(id)}, nil
+	}
+}
+
+// outputOf returns what run prints for the operator.
+func outputOf(t *testing.T, run func()) string {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "output")
+	require.NoError(t, err)
+	defer func() { _ = file.Close() }()
+	stdout := os.Stdout
+	os.Stdout = file
+	defer func() { os.Stdout = stdout }()
+	run()
+	text, err := os.ReadFile(file.Name())
+	require.NoError(t, err)
+	return string(text)
 }
 
 func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -210,6 +238,7 @@ func assertProtected(t *testing.T, server *storedServer) {
 }
 
 // startsAgent stands in for the service, which needs the store that register had.
+// The server admits its first connection.
 func startsAgent(t *testing.T) *int {
 	t.Helper()
 	started := 0
@@ -221,7 +250,11 @@ func startsAgent(t *testing.T) *int {
 		store, err := identity.OpenAt(t.Context(), path)
 		require.NoError(t, err, "register still holds the store")
 		started++
-		return errors.Join(store.FinishRegistration(t.Context(), conf.ID), store.Close())
+		bound, err := store.Binding(t.Context(), conf.ID)
+		if err == nil {
+			err = store.AcceptKey(t.Context(), conf.ID, bound.Keys[0])
+		}
+		return errors.Join(err, store.Close())
 	}
 	return &started
 }
@@ -290,8 +323,15 @@ func TestALostAnswerNeverMakesASecondServer(t *testing.T) {
 	assert.Equal(t, server.bodies[0], server.bodies[1])
 }
 
-// Each step can be the last one of a run. The next run ends with the same server.
+// Each step can be the last one of a run. The next run ends with the same server,
+// also when it is a --force again.
 func TestTheNextRunFinishesARegistration(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", again), func(t *testing.T) { testTheNextRun(t, again) })
+	}
+}
+
+func testTheNextRun(t *testing.T, again bool) {
 	for name, stop := range map[string]func(t *testing.T, server *identityServer, cancel func()){
 		"after the server was created": func(_ *testing.T, server *identityServer, cancel func()) {
 			server.answer, server.after = func(w http.ResponseWriter) { cancel(); drop(w) }, true
@@ -321,7 +361,7 @@ func TestTheNextRunFinishesARegistration(t *testing.T) {
 			}()
 			created := server.only()
 			assert.Zero(t, *started)
-			writeConfigFileFn, noRollback = writeConfigFile, false
+			writeConfigFileFn, noRollback, force = writeConfigFile, false, again
 			require.NoError(t, runRegister(testCmd(), nil))
 			assert.Same(t, created, server.only())
 			assertProtected(t, created)
@@ -355,6 +395,201 @@ func TestARefusalEndsOnlyAnAttemptThatCannotSucceed(t *testing.T) {
 			assert.Equal(t, tc.again, server.bodies[0] == server.bodies[1])
 		})
 	}
+}
+
+func TestARegistrationWithAKeyNeedsVerifiedTLS(t *testing.T) {
+	server := newIdentityServer(t)
+	sslVerify = false
+	require.ErrorContains(t, runRegister(testCmd(), nil), "verified TLS connection")
+	sslVerify = true
+	plain := httptest.NewServer(server)
+	defer plain.Close()
+	serverURL = plain.URL
+	require.ErrorContains(t, runRegister(testCmd(), nil), "use an https:// URL")
+	assert.Empty(t, server.bodies)
+}
+
+// The server may exist after a try without an answer, whatever comes next.
+func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		for _, giveUp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d force=%t", status, giveUp), func(t *testing.T) {
+				server := newIdentityServer(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				server.answer, server.after = func(w http.ResponseWriter) { cancel(); drop(w) }, true
+				cmd := testCmd()
+				cmd.SetContext(ctx)
+				require.Error(t, runRegister(cmd, nil))
+				created := server.only()
+
+				server.answer, server.after = func(w http.ResponseWriter) { w.WriteHeader(status) }, false
+				force = giveUp
+				message := map[bool]string{false: "with the token of that try", true: "was given up"}[giveUp]
+				require.ErrorContains(t, runRegister(testCmd(), nil), message)
+				force = false
+				require.NoError(t, runRegister(testCmd(), nil))
+				if giveUp {
+					assert.Len(t, server.servers, 2)
+					return
+				}
+				assertProtected(t, created)
+				assert.Same(t, created, server.only())
+			})
+		}
+	}
+}
+
+// While the agent is stopped, no signal may end the command before the agent runs
+// again. A Websh session gets a hangup when the agent stops.
+func TestASignalNeverLeavesTheAgentStopped(t *testing.T) {
+	for _, sent := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		for _, keep := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v no-rollback=%t", sent, keep), func(t *testing.T) {
+				server := newIdentityServer(t)
+				startsAgent(t)
+				require.NoError(t, runRegister(testCmd(), nil))
+				first := server.only()
+				path, _ := identityPathFn()
+				running, err := identity.OpenAt(t.Context(), path)
+				require.NoError(t, err)
+				stopServiceFn = func() error {
+					require.NoError(t, running.Close())
+					require.NoError(t, syscall.Kill(os.Getpid(), sent))
+					time.Sleep(200 * time.Millisecond)
+					return nil
+				}
+				starts := 0
+				startServiceFn = func() error {
+					if starts++; starts == 1 {
+						return errors.New("the signal ended this as well")
+					}
+					return nil
+				}
+				force, noRollback = true, keep
+				require.ErrorContains(t, runRegister(testCmd(), nil), "interrupted; run the same command again")
+				assert.Equal(t, 2, starts)
+				assertProtected(t, first)
+				assert.Len(t, server.bodies, 1, "nothing is registered after the signal")
+			})
+		}
+	}
+}
+
+func TestAFailureStartsTheAgentAgainWithoutRollback(t *testing.T) {
+	server := newIdentityServer(t)
+	started := startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	path, _ := identityPathFn()
+	running, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	stopServiceFn = running.Close
+	force, noRollback = true, true
+	server.answer = func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }
+	require.Error(t, runRegister(testCmd(), nil))
+	assert.Equal(t, 2, *started)
+}
+
+// Containers on one machine share its firmware.
+func TestAnotherContainerNeverTakesARegistration(t *testing.T) {
+	for name, stop := range map[string]func(){
+		"not configured": func() { writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") } },
+		"never started":  func() { startServiceFn = func() error { return errors.New("no service manager") } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			inContainer("machine", "first")
+			stop()
+			_ = runRegister(testCmd(), nil)
+			source := server.only()
+			writeConfigFileFn = writeConfigFile
+			started := startsAgent(t)
+
+			inContainer("machine", "second")
+			require.ErrorContains(t, runRegister(testCmd(), nil), "use --force to register this host as a new server")
+			assert.Zero(t, *started)
+			force = true
+			require.NoError(t, runRegister(testCmd(), nil))
+			conf, err := config.ReadServer(configPath)
+			require.NoError(t, err)
+			assert.NotEqual(t, source.id, conf.ID)
+			assert.Len(t, server.servers, 2)
+		})
+	}
+}
+
+func TestARerunTellsWhatTheEarlierRunRegistered(t *testing.T) {
+	const kept = "registered the name web-1 and the tags env=prod, role=web, and the server keeps them"
+	for name, stop := range map[string]func(){
+		"not configured": func() { writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") } },
+		"never started":  func() { startServiceFn = func() error { return errors.New("no service manager") } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			newIdentityServer(t)
+			serverName, tags = "web-1", map[string]string{"role": "web", "env": "prod"}
+			stop()
+			_ = runRegister(testCmd(), nil)
+			assert.NotContains(t, outputOf(t, func() { _ = runRegister(testCmd(), nil) }), kept)
+			serverName = "web-2"
+			assert.Contains(t, outputOf(t, func() { _ = runRegister(testCmd(), nil) }), kept)
+			serverName, tags = "web-1", map[string]string{"role": "db"}
+			assert.Contains(t, outputOf(t, func() { _ = runRegister(testCmd(), nil) }), kept)
+		})
+	}
+}
+
+func TestUnregisterLeavesAProtectedServerInTheConsole(t *testing.T) {
+	server := newIdentityServer(t)
+	startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	id := server.only().id
+	text := outputOf(t, func() { require.NoError(t, runUnregister(testCmd(), nil)) })
+	assert.Contains(t, text, "Server "+id+" stays in Alpacon; remove it there.")
+	assert.NotContains(t, text, "best-effort")
+	assert.Empty(t, server.deleted, "the server refuses this request")
+	assert.NoFileExists(t, configPath)
+}
+
+// The reader may sit at a copy, so the host comes before the key.
+func TestShowCodeOfAServerThatAcceptsNoKey(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := effectiveUID
+	t.Cleanup(func() { effectiveUID = previous })
+	effectiveUID = func() int { return 0 }
+	startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	id := server.only().id
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	show := func() string {
+		var out strings.Builder
+		require.NoError(t, showCode(t.Context(), &out))
+		return out.String()
+	}
+	assert.NotContains(t, show(), "original server")
+
+	host, err := collectFingerprintFn(t.Context(), nil, true)
+	require.NoError(t, err)
+	require.NoError(t, store.NewRecoveryKey(t.Context(), id, host))
+	bound, err := store.Binding(t.Context(), id)
+	require.NoError(t, err)
+	key, text := bound.Recovery.PublicKey, show()
+	name, err := os.Hostname()
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(text, "This host is "+name+", with the IP address 127.0.0.1.\n"), text)
+	assert.Less(t, strings.Index(text, "only if this is the original server"), strings.Index(text, key))
+
+	onHost("host-b")
+	text = show()
+	assert.NotContains(t, text, key, "a copy must not show the key of its source")
+	assert.Contains(t, text, "no key of its own yet")
+	server.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+	var out strings.Builder
+	require.ErrorContains(t, showCode(t.Context(), &out), "the key is not shown")
+	assert.Empty(t, out.String())
 }
 
 func TestForceGivesUpAKeyInUse(t *testing.T) {

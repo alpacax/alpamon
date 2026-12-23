@@ -86,8 +86,8 @@ func TestOnlyABoundServerIsProtected(t *testing.T) {
 	assert.True(t, agentlease.Agent.Protected())
 }
 
-// The first start ends the registration. Before it, register can finish it again.
-func TestTheFirstStartEndsTheRegistration(t *testing.T) {
+// Only an admission ends the registration. A copy can start before its source does.
+func TestAStartDoesNotEndTheRegistration(t *testing.T) {
 	server, workspace := uuid.NewString(), uuid.NewString()
 	store, settings := protectFixture(t, server)
 	attempt, err := store.NewRegistration(t.Context())
@@ -105,7 +105,7 @@ func TestTheFirstStartEndsTheRegistration(t *testing.T) {
 	assert.True(t, protected)
 	_, pending, err = store.PendingRegistration(t.Context(), workspace)
 	require.NoError(t, err)
-	assert.False(t, pending)
+	assert.True(t, pending)
 }
 
 func TestAnUnreadableBindingStopsTheStart(t *testing.T) {

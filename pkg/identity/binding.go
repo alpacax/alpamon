@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
+	"github.com/google/uuid"
 )
 
 // maxProposals bounds the keys kept between two admissions.
@@ -40,10 +42,22 @@ type Binding struct {
 	// connection. It only recovers a claim and never opens a connection.
 	Candidate *Key
 	CaseID    string
+	// RegisteredOn is the host that registered the server, until the first admission.
+	// Another host must not connect with a registration that it copied.
+	RegisteredOn *Fingerprint
+	// Recovery is set after the server refused every other key. The server accepts
+	// it only once an administrator entered it as the key of the original server.
+	Recovery *RecoveryKey
 	// Activating is set once the claim was approved and this installation began to
 	// take over its server. The candidate key must stay then.
 	Activating bool
 	SkipCloud  bool
+}
+
+// RecoveryKey is a key with the host that made it. No other host may use it.
+type RecoveryKey struct {
+	Key
+	Host Fingerprint
 }
 
 // Handoff is the server and credential that an approved claim gave to this
@@ -58,8 +72,8 @@ type Handoff struct {
 }
 
 // BindRegistration completes a sealed registration and binds its key to the
-// server that it created. FinishRegistration follows once the agent starts with
-// that server. A retry with the same result changes nothing.
+// server that it created. The registration stays pending until AcceptKey. A retry
+// with the same result changes nothing.
 func (s *Store) BindRegistration(ctx context.Context, attempt, workspaceID, serverID string, skipCloud bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,6 +136,31 @@ func (s *Store) Binding(ctx context.Context, serverID string) (Binding, error) {
 			return Binding{}, err
 		}
 		result.Candidate = &key
+	}
+	if row.RecoveryRecord != "" {
+		result.Recovery = &RecoveryKey{}
+		if result.Recovery.Key, err = s.recordKey(ctx, row.RecoveryRecord); err != nil {
+			return Binding{}, err
+		}
+		if err := json.Unmarshal([]byte(row.RecoveryHost), &result.Recovery.Host); err != nil {
+			return Binding{}, errors.Join(errCorruptStore, err)
+		}
+	}
+	if row.Unconfigured {
+		record, err := s.client.IdentityRecord.Get(ctx, row.ActiveRecord)
+		if err != nil {
+			return Binding{}, errors.Join(errCorruptStore, err)
+		}
+		material, err := s.readMaterial(record)
+		if err != nil {
+			return Binding{}, err
+		}
+		defer clear(material)
+		registration, err := s.sealed(record, material)
+		if err != nil {
+			return Binding{}, err
+		}
+		result.RegisteredOn = &registration.Fingerprint
 	}
 	if row.CaseID != "" {
 		result.Activating, err = s.client.IdentityRecord.Query().Where(identityrecord.ScopeEQ("handoff/" + row.CaseID)).Exist(ctx)
@@ -190,8 +229,44 @@ func (s *Store) ProposeCandidate(ctx context.Context, serverID, probe string) (K
 	return key, nil
 }
 
+// NewRecoveryKey saves a new recovery key of this host in place of an earlier one.
+func (s *Store) NewRecoveryKey(ctx context.Context, serverID string, host Fingerprint) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, err := s.binding(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	fingerprint, err := json.Marshal(host)
+	if err != nil {
+		return err
+	}
+	record, _, err := s.prepareKey(ctx, "recovery/"+uuid.NewString())
+	if err != nil {
+		return err
+	}
+	if err := row.Update().SetRecoveryRecord(record).SetRecoveryHost(string(fingerprint)).Exec(ctx); err != nil {
+		return fmt.Errorf("commit recovery key: %w", err)
+	}
+	return s.purge(ctx)
+}
+
+// DropRecoveryKey forgets the recovery key, if there is one.
+func (s *Store) DropRecoveryKey(ctx context.Context, serverID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, err := s.binding(ctx, serverID)
+	if err != nil || row.RecoveryRecord == "" {
+		return err
+	}
+	if err := row.Update().ClearRecoveryRecord().ClearRecoveryHost().Exec(ctx); err != nil {
+		return err
+	}
+	return s.purge(ctx)
+}
+
 // AcceptKey records that the server admitted key. It becomes the active key in
-// the same write that ends every proposal and claim. Until that write
+// the same write that ends the registration, every proposal and every claim. Until that write
 // commits, all the keys stay and the next connection tries them again.
 func (s *Store) AcceptKey(ctx context.Context, serverID string, key Key) error {
 	s.mu.Lock()
@@ -200,15 +275,15 @@ func (s *Store) AcceptKey(ctx context.Context, serverID string, key Key) error {
 	if err != nil {
 		return err
 	}
-	if key.store != s || (key.recordID != row.ActiveRecord && !slices.Contains(row.ProposedRecords, key.recordID)) {
+	if key.store != s || (key.recordID != row.ActiveRecord && key.recordID != row.RecoveryRecord && !slices.Contains(row.ProposedRecords, key.recordID)) {
 		return errors.New("the admitted key is not one of this server")
 	}
 	if key.recordID == row.ActiveRecord && len(row.ProposedRecords) == 0 && row.CandidateRecord == "" &&
-		row.CaseID == "" {
+		row.CaseID == "" && row.RecoveryRecord == "" && !row.Unconfigured {
 		return nil
 	}
 	err = row.Update().SetActiveRecord(key.recordID).SetProposedRecords([]string{}).
-		ClearCandidateRecord().ClearCaseID().Exec(ctx)
+		ClearCandidateRecord().ClearCaseID().ClearRecoveryRecord().ClearRecoveryHost().SetUnconfigured(false).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("commit admitted key: %w", err)
 	}
@@ -270,7 +345,8 @@ func (s *Store) CommitHandoff(ctx context.Context, serverURL, sourceID, targetID
 		return fmt.Errorf("read handoff secret: %w", err)
 	}
 	return s.inTx(ctx, func(tx *ent.Tx) error {
-		source := tx.IdentityBinding.UpdateOneID(sourceID).SetProposedRecords([]string{}).ClearCandidateRecord().ClearCaseID()
+		source := tx.IdentityBinding.UpdateOneID(sourceID).SetProposedRecords([]string{}).ClearCandidateRecord().ClearCaseID().
+			ClearRecoveryRecord().ClearRecoveryHost().SetUnconfigured(false)
 		if targetID == sourceID {
 			source.SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID).SetHandoffURL(serverURL).SetHandoffSource(sourceID)
 		} else {
@@ -420,7 +496,7 @@ func (s *Store) purge(ctx context.Context) error {
 	}
 	used := make(map[string]bool)
 	for _, row := range bindings {
-		for _, record := range append(row.ProposedRecords, row.ActiveRecord, row.CandidateRecord, row.SecretRecord) {
+		for _, record := range append(row.ProposedRecords, row.ActiveRecord, row.CandidateRecord, row.SecretRecord, row.RecoveryRecord) {
 			used[record] = true
 		}
 		// The secret of an activation whose reply was lost has to be sent again.
@@ -432,7 +508,7 @@ func (s *Store) purge(ctx context.Context) error {
 	}
 	for _, row := range records {
 		kind, _, _ := strings.Cut(row.Scope, "/")
-		if (kind != "incumbent" && kind != "candidate" && kind != "handoff") || used[row.ID] || used[row.Scope] {
+		if (kind != "incumbent" && kind != "candidate" && kind != "handoff" && kind != "recovery") || used[row.ID] || used[row.Scope] {
 			continue
 		}
 		if err := s.discard(ctx, row); err != nil {

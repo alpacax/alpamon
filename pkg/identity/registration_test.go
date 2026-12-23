@@ -165,6 +165,68 @@ func TestSameHost(t *testing.T) {
 	}
 }
 
+// Containers on one machine share its firmware, so nothing may move between them.
+func TestAnotherOSInstallationIsNeverTheSame(t *testing.T) {
+	for name, tc := range map[string]struct {
+		a, b        Fingerprint
+		same, known bool
+	}{
+		"the same host":            {Fingerprint{Firmware: "f", OSInstall: "x"}, Fingerprint{Firmware: "f", OSInstall: "x"}, true, true},
+		"another container":        {Fingerprint{Firmware: "f", OSInstall: "x"}, Fingerprint{Firmware: "f", OSInstall: "y"}, false, false},
+		"container without a UUID": {Fingerprint{OSInstall: "x"}, Fingerprint{OSInstall: "y"}, false, false},
+		"container in the cloud":   {Fingerprint{Cloud: "c", OSInstall: "x"}, Fingerprint{Cloud: "c", OSInstall: "y"}, false, false},
+		"another machine":          {Fingerprint{Firmware: "f", OSInstall: "x"}, Fingerprint{Firmware: "g", OSInstall: "y"}, false, true},
+		"an image of the machine":  {Fingerprint{Firmware: "f", OSInstall: "x"}, Fingerprint{Firmware: "g", OSInstall: "x"}, false, true},
+		"no OS installation ID":    {Fingerprint{Firmware: "f", OSInstall: "x"}, Fingerprint{Firmware: "f"}, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, pair := range [][2]Fingerprint{{tc.a, tc.b}, {tc.b, tc.a}} {
+				same, known := SameInstallation(pair[0], pair[1])
+				assert.Equal(t, tc.same, same)
+				assert.Equal(t, tc.known, known)
+			}
+		})
+	}
+}
+
+func TestARecoveryKeyBecomesTheOnlyKey(t *testing.T) {
+	store, path := boundStore(t)
+	host := Fingerprint{Version: 1, Platform: "linux", Firmware: strings.Repeat("A", 43)}
+	for range 2 {
+		require.NoError(t, store.NewRecoveryKey(t.Context(), testServer, host))
+	}
+	require.NoError(t, store.Close())
+	store, err := OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	require.NotNil(t, binding.Recovery)
+	assert.Equal(t, host, binding.Recovery.Host)
+	require.NotNil(t, binding.RegisteredOn)
+	assert.NotContains(t, binding.Keys, binding.Recovery.Key)
+	keys := func() int {
+		entries, err := os.ReadDir(filepath.Join(filepath.Dir(path), materialDirName))
+		require.NoError(t, err)
+		return len(entries)
+	}
+	kept := keys()
+
+	require.NoError(t, store.AcceptKey(t.Context(), testServer, binding.Recovery.Key))
+	accepted, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	require.Len(t, accepted.Keys, 1)
+	assert.Equal(t, binding.Recovery.PublicKey, accepted.Keys[0].PublicKey)
+	assert.Nil(t, accepted.Recovery)
+	assert.Nil(t, accepted.RegisteredOn)
+	require.NoError(t, store.NewRecoveryKey(t.Context(), testServer, host))
+	require.NoError(t, store.DropRecoveryKey(t.Context(), testServer))
+	accepted, err = store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.Nil(t, accepted.Recovery)
+	assert.Equal(t, kept, keys(), "a replaced or dropped key is deleted")
+}
+
 func TestAViewReadsBesideTheDaemon(t *testing.T) {
 	store, path := boundStore(t)
 	candidate, err := store.ProposeCandidate(t.Context(), testServer, testAssignment)

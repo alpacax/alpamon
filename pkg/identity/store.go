@@ -50,7 +50,7 @@ func (k Key) SignProof(ctx context.Context, proof Proof) (string, error) {
 			if !isRegistrationScope(row.Scope) || row.State != identityrecord.StateSealed || proof.SubjectID != row.ID {
 				return "", errors.New("proof does not match a sealed registration attempt")
 			}
-			body, fingerprint, err := k.store.readBody(row, material)
+			body, registration, err := k.store.readBody(row, material)
 			if err != nil {
 				return "", err
 			}
@@ -58,7 +58,7 @@ func (k Key) SignProof(ctx context.Context, proof Proof) (string, error) {
 			if proof.RegistrationBody != nil && !bytes.Equal(proof.RegistrationBody, body) {
 				return "", errors.New("proof body differs from the registration journal")
 			}
-			proof.Fingerprint = fingerprint
+			proof.Fingerprint = registration.Fingerprint
 			proof.RegistrationBody = body
 		}
 		return proof.Sign(private)
@@ -518,24 +518,24 @@ func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
 	return material, nil
 }
 
-func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fingerprint, error) {
+func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Registration, error) {
 	blob, err := readProtected(s.files, row.ID+".body", maxRegistrationBody+sha256.Size)
 	if errors.Is(err, os.ErrNotExist) && row.State != identityrecord.StateSealed {
-		return nil, Fingerprint{}, nil
+		return nil, Registration{}, nil
 	}
 	if errors.Is(err, errProtectedOwnerMismatch) {
-		return nil, Fingerprint{}, err
+		return nil, Registration{}, err
 	}
 	if err != nil || len(blob) <= sha256.Size || !isRegistrationScope(row.Scope) || row.State == identityrecord.StateReserved {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
 	body, checksum := blob[:len(blob)-sha256.Size], blob[len(blob)-sha256.Size:]
 	digest := sha256.Sum256(body)
 	if !bytes.Equal(digest[:], checksum) ||
 		(row.State == identityrecord.StateSealed && !bytes.Equal(digest[:], row.BodyDigest)) {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
 	var stored registrationBody
 	err = json.Unmarshal(body, &stored)
@@ -544,9 +544,11 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 		stored.Fingerprint.Version != 1 || stored.Name == "" || stored.Tags == nil ||
 		!validRegistrationIntent(stored.Intent) || !matchesRegistrationSecret(stored.ProspectiveSecret, material) {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
-	return body, stored.Fingerprint, nil
+	return body, Registration{
+		Name: stored.Name, Platform: stored.Platform, Tags: stored.Tags, Fingerprint: stored.Fingerprint, Intent: stored.Intent,
+	}, nil
 }
 
 func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte, workspaceID string) (*ent.IdentityRecord, error) {
@@ -758,7 +760,7 @@ func validScope(scope, recordID string) bool {
 	if kind == registrationScope {
 		return id == recordID
 	}
-	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff") && validID(id)
+	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff" || kind == "recovery") && validID(id)
 }
 
 func validID(value string) bool {

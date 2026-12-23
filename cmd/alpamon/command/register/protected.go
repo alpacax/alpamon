@@ -5,8 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"os"
+	"os/signal"
 	"runtime"
+	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -26,7 +32,7 @@ var (
 )
 
 // protectedRegistration is a registration with an installation key. Until the
-// agent starts with it, the store holds it as pending, and the same command
+// server admits the agent, the store holds it as pending, and the same command
 // finishes it after a failure at any point.
 type protectedRegistration struct {
 	registrar *primary.Registrar
@@ -55,7 +61,18 @@ func findProtection(ctx context.Context) (*protectedRegistration, error) {
 	if runtime.GOOS == "windows" {
 		return nil, errors.New("this workspace registers servers with an installation key, which this version of Alpamon does not support on Windows yet")
 	}
+	if !strings.HasPrefix(strings.ToLower(registrar.ServerURL), "https://") {
+		return nil, errUnverified("use an https:// URL")
+	}
+	if !sslVerify {
+		return nil, errUnverified("run the command again without --ssl-verify=false, and pass --ca-cert when the certificate comes from a private authority")
+	}
 	return &protectedRegistration{registrar: registrar, workspace: workspace}, nil
+}
+
+func errUnverified(next string) error {
+	return fmt.Errorf("this workspace registers servers with an installation key, and that needs a verified TLS connection, "+
+		"because the agent acts on what the server says about its protection; %s", next)
 }
 
 // checkUnprotected refuses to replace a protected server with one that is not.
@@ -94,7 +111,7 @@ func isProtected(ctx context.Context, server *config.ServerConfig) (protected bo
 }
 
 // neverStarted reports whether the configuration holds a protected registration
-// that the agent has not started with.
+// that the server has not admitted yet.
 func neverStarted(ctx context.Context) (*config.ServerConfig, bool) {
 	server, err := config.ReadServer(configPath)
 	if err != nil || config.NormalizeServerURL(server.URL) != config.NormalizeServerURL(serverURL) {
@@ -108,15 +125,16 @@ func neverStarted(ctx context.Context) (*config.ServerConfig, bool) {
 	return server, err == nil && found
 }
 
-// checkRegisteredHere refuses a registration that came with a copied disk. Its
-// server belongs to the host that registered it.
-func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) error {
+// checkRegisteredHere returns the registration of server. It refuses one that came
+// with a copied disk, since its server belongs to the host that registered it.
+func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) (registered identity.PendingRegistration, err error) {
 	client, err := newHTTPClient(config.ReadSSL(configPath))
 	if err != nil {
-		return err
+		return registered, err
 	}
-	return withView(func(view *identity.View) error {
-		binding, registered, err := view.Registration(ctx, server.ID)
+	err = withView(func(view *identity.View) error {
+		var binding identity.Binding
+		binding, registered, err = view.Registration(ctx, server.ID)
 		if err != nil {
 			return fmt.Errorf("read the earlier registration: %w", err)
 		}
@@ -125,18 +143,36 @@ func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) error
 			Authorization: fmt.Sprintf(`id="%s", key="%s"`, server.ID, server.Key), Fingerprint: collectFingerprintFn,
 		}).HostFingerprint(ctx, binding)
 		if err != nil {
-			return fmt.Errorf("%s holds a registration that was never started, and it could not be checked that this host made it; "+
+			return fmt.Errorf("%s holds a registration that never connected, and it could not be checked that this host made it; "+
 				"run the same command again later, or use --force to register this host as a new server: %w", configPath, err)
 		}
-		if same, known := identity.SameHost(registered, current); !known || !same {
-			return fmt.Errorf("%s holds a registration that was never started, and this host does not look like the one that made it; "+
+		if same, known := identity.SameInstallation(registered.Fingerprint, current); !known || !same {
+			return fmt.Errorf("%s holds a registration that never connected, and this host does not look like the one that made it; "+
 				"use --force to register this host as a new server", configPath)
 		}
 		return nil
 	})
+	return registered, err
 }
 
-// forgetRegistration ends a registration that the agent never started with, so that
+// printKept tells what the server keeps from an earlier run instead of what this
+// one was asked for.
+func printKept(kept identity.PendingRegistration, name string, tags map[string]string) {
+	if name == kept.Name && maps.Equal(tags, kept.Tags) {
+		return
+	}
+	list := "no tags"
+	if len(kept.Tags) > 0 {
+		var pairs []string
+		for _, key := range slices.Sorted(maps.Keys(kept.Tags)) {
+			pairs = append(pairs, key+"="+kept.Tags[key])
+		}
+		list = "the tags " + strings.Join(pairs, ", ")
+	}
+	fmt.Printf("The earlier run registered the name %s and %s, and the server keeps them. Change them in Alpacon.\n", kept.Name, list)
+}
+
+// forgetRegistration ends a registration that the server never admitted, so that
 // the next one makes a new server.
 func forgetRegistration(ctx context.Context, server *config.ServerConfig) {
 	if server == nil {
@@ -194,7 +230,8 @@ func (p *protectedRegistration) open(ctx context.Context) error {
 			break
 		}
 		if !p.stopped {
-			fmt.Println("Stopping the running alpamon service...")
+			fmt.Println("Stopping the running alpamon service. A Websh session ends with it, and nothing is registered then: " +
+				"the agent starts again as it was. Run this command over SSH or on the console instead.")
 			p.stopped = true
 			if err := stopServiceFn(); err != nil {
 				return fmt.Errorf("stop the running agent: %w", err)
@@ -224,6 +261,36 @@ func (p *protectedRegistration) close() {
 	}
 }
 
+// restart puts an agent back that open stopped, unless the registration is over.
+func (p *protectedRegistration) restart(ctx context.Context) {
+	p.close()
+	if info, err := os.Stat(configPath); !p.stopped || err != nil || info.Size() == 0 {
+		return
+	}
+	fmt.Println("Starting the alpamon service again...")
+	if err := startStopped(ctx); err != nil {
+		fmt.Printf("Warning: Failed to start service: %v\n", err)
+		printManualStartHint()
+	}
+}
+
+// startStopped starts the agent although a signal ended ctx. The signal may have
+// reached the commands that start the service as well, so they get a second try.
+func startStopped(ctx context.Context) error {
+	err := startServiceFn()
+	if err != nil && ctx.Err() != nil {
+		err = startServiceFn()
+	}
+	return err
+}
+
+// untilSignal ends the context at a signal that would end this command. While the
+// agent is stopped, the command has to live on to start it: the end of the agent
+// closes its Websh sessions, and then a pipe to another program breaks too.
+func untilSignal(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+}
+
 // create registers the server, or finishes the registration that an earlier run
 // left. prior is the server in the configuration that this one replaces.
 func (p *protectedRegistration) create(ctx context.Context, request RegisterRequest, prior *config.ServerConfig) (*RegisterResponse, error) {
@@ -240,13 +307,14 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 		return nil, fmt.Errorf("read the earlier registration: %w", err)
 	}
 	if found {
-		same, known := identity.SameHost(pending.Fingerprint, fingerprint)
+		same, known := identity.SameInstallation(pending.Fingerprint, fingerprint)
 		switch {
 		case prior != nil && pending.ServerID == prior.ID:
-			// That server is in the configuration, and --force wants another one.
+			// That server is in the configuration, and it did not pass checkRegisteredHere.
 			err, found = p.store.FinishRegistration(ctx, prior.ID), false
 		case known && same:
 			fmt.Println("Finishing the registration that an earlier run started.")
+			printKept(pending, request.Name, request.Tags)
 		case !known && !force:
 			return nil, errors.New("an earlier registration is not finished, and it is not clear that it was made on this host; " +
 				"use --force to register this host as a new server")
@@ -275,7 +343,7 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 		}
 	}
 	if registered.ID == "" {
-		registered, err = p.registrar.Register(ctx, p.store, p.workspace, attempt)
+		registered, err = p.registrar.Register(ctx, p.store, p.workspace, attempt, found)
 		if err != nil {
 			return nil, p.refused(ctx, attempt.ID, err)
 		}
@@ -298,6 +366,14 @@ func (p *protectedRegistration) refused(ctx context.Context, attempt string, err
 		return err
 	}
 	err = explain(err)
+	if refusal.Unsure && (refusal.StatusCode == http.StatusBadRequest || refusal.StatusCode == http.StatusForbidden) && !force {
+		return fmt.Errorf("%w\nan earlier try got no answer, so Alpacon may already have this server; run the command again with the token of that try, "+
+			"or use --force to give it up and register a new server", err)
+	}
+	if refusal.Unsure && force {
+		return errors.Join(fmt.Errorf("%w\nthe earlier try was given up; if its server is in Alpacon, remove it there, and run the command again for a new one", err),
+			p.store.AbandonRegistration(ctx, attempt))
+	}
 	conflict := refusal.StatusCode == http.StatusConflict && !refusal.Ended
 	if conflict && !force {
 		return fmt.Errorf("%w\nthis attempt stays saved; use --force to give it up", err)

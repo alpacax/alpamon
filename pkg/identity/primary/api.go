@@ -131,11 +131,7 @@ func parseChallenge(reply []byte) (result challenge, issuer string, err error) {
 }
 
 // prove signs one request with key and returns its identity headers.
-func (r *Runtime) prove(ctx context.Context, binding identity.Binding, key identity.Key, issued challenge, purpose, method, path string) (map[string]string, error) {
-	fingerprint, err := r.config.Fingerprint(ctx, issued.salt, binding.SkipCloud)
-	if err != nil {
-		return nil, err
-	}
+func prove(ctx context.Context, binding identity.Binding, key identity.Key, fingerprint identity.Fingerprint, issued challenge, purpose, method, path string) (map[string]string, error) {
 	vector, err := fingerprint.Header()
 	if err != nil {
 		return nil, err
@@ -171,7 +167,11 @@ func (r *Runtime) recover(ctx context.Context, binding identity.Binding, key ide
 	if err != nil {
 		return nil, err
 	}
-	headers, err := r.prove(ctx, binding, key, issued, "recover", http.MethodPost, path)
+	fingerprint, err := r.config.Fingerprint(ctx, issued.salt, binding.SkipCloud)
+	if err != nil {
+		return nil, err
+	}
+	headers, err := prove(ctx, binding, key, fingerprint, issued, "recover", http.MethodPost, path)
 	if err != nil {
 		return nil, err
 	}

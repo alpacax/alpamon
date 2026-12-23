@@ -59,7 +59,7 @@ func (r *Runtime) PublishCode(ctx context.Context, binding identity.Binding, key
 }
 
 func claimError(err error) error {
-	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok && refusal.StatusCode == http.StatusNotFound {
+	if isNoClaim(err) {
 		return ErrNoClaim
 	}
 	return err

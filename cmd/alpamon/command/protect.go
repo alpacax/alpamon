@@ -60,9 +60,6 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 	if err != nil {
 		return false, err
 	}
-	if err := store.FinishRegistration(ctx, settings.ID); err != nil {
-		return false, fmt.Errorf("end the registration of this server: %w", err)
-	}
 	agentlease.Agent.Protect()
 	return true, nil
 }

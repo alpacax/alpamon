@@ -38,7 +38,11 @@ func (IdentityBinding) Fields() []ent.Field {
 		// The server that the configuration names until it holds the credential.
 		field.String("handoff_source").Optional(),
 		field.Bool("skip_cloud").Default(false).Immutable(),
-		// Set until the registration of this server is in the configuration.
+		// Set until the server first admits this registration.
 		field.Bool("unconfigured").Default(false),
+		// A key that the server accepts only after an administrator entered it, and
+		// the JSON fingerprint of the host that made it.
+		field.String("recovery_record").Optional(),
+		field.String("recovery_host").Optional(),
 	}
 }

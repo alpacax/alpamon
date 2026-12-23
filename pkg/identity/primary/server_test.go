@@ -1,6 +1,7 @@
 package primary
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -497,6 +498,13 @@ type testAgent struct {
 
 // newInstallation registers a server and returns the path of its store with the
 // key that owns the server.
+// testHost is the host of every installation unless a test replaces it.
+var testHost = identity.Fingerprint{Version: 1, Platform: "linux", Firmware: hostID(1), OSInstall: hostID(1)}
+
+func hostID(id byte) string {
+	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{id}, 32))
+}
+
 func newInstallation(t *testing.T) (path, key string) {
 	t.Helper()
 	path = filepath.Join(t.TempDir(), "alpamon.db")
@@ -505,7 +513,7 @@ func newInstallation(t *testing.T) (path, key string) {
 	attempt, err := store.PrepareRegistration(t.Context())
 	require.NoError(t, err)
 	attempt, err = store.SealRegistration(t.Context(), attempt.ID, identity.Registration{
-		Name: "test", Platform: "debian", Fingerprint: identity.Fingerprint{Version: 1, Platform: "linux"},
+		Name: "test", Platform: "debian", Fingerprint: testHost,
 	})
 	require.NoError(t, err)
 	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, testWorkspace, testServer, true))
@@ -568,7 +576,7 @@ func startAgent(t *testing.T, alpacon *testAlpacon, path string, options ...func
 		Fingerprint: func(_ context.Context, salt []byte, skipCloud bool) (identity.Fingerprint, error) {
 			assert.Equal(t, alpacon.salt, salt)
 			assert.True(t, skipCloud)
-			return identity.Fingerprint{Version: 1, Platform: "linux", MAC: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}, nil
+			return testHost, nil
 		},
 	})
 	a.runtime.random = func() float64 { return 0.5 }

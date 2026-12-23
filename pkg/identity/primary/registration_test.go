@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,23 +132,29 @@ func TestAnAttemptIsSentUntilTheAnswerIsClear(t *testing.T) {
 	refused := func(status int, code string) answer { return answer{status: status, body: `{"code":"` + code + `"}`} }
 	for name, tc := range map[string]struct {
 		answers []answer
+		earlier bool // whether an earlier run may have sent it
 		sent    int
 		status  int // of the refusal
 		ended   bool
 		message string
 	}{
-		"created":                    {[]answer{created}, 1, 0, false, ""},
-		"renewed":                    {[]answer{{status: 201, body: `{"id":"` + testTarget + `","name":"web-1","identity_protocol":1,"registration_result":"renewed"}`}}, 1, 0, false, ""},
-		"lost answer":                {[]answer{{err: errors.New("reset")}, created}, 2, 0, false, ""},
-		"used challenge":             {[]answer{refused(401, "auth_authentication_failed"), created}, 2, 0, false, ""},
-		"server error":               {[]answer{refused(500, ""), refused(503, ""), created}, 3, 0, false, ""},
-		"unreadable answer":          {[]answer{{status: 201, body: `{"id":"x"}`}, {status: 201, body: `{"id":"` + testTarget + `","key":"k","name":"web-1"}`}, created}, 3, 0, false, ""},
-		"invalid":                    {[]answer{refused(400, "clone_invalid_request")}, 1, 400, true, "registration failed (status 400)"},
-		"not allowed":                {[]answer{refused(403, "permission_denied")}, 1, 403, true, "registration failed (status 403)"},
-		"tags missing":               {[]answer{refused(409, "server_tags_required_policy_key_missing")}, 1, 409, true, "registration failed (status 409)"},
-		"key in use":                 {[]answer{refused(409, "clone_identity_changed")}, 1, 409, false, "registration failed (status 409)"},
-		"plan limit":                 {[]answer{refused(402, "plan_limit")}, 1, 402, false, "registration failed (status 402)"},
-		"redirected with the secret": {[]answer{{status: 307, header: http.Header{"Location": {"https://other.example.com/"}}}}, 1, 307, false, "registration failed (status 307)"},
+		"created":                    {[]answer{created}, false, 1, 0, false, ""},
+		"renewed":                    {[]answer{{status: 201, body: `{"id":"` + testTarget + `","name":"web-1","identity_protocol":1,"registration_result":"renewed"}`}}, false, 1, 0, false, ""},
+		"lost answer":                {[]answer{{err: errors.New("reset")}, created}, false, 2, 0, false, ""},
+		"used challenge":             {[]answer{refused(401, "auth_authentication_failed"), created}, false, 2, 0, false, ""},
+		"server error":               {[]answer{refused(500, ""), refused(503, ""), created}, false, 3, 0, false, ""},
+		"unreadable answer":          {[]answer{{status: 201, body: `{"id":"x"}`}, {status: 201, body: `{"id":"` + testTarget + `","key":"k","name":"web-1"}`}, created}, false, 3, 0, false, ""},
+		"invalid":                    {[]answer{refused(400, "clone_invalid_request")}, false, 1, 400, true, "registration failed (status 400)"},
+		"not allowed":                {[]answer{refused(403, "permission_denied")}, false, 1, 403, true, "registration failed (status 403)"},
+		"tags missing":               {[]answer{refused(409, "server_tags_required_policy_key_missing")}, false, 1, 409, true, "registration failed (status 409)"},
+		"key in use":                 {[]answer{refused(409, "clone_identity_changed")}, false, 1, 409, false, "registration failed (status 409)"},
+		"plan limit":                 {[]answer{refused(402, "plan_limit")}, false, 1, 402, false, "registration failed (status 402)"},
+		"redirected with the secret": {[]answer{{status: 307, header: http.Header{"Location": {"https://other.example.com/"}}}}, false, 1, 307, false, "registration failed (status 307)"},
+		"no answer, then invalid":    {[]answer{{err: errors.New("reset")}, refused(400, "clone_invalid_request")}, false, 2, 400, false, "registration failed (status 400)"},
+		"error, then not allowed":    {[]answer{refused(502, ""), refused(403, "permission_denied")}, false, 2, 403, false, "registration failed (status 403)"},
+		"unreadable, then no tags":   {[]answer{{status: 201, body: "{"}, refused(409, "server_tags_required_policy_key_missing")}, false, 2, 409, false, "registration failed (status 409)"},
+		"used challenge, then not":   {[]answer{refused(401, ""), refused(403, "permission_denied")}, false, 2, 403, true, "registration failed (status 403)"},
+		"an earlier run, then not":   {[]answer{refused(403, "permission_denied")}, true, 1, 403, false, "registration failed (status 403)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, err := identity.OpenAt(t.Context(), filepath.Join(t.TempDir(), "alpamon.db"))
@@ -163,7 +170,7 @@ func TestAnAttemptIsSentUntilTheAnswerIsClear(t *testing.T) {
 			require.NoError(t, err)
 			server := &scriptedServer{challenges: []answer{{status: 200}}, registers: tc.answers}
 			workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32), origin: "https://alpacon.example.com"}
-			result, err := server.registrar().Register(t.Context(), store, workspace, attempt)
+			result, err := server.registrar().Register(t.Context(), store, workspace, attempt, tc.earlier)
 			require.Len(t, server.sent, tc.sent)
 			seen := map[string]bool{}
 			for i, request := range server.sent {
@@ -184,6 +191,8 @@ func TestAnAttemptIsSentUntilTheAnswerIsClear(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tc.status, refusal.StatusCode)
 			assert.Equal(t, tc.ended, refusal.Ended)
+			unsure := strings.Contains(name, ", then") && !tc.ended
+			assert.Equal(t, unsure, refusal.Unsure)
 		})
 	}
 }
@@ -200,7 +209,7 @@ func TestARegistrationStaysWithItsWorkspace(t *testing.T) {
 	require.NoError(t, err)
 	server := &scriptedServer{challenges: []answer{{status: 200, body: issuedChallenge(testTarget)}}, registers: []answer{{status: 201, body: testRegistered}}}
 	workspace := &Workspace{ID: testWorkspace, Salt: make([]byte, 32), origin: "https://alpacon.example.com"}
-	_, err = server.registrar().Register(t.Context(), store, workspace, attempt)
+	_, err = server.registrar().Register(t.Context(), store, workspace, attempt, false)
 	require.ErrorContains(t, err, "another workspace")
 	assert.Empty(t, server.sent)
 }

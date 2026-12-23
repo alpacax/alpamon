@@ -731,7 +731,7 @@ func serveClient(t *testing.T, alpacon *testAlpacon, path string, handle func(me
 	client.SetPrimaryLink(New(Config{
 		Store: store, Lease: lease, Client: &http.Client{}, ServerURL: alpacon.url, ServerID: testServer, Authorization: testBearer,
 		Fingerprint: func(context.Context, []byte, bool) (identity.Fingerprint, error) {
-			return identity.Fingerprint{Version: 1, Platform: "linux"}, nil
+			return testHost, nil
 		},
 	}))
 	admitted := make(chan struct{}, 8)
