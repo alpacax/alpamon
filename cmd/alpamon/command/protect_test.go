@@ -2,6 +2,7 @@ package command
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -195,90 +196,132 @@ func TestAnUnsavedCredentialOutlivesTheAdmission(t *testing.T) {
 	}
 }
 
-// A handoff goes only into the configuration that it started from.
+// A handoff goes only into the configuration that names its source, whatever the
+// file holds when the claim is approved or when the agent starts next.
 func TestAHandoffMatchesItsConfiguration(t *testing.T) {
-	const otherURL = "https://other.example.com"
-	for name, replace := range map[string]bool{"new server": false, "replacement": true} {
-		for change, other := range map[string]struct{ url, id string }{
-			"another server":    {testURL, uuid.NewString()},
-			"another workspace": {otherURL, uuid.NewString()},
-			"another URL":       {otherURL, ""},
-		} {
-			t.Run(name+", "+change, func(t *testing.T) {
-				source, target := uuid.NewString(), uuid.NewString()
-				if replace {
-					target = source
+	const (
+		otherURL = "https://other.example.com"
+		saved    = "saved" // the file holds the handoff, and the stored copy is gone
+		apart    = "apart" // the file and the stored copy stay, and the agent does not run
+		unknown  = "unknown server"
+	)
+	for _, tc := range []struct {
+		replaces       bool // the target is the source itself
+		url, id, key   string
+		running, start string
+	}{
+		{false, testURL, "source", "old", saved, saved},
+		{false, testURL, "source", "new", saved, saved},
+		{false, testURL, "target", "old", apart, apart},
+		{false, testURL, "target", "new", saved, saved},
+		{false, testURL, "third", "old", apart, unknown},
+		{false, testURL, "third", "new", apart, unknown},
+		{false, otherURL, "source", "old", apart, apart},
+		{false, otherURL, "source", "new", apart, apart},
+		{false, otherURL, "target", "old", apart, apart},
+		{false, otherURL, "target", "new", apart, apart},
+		{false, otherURL, "third", "old", apart, unknown},
+		{false, otherURL, "third", "new", apart, unknown},
+		{true, testURL, "source", "old", saved, saved},
+		{true, testURL, "source", "new", saved, saved},
+		{true, testURL, "third", "old", apart, unknown},
+		{true, testURL, "third", "new", apart, unknown},
+		{true, otherURL, "source", "old", apart, apart},
+		{true, otherURL, "source", "new", apart, apart},
+		{true, otherURL, "third", "old", apart, unknown},
+		{true, otherURL, "third", "new", apart, unknown},
+	} {
+		for caller, want := range map[string]string{"running": tc.running, "start": tc.start} {
+			t.Run(fmt.Sprintf("replaces=%t,%s,%s,%s,%s", tc.replaces, tc.url[len("https://"):], tc.id, tc.key, caller), func(t *testing.T) {
+				ids := map[string]string{"source": uuid.NewString(), "target": uuid.NewString(), "third": uuid.NewString()}
+				if tc.replaces {
+					ids["target"] = ids["source"]
 				}
-				store, settings := protectFixture(t, source)
-				bindServer(t, store, source)
-				secret := handOff(t, store, source, target)
-				if other.id == "" {
-					other.id = source
-				}
-				conf := testConf(other.url, other.id)
-				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(conf), 0o600))
-				handoff := identity.Handoff{ServerURL: testURL, ServerID: target, Secret: secret}
-				err := adopt(t.Context(), store, *settings, handoff)
-				require.Error(t, err)
-				refusal := err.Error()
-				assert.NotContains(t, refusal, secret)
-				for _, want := range []string{settings.ConfigPath, "url = " + testURL, "id = " + source, "start Alpamon again"} {
-					assert.Contains(t, refusal, want)
-				}
-				saved, err := os.ReadFile(settings.ConfigPath)
+				store, settings := protectFixture(t, ids["source"])
+				bindServer(t, store, ids["source"])
+				keys := map[string]string{"old": "old-key", "new": handOff(t, store, ids["source"], ids["target"])}
+				handoff, found, err := store.PendingHandoff(t.Context(), ids["source"])
 				require.NoError(t, err)
-				assert.Equal(t, conf, string(saved))
-
-				// The next start reads the file again.
-				next := &config.Settings{ServerURL: other.url, ConfigPath: settings.ConfigPath, ID: other.id, Key: "old-key"}
-				before := *next
-				config.InitSettings(before)
-				protected, err := protectInstallation(t.Context(), store, next)
-				assert.False(t, protected)
-				assert.Equal(t, before, *next)
-				assert.Equal(t, before, config.GlobalSettings)
-				if other.id == source {
+				require.True(t, found)
+				conf := strings.Replace(testConf(tc.url, ids[tc.id]), "old-key", keys[tc.key], 1)
+				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(conf), 0o600))
+				after := config.Settings{ServerURL: testURL, ConfigPath: settings.ConfigPath, ID: ids["target"], Key: keys["new"]}
+				if caller == "running" {
+					after = *settings // the restart that follows reads the file
+					err = adopt(t.Context(), store, *settings, handoff)
+				} else {
+					settings.ServerURL, settings.ID, settings.Key = tc.url, ids[tc.id], keys[tc.key]
+					if want != saved {
+						after = *settings
+					}
+					config.InitSettings(*settings)
+					var protected bool
+					protected, err = protectInstallation(t.Context(), store, settings)
+					assert.Equal(t, want == saved, protected)
+					assert.True(t, config.GlobalSettings.ID == after.ID && config.GlobalSettings.Key == after.Key)
+				}
+				assert.True(t, settings.ServerURL == after.ServerURL && settings.ID == after.ID && settings.Key == after.Key, "settings")
+				if want == apart {
 					require.Error(t, err)
-					assert.Equal(t, refusal, err.Error())
 					assert.Equal(t, utils.ConfigErrorExitCode, startupExitCode(err), "a restart cannot help")
+					assert.NotContains(t, err.Error(), keys["new"])
+					for _, text := range []string{settings.ConfigPath, "url = " + testURL, "id = " + ids["source"], "start Alpamon again"} {
+						assert.ErrorContains(t, err, text)
+					}
 				} else {
 					require.NoError(t, err)
 				}
-				saved, err = os.ReadFile(settings.ConfigPath)
+
+				body, err := os.ReadFile(settings.ConfigPath)
 				require.NoError(t, err)
-				assert.Equal(t, conf, string(saved))
-				stored, found, err := store.PendingHandoff(t.Context(), source)
+				if want == saved {
+					server, err := config.ReadServer(settings.ConfigPath)
+					require.NoError(t, err)
+					assert.Equal(t, testURL+"/", server.URL)
+					assert.Equal(t, ids["target"], server.ID)
+					assert.True(t, server.Key == keys["new"])
+				} else {
+					assert.True(t, conf == string(body), "the file changed")
+				}
+				stored, found, err := store.PendingHandoff(t.Context(), ids["target"])
 				require.NoError(t, err)
-				assert.True(t, found)
+				assert.Equal(t, want != saved, found)
+				if !found {
+					return
+				}
 				assert.True(t, stored == handoff)
 
 				// The operator puts the file back.
-				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(testConf(testURL, source)), 0o600))
-				protected, err = protectInstallation(t.Context(), store, settings)
+				require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(testConf(testURL, ids["source"])), 0o600))
+				settings.ServerURL, settings.ID, settings.Key = testURL, ids["source"], "old-key"
+				protected, err := protectInstallation(t.Context(), store, settings)
 				require.NoError(t, err)
 				assert.True(t, protected)
-				assert.Equal(t, target, settings.ID)
-				assert.True(t, settings.Key == secret)
+				assert.Equal(t, ids["target"], settings.ID)
+				assert.True(t, settings.Key == keys["new"])
 			})
 		}
 	}
 }
 
-// A repeated activation can find its own result in the configuration.
-func TestAHandoffFindsItsOwnResult(t *testing.T) {
-	source, target := uuid.NewString(), uuid.NewString()
+// The settings can be older than the file.
+func TestAHandoffMatchesItsSettings(t *testing.T) {
+	source := uuid.NewString()
 	store, settings := protectFixture(t, source)
 	bindServer(t, store, source)
-	handoff := identity.Handoff{ServerURL: testURL, ServerID: target, Secret: handOff(t, store, source, target)}
-	for range 2 {
-		require.NoError(t, adopt(t.Context(), store, *settings, handoff))
-		saved, err := config.ReadServer(settings.ConfigPath)
-		require.NoError(t, err)
-		assert.Equal(t, target, saved.ID)
-		assert.True(t, saved.Key == handoff.Secret)
+	handOff(t, store, source, uuid.NewString())
+	settings.ServerURL = "https://other.example.com"
+	before := *settings
+	for _, path := range []string{settings.ConfigPath, filepath.Join(t.TempDir(), "missing")} {
+		settings.ConfigPath = path
+		_, err := protectInstallation(t.Context(), store, settings)
+		require.Error(t, err)
+		assert.Equal(t, utils.ConfigErrorExitCode, startupExitCode(err))
+		assert.True(t, settings.ID == before.ID && settings.Key == before.Key)
 	}
-	require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(testConf(testURL, target)), 0o600))
-	require.Error(t, adopt(t.Context(), store, *settings, handoff), "a newer credential of the same server stays")
+	_, found, err := store.PendingHandoff(t.Context(), source)
+	require.NoError(t, err)
+	assert.True(t, found)
 }
 
 func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
@@ -317,13 +360,17 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 // The configuration is the only place of the credential once it was saved there. A
 // newer one that is written to it stays.
 func TestASavedCredentialIsNotSavedAgain(t *testing.T) {
-	for name, save := range map[string]func(*identity.Store, *config.Settings, string) error{
-		"at the start": func(store *identity.Store, settings *config.Settings, _ string) error {
+	for name, save := range map[string]func(*identity.Store, *config.Settings) error{
+		"at the start": func(store *identity.Store, settings *config.Settings) error {
 			_, err := protectInstallation(t.Context(), store, settings)
 			return err
 		},
-		"at the handoff": func(store *identity.Store, settings *config.Settings, secret string) error {
-			return adopt(t.Context(), store, *settings, identity.Handoff{ServerURL: testURL, ServerID: settings.ID, Secret: secret})
+		"at the handoff": func(store *identity.Store, settings *config.Settings) error {
+			handoff, _, err := store.PendingHandoff(t.Context(), settings.ID)
+			if err != nil {
+				return err
+			}
+			return adopt(t.Context(), store, *settings, handoff)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -331,7 +378,7 @@ func TestASavedCredentialIsNotSavedAgain(t *testing.T) {
 			store, settings := protectFixture(t, server)
 			bindServer(t, store, server)
 			secret := handOff(t, store, server, server)
-			require.NoError(t, save(store, settings, secret))
+			require.NoError(t, save(store, settings))
 			saved, err := config.ReadServer(settings.ConfigPath)
 			require.NoError(t, err)
 			require.True(t, saved.Key == secret)

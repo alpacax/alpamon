@@ -8,5 +8,6 @@ CREATE TABLE identity_bindings (
   replaced_by TEXT,
   secret_record TEXT,
   handoff_url TEXT,
+  handoff_source TEXT,
   skip_cloud BOOL NOT NULL DEFAULT false
 );

@@ -41,15 +41,12 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 	if err != nil {
 		return false, err
 	}
-	if found && handoff.ServerID == settings.ID && handoff.Secret == settings.Key {
-		if err := store.FinishHandoff(ctx, settings.ID); err != nil {
-			log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
+	if found {
+		err := adopt(ctx, store, *settings, handoff)
+		if errors.Is(err, errOtherServer) {
+			return false, err
 		}
-	} else if found {
-		if !sameServer(settings.ServerURL, handoff) {
-			return false, keptApart(*settings, handoff)
-		}
-		if err := adopt(ctx, store, *settings, handoff); err != nil {
+		if err != nil {
 			// The store still has them, so the next start can save them.
 			log.Error().Err(err).Msg("Failed to save the new server identity.")
 		}
@@ -67,41 +64,6 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 	return true, nil
 }
 
-// saveCredentials writes handoff into the configuration that settings came from.
-// The file can have changed since then, and another server's keeps its own.
-func saveCredentials(settings config.Settings, handoff identity.Handoff) error {
-	path := settings.ConfigPath
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat conf: %w", err)
-	}
-	body, err := config.ReplaceCredentials(path, handoff.ServerID, handoff.Secret)
-	if err != nil {
-		return err
-	}
-	current, err := config.ReadServer(path)
-	if err != nil {
-		return err
-	}
-	sameURL := sameServer(current.URL, handoff)
-	if sameURL && current.ID == handoff.ServerID && current.Key == handoff.Secret {
-		return nil
-	}
-	if !sameURL || current.ID != settings.ID {
-		return keptApart(settings, handoff)
-	}
-	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
-}
-
-func sameServer(url string, handoff identity.Handoff) bool {
-	return config.NormalizeServerURL(url) == config.NormalizeServerURL(handoff.ServerURL)
-}
-
-func keptApart(settings config.Settings, handoff identity.Handoff) error {
-	return fmt.Errorf("%w: %s keeps its credential, and this host still stores the new one. "+
-		"To use it, put the file with url = %s and id = %s back and start Alpamon again", errOtherServer, settings.ConfigPath, handoff.ServerURL, settings.ID)
-}
-
 // startupExitCode keeps systemd from restarting the agent into a failure that only
 // an operator can clear. launchd (KeepAlive) and Windows have no exit code for that,
 // so there the service manager still restarts it.
@@ -113,13 +75,40 @@ func startupExitCode(err error) int {
 }
 
 // adopt moves the credential of an approved claim from the store to the
-// configuration. The stored copy must not outlive the move: a later start would
-// put it over a newer credential.
+// configuration, unless that names another server. The stored copy must not
+// outlive the move: a later start would put it over a newer credential.
 func adopt(ctx context.Context, store *identity.Store, settings config.Settings, handoff identity.Handoff) error {
-	if err := saveCredentials(settings, handoff); err != nil {
+	path := settings.ConfigPath
+	apart := fmt.Errorf("%w: %s keeps its credential, and this host still stores the new one. "+
+		"To use it, put the file with url = %s and id = %s back and start Alpamon again", errOtherServer, path, handoff.ServerURL, handoff.SourceID)
+	if settings.ServerURL != handoff.ServerURL {
+		return apart
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat conf: %w", err)
+	}
+	conf, err := config.OpenServer(path)
+	if err != nil {
 		return err
 	}
-	err := utils.SyncDirectory(filepath.Dir(settings.ConfigPath))
+	switch {
+	case config.NormalizeServerURL(conf.URL) != handoff.ServerURL:
+		return apart
+	case conf.ID == handoff.ServerID && conf.Key == handoff.Secret: // it was saved before
+	case conf.ID == handoff.SourceID:
+		body, err := conf.ReplaceCredentials(handoff.ServerID, handoff.Secret)
+		if err != nil {
+			return err
+		}
+		// A file that takes the place of conf right now is lost. This one is complete.
+		if err := migrate.WriteConfAtomic(path, body, info.Mode().Perm()); err != nil {
+			return err
+		}
+	default:
+		return apart
+	}
+	err = utils.SyncDirectory(filepath.Dir(path))
 	if err == nil {
 		err = store.FinishHandoff(ctx, handoff.ServerID)
 	}

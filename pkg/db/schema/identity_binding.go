@@ -35,6 +35,8 @@ func (IdentityBinding) Fields() []ent.Field {
 		field.String("secret_record").Optional(),
 		// The URL of the server that gave it. It belongs in no other configuration.
 		field.String("handoff_url").Optional(),
+		// The server that the configuration names until it holds the credential.
+		field.String("handoff_source").Optional(),
 		field.Bool("skip_cloud").Default(false).Immutable(),
 	}
 }

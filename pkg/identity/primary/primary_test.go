@@ -616,7 +616,7 @@ func TestAnApprovedClaimIsActivatedOnce(t *testing.T) {
 			alpacon.mu.Lock()
 			assert.Len(t, claim.secrets, 2)
 			assert.True(t, claim.secrets[0] == claim.secrets[1], "a repeated activation sends the same secret")
-			assert.True(t, slices.Equal(clone.handoffs(), []identity.Handoff{{ServerURL: alpacon.url, ServerID: target, Secret: claim.secrets[0]}}))
+			assert.True(t, slices.Equal(clone.handoffs(), []identity.Handoff{{ServerURL: alpacon.url, SourceID: testServer, ServerID: target, Secret: claim.secrets[0]}}))
 			alpacon.mu.Unlock()
 
 			pending, found, err := clone.store.PendingHandoff(t.Context(), testServer)

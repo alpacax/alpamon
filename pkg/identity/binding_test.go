@@ -291,6 +291,7 @@ func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	require.True(t, pending)
 	assert.Equal(t, testTarget, handoff.ServerID)
 	assert.Equal(t, "https://alpacon.example.com", handoff.ServerURL)
+	assert.Equal(t, testServer, handoff.SourceID)
 	assert.True(t, secret == handoff.Secret)
 	binding, err := store.Binding(ctx, testTarget)
 	require.NoError(t, err)
@@ -330,7 +331,7 @@ func TestHandoffCanReplaceTheInstallationOfTheSameServer(t *testing.T) {
 	handoff, pending, err := store.PendingHandoff(ctx, testServer)
 	require.NoError(t, err)
 	assert.True(t, pending)
-	assert.True(t, handoff == Handoff{ServerURL: "https://alpacon.example.com", ServerID: testServer, Secret: secret})
+	assert.True(t, handoff == Handoff{ServerURL: "https://alpacon.example.com", SourceID: testServer, ServerID: testServer, Secret: secret})
 }
 
 func TestClosedStoreGivesNoKeys(t *testing.T) {

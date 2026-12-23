@@ -125,7 +125,9 @@ func TestReplaceCredentialsKeepsTheRest(t *testing.T) {
 	path := writeServerConf(t, "# managed by hand\n[server]\nurl = https://x/\nid = old\nkey = old-key\n\n[ssl]\nverify = true\nca_cert = /etc/ca#1.pem\n\n[pool]\nmax_workers = 7\n")
 	before, err := ini.Load(path)
 	require.NoError(t, err)
-	body, err := ReplaceCredentials(path, "new", "new_key-1")
+	conf, err := OpenServer(path)
+	require.NoError(t, err)
+	body, err := conf.ReplaceCredentials("new", "new_key-1")
 	require.NoError(t, err)
 	assert.Contains(t, string(body), "# managed by hand")
 	after, err := ini.Load(body)
@@ -136,6 +138,6 @@ func TestReplaceCredentialsKeepsTheRest(t *testing.T) {
 		assert.Equal(t, section.KeysHash(), after.Section(section.Name()).KeysHash(), section.Name())
 	}
 
-	_, err = ReplaceCredentials(writeServerConf(t, "[ssl]\nverify = true\n"), "new", "key")
+	_, err = OpenServer(writeServerConf(t, "[ssl]\nverify = true\n"))
 	require.Error(t, err)
 }
