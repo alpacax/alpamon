@@ -191,6 +191,9 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// run that stopped before the first start only has that start left.
 	if !force {
 		if server, found := neverStarted(cmd.Context()); found {
+			if err := checkRegisteredHere(cmd.Context(), server); err != nil {
+				return err
+			}
 			return startRegistered(server)
 		}
 		if err := ensureNotAlreadyRegistered(); err != nil {

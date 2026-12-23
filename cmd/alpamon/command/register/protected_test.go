@@ -41,7 +41,6 @@ type identityServer struct {
 	salt       []byte
 	challenges map[string][2]string // ID to nonce and commitment
 	servers    map[string]*storedServer
-	asked      int
 	deleted    []string
 	bodies     []string
 	// answer can replace the answer to the next registration. With after the
@@ -94,8 +93,11 @@ func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ClientNonce string `json:"client_nonce"`
 		}
 		assert.NoError(s.t, json.Unmarshal(body, &request))
-		assert.Equal(s.t, "register", request.Purpose)
-		s.asked++
+		if request.Purpose == "connect" {
+			assert.Contains(s.t, r.Header.Get("Authorization"), `id="`)
+		} else {
+			assert.Equal(s.t, "register", request.Purpose)
+		}
 		id, nonce := uuid.NewString(), sha256.Sum256([]byte(uuid.NewString()))
 		issued := base64.RawURLEncoding.EncodeToString(nonce[:])
 		s.challenges[id] = [2]string{issued, request.ClientNonce}
@@ -404,6 +406,27 @@ func TestACopyNeverFinishesTheRegistrationOfItsSource(t *testing.T) {
 			require.ErrorIs(t, err, identity.ErrNotBound)
 		})
 	}
+}
+
+// The configuration can be copied before the first start as well.
+func TestACopyNeverStartsTheRegistrationOfItsSource(t *testing.T) {
+	server := newIdentityServer(t)
+	startServiceFn = func() error { return errors.New("no service manager") }
+	require.NoError(t, runRegister(testCmd(), nil))
+	source := server.only()
+	started := startsAgent(t)
+
+	onHost("host-b")
+	require.ErrorContains(t, runRegister(testCmd(), nil), "use --force to register this host as a new server")
+	assert.Zero(t, *started)
+	force = true
+	require.NoError(t, runRegister(testCmd(), nil))
+	conf, err := config.ReadServer(configPath)
+	require.NoError(t, err)
+	assert.NotEqual(t, source.id, conf.ID)
+	assert.NotEqual(t, source.token, conf.Key)
+	assert.Equal(t, 1, *started)
+	assert.Empty(t, server.deleted)
 }
 
 func TestAnUnrecognizedHostIsNotRegistered(t *testing.T) {

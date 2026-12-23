@@ -95,6 +95,19 @@ func (r *Runtime) requestChallenge(ctx context.Context, workspace, purpose, clie
 	return result, nil
 }
 
+// HostFingerprint identifies the host that this runs on for the workspace of binding.
+func (r *Runtime) HostFingerprint(ctx context.Context, binding identity.Binding) (identity.Fingerprint, error) {
+	nonce, err := randomNonce()
+	if err != nil {
+		return identity.Fingerprint{}, err
+	}
+	issued, err := r.requestChallenge(ctx, binding.WorkspaceID, "connect", nonce, map[string]string{"Authorization": r.config.Authorization})
+	if err != nil {
+		return identity.Fingerprint{}, err
+	}
+	return r.config.Fingerprint(ctx, issued.salt, binding.SkipCloud)
+}
+
 // parseChallenge also returns the workspace that issued the challenge.
 func parseChallenge(reply []byte) (result challenge, issuer string, err error) {
 	fields, err := parseMembers(reply)

@@ -86,6 +86,20 @@ func (v *View) Unfinished(ctx context.Context) (bool, error) {
 	return v.known(v.store.client.IdentityBinding.Query().Where(identitybinding.Unconfigured(true)).Exist(ctx))
 }
 
+// Registration returns the binding of a server that the agent never started with,
+// and the fingerprint of the host that registered it.
+func (v *View) Registration(ctx context.Context, serverID string) (Binding, Fingerprint, error) {
+	binding, err := v.Binding(ctx, serverID)
+	if err != nil {
+		return Binding{}, Fingerprint{}, err
+	}
+	pending, found, err := v.store.PendingRegistration(ctx, binding.WorkspaceID)
+	if err == nil && (!found || pending.ServerID != serverID) {
+		err = errors.New("the registration of this server is not pending")
+	}
+	return binding, pending.Fingerprint, err
+}
+
 // known takes a database from before these tables and columns as an empty one.
 func (v *View) known(found bool, err error) (bool, error) {
 	if err != nil && (v.unused || strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "no such column")) {

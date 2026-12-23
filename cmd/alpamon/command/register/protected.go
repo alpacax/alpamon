@@ -108,6 +108,34 @@ func neverStarted(ctx context.Context) (*config.ServerConfig, bool) {
 	return server, err == nil && found
 }
 
+// checkRegisteredHere refuses a registration that came with a copied disk. Its
+// server belongs to the host that registered it.
+func checkRegisteredHere(ctx context.Context, server *config.ServerConfig) error {
+	client, err := newHTTPClient(config.ReadSSL(configPath))
+	if err != nil {
+		return err
+	}
+	return withView(func(view *identity.View) error {
+		binding, registered, err := view.Registration(ctx, server.ID)
+		if err != nil {
+			return fmt.Errorf("read the earlier registration: %w", err)
+		}
+		current, err := primary.New(primary.Config{
+			Client: client, ServerURL: config.NormalizeServerURL(server.URL), ServerID: server.ID,
+			Authorization: fmt.Sprintf(`id="%s", key="%s"`, server.ID, server.Key), Fingerprint: collectFingerprintFn,
+		}).HostFingerprint(ctx, binding)
+		if err != nil {
+			return fmt.Errorf("%s holds a registration that was never started, and it could not be checked that this host made it; "+
+				"run the same command again later, or use --force to register this host as a new server: %w", configPath, err)
+		}
+		if same, known := identity.SameHost(registered, current); !known || !same {
+			return fmt.Errorf("%s holds a registration that was never started, and this host does not look like the one that made it; "+
+				"use --force to register this host as a new server", configPath)
+		}
+		return nil
+	})
+}
+
 // forgetRegistration ends a registration that the agent never started with, so that
 // the next one makes a new server.
 func forgetRegistration(ctx context.Context, server *config.ServerConfig) {
