@@ -287,6 +287,7 @@ func TestARedirectedAttemptNamesOnlyTheAddress(t *testing.T) {
 		"https://other.example.com:8443/chosen?by=target": "--url https://other.example.com:8443",
 		"http://alpacon.example.com/chosen":               "http://alpacon.example.com, an address without TLS, and that is refused",
 		"/chosen":                                         "another path on https://alpacon.example.com;",
+		"https://a;chosen$IFS$9by/target":                 "to an address that is not valid",
 		"":                                                "the server redirected the request",
 	} {
 		redirect := answer{status: 307, body: `<a href="` + target + `">`, header: http.Header{}}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -138,11 +139,17 @@ func redirectText(resp *http.Response) string {
 	return "the server redirected the request"
 }
 
+// plainHost matches the hosts that a shell reads as one word.
+var plainHost = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]+$`)
+
 // RedirectText tells the operator where a redirect of sent leads. It names only the
-// address, since the redirect chooses the rest. It is empty when sent stays as it is.
+// address, and only a plain one, since the redirect chooses it and the operator may
+// paste it into a shell. It is empty when sent stays as it is.
 func RedirectText(sent, target *url.URL) string {
 	address := (&url.URL{Scheme: target.Scheme, Host: target.Host}).String()
 	switch {
+	case !plainHost.MatchString(target.Host):
+		return "the server redirected the request to an address that is not valid"
 	case SameOrigin(sent, target):
 		if sent.Path == target.Path {
 			return ""

@@ -1042,6 +1042,13 @@ func TestARegistrationNeverLeavesTLS(t *testing.T) {
 	}
 }
 
+func TestALaterRedirectNeverLeavesTLS(t *testing.T) {
+	request := func(url string) *http.Request { return httptest.NewRequest(http.MethodGet, url, nil) }
+	plain, secure := request("http://alpacon.example.com/"), request("https://alpacon.example.com/")
+	require.NoError(t, staysOnTLS(secure, []*http.Request{plain}))
+	require.ErrorContains(t, staysOnTLS(plain, []*http.Request{plain, secure}), "an address without TLS")
+}
+
 // The released versions follow such a redirect.
 func TestAnOrdinaryRegistrationStillFollowsARedirect(t *testing.T) {
 	withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
