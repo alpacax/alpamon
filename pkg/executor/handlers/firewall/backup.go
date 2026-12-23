@@ -22,6 +22,8 @@ type BackupManager struct {
 	// taking is held while a backup is read, so that backups keep their order and a
 	// rollback waits for one. Lock it before mu; the start of a command takes only mu.
 	taking sync.RWMutex
+	taken  uint64 // how many backups were read; only under taking
+	last   uint64 // which of them lastBackup is
 }
 
 // NewBackupManager creates a new backup manager
@@ -58,13 +60,15 @@ func (bm *BackupManager) CreateBackup(ctx context.Context) error {
 	}
 
 	backupTime := time.Now()
+	bm.taken++
+	number := bm.taken
 	agentlease.OnStart(ctx, func() {
 		bm.mu.Lock()
 		defer bm.mu.Unlock()
-		if backupTime.Before(bm.backupTime) {
+		if number < bm.last {
 			return // a later one belongs to a command that started first
 		}
-		bm.lastBackup, bm.backupTime = backup, backupTime
+		bm.lastBackup, bm.backupTime, bm.last = backup, backupTime, number
 	})
 	return nil
 }
@@ -120,6 +124,7 @@ func (bm *BackupManager) ClearBackup() {
 	defer bm.mu.Unlock()
 	bm.lastBackup = ""
 	bm.backupTime = time.Time{}
+	bm.last = 0
 }
 
 // BackupAge returns the age of the current backup

@@ -14,13 +14,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
+// setUpHost makes this host look like one with systemd, and keeps the files of a
+// rollback in a folder of the test.
+func setUpHost(t *testing.T) {
+	t.Helper()
 	previous := hasSystemd
 	hasSystemd = func() bool { return true }
 	t.Cleanup(func() { hasSystemd = previous })
 	previousDir := restoreDir
 	restoreDir = t.TempDir()
 	t.Cleanup(func() { restoreDir = previousDir })
+}
+
+func TestTheEndOfTheConnectionStopsOnlyUnstartedCommands(t *testing.T) {
+	setUpHost(t)
 
 	rule := common.FirewallRule{Protocol: "tcp", PortStart: 443, RuleID: "rule-1", Chain: "INPUT"}
 	other := common.FirewallRule{Protocol: "tcp", PortStart: 80, RuleID: "rule-2", Chain: "INPUT"}
@@ -136,9 +143,7 @@ func (f *fakeFirewall) RunAsUser(ctx context.Context, _, name string, args ...st
 }
 
 func TestARollbackGoesBackBeforeTheLastCommandThatStarted(t *testing.T) {
-	previous := hasSystemd
-	hasSystemd = func() bool { return true }
-	t.Cleanup(func() { hasSystemd = previous })
+	setUpHost(t)
 	rules := []common.FirewallRule{{Protocol: "tcp", PortStart: 443, RuleID: "rule-2", Chain: "INPUT"}}
 
 	for _, backend := range []string{"iptables", "nftables"} {
@@ -211,9 +216,7 @@ func TestARollbackGoesBackBeforeTheLastCommandThatStarted(t *testing.T) {
 }
 
 func TestAReorderThatFailsBeforeItsFirstChangeUndoesNothing(t *testing.T) {
-	previous := hasSystemd
-	hasSystemd = func() bool { return true }
-	t.Cleanup(func() { hasSystemd = previous })
+	setUpHost(t)
 	for _, backend := range []string{"iptables", "nftables"} {
 		lease := &agentlease.Lease{}
 		lease.Protect()
@@ -236,9 +239,7 @@ func TestAReorderThatFailsBeforeItsFirstChangeUndoesNothing(t *testing.T) {
 }
 
 func TestAReorderThatFailsHalfwayIsUndone(t *testing.T) {
-	previous := hasSystemd
-	hasSystemd = func() bool { return true }
-	t.Cleanup(func() { hasSystemd = previous })
+	setUpHost(t)
 	rules := []common.FirewallRule{{Chain: "INPUT", RuleID: "one"}, {Chain: "INPUT", RuleID: "two", Target: "DROP"}}
 	for name, tc := range map[string]struct {
 		backend, command, refuses string
