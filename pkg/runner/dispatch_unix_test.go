@@ -478,6 +478,16 @@ func boundControl(grant *agentlease.Grant, server *fakeControlServer, journal Di
 	return socket, control
 }
 
+// waitUntilSaved waits for the background writer, before the agent process ends.
+func waitUntilSaved(t *testing.T, registry *WorkSessionRegistry) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		registry.mu.Lock()
+		defer registry.mu.Unlock()
+		return len(registry.unsaved) == 0
+	}, 5*time.Second, time.Millisecond)
+}
+
 func TestAControlIsTakenOnlyWhenItIsMeantForThisConnection(t *testing.T) {
 	previous := authManager
 	t.Cleanup(func() { authManager = previous })
@@ -595,6 +605,7 @@ func TestAnOlderPauseAfterANewerResume(t *testing.T) {
 			connection := connectionA
 			if tc.restart {
 				connection = connectionB
+				waitUntilSaved(t, socket.workSessions)
 				socket, control = boundControl(admitted(lease, connectionB, "1"), server, journal)
 				effects = 0
 				server.set(workSessionActive, 2)
@@ -649,6 +660,7 @@ func TestARepeatedControlGetsTheRecordedResult(t *testing.T) {
 			assert.Equal(t, first, server.lastResult(t))
 			assert.Equal(t, effects, control.total())
 
+			waitUntilSaved(t, socket.workSessions)
 			restarted, control := boundControl(socket.grant.Load(), server, journal)
 			restarted.HandleMessage(meantFor(t, tc.frame, "data", "1", connectionB))
 			assert.Equal(t, count+2, server.resultCount())
