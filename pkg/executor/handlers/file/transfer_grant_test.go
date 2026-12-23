@@ -55,7 +55,9 @@ func TestATransferStaysWithTheConnectionOfItsCommand(t *testing.T) {
 		leases, during = nil, nil
 		h = NewFileHandler(common.NewMockCommandExecutor(t), scheduler.InitSession())
 		h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
-		return h, agentlease.WithGrant(t.Context(), install("first")), func() { install("second") }, t.TempDir()
+		dir, err := filepath.EvalSymlinks(t.TempDir()) // without the short names of Windows, which transfers refuse
+		require.NoError(t, err)
+		return h, agentlease.WithGrant(t.Context(), install("first")), func() { install("second") }, dir
 	}
 	download := func(dir, name, kind, content string) common.File {
 		return common.File{Path: utils.ToWirePath(filepath.Join(dir, name)), Type: kind, Content: content}
