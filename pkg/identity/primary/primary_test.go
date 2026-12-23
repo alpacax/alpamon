@@ -198,6 +198,7 @@ func TestStopEndsAConnectionInProgress(t *testing.T) {
 func TestAProbeWithoutASavedKeyGetsNoAnswer(t *testing.T) {
 	path, owner := newInstallation(t)
 	alpacon := newTestAlpacon(t, owner)
+	alpacon.patience = 300 * time.Millisecond
 	agent := startAgent(t, alpacon, path)
 	agent.admitted(nil)
 	require.NoError(t, agent.store.Close())
@@ -207,6 +208,7 @@ func TestAProbeWithoutASavedKeyGetsNoAnswer(t *testing.T) {
 func TestAProbeForAnotherConnectionGetsNoAnswer(t *testing.T) {
 	path, owner := newInstallation(t)
 	alpacon := newTestAlpacon(t, owner)
+	alpacon.patience = 300 * time.Millisecond
 	agent := startAgent(t, alpacon, path)
 	grant := agent.admitted(nil)
 	socket := alpacon.current()
