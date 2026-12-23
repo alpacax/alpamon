@@ -58,7 +58,7 @@ func runDaemon(t *testing.T, alpacon *testAlpacon, api, path string, dispatcher 
 	daemon.SetPrimaryLink(New(Config{
 		Store: store, Lease: agentlease.Agent, Client: &http.Client{}, ServerURL: alpacon.url, ServerID: testServer, Authorization: testBearer,
 		Fingerprint: func(context.Context, []byte, bool) (identity.Fingerprint, error) {
-			return identity.Fingerprint{Version: 1, Platform: "linux"}, nil
+			return testHost, nil
 		},
 	}))
 	daemon.SetDispatchJournal(db.NewDispatchJournal(client))
