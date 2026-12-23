@@ -52,12 +52,12 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 		}
 		tried++
 		for name, blocked := range map[string]struct {
-			limit  func(size int64) string
+			limit  func() string
 			locked bool
 		}{
-			"nothing can be written": {limit: func(int64) string { return "0" }},
-			"the disk is full":       {limit: func(size int64) string { return strconv.FormatInt(size, 10) }},
-			"locked":                 {limit: func(int64) string { return "" }, locked: true},
+			"nothing can be written": {limit: func() string { return "0" }},
+			"the disk fills up":      {limit: func() string { return "4096" }},
+			"locked":                 {limit: func() string { return "" }, locked: true},
 		} {
 			t.Run(description+"/"+name, func(t *testing.T) {
 				t.Parallel() // a locked database holds each write up for seconds
@@ -85,10 +85,8 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 					_, err = database.Exec("BEGIN IMMEDIATE")
 					require.NoError(t, err)
 				}
-				info, err := os.Stat(path)
-				require.NoError(t, err)
 				cmd := exec.Command(os.Args[0], "-test.run=^TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation$", "-test.v")
-				cmd.Env = append(os.Environ(), "TEST_UNWRITABLE_DB="+path, "TEST_FILE_LIMIT="+blocked.limit(info.Size()))
+				cmd.Env = append(os.Environ(), "TEST_UNWRITABLE_DB="+path, "TEST_FILE_LIMIT="+blocked.limit())
 				output, err := cmd.CombinedOutput()
 				require.NoError(t, err, "%s", output)
 				require.Contains(t, string(output), "Failed to apply migration: "+filepath.Base(file), "the write has to fail")
