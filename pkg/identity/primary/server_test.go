@@ -275,6 +275,16 @@ func (s *testAlpacon) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// drop loses a connection that the server already knows is gone.
+func (s *testAlpacon) drop(socket *testSocket) {
+	s.mu.Lock()
+	if s.primary == socket {
+		s.primary = nil
+	}
+	s.mu.Unlock()
+	_ = socket.conn.Close()
+}
+
 func (s *testAlpacon) read(socket *testSocket) {
 	defer close(socket.gone)
 	for {

@@ -123,7 +123,7 @@ func TestACopyIsSeparatedFromTheSource(t *testing.T) {
 	// The connection drops right after the probe. The old key is refused now, and
 	// the source must not even show it before the new one.
 	before := len(alpacon.attempts())
-	_ = socket.conn.Close()
+	alpacon.drop(socket)
 	source.admitted(grant)
 	assert.Equal(t, []string{owner}, alpacon.attempts()[before:])
 	assert.Equal(t, []string{owner}, source.keys(), "the admitted key becomes the active one")
@@ -151,7 +151,7 @@ func TestAKeyThatWasNeverAcceptedFallsBackToTheOldOne(t *testing.T) {
 	assert.Equal(t, reply["claim_public_key"], again["claim_public_key"], "concurrent probes share the proposal")
 
 	// The probe came to nothing, so the server still wants the old key.
-	_ = socket.conn.Close()
+	alpacon.drop(socket)
 	agent.admitted(grant)
 	assert.Equal(t, []string{original, proposed, original}, alpacon.attempts())
 	assert.Equal(t, []string{original}, agent.keys())
