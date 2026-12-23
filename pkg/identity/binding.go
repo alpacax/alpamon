@@ -58,7 +58,8 @@ type Handoff struct {
 }
 
 // BindRegistration completes a sealed registration and binds its key to the
-// server that it created. A retry with the same result changes nothing.
+// server that it created. FinishRegistration follows once the configuration
+// names that server. A retry with the same result changes nothing.
 func (s *Store) BindRegistration(ctx context.Context, attempt, workspaceID, serverID string, skipCloud bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -86,11 +87,11 @@ func (s *Store) BindRegistration(ctx context.Context, attempt, workspaceID, serv
 		if !ent.IsNotFound(err) {
 			return err
 		}
-		if err := row.Update().SetScope(registrationScope + "/" + row.ID).Exec(ctx); err != nil {
+		if err := row.Update().SetScope(registrationScope + "/" + row.ID).ClearWorkspaceID().Exec(ctx); err != nil {
 			return err
 		}
 		return tx.IdentityBinding.Create().SetID(serverID).SetWorkspaceID(workspaceID).
-			SetActiveRecord(row.ID).SetSkipCloud(skipCloud).Exec(ctx)
+			SetActiveRecord(row.ID).SetSkipCloud(skipCloud).SetUnconfigured(true).Exec(ctx)
 	})
 }
 
@@ -434,20 +435,25 @@ func (s *Store) purge(ctx context.Context) error {
 		if (kind != "incumbent" && kind != "candidate" && kind != "handoff") || used[row.ID] || used[row.Scope] {
 			continue
 		}
-		if err := row.Update().SetState(identityrecord.StateReserved).ClearMaterialDigest().Exec(ctx); err != nil {
-			return err
-		}
-		if err := s.files.Remove(row.ID + ".material"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := utils.SyncDirectory(s.files.Name()); err != nil {
-			return fmt.Errorf("sync deleted proof material: %w", err)
-		}
-		if err := s.client.IdentityRecord.DeleteOne(row).Exec(ctx); err != nil {
+		if err := s.discard(ctx, row); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// discard deletes a prepared record with its file.
+func (s *Store) discard(ctx context.Context, row *ent.IdentityRecord) error {
+	if err := row.Update().SetState(identityrecord.StateReserved).ClearMaterialDigest().Exec(ctx); err != nil {
+		return err
+	}
+	if err := s.files.Remove(row.ID + ".material"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := utils.SyncDirectory(s.files.Name()); err != nil {
+		return fmt.Errorf("sync deleted proof material: %w", err)
+	}
+	return s.client.IdentityRecord.DeleteOne(row).Exec(ctx)
 }
 
 func clearBufferedWork(ctx context.Context, tx *ent.Tx) error {

@@ -34,5 +34,7 @@ func (IdentityRecord) Fields() []ent.Field {
 		field.Enum("state").Values("reserved", "prepared", "sealed").Default("reserved"),
 		field.Bytes("material_digest").Optional(),
 		field.Bytes("body_digest").Optional(),
+		// The workspace of a sealed registration whose result is not known yet.
+		field.String("workspace_id").Optional(),
 	}
 }

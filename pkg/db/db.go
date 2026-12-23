@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/sqlitedsn"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/glebarez/go-sqlite"
@@ -48,6 +49,12 @@ func Path() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dataDir, dbFileName), nil
+}
+
+// OpenReadOnly opens the database at path as it is, also while the daemon uses it.
+func OpenReadOnly(path string) (*ent.Client, error) {
+	registerDriver()
+	return ent.Open("sqlite3", sqlitedsn.File(path)+"?mode=ro")
 }
 
 // Open initializes a database at a resolved installation path.

@@ -131,6 +131,29 @@ func CollectFingerprint(ctx context.Context, salt []byte, skipCloud bool) (Finge
 	}, nil
 }
 
+// SameHost compares two fingerprints from one workspace. Without known, the
+// observations do not tell whether they come from one host.
+func SameHost(a, b Fingerprint) (same, known bool) {
+	matched, strong := false, false
+	for _, pair := range [][2]string{{a.Firmware, b.Firmware}, {a.Cloud, b.Cloud}} {
+		strong = strong || pair[0] != "" || pair[1] != ""
+		if pair[0] == "" || pair[1] == "" {
+			continue
+		}
+		if pair[0] != pair[1] {
+			return false, true
+		}
+		matched = true
+	}
+	switch {
+	case matched:
+		return true, true
+	case strong, a.OSInstall == "", b.OSInstall == "":
+		return false, false
+	}
+	return a.OSInstall == b.OSInstall, true
+}
+
 func cloudObservation(ctx context.Context, skipCloud bool) []byte {
 	if skipCloud {
 		return nil

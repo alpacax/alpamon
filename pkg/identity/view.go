@@ -1,0 +1,103 @@
+package identity
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/alpacax/alpamon/v2/pkg/db"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent/identitybinding"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
+)
+
+// View reads an installation without its lock, also while the daemon holds it.
+// It changes nothing.
+type View struct {
+	path  string
+	store *Store
+}
+
+// OpenView opens the database at path for reading. Without one the view is empty.
+func OpenView(path string) (*View, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &View{}, nil
+		}
+		return nil, err
+	}
+	client, err := db.OpenReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	return &View{path: path, store: &Store{client: client, lock: &installationLock{}}}, nil
+}
+
+// Close must follow the last use of a key that the view returned.
+func (v *View) Close() error {
+	if v.store == nil {
+		return nil
+	}
+	err := v.store.client.Close()
+	if v.store.files != nil {
+		err = errors.Join(err, v.store.files.Close())
+	}
+	v.store.lock, v.store = nil, nil
+	return err
+}
+
+// Protected reports whether this installation holds an identity for serverID.
+func (v *View) Protected(ctx context.Context, serverID string) (bool, error) {
+	if v.store == nil {
+		return false, nil
+	}
+	return known(v.store.client.IdentityBinding.Query().Where(identitybinding.IDEQ(serverID)).Exist(ctx))
+}
+
+// Unfinished reports whether a registration in some workspace is pending.
+func (v *View) Unfinished(ctx context.Context) (bool, error) {
+	if v.store == nil {
+		return false, nil
+	}
+	sent, err := known(v.store.client.IdentityRecord.Query().
+		Where(identityrecord.WorkspaceIDNotNil(), identityrecord.WorkspaceIDNEQ("")).Exist(ctx))
+	if sent || err != nil {
+		return sent, err
+	}
+	return known(v.store.client.IdentityBinding.Query().Where(identitybinding.Unconfigured(true)).Exist(ctx))
+}
+
+// known takes a database from before these tables and columns as an empty one.
+func known(found bool, err error) (bool, error) {
+	if err != nil && (strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "no such column")) {
+		return false, nil
+	}
+	return found, err
+}
+
+// Binding returns the identity bound to serverID, or ErrNotBound. Its keys sign
+// until Close.
+func (v *View) Binding(ctx context.Context, serverID string) (Binding, error) {
+	bound, err := v.Protected(ctx, serverID)
+	if err != nil {
+		return Binding{}, err
+	}
+	if !bound {
+		return Binding{}, ErrNotBound
+	}
+	if v.store.files == nil {
+		path, err := resolveInstallationPath(v.path)
+		if err != nil {
+			return Binding{}, fmt.Errorf("resolve installation path: %w", err)
+		}
+		if err := checkDatabaseFile(path); err != nil {
+			return Binding{}, err
+		}
+		if v.store.files, err = openExistingFiles(filepath.Dir(path)); err != nil {
+			return Binding{}, err
+		}
+	}
+	return v.store.Binding(ctx, serverID)
+}

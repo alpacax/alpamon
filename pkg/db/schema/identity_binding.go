@@ -38,5 +38,7 @@ func (IdentityBinding) Fields() []ent.Field {
 		// The server that the configuration names until it holds the credential.
 		field.String("handoff_source").Optional(),
 		field.Bool("skip_cloud").Default(false).Immutable(),
+		// Set until the registration of this server is in the configuration.
+		field.Bool("unconfigured").Default(false),
 	}
 }

@@ -19,6 +19,18 @@ func openProtectedFiles(root string) (*os.Root, error) {
 	if err := createProtectedDir(path); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("create protected identity directory: %w", err)
 	}
+	files, err := openExistingFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := utils.SyncDirectory(root); err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	return files, nil
+}
+
+func openExistingFiles(root string) (*os.Root, error) {
+	path := filepath.Join(root, materialDirName)
 	info, err := os.Lstat(path)
 	if err != nil || !info.IsDir() {
 		return nil, errCorruptStore
@@ -33,9 +45,6 @@ func openProtectedFiles(root string) (*os.Root, error) {
 	}
 	err = errors.Join(checkProtected(dir, info, true), dir.Close())
 	if err != nil {
-		return nil, errors.Join(err, files.Close())
-	}
-	if err := utils.SyncDirectory(root); err != nil {
 		return nil, errors.Join(err, files.Close())
 	}
 	return files, nil

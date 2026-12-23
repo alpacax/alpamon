@@ -168,7 +168,7 @@ func TestRunMigration(t *testing.T) {
 	var count int
 	err = db.QueryRow("SELECT COUNT(*) FROM atlas_schema_revisions").Scan(&count)
 	require.NoError(t, err)
-	assert.Equal(t, 6, count, "should have 6 migration records")
+	assert.Equal(t, 7, count, "should have 7 migration records")
 
 	// Verify migration versions
 	rows, err := db.Query("SELECT version, description FROM atlas_schema_revisions ORDER BY version")
@@ -184,6 +184,7 @@ func TestRunMigration(t *testing.T) {
 		{"20261005042722", "add_access_event_outbox"},
 		{"20261204000000", "add_identity_records"},
 		{"20261222000000", "add_identity_bindings"},
+		{"20261223000000", "add_identity_registration_progress"},
 		{"20261223010000", "add_dispatch_journal"},
 	}
 
@@ -221,7 +222,7 @@ func TestRunMigrationIdempotent(t *testing.T) {
 	var count int
 	err = db.QueryRow("SELECT COUNT(*) FROM atlas_schema_revisions").Scan(&count)
 	require.NoError(t, err)
-	assert.Equal(t, 6, count, "migrations should not be re-applied")
+	assert.Equal(t, 7, count, "migrations should not be re-applied")
 }
 
 func TestRunMigrationContextCancellation(t *testing.T) {
