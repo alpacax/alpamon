@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,7 +74,7 @@ func TestARetiredConnectionStaysSilent(t *testing.T) {
 	require.ErrorIs(t, old.write(frame("liveness_response", liveness{}), time.Now().Add(time.Second), nil), errRetired)
 	require.ErrorIs(t, agent.runtime.Send(old.conn, map[string]string{"query": "pong"}), errRetired)
 	work, err := agent.runtime.Receive(t.Context(), old.conn, []byte(`{"query":"command"}`))
-	assert.False(t, work)
+	assert.Nil(t, work)
 	require.ErrorIs(t, err, errRetired)
 	assert.False(t, first.Live())
 }
@@ -657,10 +659,9 @@ func TestIdentityRequestsStayOnTheServer(t *testing.T) {
 	assert.NotContains(t, err.Error(), testBearer)
 }
 
-// The daemon's client has to work the same over the link as without it.
-func TestTheWebsocketClientRunsOverTheLink(t *testing.T) {
-	path, owner := newInstallation(t)
-	alpacon := newTestAlpacon(t, owner)
+// serveClient runs the daemon's client over a link to alpacon until the test ends.
+func serveClient(t *testing.T, alpacon *testAlpacon, path string, handle func(message []byte) bool) (*runner.WebsocketClient, *agentlease.Lease, func()) {
+	t.Helper()
 	store, err := identity.OpenAt(t.Context(), path)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
@@ -678,21 +679,34 @@ func TestTheWebsocketClientRunsOverTheLink(t *testing.T) {
 			return identity.Fingerprint{Version: 1, Platform: "linux"}, nil
 		},
 	}))
-	admitted := make(chan struct{}, 1)
+	admitted := make(chan struct{}, 8)
 	client.SetOnAuthenticated(func() { admitted <- struct{}{} })
-	work := make(chan string, 1)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		client.Serve(ctx, func(message []byte) bool { work <- string(message); return false })
+		client.Serve(ctx, handle)
 	}()
+	stop := func() {
+		cancel()
+		client.Close()
+		<-ended
+	}
+	t.Cleanup(stop)
 	select {
 	case <-admitted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the client was not admitted")
 	}
+	return client, lease, stop
+}
+
+// The daemon's client has to work the same over the link as without it.
+func TestTheWebsocketClientRunsOverTheLink(t *testing.T) {
+	path, owner := newInstallation(t)
+	alpacon := newTestAlpacon(t, owner)
+	work := make(chan string, 1)
+	client, lease, stop := serveClient(t, alpacon, path, func(message []byte) bool { work <- string(message); return false })
 	socket := alpacon.current()
 	require.NotNil(t, alpacon.probeIncumbent(socket, uuid.NewString()))
 	large := strings.Repeat("x", 2*maxFrameSize)
@@ -701,11 +715,40 @@ func TestTheWebsocketClientRunsOverTheLink(t *testing.T) {
 	require.NoError(t, client.WriteJSON(map[string]any{"query": "pong", "data": map[string]any{}}))
 	assert.Equal(t, "pong", (<-socket.replies)["query"])
 
-	cancel()
-	client.Close()
-	<-ended
-	_, err = lease.Current()
+	stop()
+	_, err := lease.Current()
 	require.ErrorIs(t, err, agentlease.ErrNoGrant)
 	require.Error(t, client.WriteJSON("late"))
 	assert.Len(t, alpacon.attempts(), 1)
+}
+
+func TestSlowWorkDoesNotDelayIdentityMessages(t *testing.T) {
+	path, owner := newInstallation(t)
+	alpacon := newTestAlpacon(t, owner)
+	alpacon.grant = 2 * time.Second // renewed after one
+	release := make(chan struct{})
+	work := make(chan string, 100)
+	_, lease, _ := serveClient(t, alpacon, path, func(message []byte) bool {
+		work <- string(message)
+		<-release
+		return false
+	})
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(resume)
+	grant, err := lease.Current()
+	require.NoError(t, err)
+	socket := alpacon.current()
+	for i := range 20 {
+		socket.send("command", map[string]any{"number": i})
+	}
+	<-work
+	require.NotNil(t, alpacon.probeIncumbent(socket, uuid.NewString()))
+	time.Sleep(3 * time.Second)
+	assert.True(t, grant.Live(), "the grant ran out behind a command")
+	assert.Len(t, alpacon.attempts(), 1)
+	assert.Empty(t, work, "commands run one after another")
+	resume()
+	for i := 1; i < 20; i++ {
+		assert.JSONEq(t, fmt.Sprintf(`{"query":"command","data":{"number":%d}}`, i), <-work)
+	}
 }

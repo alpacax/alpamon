@@ -7,11 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +34,15 @@ func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 	assert.Equal(t, false, report["success"])
 	assert.Zero(t, dispatcher.calls.Load())
 
+	// The next connection is already there when the command gets its turn.
+	client.deliveredUnder = delivered
+	client.commandRequestHandler([]byte(`{"query":"quit"}`))
+	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"late","shell":"system","line":"ignored"}}`))
+	report = receiveCancelReport(t, reports)
+	assert.Equal(t, false, report["success"])
+	assert.Zero(t, dispatcher.calls.Load())
+	client.deliveredUnder = nil
+
 	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"live","shell":"system","line":"ignored"}}`))
 	report = receiveCancelReport(t, reports)
 	assert.Equal(t, true, report["success"])
@@ -42,6 +53,7 @@ func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 type fakeLink struct {
 	mu    sync.Mutex
 	calls []string
+	grant *agentlease.Grant // of every connection
 }
 
 func (l *fakeLink) note(call string) {
@@ -55,12 +67,15 @@ func (l *fakeLink) Dial(ctx context.Context, url string, header http.Header, dia
 	return dial(ctx, url, header)
 }
 
-func (l *fakeLink) Receive(_ context.Context, _ *websocket.Conn, message []byte) (bool, error) {
+func (l *fakeLink) Receive(_ context.Context, _ *websocket.Conn, message []byte) (*agentlease.Grant, error) {
 	l.note("receive " + string(message))
 	if string(message) == "end" {
-		return false, errors.New("ended")
+		return nil, errors.New("ended")
 	}
-	return string(message) == "work", nil
+	if string(message) == "identity" {
+		return nil, nil
+	}
+	return l.grant, nil
 }
 
 func (l *fakeLink) Send(conn *websocket.Conn, data any) error {
@@ -95,7 +110,7 @@ func TestTheLinkOwnsTheConnection(t *testing.T) {
 		}
 	}))
 	shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
-	link := &fakeLink{}
+	link := &fakeLink{grant: useLease(t, true).Install("", "", time.Now().Add(time.Minute))}
 	client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Millisecond, time.Millisecond)}
 	client.SetPrimaryLink(link)
 	authenticated := make(chan struct{}, 4)
@@ -120,6 +135,47 @@ func TestTheLinkOwnsTheConnection(t *testing.T) {
 	assert.Equal(t, []string{"dial", "receive identity", "receive work", "receive end"}, link.calls[:4])
 	assert.Equal(t, "stop", link.calls[len(link.calls)-2])
 	assert.Contains(t, link.calls, "send")
+}
+
+func TestAQueuedMessageStaysWithItsConnection(t *testing.T) {
+	useWSPath(t, newKeepaliveServer(t, func(n int, conn *websocket.Conn) {
+		if n == 0 {
+			for _, message := range []string{"slow", "reconnect", "after"} {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(message))
+			}
+		}
+		_ = readUntilError(conn)
+	}))
+	shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
+	link := &fakeLink{grant: useLease(t, true).Install("", "", time.Now().Add(time.Minute))}
+	client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Hour, time.Hour)} // a reconnect that is not asked for waits
+	client.SetPrimaryLink(link)
+	authenticated := make(chan struct{}, 4)
+	client.SetOnAuthenticated(func() { authenticated <- struct{}{} })
+	release := make(chan struct{})
+	handled := make(chan string, 4)
+	stop := startReadLoop(t, client, func(ctx context.Context) {
+		client.Serve(ctx, func(message []byte) bool {
+			if string(message) == "slow" {
+				<-release
+			}
+			assert.Same(t, link.grant, client.deliveredUnder)
+			handled <- string(message)
+			return string(message) == "reconnect"
+		})
+	})
+	receive(t, authenticated, "the first admission")
+	require.Eventually(t, func() bool {
+		link.mu.Lock()
+		defer link.mu.Unlock()
+		return slices.Contains(link.calls, "receive after")
+	}, 5*time.Second, time.Millisecond, "a slow message kept the client from reading")
+	close(release)
+	for _, want := range []string{"slow", "reconnect", "after"} {
+		assert.Equal(t, want, receive(t, handled, want))
+	}
+	receive(t, authenticated, "the connection that a message asked for")
+	stop()
 }
 
 func TestAnUnprotectedClientHandlesEveryMessageItself(t *testing.T) {

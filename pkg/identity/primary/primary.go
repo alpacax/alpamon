@@ -302,26 +302,26 @@ func (r *Runtime) answerOverlap(ctx context.Context, current *link, data members
 }
 
 // Receive implements runner.PrimaryLink.
-func (r *Runtime) Receive(ctx context.Context, conn *websocket.Conn, message []byte) (bool, error) {
+func (r *Runtime) Receive(ctx context.Context, conn *websocket.Conn, message []byte) (*agentlease.Grant, error) {
 	current := r.current(conn)
 	if current == nil {
-		return false, errRetired
+		return nil, errRetired
 	}
 	query, data, err := parseFrame(message)
 	switch query {
 	case "":
 		if !current.grant.Live() {
 			current.retire(false)
-			return false, agentlease.ErrNoGrant
+			return nil, agentlease.ErrNoGrant
 		}
-		return true, nil
+		return current.grant, nil
 	case "grant_renewed":
 		if err == nil {
 			err = current.renewed(data, time.Now())
 		}
 		if err != nil {
 			current.retire(false)
-			return false, err
+			return nil, err
 		}
 	case "liveness_challenge":
 		if err == nil {
@@ -334,7 +334,7 @@ func (r *Runtime) Receive(ctx context.Context, conn *websocket.Conn, message []b
 	default:
 		log.Debug().Msg("Ignored an identity message that this connection does not expect.")
 	}
-	return false, nil
+	return nil, nil
 }
 
 func (r *Runtime) answerLiveness(ctx context.Context, current *link, data members) error {

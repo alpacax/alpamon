@@ -43,9 +43,10 @@ type PrimaryLink interface {
 	// Dial returns a connection that Alpacon admitted. It retires the previous
 	// one first and waits as long as Alpacon asks it to.
 	Dial(ctx context.Context, url string, header http.Header, dial DialFunc) (*websocket.Conn, error)
-	// Receive takes every message read from conn. It reports whether the message
-	// is work for the caller. After an error conn is of no more use.
-	Receive(ctx context.Context, conn *websocket.Conn, message []byte) (work bool, err error)
+	// Receive takes every message read from conn. It returns the grant that a
+	// message belongs to when that is work for the caller, and otherwise nil. After
+	// an error conn is of no more use.
+	Receive(ctx context.Context, conn *websocket.Conn, message []byte) (work *agentlease.Grant, err error)
 	Send(conn *websocket.Conn, data any) error
 	// Retire ends conn for good. With clean it says goodbye first.
 	Retire(conn *websocket.Conn, clean bool)
@@ -72,6 +73,11 @@ type WebsocketClient struct {
 
 	// link is nil unless this installation is protected.
 	link PrimaryLink
+	// deliveredUnder is the grant of the message being handled, nil without a link.
+	// Only the goroutine that handles messages uses it.
+	deliveredUnder *agentlease.Grant
+	// reconnectAsked is the connection that a handled message asked to replace.
+	reconnectAsked atomic.Pointer[websocket.Conn]
 
 	// keepaliveEnabled makes Connect ping each connection; only Serve sets it,
 	// as only its loop acts on a timeout. Owned by the read loop goroutine.
@@ -340,6 +346,49 @@ func (wc *WebsocketClient) RunForever(ctx context.Context) {
 	})
 }
 
+// deliveryQueueSize is how many messages of a protected installation can wait for
+// the one being handled. When it is full the read loop waits too, and the
+// connection ends if that outlasts its grant.
+const deliveryQueueSize = 64
+
+// delivery is a message that waits for its turn.
+type delivery struct {
+	conn    *websocket.Conn
+	grant   *agentlease.Grant
+	message []byte
+}
+
+// handleDeliveries runs handle for each message in the order they arrived, so that
+// a slow one does not keep the read loop from the messages that renew the grant.
+func (wc *WebsocketClient) handleDeliveries(ctx context.Context, queue <-chan delivery, handle func(message []byte) (reconnect bool)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case next := <-queue:
+			if ctx.Err() != nil {
+				return
+			}
+			func() {
+				defer safego.Recover("backhaul message", nil)
+				wc.deliveredUnder = next.grant
+				if handle(next.message) {
+					wc.reconnectAsked.Store(next.conn)
+					wc.link.Retire(next.conn, true)
+				}
+			}()
+		}
+	}
+}
+
+// reconnectAfterRead replaces conn, which can no longer be read.
+func (wc *WebsocketClient) reconnectAfterRead(ctx context.Context, conn *websocket.Conn) error {
+	if wc.reconnectAsked.CompareAndSwap(conn, nil) {
+		return wc.CloseAndReconnectOnRequest(ctx)
+	}
+	return wc.ReconnectAfterDrop(ctx)
+}
+
 // Serve passes each inbound message to handle until ctx ends, pinging and
 // redialling a silent connection; handle returns true to ask for a paced
 // reconnect. Run one Serve per client.
@@ -350,6 +399,14 @@ func (wc *WebsocketClient) Serve(
 	wc.keepaliveEnabled = true
 	if err := wc.Connect(ctx); err != nil {
 		return
+	}
+	var queue chan delivery
+	if wc.link != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		queue = make(chan delivery, deliveryQueueSize)
+		safego.Go("backhaul messages", func() { wc.handleDeliveries(ctx, queue, handle) }, nil)
 	}
 	// authenticatedThisConn flips true after the first successful read on
 	// the current connection. Cleared by CloseAndReconnect so the next
@@ -392,7 +449,7 @@ func (wc *WebsocketClient) Serve(
 				if ka.expired(err) {
 					err = wc.reconnectAfterSilence(ctx, conn, ka)
 				} else {
-					err = wc.ReconnectAfterDrop(ctx)
+					err = wc.reconnectAfterRead(ctx, conn)
 				}
 				if err != nil {
 					return
@@ -402,17 +459,22 @@ func (wc *WebsocketClient) Serve(
 			}
 			authenticate()
 			if wc.link != nil {
-				work, err := wc.link.Receive(ctx, conn, message)
+				grant, err := wc.link.Receive(ctx, conn, message)
 				if err != nil {
-					if err = wc.ReconnectAfterDrop(ctx); err != nil {
+					if err = wc.reconnectAfterRead(ctx, conn); err != nil {
 						return
 					}
 					authenticatedThisConn = false
 					continue
 				}
-				if !work {
-					continue
+				if grant != nil {
+					select {
+					case queue <- delivery{conn, grant, message}:
+					case <-grant.Done(): // the next read fails
+					case <-ctx.Done():
+					}
 				}
+				continue
 			}
 			if handle(message) {
 				if err := wc.CloseAndReconnectOnRequest(ctx); err != nil {
@@ -697,6 +759,10 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		return outcomeContinue
 	}
 
+	if !wc.deliveredUnder.Live() && msg.Query != protocol.MessageTypeCommand && msg.Query != protocol.MessageTypePlanStep {
+		return outcomeContinue // it was for a connection that has ended; a command still gets its refusal
+	}
+
 	switch msg.Query {
 	case protocol.MessageTypePing:
 		// Respond to ping with pong
@@ -884,7 +950,10 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 		}
 	}
 
-	grant, grantErr := agentlease.Agent.Current()
+	grant, grantErr := wc.deliveredUnder, error(nil)
+	if grant == nil {
+		grant, grantErr = agentlease.Agent.Current()
+	}
 	err := wc.pool.Submit(baseCtx, func() error {
 		defer cancel()
 		// A command belongs to the connection that delivered it.

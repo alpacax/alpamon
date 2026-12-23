@@ -588,7 +588,7 @@ func (a *testAgent) run(ctx context.Context) {
 			if err != nil {
 				break
 			}
-			if work {
+			if work != nil {
 				a.work <- string(message)
 			}
 		}
