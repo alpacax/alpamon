@@ -8,11 +8,9 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -42,32 +40,33 @@ type protectedRegistration struct {
 }
 
 // findProtection asks whether the workspace registers servers with an installation
-// key. It returns nil when it does not, for a registration as it always was.
-func findProtection(ctx context.Context) (*protectedRegistration, error) {
+// key. It returns nil when it does not, for a registration as it always was. Without
+// answered it is not clear that Alpacon said so.
+func findProtection(ctx context.Context) (protected *protectedRegistration, answered bool, err error) {
 	client, err := createHTTPClient()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	registrar := &primary.Registrar{
 		Client: client, ServerURL: config.NormalizeServerURL(serverURL), Authorization: fmt.Sprintf(`token="%s"`, apiToken),
 	}
-	workspace, err := registrar.Workspace(ctx)
+	workspace, answered, err := registrar.Workspace(ctx)
 	if err != nil {
-		return nil, explain(err)
+		return nil, false, explain(err)
 	}
 	if workspace == nil {
-		return nil, nil
+		return nil, answered, nil
 	}
 	if runtime.GOOS == "windows" {
-		return nil, errors.New("this workspace registers servers with an installation key, which this version of Alpamon does not support on Windows yet")
+		return nil, true, errors.New("this workspace registers servers with an installation key, which this version of Alpamon does not support on Windows yet")
 	}
 	if !strings.HasPrefix(strings.ToLower(registrar.ServerURL), "https://") {
-		return nil, errUnverified("use an https:// URL")
+		return nil, true, errUnverified("use an https:// URL")
 	}
 	if !sslVerify {
-		return nil, errUnverified("run the command again without --ssl-verify=false, and pass --ca-cert when the certificate comes from a private authority")
+		return nil, true, errUnverified("run the command again without --ssl-verify=false, and pass --ca-cert when the certificate comes from a private authority")
 	}
-	return &protectedRegistration{registrar: registrar, workspace: workspace}, nil
+	return &protectedRegistration{registrar: registrar, workspace: workspace}, true, nil
 }
 
 func errUnverified(next string) error {
@@ -282,13 +281,6 @@ func startStopped(ctx context.Context) error {
 		err = startServiceFn()
 	}
 	return err
-}
-
-// untilSignal ends the context at a signal that would end this command. While the
-// agent is stopped, the command has to live on to start it: the end of the agent
-// closes its Websh sessions, and then a pipe to another program breaks too.
-func untilSignal(ctx context.Context) (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 }
 
 // create registers the server, or finishes the registration that an earlier run

@@ -69,6 +69,14 @@ func InitSettings(settings Settings) {
 	GlobalSettings = settings
 }
 
+// RegisterCommand returns the command that registers this host as a new server.
+func RegisterCommand(serverURL, caCert string) string {
+	if caCert != "" {
+		caCert = " --ca-cert " + caCert
+	}
+	return "alpamon register --force --url " + serverURL + caCert + " --token <token>"
+}
+
 func firstConfigFile(configFiles []string) string {
 	for _, configFile := range configFiles {
 		fileInfo, statErr := os.Stat(configFile)

@@ -110,7 +110,7 @@ func showRecoveryKey(ctx context.Context, out io.Writer, server *config.ServerCo
 	}
 	_, err = fmt.Fprintf(out, `This host is %s, with the IP address %s.
 Alpacon accepts no key of this host, so an administrator has to say which host is the original server.
-A copy can have the same name. Compare the address, and go on only if this is the original server.
+A copy can have the same name. Check in your hypervisor or inventory that this host is the original server, and go on only then.
 Public key of this host: %s
 Enter it in Alpacon for the original server. This host then connects again, and the other host stays without access until an administrator decides about it.
 If this is not the original server, do not enter the key. Run this command on the original one.

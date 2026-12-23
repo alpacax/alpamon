@@ -67,20 +67,29 @@ func (e *RefusedError) Error() string {
 }
 
 // Workspace asks the server for its protected registration. It returns nil when
-// the server clearly answers that it has none. No other answer means that.
-func (r *Registrar) Workspace(ctx context.Context) (*Workspace, error) {
+// there is none. Without answered it was not clearly Alpacon that said so, but maybe
+// a proxy or a server from before this feature.
+func (r *Registrar) Workspace(ctx context.Context) (found *Workspace, answered bool, err error) {
 	nonce, err := randomNonce()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var found *Workspace
 	err = r.retry(ctx, func() error {
 		resp, body, err := r.challenge(ctx, r.Client.CheckRedirect, r.ServerURL, nonce)
 		if err != nil {
 			return err
 		}
-		if resp.StatusCode == http.StatusNotFound {
+		answered = true
+		code := runner.NewHandshakeError(resp, nil).Code
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			answered = code == "api_not_found"
 			return nil
+		case http.StatusForbidden, http.StatusMethodNotAllowed:
+			if code == "" {
+				answered = false
+				return nil
+			}
 		}
 		if resp.StatusCode != http.StatusOK {
 			return refuse(resp, body, false)
@@ -100,7 +109,7 @@ func (r *Registrar) Workspace(ctx context.Context) (*Workspace, error) {
 		found = &Workspace{ID: id, Salt: issued.salt, origin: (&url.URL{Scheme: final.Scheme, Host: final.Host, Path: prefix}).String()}
 		return nil
 	})
-	return found, err
+	return found, answered, err
 }
 
 // Register sends a sealed attempt until the server answers clearly. It repeats

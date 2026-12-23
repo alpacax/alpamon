@@ -189,6 +189,35 @@ func TestAnotherOSInstallationIsNeverTheSame(t *testing.T) {
 	}
 }
 
+// releasedScope is what v2.12.0 accepts. It does not start on any other record.
+func releasedScope(scope, recordID string) bool {
+	if scope == "registration" || scope == "installation" {
+		return true
+	}
+	kind, id, found := strings.Cut(scope, "/")
+	if kind == "registration" {
+		return id == recordID
+	}
+	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff") && validID(id)
+}
+
+func TestAReleasedAgentOpensTheStoreAgain(t *testing.T) {
+	store, _ := boundStore(t)
+	check := func() {
+		rows, err := store.client.IdentityRecord.Query().All(t.Context())
+		require.NoError(t, err)
+		for _, row := range rows {
+			assert.True(t, releasedScope(row.Scope, row.ID), "unknown scope %s", row.Scope)
+		}
+	}
+	require.NoError(t, store.NewRecoveryKey(t.Context(), testServer, Fingerprint{Version: 1, Platform: "linux"}))
+	check()
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	require.NoError(t, store.AcceptKey(t.Context(), testServer, binding.Recovery.Key))
+	check()
+}
+
 func TestARecoveryKeyBecomesTheOnlyKey(t *testing.T) {
 	store, path := boundStore(t)
 	host := Fingerprint{Version: 1, Platform: "linux", Firmware: strings.Repeat("A", 43)}

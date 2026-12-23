@@ -136,8 +136,8 @@ func refuseProtected(ctx context.Context, current *config.ServerConfig) error {
 	}
 	if protected {
 		return fmt.Errorf("this server is registered with an installation key, which belongs to %s, so it cannot migrate; "+
-			"to register this host in the other workspace as a new server, run: alpamon register --force --url %s --token <token>",
-			current.URL, newURL)
+			"to register this host in the other workspace as a new server, run over SSH or on the console: %s",
+			current.URL, config.RegisterCommand(newURL, caCert))
 	}
 	return nil
 }
@@ -216,8 +216,11 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		serverName = normalizeHostname(hn)
 	}
 
+	// A signal ends the request. After it the switch goes on to its restart.
+	ctx, release := utils.UntilSignal(cmd.Context())
+	defer release()
 	fmt.Printf("Registering on %s ...\n", newURL)
-	resp, err := registerOnTarget(cmd.Context())
+	resp, err := registerOnTarget(ctx)
 	if err != nil {
 		return fmt.Errorf("registration on target workspace failed: %w", err)
 	}

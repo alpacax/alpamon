@@ -215,7 +215,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Registering server: %s\n", serverURL)
 
-	protected, err := findProtection(cmd.Context())
+	protected, answered, err := findProtection(cmd.Context())
 	if err != nil {
 		return err
 	}
@@ -243,7 +243,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	if protected != nil {
 		var release context.CancelFunc
-		ctx, release = untilSignal(ctx)
+		ctx, release = utils.UntilSignal(ctx)
 		defer release()
 		// Also with --no-rollback: that is about what this run leaves behind, and the
 		// agent ran before it.
@@ -280,7 +280,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 			err = errors.New("the registration was interrupted; run the same command again to finish it")
 		}
 	} else {
-		resp, err = sendRegisterRequest(reqBody)
+		resp, err = sendRegisterRequest(reqBody, answered)
 	}
 	if err != nil {
 		return err
@@ -329,6 +329,11 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	committed = true
 	if protected != nil {
 		protected.close()
+	} else {
+		// From here on the agent is stopped until it starts with the new server.
+		var release context.CancelFunc
+		ctx, release = utils.UntilSignal(ctx)
+		defer release()
 	}
 
 	// 8b. --force: now that the new registration is committed, retire the old one.
@@ -358,7 +363,7 @@ func startRegisteredService(ctx context.Context) {
 
 // startRegistered ends an earlier run that wrote the configuration and stopped.
 func startRegistered(cmd *cobra.Command, server *config.ServerConfig, kept identity.PendingRegistration) error {
-	ctx, release := untilSignal(cmd.Context())
+	ctx, release := utils.UntilSignal(cmd.Context())
 	defer release()
 	if err := sudopolicy.RevokeWriter(localSudoPolicyPath, policyRetryPath); err != nil {
 		return fmt.Errorf("retire previous registration's sudo policy writer: %w", err)
@@ -583,7 +588,13 @@ func normalizeServerName(value string) string {
 	return strings.TrimRight(n, "-")
 }
 
-func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
+// protocolHeader asks a workspace that protects its servers to refuse a request
+// without a key. Every other server ignores it.
+const protocolHeader = "Alpacon-Identity-Protocol"
+
+// sendRegisterRequest registers without an installation key. Without answered it is
+// not known whether the workspace allows that, and the server has to decide.
+func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse, error) {
 	jsonBody, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -597,6 +608,9 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 
 	httpReq.Header.Set("Authorization", fmt.Sprintf(`token="%s"`, apiToken))
 	httpReq.Header.Set("Content-Type", "application/json")
+	if !answered {
+		httpReq.Header.Set(protocolHeader, "1")
+	}
 
 	client, err := createHTTPClient()
 	if err != nil {
@@ -617,6 +631,11 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 	if httpResp.StatusCode != http.StatusCreated {
 		if httpResp.StatusCode == http.StatusPaymentRequired {
 			return nil, errors.New(migrate.PlanLimitMessage(body, serverURL))
+		}
+		var refusal struct{ Code string }
+		if !answered && httpResp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &refusal) == nil && refusal.Code == "clone_invalid_request" {
+			return nil, errors.New("this workspace registers servers with an installation key, but the request for it did not reach Alpacon; " +
+				"a proxy or load balancer in front of it has to let /api/servers/agent-identity/ through")
 		}
 		return nil, fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
 	}

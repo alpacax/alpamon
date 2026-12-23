@@ -18,8 +18,9 @@ func TestAProtectedServerDoesNotMigrate(t *testing.T) {
 		t.Skip("migrate needs systemd")
 	}
 	path := filepath.Join(t.TempDir(), "alpamon.db")
-	previous, previousURL := identityPathFn, newURL
-	t.Cleanup(func() { identityPathFn, newURL = previous, previousURL })
+	previous, previousURL, previousCA := identityPathFn, newURL, caCert
+	t.Cleanup(func() { identityPathFn, newURL, caCert = previous, previousURL, previousCA })
+	caCert = ""
 	identityPathFn = func() (string, error) { return path, nil }
 	newURL = "https://b.example.com"
 	server := &config.ServerConfig{URL: "https://a.example.com", ID: uuid.NewString(), Key: "k"}
@@ -39,5 +40,8 @@ func TestAProtectedServerDoesNotMigrate(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, refuseProtected(t.Context(), server))
 	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, uuid.NewString(), server.ID, true))
-	require.ErrorContains(t, refuseProtected(t.Context(), server), "alpamon register --force --url https://b.example.com")
+	err = refuseProtected(t.Context(), server)
+	require.ErrorContains(t, err, "run over SSH or on the console: alpamon register --force --url https://b.example.com --token <token>")
+	caCert = "/etc/ssl/b.pem"
+	require.ErrorContains(t, refuseProtected(t.Context(), server), "--url https://b.example.com --ca-cert /etc/ssl/b.pem --token <token>")
 }

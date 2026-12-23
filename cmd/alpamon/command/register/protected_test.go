@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -136,6 +137,10 @@ func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/servers/servers/register/":
 		id, key := r.Header.Get("Alpacon-Identity-Challenge"), r.Header.Get("Alpacon-Identity-Key")
 		s.bodies = append(s.bodies, string(body))
+		if id == "" && r.Header.Get("Alpacon-Identity-Protocol") == "1" {
+			refuse(http.StatusBadRequest, "clone_invalid_request")
+			return
+		}
 		if id == "" {
 			s.t.Error("an unprotected registration reached a workspace that protects its servers")
 			return
@@ -284,14 +289,72 @@ func TestAWorkspaceWithoutInstallationKeysRegistersAsBefore(t *testing.T) {
 	require.NoError(t, runRegister(testCmd(), nil))
 	assert.Equal(t, `{"name":"test-server","platform":"debian","tags":{"env":"prod"}}`, body)
 	assert.Equal(t, `token="test-token"`, authorization)
-	for name := range headers {
-		assert.False(t, strings.HasPrefix(name, "Alpacon-"), "%s was sent", name)
+	// An older server has no error code for the unknown route, and ignores this.
+	for name, value := range headers {
+		if strings.HasPrefix(name, "Alpacon-") {
+			assert.Equal(t, "Alpacon-Identity-Protocol: 1", name+": "+strings.Join(value, ","))
+		}
 	}
+	assert.Contains(t, headers, "Alpacon-Identity-Protocol")
 	conf, err := config.ReadServer(cfg)
 	require.NoError(t, err)
 	assert.Equal(t, "new-id", conf.ID)
 	path, _ := identityPathFn()
 	assert.NoFileExists(t, path)
+}
+
+func TestAWorkspaceThatOffersNoKeysGetsTheReleasedRequest(t *testing.T) {
+	withRecoveryTestEnv(t, nil)
+	var headers http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/challenge/") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":"api_not_found"}`)
+			return
+		}
+		headers = r.Header.Clone()
+		mockRegisterServer("new-id", nil)(w, r)
+	}))
+	defer server.Close()
+	serverURL = server.URL
+	require.NoError(t, runRegister(testCmd(), nil))
+	for name := range headers {
+		assert.False(t, strings.HasPrefix(name, "Alpacon-"), "%s was sent", name)
+	}
+}
+
+// A proxy can answer for a workspace that protects its servers.
+func TestAProxyNeverLeadsToAnUnprotectedServer(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			server := newIdentityServer(t)
+			server.refuse = func(w http.ResponseWriter) { w.WriteHeader(status); _, _ = io.WriteString(w, "<h1>Blocked</h1>") }
+			require.ErrorContains(t, runRegister(testCmd(), nil), "has to let /api/servers/agent-identity/ through")
+			assert.Len(t, server.bodies, 1)
+			assert.Empty(t, server.servers)
+			assert.NoFileExists(t, configPath)
+		})
+	}
+}
+
+// A hangup of a Websh session comes between the stop and the start.
+func TestASignalNeverLeavesAnUnprotectedAgentStopped(t *testing.T) {
+	for _, sent := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sent.String(), func(t *testing.T) {
+			withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
+			writeConf(t, configPath, serverURL, "old-id", "old-key")
+			stopServiceFn = func() error {
+				require.NoError(t, syscall.Kill(os.Getpid(), sent))
+				time.Sleep(200 * time.Millisecond)
+				return nil
+			}
+			starts := 0
+			startServiceFn = func() error { starts++; return nil }
+			force = true
+			require.NoError(t, runRegister(testCmd(), nil))
+			assert.Equal(t, 1, starts)
+		})
+	}
 }
 
 // A broken database never kept a server from being registered.
@@ -580,7 +643,7 @@ func TestShowCodeOfAServerThatAcceptsNoKey(t *testing.T) {
 	name, err := os.Hostname()
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(text, "This host is "+name+", with the IP address 127.0.0.1.\n"), text)
-	assert.Less(t, strings.Index(text, "only if this is the original server"), strings.Index(text, key))
+	assert.Less(t, strings.Index(text, "hypervisor or inventory"), strings.Index(text, key))
 
 	onHost("host-b")
 	text = show()

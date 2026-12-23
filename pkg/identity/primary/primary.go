@@ -19,6 +19,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/safego"
+	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/gorilla/websocket"
@@ -58,6 +59,7 @@ type Config struct {
 	ServerURL     string
 	ServerID      string
 	Authorization string
+	CaCert        string // the configured CA file, for the commands in messages
 	// Adopt puts a handed-off server into the configuration and restarts the
 	// agent. Until the configuration is saved for good, the store keeps the
 	// credential, and the next start saves it.
@@ -153,7 +155,7 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 		}
 		if errors.Is(err, errCopiedRegistration) {
 			log.Error().Msgf("This server was registered on another host, and this disk is a copy of that one. The agent does not connect. "+
-				"To register this host as a new server, run: alpamon register --force --url %s --token <token>", r.config.ServerURL)
+				"To register this host as a new server, run: %s", config.RegisterCommand(r.config.ServerURL, r.config.CaCert))
 			return nil, halt(ctx)
 		}
 		if errors.Is(err, errCopiedKey) {
@@ -168,7 +170,7 @@ func (r *Runtime) dial(ctx context.Context, url string, header http.Header, dial
 		}
 		if errors.Is(err, errUnclearHost) {
 			log.Error().Msgf("It is not clear that this host is the one that was registered, so the agent does not connect. It checks again later. "+
-				"To register this host as a new server, run: alpamon register --force --url %s --token <token>", r.config.ServerURL)
+				"To register this host as a new server, run: %s", config.RegisterCommand(r.config.ServerURL, r.config.CaCert))
 			return nil, err
 		}
 		action, wait := classify(err)

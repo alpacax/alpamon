@@ -760,7 +760,7 @@ func validScope(scope, recordID string) bool {
 	if kind == registrationScope {
 		return id == recordID
 	}
-	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff" || kind == "recovery") && validID(id)
+	return found && (kind == "incumbent" || kind == "candidate" || kind == "handoff") && validID(id)
 }
 
 func validID(value string) bool {

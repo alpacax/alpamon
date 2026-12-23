@@ -241,7 +241,9 @@ func (s *Store) NewRecoveryKey(ctx context.Context, serverID string, host Finger
 	if err != nil {
 		return err
 	}
-	record, _, err := s.prepareKey(ctx, "recovery/"+uuid.NewString())
+	// The scope is one that a released agent accepts, so that it still starts after a
+	// downgrade.
+	record, _, err := s.prepareKey(ctx, "incumbent/"+uuid.NewString())
 	if err != nil {
 		return err
 	}
@@ -508,7 +510,7 @@ func (s *Store) purge(ctx context.Context) error {
 	}
 	for _, row := range records {
 		kind, _, _ := strings.Cut(row.Scope, "/")
-		if (kind != "incumbent" && kind != "candidate" && kind != "handoff" && kind != "recovery") || used[row.ID] || used[row.Scope] {
+		if (kind != "incumbent" && kind != "candidate" && kind != "handoff") || used[row.ID] || used[row.Scope] {
 			continue
 		}
 		if err := s.discard(ctx, row); err != nil {

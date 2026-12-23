@@ -77,38 +77,44 @@ func (s *scriptedServer) registrar() *Registrar {
 	return &Registrar{Client: &http.Client{Transport: s, Timeout: 30 * time.Second}, ServerURL: "https://alpacon.example.com", Authorization: `token="t"`}
 }
 
-// Only a clear 404 means that a workspace has no protected registration.
+// Only a 404 of Alpacon itself means that a workspace has no protected registration.
+// Without its error code it can come from a proxy or from an older server.
 func TestOnlyAClear404MeansNoProtection(t *testing.T) {
 	refused := func(status int, body string) answer { return answer{status: status, body: body} }
 	for name, tc := range map[string]struct {
 		answers []answer
 		found   bool
+		unclear bool
 		message string
 		took    [2]time.Duration
 	}{
-		"offered":                     {[]answer{{status: 200}}, true, "", [2]time.Duration{}},
-		"no such route":               {[]answer{refused(404, "not found")}, false, "", [2]time.Duration{}},
-		"wrong token":                 {[]answer{refused(401, `{"code":"auth_authentication_failed"}`)}, false, `registration failed (status 401): {"code":"auth_authentication_failed"}`, [2]time.Duration{}},
-		"token without the scope":     {[]answer{refused(403, "no")}, false, "registration failed (status 403): no", [2]time.Duration{}},
-		"unavailable, then offered":   {[]answer{refused(503, ""), {err: errors.New("reset")}, {status: 200}}, true, "", [2]time.Duration{2 * time.Second, 10 * time.Second}},
-		"unavailable, then 404":       {[]answer{refused(503, ""), refused(404, "")}, false, "", [2]time.Duration{time.Second, 2 * time.Second}},
-		"unavailable":                 {[]answer{refused(503, "")}, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
-		"unreachable":                 {[]answer{{err: errors.New("refused")}}, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
-		"no answer":                   {[]answer{{err: context.DeadlineExceeded}}, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
-		"an empty answer":             {[]answer{refused(204, "")}, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
-		"an answer from another page": {[]answer{refused(200, "<html>")}, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
+		"offered":                     {[]answer{{status: 200}}, true, false, "", [2]time.Duration{}},
+		"no such route":               {[]answer{refused(404, "<h1>Not Found</h1>")}, false, true, "", [2]time.Duration{}},
+		"not offered":                 {[]answer{refused(404, `{"code":"api_not_found"}`)}, false, false, "", [2]time.Duration{}},
+		"another code":                {[]answer{refused(404, `{"code":"no_route"}`)}, false, true, "", [2]time.Duration{}},
+		"blocked by a proxy":          {[]answer{refused(403, "<h1>Forbidden</h1>")}, false, true, "", [2]time.Duration{}},
+		"method blocked by a proxy":   {[]answer{refused(405, "")}, false, true, "", [2]time.Duration{}},
+		"wrong token":                 {[]answer{refused(401, `{"code":"auth_authentication_failed"}`)}, false, false, `registration failed (status 401): {"code":"auth_authentication_failed"}`, [2]time.Duration{}},
+		"token without the scope":     {[]answer{refused(403, `{"code":"permission_denied"}`)}, false, false, `registration failed (status 403): {"code":"permission_denied"}`, [2]time.Duration{}},
+		"unavailable, then offered":   {[]answer{refused(503, ""), {err: errors.New("reset")}, {status: 200}}, true, false, "", [2]time.Duration{2 * time.Second, 10 * time.Second}},
+		"unavailable, then 404":       {[]answer{refused(503, ""), refused(404, `{"code":"api_not_found"}`)}, false, false, "", [2]time.Duration{time.Second, 2 * time.Second}},
+		"unavailable":                 {[]answer{refused(503, "")}, false, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
+		"unreachable":                 {[]answer{{err: errors.New("refused")}}, false, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
+		"no answer":                   {[]answer{{err: context.DeadlineExceeded}}, false, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
+		"an empty answer":             {[]answer{refused(204, "")}, false, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
+		"an answer from another page": {[]answer{refused(200, "<html>")}, false, false, "no clear answer", [2]time.Duration{40 * time.Second, time.Minute}},
 		"busy, then offered": {
-			[]answer{{status: 429, header: http.Header{"Retry-After": {"90"}}}, {status: 200}}, true, "", [2]time.Duration{90 * time.Second, 92 * time.Second},
+			[]answer{{status: 429, header: http.Header{"Retry-After": {"90"}}}, {status: 200}}, true, false, "", [2]time.Duration{90 * time.Second, 92 * time.Second},
 		},
 		"always busy": {
-			[]answer{{status: 429, header: http.Header{"Retry-After": {"60"}}}}, false, "no clear answer", [2]time.Duration{8 * time.Minute, 10 * time.Minute},
+			[]answer{{status: 429, header: http.Header{"Retry-After": {"60"}}}}, false, false, "no clear answer", [2]time.Duration{8 * time.Minute, 10 * time.Minute},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				server := &scriptedServer{challenges: tc.answers}
 				start := time.Now()
-				workspace, err := server.registrar().Workspace(t.Context())
+				workspace, answered, err := server.registrar().Workspace(t.Context())
 				took := time.Since(start)
 				assert.GreaterOrEqual(t, took, tc.took[0])
 				assert.LessOrEqual(t, took, tc.took[1])
@@ -118,6 +124,7 @@ func TestOnlyAClear404MeansNoProtection(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Equal(t, tc.found, workspace != nil)
+				assert.Equal(t, !tc.unclear, answered)
 				if tc.found {
 					assert.Equal(t, testWorkspace, workspace.ID)
 					assert.Equal(t, "https://alpacon.example.com", workspace.origin)
@@ -229,7 +236,7 @@ func TestARedirectNeverLeavesTLS(t *testing.T) {
 
 	from := httptest.NewServer(redirect(secure.URL, http.StatusPermanentRedirect))
 	defer from.Close()
-	workspace, err := (&Registrar{Client: client, ServerURL: from.URL}).Workspace(t.Context())
+	workspace, _, err := (&Registrar{Client: client, ServerURL: from.URL}).Workspace(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, secure.URL, workspace.origin, "the registration goes straight to the final server")
 
@@ -237,6 +244,6 @@ func TestARedirectNeverLeavesTLS(t *testing.T) {
 	down.TLS = secure.TLS
 	down.StartTLS()
 	defer down.Close()
-	_, err = (&Registrar{Client: client, ServerURL: down.URL}).Workspace(t.Context())
+	_, _, err = (&Registrar{Client: client, ServerURL: down.URL}).Workspace(t.Context())
 	require.ErrorContains(t, err, "without TLS")
 }

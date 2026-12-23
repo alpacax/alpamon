@@ -36,7 +36,7 @@ func protectInstallation(ctx context.Context, store *identity.Store, settings *c
 	handoff, found, err := store.PendingHandoff(ctx, settings.ID)
 	if errors.Is(err, identity.ErrReplaced) {
 		return false, fmt.Errorf("%s is from before this host took over another server in Alpacon (%w). Put the current file back and start Alpamon again, "+
-			"or register this host as a new server: alpamon register --force --url %s --token <token>", settings.ConfigPath, err, settings.ServerURL)
+			"or register this host as a new server: %s", settings.ConfigPath, err, config.RegisterCommand(settings.ServerURL, settings.CaCert))
 	}
 	if err != nil {
 		return false, err
@@ -121,7 +121,7 @@ func adopt(ctx context.Context, store *identity.Store, settings config.Settings,
 func newPrimaryLink(store *identity.Store, session *scheduler.Session, settings config.Settings, restart func()) *primary.Runtime {
 	return primary.New(primary.Config{
 		Store: store, Lease: agentlease.Agent, Client: session.Client,
-		ServerURL: session.BaseURL, ServerID: settings.ID, Authorization: session.Authorization,
+		ServerURL: session.BaseURL, ServerID: settings.ID, Authorization: session.Authorization, CaCert: settings.CaCert,
 		Adopt: func(handoff identity.Handoff) error {
 			defer restart()
 			return adopt(context.Background(), store, settings, handoff)
