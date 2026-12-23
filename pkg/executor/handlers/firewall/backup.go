@@ -18,6 +18,10 @@ type BackupManager struct {
 	lastBackup string
 	backupTime time.Time
 	mu         sync.RWMutex
+
+	// taking is held while a backup is read, so that backups keep their order and a
+	// rollback waits for one. Lock it before mu; the start of a command takes only mu.
+	taking sync.RWMutex
 }
 
 // NewBackupManager creates a new backup manager
@@ -37,6 +41,9 @@ func (bm *BackupManager) SetBackend(backend FirewallBackend) {
 // CreateBackup creates a backup of current firewall state. It replaces the last one
 // when the command of ctx starts, so a command that never starts leaves that one.
 func (bm *BackupManager) CreateBackup(ctx context.Context) error {
+	bm.taking.Lock()
+	defer bm.taking.Unlock()
+
 	bm.mu.RLock()
 	backend := bm.backend
 	bm.mu.RUnlock()
@@ -54,6 +61,9 @@ func (bm *BackupManager) CreateBackup(ctx context.Context) error {
 	agentlease.OnStart(ctx, func() {
 		bm.mu.Lock()
 		defer bm.mu.Unlock()
+		if backupTime.Before(bm.backupTime) {
+			return // a later one belongs to a command that started first
+		}
 		bm.lastBackup, bm.backupTime = backup, backupTime
 	})
 	return nil
@@ -61,10 +71,12 @@ func (bm *BackupManager) CreateBackup(ctx context.Context) error {
 
 // Rollback restores the last backup
 func (bm *BackupManager) Rollback(ctx context.Context) error {
+	bm.taking.RLock()
 	bm.mu.RLock()
 	backup := bm.lastBackup
 	backend := bm.backend
 	bm.mu.RUnlock()
+	bm.taking.RUnlock()
 
 	if backend == nil {
 		return fmt.Errorf("no firewall backend configured")
@@ -83,6 +95,8 @@ func (bm *BackupManager) Rollback(ctx context.Context) error {
 
 // HasBackup checks if a backup exists
 func (bm *BackupManager) HasBackup() bool {
+	bm.taking.RLock()
+	defer bm.taking.RUnlock()
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 	return bm.lastBackup != ""
