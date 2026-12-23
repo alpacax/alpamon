@@ -49,6 +49,21 @@ func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 	assert.EqualValues(t, 1, dispatcher.calls.Load())
 }
 
+// The server sends a cancel once. It counts when it was read in time, even if its
+// connection ends before its turn.
+func TestACancelOutlivesItsConnection(t *testing.T) {
+	lease := useLease(t, true)
+	delivered := lease.Install("", "", agentlease.Now().Add(time.Minute))
+	client, reports := cancelTestClient(t, &cancelTestDispatcher{})
+	client.deliveredUnder = delivered
+	delivered.End()
+	client.commandRequestHandler([]byte(`{"query":"cancel","command":{"id":"cancelled"}}`))
+	client.deliveredUnder = lease.Install("", "", agentlease.Now().Add(time.Minute))
+	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"cancelled","shell":"system","line":"ignored"}}`))
+	report := receiveCancelReport(t, reports)
+	assert.Equal(t, true, report["cancelled"])
+}
+
 // fakeLink records what the client asks of its link.
 type fakeLink struct {
 	mu    sync.Mutex

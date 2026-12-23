@@ -759,8 +759,14 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		return outcomeContinue
 	}
 
-	if !wc.deliveredUnder.Live() && msg.Query != protocol.MessageTypeCommand && msg.Query != protocol.MessageTypePlanStep {
-		return outcomeContinue // it was for a connection that has ended; a command still gets its refusal
+	if !wc.deliveredUnder.Live() {
+		// It was read in time, but its connection has ended since.
+		switch msg.Query {
+		case protocol.MessageTypeCommand, protocol.MessageTypePlanStep: // these still get their refusal
+		case protocol.MessageTypeCancel: // the server does not repeat it
+		default:
+			return outcomeContinue
+		}
 	}
 
 	switch msg.Query {
