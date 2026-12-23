@@ -228,6 +228,9 @@ type (
 type work struct {
 	grant   *Grant
 	started atomic.Bool
+
+	mu      sync.Mutex
+	onStart []func()
 }
 
 // WithGrant returns ctx for work that belongs to the connection of grant.
@@ -268,9 +271,41 @@ func IsProbe(ctx context.Context) bool {
 
 // Started records that the work of ctx has started, unless ctx is a probe.
 func Started(ctx context.Context) {
-	if w, _ := ctx.Value(workKey{}).(*work); w != nil && !IsProbe(ctx) {
-		w.started.Store(true)
+	w, _ := ctx.Value(workKey{}).(*work)
+	if w == nil || IsProbe(ctx) {
+		return
 	}
+	w.mu.Lock()
+	w.started.Store(true)
+	onStart := w.onStart
+	w.onStart = nil
+	w.mu.Unlock()
+	for _, start := range onStart {
+		start()
+	}
+}
+
+// HasStarted reports whether the work of ctx has started. Without a grant nothing can
+// keep it from its start, so it counts as started.
+func HasStarted(ctx context.Context) bool {
+	w, _ := ctx.Value(workKey{}).(*work)
+	return w == nil || w.grant == nil || w.started.Load()
+}
+
+// OnStart runs start once the work of ctx starts, or now if HasStarted. start must not
+// block.
+func OnStart(ctx context.Context, start func()) {
+	if !HasStarted(ctx) {
+		w := ctx.Value(workKey{}).(*work)
+		w.mu.Lock()
+		if !w.started.Load() {
+			w.onStart = append(w.onStart, start)
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
+	}
+	start()
 }
 
 // Begin starts the work of ctx. Call it right before the first change that the agent

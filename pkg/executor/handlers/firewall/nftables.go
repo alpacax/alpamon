@@ -161,7 +161,7 @@ func (s *NftablesBackend) DeleteRule(ctx context.Context, ruleID, chainName stri
 		}
 	}
 
-	return fmt.Errorf("rule with ID %s not found in chain %s", ruleID, chainName)
+	return &ruleNotFoundError{ruleID, chainName}
 }
 
 // FlushChain removes all rules from a chain

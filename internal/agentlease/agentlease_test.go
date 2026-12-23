@@ -163,3 +163,33 @@ func TestWorkStartsOnlyUnderItsOwnGrant(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, second, grant)
 }
+
+func TestOnStartRunsWhenTheWorkStarts(t *testing.T) {
+	ran := 0
+	start := func() { ran++ }
+	OnStart(t.Context(), start)
+	OnStart(WithGrant(t.Context(), nil), start)
+	assert.Equal(t, 2, ran, "at once without a grant")
+	assert.True(t, HasStarted(t.Context()))
+
+	lease := &Lease{}
+	lease.Protect()
+	grant := lease.Install("", "", "1", Now().Add(time.Minute))
+	ctx := WithGrant(t.Context(), grant)
+	OnStart(ctx, start)
+	Started(Probe(ctx))
+	assert.Equal(t, 2, ran)
+	assert.False(t, HasStarted(ctx))
+	require.NoError(t, Begin(ctx))
+	require.NoError(t, Begin(ctx))
+	assert.Equal(t, 3, ran)
+	assert.True(t, HasStarted(ctx))
+	OnStart(ctx, start)
+	assert.Equal(t, 4, ran, "at once after the start")
+
+	ended := WithGrant(t.Context(), grant)
+	OnStart(ended, start)
+	grant.End()
+	require.ErrorIs(t, Begin(ended), ErrEnded)
+	assert.Equal(t, 4, ran)
+}

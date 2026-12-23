@@ -81,7 +81,7 @@ type Case struct {
 
 // Check requires that every command of handler is in cases, or in elsewhere with the
 // reason why it is not. While only reads ran, the end of the connection must keep the
-// command from any change. After a change, the agent's own ones included, the command
+// command from any change, and its answer must be a failure. After a change, the agent's own ones included, the command
 // must go on to its end.
 func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandType]string, cases []Case) {
 	t.Helper()
@@ -115,7 +115,8 @@ func Check(t *testing.T, handler common.Handler, elsewhere map[common.CommandTyp
 				}
 				assert.Equal(t, whole.lines()[:k], got.lines(), "after launch %d nothing had changed", k)
 				assert.Equal(t, got.before, got.after, "after launch %d nothing had changed", k)
-				if k < len(whole.launches) {
+				if !slices.Equal(whole.lines(), got.lines()) || !slices.Equal(whole.after, got.after) {
+					assert.NotZero(t, got.code, "after launch %d the command left something undone: %s", k, got.answer)
 					assert.Contains(t, got.answer, agentlease.ErrEnded.Error(), "after launch %d", k)
 				}
 			}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 )
 
 // restoreDir is where a rollback writes the rules for the tool that loads them.
@@ -32,23 +34,28 @@ func (bm *BackupManager) SetBackend(backend FirewallBackend) {
 	bm.backend = backend
 }
 
-// CreateBackup creates a backup of current firewall state
+// CreateBackup creates a backup of current firewall state. It replaces the last one
+// when the command of ctx starts, so a command that never starts leaves that one.
 func (bm *BackupManager) CreateBackup(ctx context.Context) error {
-	bm.mu.Lock()
-	defer bm.mu.Unlock()
+	bm.mu.RLock()
+	backend := bm.backend
+	bm.mu.RUnlock()
 
-	if bm.backend == nil {
+	if backend == nil {
 		return fmt.Errorf("no firewall backend configured")
 	}
 
-	backup, err := bm.backend.Backup(ctx)
+	backup, err := backend.Backup(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to create backup: %w", err)
 	}
 
-	bm.lastBackup = backup
-	bm.backupTime = time.Now()
-
+	backupTime := time.Now()
+	agentlease.OnStart(ctx, func() {
+		bm.mu.Lock()
+		defer bm.mu.Unlock()
+		bm.lastBackup, bm.backupTime = backup, backupTime
+	})
 	return nil
 }
 

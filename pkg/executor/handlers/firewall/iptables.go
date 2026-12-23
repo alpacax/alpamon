@@ -148,7 +148,7 @@ func (s *IptablesBackend) DeleteRule(ctx context.Context, ruleID, chainName stri
 	}
 
 	if lineNum == 0 {
-		return fmt.Errorf("rule with ID %s not found in chain %s", ruleID, chainName)
+		return &ruleNotFoundError{ruleID, chainName}
 	}
 
 	// Delete by line number
