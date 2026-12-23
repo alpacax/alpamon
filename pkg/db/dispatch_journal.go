@@ -1,0 +1,121 @@
+package db
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/accessoutbox"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent/commandjournal"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent/controlreceipt"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	// journalRetention outlasts the seven days for which Alpacon resends an End.
+	journalRetention = 8 * 24 * time.Hour
+	// journalBusyRetry spaces the attempts while another writer holds the database.
+	journalBusyRetry = 20 * time.Millisecond
+)
+
+// DispatchJournal implements runner.DispatchJournal on the agent's database.
+type DispatchJournal struct {
+	client *ent.Client
+	now    func() time.Time
+
+	mu sync.Mutex
+	// trimmed is the connection since whose first command nothing was trimmed.
+	trimmed string
+}
+
+// NewDispatchJournal returns the journal on client.
+func NewDispatchJournal(client *ent.Client) *DispatchJournal {
+	return &DispatchJournal{client: client, now: time.Now}
+}
+
+// AcceptCommand records that a command was accepted from a connection. It
+// reports false when the command was accepted before.
+func (j *DispatchJournal) AcceptCommand(ctx context.Context, commandID, connectionID string) (bool, error) {
+	j.trimCommands(ctx, connectionID)
+	err := whileBusy(ctx, func() error {
+		return j.client.CommandJournal.Create().
+			SetID(commandID).SetConnectionID(connectionID).SetAcceptedAt(j.now().UTC()).Exec(ctx)
+	})
+	if ent.IsConstraintError(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// trimCommands forgets old commands once for each connection. Only the connection
+// that a command was meant for can deliver it, and a connection ID is never used
+// again. So a command of any other connection is refused with or without its row,
+// even when the clock is wrong. Rows of the current connection always stay.
+func (j *DispatchJournal) trimCommands(ctx context.Context, current string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.trimmed == current {
+		return
+	}
+	err := whileBusy(ctx, func() error {
+		_, err := j.client.CommandJournal.Delete().Where(
+			commandjournal.ConnectionIDNEQ(current),
+			commandjournal.AcceptedAtLT(j.now().UTC().Add(-journalRetention)),
+		).Exec(ctx)
+		return err
+	})
+	if err != nil {
+		log.Warn().Err(err).Msg("Could not trim the command journal.")
+		return
+	}
+	j.trimmed = current
+}
+
+// Receipts returns the results that still answer a repeated control.
+func (j *DispatchJournal) Receipts(ctx context.Context) (map[string][]byte, error) {
+	var rows []*ent.ControlReceipt
+	err := whileBusy(ctx, func() (err error) {
+		rows, err = j.client.ControlReceipt.Query().
+			Where(controlreceipt.RecordedAtGTE(j.now().UTC().Add(-journalRetention))).All(ctx)
+		return err
+	})
+	receipts := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		receipts[row.ID] = row.Result
+	}
+	return receipts, err
+}
+
+// SaveReceipt keeps the result of a control, unless it has one already.
+func (j *DispatchJournal) SaveReceipt(ctx context.Context, id string, result []byte) error {
+	err := whileBusy(ctx, func() error {
+		return j.client.ControlReceipt.Create().
+			SetID(id).SetResult(result).SetRecordedAt(j.now().UTC()).Exec(ctx)
+	})
+	if err != nil && !ent.IsConstraintError(err) {
+		return err
+	}
+	return whileBusy(ctx, func() error {
+		_, err := j.client.ControlReceipt.Delete().
+			Where(controlreceipt.RecordedAtLT(j.now().UTC().Add(-journalRetention))).Exec(ctx)
+		return err
+	})
+}
+
+// whileBusy repeats work while another writer holds the database, until ctx ends.
+func whileBusy(ctx context.Context, work func() error) error {
+	for {
+		err := work()
+		if !accessoutbox.IsBusy(err) {
+			return err
+		}
+		timer := time.NewTimer(journalBusyRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
