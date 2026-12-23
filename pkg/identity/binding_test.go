@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -176,6 +177,28 @@ func TestPurgeSurvivesACrashAfterEachStep(t *testing.T) {
 	count, err := store.client.IdentityRecord.Query().Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 2, count, "only the registration and the active key remain")
+}
+
+// A record must outlive its file, or a crash could leave a file without a record.
+func TestARecordStaysUntilItsFileIsKnownToBeGone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a directory in use cannot be renamed on Windows")
+	}
+	store, path := boundStore(t)
+	key, err := store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
+	require.NoError(t, err)
+	directory := filepath.Join(filepath.Dir(path), materialDirName)
+	require.NoError(t, os.Rename(directory, directory+".away")) // it can no longer be synced by its name
+	require.Error(t, store.DropClaim(t.Context(), testServer))
+	_, err = os.Stat(filepath.Join(directory+".away", key.recordID+".material"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = store.client.IdentityRecord.Get(t.Context(), key.recordID)
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(directory+".away", directory))
+	store = reopen(t, store, path)
+	require.NoError(t, store.DropClaim(t.Context(), testServer))
+	_, err = store.client.IdentityRecord.Get(t.Context(), key.recordID)
+	require.True(t, ent.IsNotFound(err))
 }
 
 func TestProposalsAreBounded(t *testing.T) {
