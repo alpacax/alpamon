@@ -129,7 +129,7 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 	for _, tc := range fixture.Renewals {
 		t.Run(tc.Name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				start := agentlease.Now()
+				begin, start := time.Now(), agentlease.Now()
 				at := func(ms int) agentlease.Instant { return start.Add(time.Duration(ms) * time.Millisecond) }
 				var lease agentlease.Lease
 				lease.Protect()
@@ -144,7 +144,8 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 				pending := current.pending
 				replacement := &link{connection: "b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3", generation: "1"}
 				for _, event := range tc.Events {
-					time.Sleep(at(event.AtMS).Until())
+					// Not by an Instant: it also reads the system's own clocks, which can wake this test just before the deadline.
+					time.Sleep(time.Until(begin.Add(time.Duration(event.AtMS) * time.Millisecond)))
 					data := maps.Clone(fixture.Frames["grant_renewed"].Envelope.Data)
 					maps.Copy(data, event.Overrides)
 					raw, err := json.Marshal(data)
