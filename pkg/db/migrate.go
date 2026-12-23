@@ -72,8 +72,13 @@ func RunMigration(path string, ctx context.Context) error {
 		}
 
 		log.Info().Msgf("applying migration: %s", mf.Filename)
+		_, failedBefore := appliedVersions[mf.Version]
 		if err := applyMigration(ctx, db, mf); err != nil {
 			log.Error().Err(err).Msgf("Failed to apply migration: %s", mf.Filename)
+			// The agent has already run without this migration, so it still can.
+			if failedBefore && ctx.Err() == nil {
+				continue
+			}
 			return fmt.Errorf("migration %s failed: %w", mf.Version, err)
 		}
 
@@ -183,9 +188,10 @@ func parseMigrationFilename(filename string) (version, description string) {
 	return name, ""
 }
 
-// getAppliedMigrations returns a map of already applied migration versions
+// getAppliedMigrations returns the recorded migration versions. The value is false
+// for one that failed, which has to run again.
 func getAppliedMigrations(ctx context.Context, db *sql.DB) (map[string]bool, error) {
-	query := "SELECT version FROM atlas_schema_revisions"
+	query := "SELECT version, applied >= total FROM atlas_schema_revisions"
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query applied migrations: %w", err)
@@ -195,10 +201,11 @@ func getAppliedMigrations(ctx context.Context, db *sql.DB) (map[string]bool, err
 	applied := make(map[string]bool)
 	for rows.Next() {
 		var version string
-		if err := rows.Scan(&version); err != nil {
+		var succeeded bool
+		if err := rows.Scan(&version, &succeeded); err != nil {
 			return nil, fmt.Errorf("failed to scan version: %w", err)
 		}
-		applied[version] = true
+		applied[version] = succeeded
 	}
 
 	if err := rows.Err(); err != nil {
@@ -253,7 +260,7 @@ func recordMigrationSuccess(ctx context.Context, tx *sql.Tx, mf MigrationFile, s
 	executionTime := time.Since(startTime).Microseconds()
 
 	query := `
-	INSERT INTO atlas_schema_revisions
+	INSERT OR REPLACE INTO atlas_schema_revisions
 		(version, description, type, applied, total, executed_at, execution_time, operator_version, hash)
 	VALUES
 		(?, ?, 2, 1, 1, ?, ?, 'alpamon', '')
@@ -279,7 +286,7 @@ func recordMigrationFailure(ctx context.Context, db *sql.DB, mf MigrationFile, m
 	executionTime := time.Since(startTime).Microseconds()
 
 	query := `
-	INSERT INTO atlas_schema_revisions
+	INSERT OR REPLACE INTO atlas_schema_revisions
 		(version, description, type, applied, total, executed_at, execution_time, error, operator_version, hash)
 	VALUES
 		(?, ?, 2, 0, 1, ?, ?, ?, 'alpamon', '')

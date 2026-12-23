@@ -394,3 +394,33 @@ func TestApplyMigrationTransactionRollback(t *testing.T) {
 	// during transaction rollback. This is acceptable as the transaction rollback
 	// ensures database consistency.
 }
+
+// A migration that failed once must run again. Until it succeeds it does not stop
+// an installation that has already started without it.
+func TestAFailedMigrationRunsAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "alpamon.db")
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	_, err = db.Exec("CREATE TABLE access_event_outbox (x TEXT)")
+	require.NoError(t, err)
+
+	require.Error(t, RunMigration(path, t.Context()))
+	require.NoError(t, RunMigration(path, t.Context()))
+	applied, err := getAppliedMigrations(t.Context(), db)
+	require.NoError(t, err)
+	assert.False(t, applied["20261005042722"])
+
+	_, err = db.Exec("DROP TABLE access_event_outbox")
+	require.NoError(t, err)
+	require.NoError(t, RunMigration(path, t.Context()))
+	applied, err = getAppliedMigrations(t.Context(), db)
+	require.NoError(t, err)
+	assert.True(t, applied["20261005042722"])
+	_, err = db.Exec("SELECT event_id FROM access_event_outbox")
+	require.NoError(t, err)
+	var rows, failures int
+	require.NoError(t, db.QueryRow("SELECT count(*), count(error) FROM atlas_schema_revisions WHERE version = '20261005042722'").Scan(&rows, &failures))
+	assert.Equal(t, 1, rows)
+	assert.Zero(t, failures, "a success replaces the record of the failure")
+}
