@@ -283,7 +283,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		}
 		ctx = startCtx
 		if cr.grant != nil {
-			repeated, err := journalCommand(cr.wsClient.journal, cr.grant, cr.command.ID)
+			repeated, err := cr.wsClient.journalCommand(cr.grant, cr.command.ID)
 			if repeated {
 				reportFinish = false
 				log.Warn().Str("command_id", cr.command.ID).Msg("Ignored a repeated command.")

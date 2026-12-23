@@ -219,6 +219,10 @@ func (h *TerminalHandler) handleOpenFTP(ctx context.Context, args *common.Comman
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	if !grant.Live() {
+		started(false)
+		return 1, "openftp: The connection that delivered the command ended before the worker started.", nil
+	}
 	err = cmd.Start()
 	started(err == nil)
 	if err != nil {

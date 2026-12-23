@@ -36,9 +36,10 @@ func NewDispatchJournal(client *ent.Client) *DispatchJournal {
 
 // AcceptCommand records that a command was accepted from a connection. It
 // reports false when the command was accepted before.
-func (j *DispatchJournal) AcceptCommand(ctx context.Context, commandID, connectionID string) (bool, error) {
+func (j *DispatchJournal) AcceptCommand(commandID, connectionID string) (bool, error) {
+	ctx := context.Background()
 	j.trimCommands(ctx, connectionID)
-	err := whileBusy(ctx, func() error {
+	err := whileBusy(func() error {
 		return j.client.CommandJournal.Create().
 			SetID(commandID).SetConnectionID(connectionID).SetAcceptedAt(j.now().UTC()).Exec(ctx)
 	})
@@ -58,7 +59,7 @@ func (j *DispatchJournal) trimCommands(ctx context.Context, current string) {
 	if j.trimmed == current {
 		return
 	}
-	err := whileBusy(ctx, func() error {
+	err := whileBusy(func() error {
 		_, err := j.client.CommandJournal.Delete().Where(
 			commandjournal.ConnectionIDNEQ(current),
 			commandjournal.AcceptedAtLT(j.now().UTC().Add(-journalRetention)),
@@ -73,11 +74,11 @@ func (j *DispatchJournal) trimCommands(ctx context.Context, current string) {
 }
 
 // Receipts returns the results that still answer a repeated control.
-func (j *DispatchJournal) Receipts(ctx context.Context) (map[string][]byte, error) {
+func (j *DispatchJournal) Receipts() (map[string][]byte, error) {
 	var rows []*ent.ControlReceipt
-	err := whileBusy(ctx, func() (err error) {
+	err := whileBusy(func() (err error) {
 		rows, err = j.client.ControlReceipt.Query().
-			Where(controlreceipt.RecordedAtGTE(j.now().UTC().Add(-journalRetention))).All(ctx)
+			Where(controlreceipt.RecordedAtGTE(j.now().UTC().Add(-journalRetention))).All(context.Background())
 		return err
 	})
 	receipts := make(map[string][]byte, len(rows))
@@ -88,34 +89,30 @@ func (j *DispatchJournal) Receipts(ctx context.Context) (map[string][]byte, erro
 }
 
 // SaveReceipt keeps the result of a control, unless it has one already.
-func (j *DispatchJournal) SaveReceipt(ctx context.Context, id string, result []byte) error {
-	err := whileBusy(ctx, func() error {
+func (j *DispatchJournal) SaveReceipt(id string, result []byte) error {
+	ctx := context.Background()
+	err := whileBusy(func() error {
 		return j.client.ControlReceipt.Create().
 			SetID(id).SetResult(result).SetRecordedAt(j.now().UTC()).Exec(ctx)
 	})
 	if err != nil && !ent.IsConstraintError(err) {
 		return err
 	}
-	return whileBusy(ctx, func() error {
+	return whileBusy(func() error {
 		_, err := j.client.ControlReceipt.Delete().
 			Where(controlreceipt.RecordedAtLT(j.now().UTC().Add(-journalRetention))).Exec(ctx)
 		return err
 	})
 }
 
-// whileBusy repeats work while another writer holds the database, until ctx ends.
-func whileBusy(ctx context.Context, work func() error) error {
+// whileBusy repeats work while another writer holds the database. It has no limit,
+// because a context does not end a wait for the shared cache: the caller sets one.
+func whileBusy(work func() error) error {
 	for {
 		err := work()
 		if !accessoutbox.IsBusy(err) {
 			return err
 		}
-		timer := time.NewTimer(journalBusyRetry)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return err
-		case <-timer.C:
-		}
+		time.Sleep(journalBusyRetry)
 	}
 }

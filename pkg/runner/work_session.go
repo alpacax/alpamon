@@ -474,6 +474,7 @@ type WorkSessionRegistry struct {
 	serverID string
 	journal  DispatchJournal
 	receipts map[string]WorkSessionControlResult
+	unsaved  []savedReceipt // the first is being written
 }
 
 func newWorkSessionRegistry(

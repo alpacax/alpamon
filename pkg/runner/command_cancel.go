@@ -13,6 +13,8 @@ import (
 const (
 	cancelledCommandLimit = 10000
 	cancelledCommandTTL   = time.Hour
+	// maxCommandID is the longest command ID that a cancel can name.
+	maxCommandID = 128
 )
 
 type recentCommand struct {
@@ -82,14 +84,15 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	return e != nil && e.Value.(recentCommand).cancelled
 }
 
-func (c *commandCancellations) running(id string) bool {
+// known reports whether this process has the command, or has finished it lately.
+func (c *commandCancellations) known(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.active[id]) > 0
+	return len(c.active[id]) > 0 || c.finished[id] != nil
 }
 
 func (c *commandCancellations) cancel(id string) {
-	if id == "" || len(id) > 128 {
+	if id == "" || len(id) > maxCommandID {
 		return
 	}
 	c.mu.Lock()
@@ -136,7 +139,7 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 			}
 		}
 	}
-	if finished && id != "" && len(id) <= 128 && !cancelled {
+	if finished && id != "" && len(id) <= maxCommandID && !cancelled {
 		if c.finished == nil {
 			c.finished = make(map[string]*list.Element)
 		}

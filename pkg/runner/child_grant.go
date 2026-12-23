@@ -10,9 +10,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// ChildGrant returns the grant for one more connection, waiting briefly for a
-// primary connection that is being replaced. It is nil when unprotected.
+// ChildGrant returns the grant for one more connection. What a command opens
+// belongs to the connection that delivered the command. Anything else, such as a
+// terminal that reconnects, gets the current grant and waits briefly for a primary
+// connection that is being replaced. The grant is nil when unprotected.
 func ChildGrant(ctx context.Context) (*agentlease.Grant, error) {
+	if grant := agentlease.FromContext(ctx); grant != nil {
+		if !grant.Live() {
+			return nil, errGrantEnded
+		}
+		return grant, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, scheduler.DefaultRequestTimeout)
 	defer cancel()
 	return agentlease.Agent.Wait(ctx)

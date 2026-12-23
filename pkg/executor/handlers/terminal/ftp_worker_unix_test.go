@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,6 +121,46 @@ func TestTheFtpWorkerNeverGetsTheLease(t *testing.T) {
 				assert.NotContains(t, settings, "Header")
 			}
 			runner.CloseAllActiveFtpWorkers()
+		})
+	}
+}
+
+func TestTheFtpWorkerStartsOnlyUnderTheGrantThatDeliveredIt(t *testing.T) {
+	for name, during := range map[string]bool{"before the connection": false, "while it opens": true} {
+		t.Run(name, func(t *testing.T) {
+			previous, settings := agentlease.Agent, config.GlobalSettings
+			t.Cleanup(func() { agentlease.Agent, config.GlobalSettings = previous, settings })
+			agentlease.Agent = &agentlease.Lease{}
+			agentlease.Agent.Protect()
+			connect := func() *agentlease.Grant {
+				return agentlease.Agent.Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
+			}
+			grant := connect()
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				connect() // the agent reconnected
+				if conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil); err == nil {
+					_, _, _ = conn.ReadMessage()
+					_ = conn.Close()
+				}
+			}))
+			t.Cleanup(server.Close)
+			config.GlobalSettings = config.Settings{ServerURL: server.URL}
+			if !during {
+				connect()
+			}
+			home := t.TempDir()
+			handler := NewTerminalHandler(common.NewMockCommandExecutor(t), nil, nil)
+			handler.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
+			code, output, err := handler.Execute(agentlease.WithGrant(t.Context(), grant), "openftp", &common.CommandArgs{
+				SessionID: "delivered", URL: "ws" + strings.TrimPrefix(server.URL, "http") + "/ws/ftp/session-token/", Username: "member", Groupname: "member", HomeDirectory: home,
+			})
+			runner.CloseAllActiveFtpWorkers()
+			require.NoError(t, err)
+			assert.Equal(t, 1, code)
+			assert.Contains(t, output, "ended before")
+			assert.Equal(t, during, requests.Load() > 0)
 		})
 	}
 }

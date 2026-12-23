@@ -10,25 +10,27 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/rs/zerolog/log"
 )
 
 // DispatchJournal remembers across restarts what a protected installation
-// accepted. pkg/db implements it.
+// accepted. pkg/db implements it. A call may take as long as another user of the
+// database holds it, so nothing that must go on waits for one without a limit.
 type DispatchJournal interface {
 	// AcceptCommand records a command before it starts. It reports false when the
 	// command was accepted before, by this process or an earlier one.
-	AcceptCommand(ctx context.Context, commandID, connectionID string) (accepted bool, err error)
+	AcceptCommand(commandID, connectionID string) (accepted bool, err error)
 	// Receipts returns the saved results of Work Session controls by receipt ID.
-	Receipts(ctx context.Context) (map[string][]byte, error)
+	Receipts() (map[string][]byte, error)
 	// SaveReceipt keeps the first result saved under id.
-	SaveReceipt(ctx context.Context, id string, result []byte) error
+	SaveReceipt(id string, result []byte) error
 }
 
 const (
-	// journalWait bounds one use of the journal.
+	// journalWait bounds the wait for one use of the journal.
 	journalWait = 5 * time.Second
 	// receiptRetention outlasts the seven days for which Alpacon resends an End.
 	receiptRetention = 8 * 24 * time.Hour
@@ -37,6 +39,7 @@ const (
 var (
 	errGrantEnded = errors.New("the connection that delivered the command ended before it started")
 	errNoJournal  = errors.New("no journal")
+	errSlow       = errors.New("the journal is slow")
 )
 
 // SetDispatchJournal gives a protected installation its journal, without which it
@@ -52,7 +55,7 @@ func (wc *WebsocketClient) SetDispatchJournal(journal DispatchJournal) {
 func meantForAgent(grant *agentlease.Grant, message []byte, member, kind, id string) bool {
 	err := grant.CheckTarget(message, member)
 	if err != nil {
-		log.Warn().Err(err).Str("type", kind).Str("id", id).Msg("Refused a message that is not meant for this connection.")
+		log.Warn().Err(err).Str("type", kind).Str("id", protocol.Preview(id)).Msg("Refused a message that is not meant for this connection.")
 	}
 	return err == nil
 }
@@ -64,15 +67,15 @@ func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 	if wc.deliveredUnder == nil {
 		return false, nil
 	}
-	if id == "" {
-		log.Warn().Msg("Ignored a command without an ID.")
+	if id == "" || len(id) > maxCommandID {
+		log.Warn().Str("command_id", protocol.Preview(id)).Int("size", len(id)).Msg("Ignored a command without a valid ID.")
 		return true, nil
 	}
 	_, repeated := wc.unrecorded[id]
 	if !repeated {
-		repeated, err = journalCommand(wc.journal, wc.deliveredUnder, id)
+		repeated, err = wc.journalCommand(wc.deliveredUnder, id)
 	}
-	if repeated || err != nil && wc.cancellations.running(id) {
+	if repeated || err != nil && wc.cancellations.known(id) {
 		log.Warn().Str("command_id", id).Msg("Ignored a repeated command.")
 		return true, nil
 	}
@@ -86,18 +89,61 @@ func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 	return false, err
 }
 
-func journalCommand(journal DispatchJournal, grant *agentlease.Grant, id string) (repeated bool, err error) {
-	err = errNoJournal
-	if journal != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), journalWait)
-		defer cancel()
-		var accepted bool
-		if accepted, err = journal.AcceptCommand(ctx, id, grant.Connection()); err == nil {
-			return !accepted, nil
-		}
+// journalCommand records a command that a live grant delivered. While a slow write
+// goes on, others fail at once, so that it holds back what is behind them only once.
+func (wc *WebsocketClient) journalCommand(grant *agentlease.Grant, id string) (repeated bool, err error) {
+	if !grant.Live() {
+		return false, errGrantEnded
 	}
-	log.Error().Err(err).Str("command_id", id).Msg("Could not record a command, so it does not start.")
-	return false, errors.New("not started: the agent could not record the command")
+	var accepted bool
+	switch {
+	case wc.journal == nil:
+		err = errNoJournal
+	case wc.journalSlow.Load():
+		err = errSlow
+	default:
+		accepted, err = waitForJournal(&wc.journalSlow, func() (bool, error) {
+			return wc.journal.AcceptCommand(id, grant.Connection())
+		})
+	}
+	if err != nil {
+		log.Error().Err(err).Str("command_id", id).Msg("Could not record a command, so it does not start.")
+		return false, errors.New("not started: the agent could not record the command")
+	}
+	return !accepted, nil
+}
+
+// waitForJournal waits at most journalWait for use, which goes on after that. slow
+// is set from then until it is done.
+func waitForJournal[T any](slow *atomic.Bool, use func() (T, error)) (value T, err error) {
+	type outcome struct {
+		value T
+		err   error
+	}
+	done := make(chan outcome, 1)
+	safego.Go("dispatch journal", func() {
+		result := outcome{err: errors.New("the journal failed")}
+		defer func() {
+			done <- result
+			slow.Store(false)
+		}()
+		result.value, result.err = use()
+	}, nil)
+	timer := time.NewTimer(journalWait)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.value, result.err
+	case <-timer.C:
+	}
+	slow.Store(true)
+	select {
+	case result := <-done: // it may have cleared slow before the line above
+		slow.Store(false)
+		return result.value, result.err
+	default:
+		return value, errSlow
+	}
 }
 
 // startWhileLive checks the grant again right before the first process of a
@@ -106,6 +152,7 @@ func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Contex
 	if grant == nil {
 		return ctx
 	}
+	ctx = agentlease.WithGrant(ctx, grant)
 	guard := common.ProcessStartGuardFromContext(ctx)
 	var started atomic.Bool
 	return common.WithProcessStartGuard(ctx, func() (func(), error) {
@@ -128,9 +175,7 @@ func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Contex
 // useJournal loads the results that answer a repeated control. A journal that
 // cannot be read or written costs only that memory, never a control.
 func (r *WorkSessionRegistry) useJournal(journal DispatchJournal) {
-	ctx, cancel := context.WithTimeout(context.Background(), journalWait)
-	defer cancel()
-	saved, err := journal.Receipts(ctx)
+	saved, err := waitForJournal(new(atomic.Bool), journal.Receipts)
 	if err != nil {
 		log.Error().Err(err).Msg("Could not read the results of earlier work session controls.")
 	}
@@ -217,13 +262,19 @@ func (r *WorkSessionRegistry) supersededLocked(msg workSessionControl) bool {
 	return false
 }
 
-// record keeps what a control reached. The effect is done, so a failure here is
-// only logged.
+// savedReceipt is a result on its way to the journal.
+type savedReceipt struct {
+	id     string
+	result WorkSessionControlResult
+}
+
+// record keeps what a control reached. Memory has it at once, and the journal gets
+// it in the background: an effect must not wait for the disk, and one that was not
+// saved before the agent ends only happens again.
 func (r *WorkSessionRegistry) record(msg workSessionControl, result WorkSessionControlResult) {
-	id := r.receiptID(msg)
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.receipts == nil {
-		r.mu.Unlock()
 		return
 	}
 	oldest := r.now().Add(-receiptRetention)
@@ -232,17 +283,34 @@ func (r *WorkSessionRegistry) record(msg workSessionControl, result WorkSessionC
 			delete(r.receipts, id)
 		}
 	}
+	id := r.receiptID(msg)
 	r.receipts[id] = result
-	journal := r.journal
-	r.mu.Unlock()
-
-	raw, err := json.Marshal(result)
-	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), journalWait)
-		defer cancel()
-		err = journal.SaveReceipt(ctx, id, raw)
+	r.unsaved = append(r.unsaved, savedReceipt{id, result})
+	if len(r.unsaved) == 1 {
+		safego.Go("work session receipts", r.saveReceipts, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.unsaved = nil
+		})
 	}
-	if err != nil {
-		log.Error().Err(err).Str("work_session_id", msg.WorkSessionID).Msg("Could not record the result of a work session control.")
+}
+
+// saveReceipts writes the results one at a time until none is left.
+func (r *WorkSessionRegistry) saveReceipts() {
+	for left := true; left; {
+		r.mu.Lock()
+		next, journal := r.unsaved[0], r.journal
+		r.mu.Unlock()
+		raw, err := json.Marshal(next.result)
+		if err == nil {
+			err = journal.SaveReceipt(next.id, raw)
+		}
+		if err != nil {
+			log.Error().Err(err).Str("work_session_id", next.result.WorkSessionID).Msg("Could not record the result of a work session control.")
+		}
+		r.mu.Lock()
+		r.unsaved = r.unsaved[1:]
+		left = len(r.unsaved) > 0
+		r.mu.Unlock()
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -61,6 +62,9 @@ type PtyClient struct {
 	cancelDone         <-chan struct{}
 	finishCancellation func() (bool, []int)
 	closeOnce          sync.Once
+	// openedBy is the grant of the connection that delivered openpty, nil when
+	// unprotected. The first connection and the shell belong to it.
+	openedBy *agentlease.Grant
 	// workSession fences this terminal's input while its Work Session is
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
@@ -123,7 +127,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		HandshakeTimeout: handshakeTimeout,
 		TLSClientConfig:  websocketTLSConfig(),
 	}
-	grant, err := ChildGrant(ctx)
+	grant, err := ChildGrant(agentlease.WithGrant(ctx, pc.openedBy))
 	if err != nil {
 		return fmt.Errorf("failed to connect Websh server: %w", err)
 	}
@@ -158,6 +162,9 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	defer releaseStart()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !grant.Live() {
+		return errGrantEnded
 	}
 	group := ""
 	finishStart := func() {}
@@ -221,10 +228,11 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 // Call before starting the background worker, while the command is registered.
 func (pc *PtyClient) TrackCommand(ctx context.Context, id string) {
 	pc.commandID = id
+	pc.openedBy = agentlease.FromContext(ctx)
 	pc.workSession = workSessionFromContext(ctx)
 	pc.releaseWorkSession = pc.workSession.registerTerminal(pc.sessionID, id)
 	registry, _ := ctx.Value(cancellationRegistryKey{}).(*commandCancellations)
-	if registry == nil || id == "" || len(id) > 128 {
+	if registry == nil || id == "" || len(id) > maxCommandID {
 		return
 	}
 	terminalCtx, state := registry.register(context.Background(), id)

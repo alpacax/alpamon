@@ -210,3 +210,16 @@ func (g *Grant) Apply(header http.Header) http.Header {
 	header.Set(LeaseHeader, g.lease)
 	return header
 }
+
+type grantKey struct{}
+
+// WithGrant returns ctx for work that belongs to the connection of grant.
+func WithGrant(ctx context.Context, grant *Grant) context.Context {
+	return context.WithValue(ctx, grantKey{}, grant)
+}
+
+// FromContext returns the grant that the work of ctx belongs to, nil without one.
+func FromContext(ctx context.Context) *Grant {
+	grant, _ := ctx.Value(grantKey{}).(*Grant)
+	return grant
+}

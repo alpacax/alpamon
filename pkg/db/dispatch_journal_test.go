@@ -26,28 +26,27 @@ func openTestJournal(t *testing.T, path string) (*DispatchJournal, func()) {
 func TestDispatchJournalAcceptsACommandOnceAcrossRestarts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "alpamon.db")
 	journal, stop := openTestJournal(t, path)
-	ctx := t.Context()
 
-	accepted, err := journal.AcceptCommand(ctx, "command", "one")
+	accepted, err := journal.AcceptCommand("command", "one")
 	require.NoError(t, err)
 	assert.True(t, accepted)
-	accepted, err = journal.AcceptCommand(ctx, "command", "one")
+	accepted, err = journal.AcceptCommand("command", "one")
 	require.NoError(t, err)
 	assert.False(t, accepted)
-	require.NoError(t, journal.SaveReceipt(ctx, "receipt", []byte(`{"result":"confirmed"}`)))
-	require.NoError(t, journal.SaveReceipt(ctx, "receipt", []byte(`{"result":"failed"}`)))
+	require.NoError(t, journal.SaveReceipt("receipt", []byte(`{"result":"confirmed"}`)))
+	require.NoError(t, journal.SaveReceipt("receipt", []byte(`{"result":"failed"}`)))
 	stop() // no shutdown work is needed for the rows to stay
 
 	journal, stop = openTestJournal(t, path)
-	accepted, err = journal.AcceptCommand(ctx, "command", "two")
+	accepted, err = journal.AcceptCommand("command", "two")
 	require.NoError(t, err)
 	assert.False(t, accepted, "a restart must not make the command new, whatever connection it names")
-	receipts, err := journal.Receipts(ctx)
+	receipts, err := journal.Receipts()
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]byte{"receipt": []byte(`{"result":"confirmed"}`)}, receipts, "the first result stays")
 
 	stop()
-	accepted, err = journal.AcceptCommand(ctx, "after", "two")
+	accepted, err = journal.AcceptCommand("after", "two")
 	assert.Error(t, err)
 	assert.False(t, accepted)
 }
@@ -60,7 +59,7 @@ func TestDispatchJournalTrimsOnlyWhatCannotComeBack(t *testing.T) {
 	journal.now = func() time.Time { return at }
 	accept := func(command, connection string, want bool) {
 		t.Helper()
-		accepted, err := journal.AcceptCommand(ctx, command, connection)
+		accepted, err := journal.AcceptCommand(command, connection)
 		require.NoError(t, err)
 		assert.Equal(t, want, accepted, command)
 	}
@@ -72,7 +71,7 @@ func TestDispatchJournalTrimsOnlyWhatCannotComeBack(t *testing.T) {
 	}
 
 	accept("old", "one", true)
-	require.NoError(t, journal.SaveReceipt(ctx, "old", []byte("{}")))
+	require.NoError(t, journal.SaveReceipt("old", []byte("{}")))
 	at = start.AddDate(1, 0, 0)
 	accept("new", "one", true)
 	has("old", true) // its connection is still the current one, and can still deliver it
@@ -82,10 +81,10 @@ func TestDispatchJournalTrimsOnlyWhatCannotComeBack(t *testing.T) {
 	has("old", false)
 	has("new", true)
 
-	receipts, err := journal.Receipts(ctx)
+	receipts, err := journal.Receipts()
 	require.NoError(t, err)
 	assert.Empty(t, receipts, "an old receipt is not loaded")
-	require.NoError(t, journal.SaveReceipt(ctx, "new", []byte("{}")))
+	require.NoError(t, journal.SaveReceipt("new", []byte("{}")))
 	count, err := journal.client.ControlReceipt.Query().Count(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, count)
@@ -102,7 +101,7 @@ func TestDispatchJournalSharesTheDatabase(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 40 {
 		wg.Go(func() {
-			ok, err := journal.AcceptCommand(ctx, fmt.Sprint("command-", i%10), "one")
+			ok, err := journal.AcceptCommand(fmt.Sprint("command-", i%10), "one")
 			assert.NoError(t, err)
 			if ok {
 				accepted.Add(1)
@@ -124,17 +123,7 @@ func TestDispatchJournalSharesTheDatabase(t *testing.T) {
 	_, err = conn.ExecContext(ctx, "BEGIN EXCLUSIVE")
 	require.NoError(t, err)
 	time.AfterFunc(200*time.Millisecond, func() { _, _ = conn.ExecContext(context.Background(), "COMMIT") })
-	ok, err := journal.AcceptCommand(ctx, "waits", "two")
+	ok, err := journal.AcceptCommand("waits", "two")
 	require.NoError(t, err)
 	assert.True(t, ok)
-
-	_, err = conn.ExecContext(ctx, "BEGIN EXCLUSIVE")
-	require.NoError(t, err)
-	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
-	defer stop()
-	ok, err = journal.AcceptCommand(short, "gives up", "two")
-	assert.Error(t, err)
-	assert.False(t, ok)
-	_, err = conn.ExecContext(ctx, "ROLLBACK")
-	require.NoError(t, err)
 }

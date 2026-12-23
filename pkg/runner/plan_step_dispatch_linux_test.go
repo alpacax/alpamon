@@ -546,7 +546,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 						registry.mu.Unlock()
 						close(dispatcher.resume)
 						wc.handlePlanStep(payload)
-						require.NoError(t, workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }))
+						// The one place in the queue is taken until a worker picks up the delivery above.
+						require.Eventually(t, func() bool {
+							return workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }) == nil
+						}, 5*time.Second, time.Millisecond)
 						select {
 						case <-reportsDrained:
 						case <-time.After(5 * time.Second):
@@ -679,7 +682,7 @@ func TestAPlanStepStartsOnlyWhileItsConnectionIsCurrent(t *testing.T) {
 			if tc.taken {
 				assert.NotContains(t, client.sent(), "/api/events/commands/step/fin/", "the first delivery reports the result")
 			} else {
-				assert.True(t, journal.has("step"))
+				assert.Equal(t, !tc.end, journal.has("step"), "nothing is written for a connection that ended")
 			}
 		})
 	}

@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/gorilla/websocket"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,17 +39,23 @@ type memJournal struct {
 	receipts map[string][]byte
 	broken   bool
 	calls    int
+	hold     chan struct{} // while not nil, a write waits for it, whatever its context says
 }
 
 func (j *memJournal) use() error {
 	j.calls++
+	if hold := j.hold; hold != nil {
+		j.mu.Unlock()
+		<-hold
+		j.mu.Lock()
+	}
 	if j.broken {
 		return errors.New("disk full")
 	}
 	return nil
 }
 
-func (j *memJournal) AcceptCommand(_ context.Context, commandID, connectionID string) (bool, error) {
+func (j *memJournal) AcceptCommand(commandID, connectionID string) (bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.use(); err != nil {
@@ -62,7 +71,7 @@ func (j *memJournal) AcceptCommand(_ context.Context, commandID, connectionID st
 	return true, nil
 }
 
-func (j *memJournal) Receipts(context.Context) (map[string][]byte, error) {
+func (j *memJournal) Receipts() (map[string][]byte, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.use(); err != nil {
@@ -75,7 +84,7 @@ func (j *memJournal) Receipts(context.Context) (map[string][]byte, error) {
 	return receipts, nil
 }
 
-func (j *memJournal) SaveReceipt(_ context.Context, id string, result []byte) error {
+func (j *memJournal) SaveReceipt(id string, result []byte) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.use(); err != nil {
@@ -727,4 +736,101 @@ func TestAProtectedAgentEndsProcessesOnlyWhenTold(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, !protected, snapshot.endsProcesses())
 	}
+}
+
+func TestASlowJournalDelaysNoControl(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := &fakeControlServer{}
+		lease := useLease(t, true)
+		journal := &memJournal{}
+		socket, control := boundControl(admitted(lease, connectionA, "1"), server, journal)
+		hold := make(chan struct{})
+		journal.hold = hold
+		start := time.Now()
+		frames := [][]byte{pauseFrame(t, 1), stopFrame(t, 1), endFrame(t, 2)}
+		for _, frame := range frames {
+			socket.HandleMessage(meantFor(t, frame, "data", "1", connectionA))
+			first, effects := server.lastResult(t), control.total()
+			assert.Equal(t, controlResultConfirmed, first.Result)
+			socket.HandleMessage(meantFor(t, frame, "data", "1", connectionA))
+			assert.Equal(t, first, server.lastResult(t))
+			assert.Equal(t, effects, control.total(), "memory answers the repeat")
+		}
+		assert.Zero(t, time.Since(start))
+		synctest.Wait()
+		assert.Equal(t, 1, journal.calls-1, "one write at a time")
+
+		// The agent ends before anything was saved, so the End counts again.
+		restarted, again := boundControl(admitted(lease, connectionB, "1"), server, &memJournal{})
+		restarted.HandleMessage(meantFor(t, frames[2], "data", "1", connectionB))
+		assert.Equal(t, 1, again.ends)
+
+		close(hold)
+		synctest.Wait()
+		assert.Len(t, journal.receipts, len(frames))
+	})
+}
+
+func TestASlowJournalHoldsBackOneCommand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		journal := &memJournal{hold: make(chan struct{})}
+		grant := admitted(useLease(t, true), connectionA, "1")
+		client := &WebsocketClient{deliveredUnder: grant, journal: journal}
+		take := func(id string) (ignore bool, err error, waited time.Duration) {
+			start := time.Now()
+			ignore, err = client.acceptCommand(id)
+			return ignore, err, time.Since(start)
+		}
+		for i, id := range []string{"first", "second", "third"} { // and the cancels behind them
+			ignore, err, waited := take(id)
+			assert.False(t, ignore, id)
+			assert.ErrorContains(t, err, "not started", id)
+			assert.Equal(t, i == 0, waited > 0, "%s waited %s", id, waited)
+			assert.LessOrEqual(t, waited, journalWait)
+		}
+		close(journal.hold)
+		synctest.Wait()
+		for _, id := range []string{"first", "second", "third"} {
+			ignore, err, _ := take(id)
+			assert.True(t, ignore, "%s was refused, so it must not start later", id)
+			assert.NoError(t, err)
+		}
+		ignore, err, _ := take("next")
+		assert.False(t, ignore)
+		assert.NoError(t, err)
+
+		calls := journal.calls
+		grant.End()
+		ignore, err, _ = take("late")
+		assert.False(t, ignore)
+		assert.ErrorIs(t, err, errGrantEnded)
+		assert.Equal(t, calls, journal.calls, "nothing is written for a connection that ended")
+	})
+}
+
+func TestAnOversizedCommandIDIsIgnored(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Logger
+	t.Cleanup(func() { log.Logger = previous })
+	lease := useLease(t, true)
+	journal, dispatcher := &memJournal{}, &cancelTestDispatcher{}
+	client := newBoundClient(t, admitted(lease, connectionA, "1"), journal, dispatcher)
+	log.Logger = zerolog.New(&logs)
+	client.command(strings.Repeat("x", maxCommandID+1), "1", connectionA)
+	client.command(strings.Repeat("y", 1<<20), "1", connectionA)
+	client.command(strings.Repeat("z", 1<<20), "1", connectionB)
+	assert.Empty(t, client.sent())
+	log.Logger = previous
+	assert.Contains(t, logs.String(), "yyy")
+	assert.Contains(t, logs.String(), "zzz")
+	assert.Less(t, logs.Len(), 4<<10)
+	assert.Empty(t, journal.commands)
+
+	client.command(strings.Repeat("x", maxCommandID), "1", connectionA)
+	assert.Equal(t, true, receiveCancelReport(t, client.reports)["success"])
+
+	useLease(t, false)
+	client.start(nil, nil, dispatcher)
+	client.command(strings.Repeat("x", maxCommandID+1), nil, nil)
+	assert.Equal(t, true, receiveCancelReport(t, client.reports)["success"], "as before without protection")
 }

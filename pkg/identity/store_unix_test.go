@@ -31,7 +31,7 @@ func TestTheTablesOfProtectionAreOptional(t *testing.T) {
 		require.NoError(t, err)
 		_, err = client.CPU.Query().Count(t.Context())
 		require.NoError(t, err)
-		accepted, err := db.NewDispatchJournal(client).AcceptCommand(t.Context(), "command", "connection")
+		accepted, err := db.NewDispatchJournal(client).AcceptCommand("command", "connection")
 		assert.Error(t, err, "a protected agent starts nothing without its tables")
 		assert.False(t, accepted)
 		return

@@ -390,6 +390,10 @@ func (tc *TunnelClient) connect(ctx context.Context) error {
 		}
 		return fmt.Errorf("failed to connect to tunnel server: %w", err)
 	}
+	if !grant.Live() {
+		_ = conn.Close()
+		return errGrantEnded
+	}
 
 	// Create smux client session over WebSocket
 	wsNetConn := tunnel.NewWebSocketConn(conn)
