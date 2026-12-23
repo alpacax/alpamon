@@ -11,8 +11,8 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
 )
 
-// PendingRegistration is a registration whose result is unknown, or known but
-// not yet in the configuration. ServerID is empty until the result is known.
+// PendingRegistration is a registration whose result is unknown, or that the
+// agent has not started with. ServerID is empty until the result is known.
 type PendingRegistration struct {
 	Attempt
 	Fingerprint Fingerprint
@@ -108,12 +108,13 @@ func (s *Store) AbandonRegistration(ctx context.Context, attempt string) error {
 	})
 }
 
-// FinishRegistration records that the configuration names the bound server.
+// FinishRegistration records that the agent started with the bound server, or
+// never will. Until then the registration is pending.
 func (s *Store) FinishRegistration(ctx context.Context, serverID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row, err := s.binding(ctx, serverID)
-	if err != nil {
+	if err != nil || !row.Unconfigured {
 		return err
 	}
 	return row.Update().SetUnconfigured(false).Exec(ctx)

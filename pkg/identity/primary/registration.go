@@ -1,0 +1,225 @@
+package primary
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/retry"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
+)
+
+const (
+	registerPath = "/api/servers/servers/register/"
+
+	registerRetryInitial = time.Second
+	registerRetryMax     = 15 * time.Second
+	registerRetryLimit   = time.Minute
+	// registerWaitLimit replaces registerRetryLimit once the server names a wait,
+	// as it does when many servers register from one address.
+	registerWaitLimit = 10 * time.Minute
+)
+
+// Registrar registers a server with its installation key.
+type Registrar struct {
+	Client        *http.Client
+	ServerURL     string
+	Authorization string
+}
+
+// Workspace is one that registers servers with an installation key.
+type Workspace struct {
+	ID   string
+	Salt []byte
+	// origin is where the challenge came from, after any redirect.
+	origin string
+}
+
+// Registered is the server that a registration created.
+type Registered struct {
+	ID   string
+	Name string
+}
+
+// RefusedError is a clear refusal. Its text is what a refused registration has
+// always printed.
+type RefusedError struct {
+	StatusCode int
+	Code       string
+	Body       []byte
+	// Ended means that the attempt can never succeed.
+	Ended bool
+}
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("registration failed (status %d): %s", e.StatusCode, e.Body)
+}
+
+// Workspace asks the server for its protected registration. It returns nil when
+// the server clearly answers that it has none. No other answer means that.
+func (r *Registrar) Workspace(ctx context.Context) (*Workspace, error) {
+	nonce, err := randomNonce()
+	if err != nil {
+		return nil, err
+	}
+	var found *Workspace
+	err = r.retry(ctx, func() error {
+		resp, body, err := r.challenge(ctx, r.Client.CheckRedirect, r.ServerURL, nonce)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return refuse(resp, body, false)
+		}
+		issued, id, err := parseChallenge(body)
+		if err != nil {
+			return err
+		}
+		final := resp.Request.URL
+		prefix, ok := strings.CutSuffix(final.Path, challengePath)
+		if !ok || resp.Request.Method != http.MethodPost || final.RawQuery != "" {
+			return retry.Permanent(errors.New("the server redirected the registration; use its final URL"))
+		}
+		if strings.HasPrefix(strings.ToLower(r.ServerURL), "https:") && final.Scheme != "https" {
+			return retry.Permanent(errors.New("the server redirected the registration to a URL without TLS"))
+		}
+		found = &Workspace{ID: id, Salt: issued.salt, origin: (&url.URL{Scheme: final.Scheme, Host: final.Host, Path: prefix}).String()}
+		return nil
+	})
+	return found, err
+}
+
+// Register sends a sealed attempt until the server answers clearly. It repeats
+// the same bytes each time, so a lost answer never leads to a second server.
+func (r *Registrar) Register(ctx context.Context, store *identity.Store, workspace *Workspace, attempt identity.Attempt) (Registered, error) {
+	body, err := store.RegistrationBody(ctx, attempt.ID)
+	if err != nil {
+		return Registered{}, err
+	}
+	defer clear(body)
+	var result Registered
+	err = r.retry(ctx, func() error {
+		resp, reply, err := r.challenge(ctx, noRedirect, workspace.origin, attempt.ClientNonce)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			// This one refuses the token and not the attempt.
+			return refuse(resp, reply, false)
+		}
+		issued, id, err := parseChallenge(reply)
+		if err != nil {
+			return err
+		}
+		if id != workspace.ID || !bytes.Equal(issued.salt, workspace.Salt) {
+			return retry.Permanent(errors.New("another workspace answered during the registration"))
+		}
+		proof, err := attempt.SignProof(ctx, identity.Proof{
+			Purpose: "register", WorkspaceID: id, SubjectID: attempt.ID,
+			ChallengeID: issued.id, Nonce: issued.nonce, Method: http.MethodPost, Path: registerPath,
+		})
+		if err != nil {
+			return retry.Permanent(fmt.Errorf("sign identity proof: %w", err))
+		}
+		resp, reply, err = send(ctx, r.Client, noRedirect, workspace.origin+registerPath, map[string]string{
+			"Authorization":            r.Authorization,
+			agentlease.ChallengeHeader: issued.id,
+			agentlease.KeyHeader:       attempt.PublicKey,
+			agentlease.ProofHeader:     proof,
+		}, body)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusCreated {
+			return refuse(resp, reply, true)
+		}
+		result, err = parseRegistered(reply)
+		return err
+	})
+	return result, err
+}
+
+func (r *Registrar) challenge(ctx context.Context, redirect func(*http.Request, []*http.Request) error, origin, nonce string) (*http.Response, []byte, error) {
+	return send(ctx, r.Client, redirect, origin+challengePath, map[string]string{"Authorization": r.Authorization},
+		[]byte(`{"purpose":"register","client_nonce":"`+nonce+`"}`))
+}
+
+func parseRegistered(reply []byte) (Registered, error) {
+	fields, err := parseMembers(reply)
+	if err != nil {
+		return Registered{}, err
+	}
+	var result Registered
+	var kind string
+	var errs [3]error
+	result.ID, errs[0] = fields.id("id")
+	result.Name, errs[1] = fields.text("name")
+	kind, errs[2] = fields.text("registration_result")
+	if err := errors.Join(errs[:]...); err != nil {
+		return Registered{}, err
+	}
+	if string(fields["identity_protocol"]) != "1" || (kind != "created" && kind != "renewed") {
+		return Registered{}, errors.New("unsupported registration answer")
+	}
+	return result, nil
+}
+
+// refuse sorts an unwanted answer: a permanent *RefusedError when it is clear, or
+// a *runner.HandshakeError to try again after. Only the answer to a sent attempt
+// can end it.
+func refuse(resp *http.Response, body []byte, sent bool) error {
+	refusal := runner.NewHandshakeError(resp, errors.New("the registration was not accepted"))
+	status := resp.StatusCode
+	switch {
+	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500, status < 300:
+		return refusal
+	case sent && (status == http.StatusUnauthorized || status == http.StatusNotFound):
+		return refusal // 401 is about the challenge, and the next try has a new one
+	}
+	ended := sent && (status == http.StatusBadRequest || status == http.StatusForbidden ||
+		status == http.StatusConflict && refusal.Code == "server_tags_required_policy_key_missing")
+	return retry.Permanent(&RefusedError{StatusCode: status, Code: refusal.Code, Body: body, Ended: ended})
+}
+
+// retry repeats try until its error is permanent or the time is up. It waits as
+// long as the server asks.
+func (r *Registrar) retry(ctx context.Context, try func() error) error {
+	backoff := retry.ExponentialBackoff{InitialInterval: registerRetryInitial, MaxInterval: registerRetryMax}
+	limit, start := registerRetryLimit, time.Now()
+	for {
+		err := try()
+		if err == nil {
+			return nil
+		}
+		if final, ok := errors.AsType[*retry.PermanentError](err); ok {
+			return final.Err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		wait := backoff.NextBackOff()
+		if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok {
+			if seconds, parseErr := strconv.Atoi(refusal.RetryAfter); parseErr == nil && seconds > 0 {
+				wait += min(time.Duration(seconds)*time.Second, registerWaitLimit)
+				limit = registerWaitLimit
+			}
+		}
+		if time.Since(start)+wait > limit {
+			return fmt.Errorf("the server gave no clear answer; run the same command again later: %w", err)
+		}
+		if err := sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+}

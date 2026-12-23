@@ -129,6 +129,7 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("clear local sudo policy: %w", err)
 	}
 	if !unregisterKeepConfig {
+		forgetRegistration(cmd.Context(), srv)
 		if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove config %s: %w", configPath, err)
 		}

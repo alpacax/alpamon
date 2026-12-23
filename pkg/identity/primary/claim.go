@@ -69,9 +69,14 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 		if binding.Candidate != nil {
 			key = *binding.Candidate
 		}
-		status, err := r.claimStatus(ctx, binding, key)
+		status, err := r.claimStatus(ctx, binding, key, "")
 		if err == nil {
 			conflicts = 0
+			if binding.CaseID == "" {
+				if err := r.config.Store.SetCase(ctx, r.config.ServerID, status.caseID); err != nil {
+					return err
+				}
+			}
 		}
 		if err == nil && status.state == "ready" {
 			err = r.activate(ctx, binding, key, status)
@@ -128,25 +133,28 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 	}
 }
 
-func (r *Runtime) claimStatus(ctx context.Context, binding identity.Binding, key identity.Key) (claimStatus, error) {
+// claimStatus reads the state of the claim that key made. With codeDigest it also
+// publishes the digest of a code, which needs a known claim.
+func (r *Runtime) claimStatus(ctx context.Context, binding identity.Binding, key identity.Key, codeDigest string) (claimStatus, error) {
 	path := claimsPath + "status/"
 	if binding.CaseID != "" {
 		path = claimsPath + binding.CaseID + "/status/"
 	}
-	nonce, err := randomNonce()
-	if err != nil {
-		return claimStatus{}, err
+	nonce, body := codeDigest, map[string]string{"code_digest": codeDigest}
+	if codeDigest == "" {
+		var err error
+		if nonce, err = randomNonce(); err != nil {
+			return claimStatus{}, err
+		}
+		body = map[string]string{}
 	}
-	fields, err := r.recover(ctx, binding, key, path, nonce, struct{}{})
+	fields, err := r.recover(ctx, binding, key, path, nonce, body)
 	if err != nil {
 		return claimStatus{}, err
 	}
 	result := claimStatus{caseID: binding.CaseID}
 	if result.caseID == "" {
 		if result.caseID, err = fields.id("case_id"); err != nil {
-			return claimStatus{}, err
-		}
-		if err := r.config.Store.SetCase(ctx, r.config.ServerID, result.caseID); err != nil {
 			return claimStatus{}, err
 		}
 	}

@@ -58,8 +58,8 @@ type Handoff struct {
 }
 
 // BindRegistration completes a sealed registration and binds its key to the
-// server that it created. FinishRegistration follows once the configuration
-// names that server. A retry with the same result changes nothing.
+// server that it created. FinishRegistration follows once the agent starts with
+// that server. A retry with the same result changes nothing.
 func (s *Store) BindRegistration(ctx context.Context, attempt, workspaceID, serverID string, skipCloud bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

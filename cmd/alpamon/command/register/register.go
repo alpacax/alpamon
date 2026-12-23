@@ -187,8 +187,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	// 1. Reject a re-register when a live config already exists (skipped under
-	// --force, which intentionally replaces an existing registration).
+	// --force, which intentionally replaces an existing registration). An earlier
+	// run that stopped before the first start only has that start left.
 	if !force {
+		if server, found := neverStarted(cmd.Context()); found {
+			return startRegistered(server)
+		}
 		if err := ensureNotAlreadyRegistered(); err != nil {
 			return err
 		}
@@ -202,6 +206,22 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("Registering server: %s\n", serverURL)
+
+	protected, err := findProtection(cmd.Context())
+	if err != nil {
+		return err
+	}
+	if protected == nil {
+		if err := checkUnprotected(cmd.Context(), priorReg); err != nil {
+			return err
+		}
+	}
+	// A protected server is only ever removed in the console: another copy of this
+	// disk may still be using it.
+	keepPrior, err := isProtected(cmd.Context(), priorReg)
+	if err != nil {
+		return err
+	}
 
 	// Within-run rollback: unless --no-rollback, undo state THIS invocation
 	// created if a later step fails. Compensations run LIFO (local cleanup
@@ -227,15 +247,35 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// 6. API call (creates the remote server record).
-	resp, err := sendRegisterRequest(reqBody)
+	// 6. API call (creates the remote server record). A protected registration
+	// stays pending on failure, and the next run finishes it.
+	var resp *RegisterResponse
+	if protected != nil {
+		keepPrior = true
+		defer protected.close()
+		rollbacks = append(rollbacks, func() error {
+			protected.close()
+			if protected.stopped && oldConf != nil {
+				return startServiceFn()
+			}
+			return nil
+		})
+		if err := protected.open(cmd.Context()); err != nil {
+			return err
+		}
+		resp, err = protected.create(cmd.Context(), reqBody, priorReg)
+	} else {
+		resp, err = sendRegisterRequest(reqBody)
+	}
 	if err != nil {
 		return err
 	}
-	rollbacks = append(rollbacks, func() error {
-		migrate.BestEffortUnregister(serverURL, resp.ID, resp.Key, sslVerify, caCert)
-		return nil
-	})
+	if protected == nil {
+		rollbacks = append(rollbacks, func() error {
+			migrate.BestEffortUnregister(serverURL, resp.ID, resp.Key, sslVerify, caCert)
+			return nil
+		})
+	}
 
 	// 7. Write the config via atomic replace (temp + rename, see writeConfigFile).
 	// Under --force the previous config stays intact until the new one is renamed
@@ -272,21 +312,43 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// Registration is durably usable from here (config + dirs written).
 	committed = true
+	if protected != nil {
+		protected.close()
+	}
 
 	// 8b. --force: now that the new registration is committed, retire the old one.
 	if force {
+		if keepPrior && priorReg != nil && priorReg.ID != resp.ID {
+			fmt.Printf("--force: the previous server record %s stays in Alpacon; remove it there if this host no longer uses it.\n", priorReg.ID)
+			priorReg = nil
+		}
 		retirePriorRegistration(priorReg, resp.ID, oldSSLVerify, oldCACert)
 	}
 
 	// 9. Start service
+	startRegisteredService()
+
+	// 10. Success message
+	printRegisterSuccess(resp)
+	return nil
+}
+
+func startRegisteredService() {
 	fmt.Println("\nStarting alpamon service...")
 	if err := startServiceFn(); err != nil {
 		fmt.Printf("Warning: Failed to start service: %v\n", err)
 		printManualStartHint()
 	}
+}
 
-	// 10. Success message
-	printRegisterSuccess(resp)
+// startRegistered ends an earlier run that wrote the configuration and stopped.
+func startRegistered(server *config.ServerConfig) error {
+	if err := sudopolicy.RevokeWriter(localSudoPolicyPath, policyRetryPath); err != nil {
+		return fmt.Errorf("retire previous registration's sudo policy writer: %w", err)
+	}
+	fmt.Println("An earlier run registered this server and did not start it.")
+	startRegisteredService()
+	printRegisterSuccess(&RegisterResponse{ID: server.ID})
 	return nil
 }
 
@@ -382,7 +444,9 @@ func printRegisterSuccess(resp *RegisterResponse) {
 	fmt.Printf("\n==========================================\n")
 	fmt.Printf("Server registered successfully!\n")
 	fmt.Printf("==========================================\n")
-	fmt.Printf("  Name: %s\n", resp.Name)
+	if resp.Name != "" { // unknown when an earlier run received it
+		fmt.Printf("  Name: %s\n", resp.Name)
+	}
 	fmt.Printf("  ID:   %s\n", resp.ID)
 	fmt.Printf("  Config: %s\n", configPath)
 	fmt.Printf("==========================================\n")
@@ -537,7 +601,9 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 	return &resp, nil
 }
 
-func createHTTPClient() (*http.Client, error) {
+func createHTTPClient() (*http.Client, error) { return newHTTPClient(sslVerify, caCert) }
+
+func newHTTPClient(sslVerify bool, caCert string) (*http.Client, error) {
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: !sslVerify,
 	}

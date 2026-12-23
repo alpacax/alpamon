@@ -80,7 +80,7 @@ control plane and https://github.com/alpacax/alpacon-cli for the CLI.`,
 
 func init() {
 	setup.SetConfigPaths(name)
-	RootCmd.AddCommand(setup.SetupCmd, ftp.FtpCmd, archive.ArchiveCmd, extract.ExtractCmd, register.RegisterCmd, register.UnregisterCmd, migratecmd.Cmd)
+	RootCmd.AddCommand(setup.SetupCmd, ftp.FtpCmd, archive.ArchiveCmd, extract.ExtractCmd, register.RegisterCmd, register.UnregisterCmd, register.IdentityCmd, migratecmd.Cmd)
 	RootCmd.AddCommand(platformCommands()...)
 	// Emit just the version string (no "alpamon version ..." prefix) so
 	// shell one-liners like `alpamon --version` are easy to parse.

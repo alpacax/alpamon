@@ -95,6 +95,8 @@ type testClaim struct {
 	secrets           []string
 	loseReply         bool
 	conflict          bool
+	noCode            bool
+	digest            string        // of the published code
 	refusals          []testRefusal // answered before the state, a zero one with it
 }
 
@@ -416,7 +418,18 @@ func (s *testAlpacon) serveClaim(w http.ResponseWriter, r *http.Request) {
 		}
 		reply = map[string]string{"server_id": claim.target, "generation": "3"}
 	} else {
-		assert.JSONEq(s.t, `{}`, string(raw))
+		var body map[string]string
+		assert.NoError(s.t, json.Unmarshal(raw, &body))
+		if digest, published := body["code_digest"]; published {
+			assert.Equal(s.t, digest, issued.clientNonce)
+			if claim.noCode || claim.state != "pending" {
+				refuseJSON(w, http.StatusConflict, "clone_identity_changed")
+				return
+			}
+			claim.digest = digest
+			delete(body, "code_digest")
+		}
+		assert.Empty(s.t, body)
 		if claim.state == "ready" {
 			reply["target_id"], reply["generation"] = claim.target, "3"
 		}

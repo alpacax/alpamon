@@ -1,0 +1,603 @@
+//go:build !windows
+
+package register
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const testWorkspace = "13572468-9abc-def0-1234-001122334455"
+
+type storedServer struct {
+	id, key, token string
+	body           []byte
+}
+
+// identityServer is a workspace that registers servers with an installation key. It
+// checks each proof and creates one server for each attempt.
+type identityServer struct {
+	t          *testing.T
+	mu         sync.Mutex
+	salt       []byte
+	challenges map[string][2]string // ID to nonce and commitment
+	servers    map[string]*storedServer
+	asked      int
+	deleted    []string
+	bodies     []string
+	// answer can replace the answer to the next registration. With after the
+	// server is created first.
+	answer func(w http.ResponseWriter)
+	after  bool
+	// refuse replaces the answer to every challenge.
+	refuse func(w http.ResponseWriter)
+}
+
+func newIdentityServer(t *testing.T) *identityServer {
+	t.Helper()
+	s := &identityServer{t: t, salt: make([]byte, 32), challenges: map[string][2]string{}, servers: map[string]*storedServer{}}
+	server := httptest.NewServer(s)
+	withRecoveryTestEnv(t, func(http.ResponseWriter, *http.Request) { t.Error("the request went to another server") })
+	t.Cleanup(server.Close)
+	serverURL = server.URL
+	previous := collectFingerprintFn
+	t.Cleanup(func() { collectFingerprintFn = previous })
+	onHost("host-a")
+	return s
+}
+
+func onHost(id string) {
+	collectFingerprintFn = func(context.Context, []byte, bool) (identity.Fingerprint, error) {
+		digest := sha256.Sum256([]byte(id))
+		return identity.Fingerprint{Version: 1, Platform: "linux", OSInstall: base64.RawURLEncoding.EncodeToString(digest[:])}, nil
+	}
+}
+
+func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body, err := io.ReadAll(r.Body)
+	assert.NoError(s.t, err)
+	refuse := func(status int, code string) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"code":"`+code+`"}`)
+	}
+	switch {
+	case r.Method == http.MethodDelete:
+		s.deleted = append(s.deleted, parseUnregisterID(r.URL.Path))
+	case r.URL.Path == "/api/servers/agent-identity/challenge/":
+		if s.refuse != nil {
+			s.refuse(w)
+			return
+		}
+		var request struct {
+			Purpose     string
+			ClientNonce string `json:"client_nonce"`
+		}
+		assert.NoError(s.t, json.Unmarshal(body, &request))
+		assert.Equal(s.t, "register", request.Purpose)
+		s.asked++
+		id, nonce := uuid.NewString(), sha256.Sum256([]byte(uuid.NewString()))
+		issued := base64.RawURLEncoding.EncodeToString(nonce[:])
+		s.challenges[id] = [2]string{issued, request.ClientNonce}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"protocol": 1, "workspace_id": testWorkspace, "salt": base64.RawURLEncoding.EncodeToString(s.salt),
+			"challenge_id": id, "nonce": issued, "expires_at": "2026-12-23T00:00:00Z",
+		})
+	case r.URL.Path == "/api/servers/servers/register/":
+		id, key := r.Header.Get("Alpacon-Identity-Challenge"), r.Header.Get("Alpacon-Identity-Key")
+		s.bodies = append(s.bodies, string(body))
+		if id == "" {
+			s.t.Error("an unprotected registration reached a workspace that protects its servers")
+			return
+		}
+		issued, known := s.challenges[id]
+		delete(s.challenges, id)
+		if !known {
+			refuse(http.StatusUnauthorized, "auth_authentication_failed")
+			return
+		}
+		var request struct {
+			Name        string
+			Fingerprint identity.Fingerprint `json:"host_fingerprint"`
+			Attempt     string               `json:"registration_attempt"`
+			Secret      string               `json:"prospective_secret"`
+		}
+		assert.NoError(s.t, json.Unmarshal(body, &request))
+		commitment := sha256.Sum256([]byte(request.Secret))
+		assert.Equal(s.t, issued[1], base64.RawURLEncoding.EncodeToString(commitment[:]))
+		public, err := base64.RawURLEncoding.DecodeString(key)
+		assert.NoError(s.t, err)
+		signature, err := base64.RawURLEncoding.DecodeString(r.Header.Get("Alpacon-Identity-Proof"))
+		assert.NoError(s.t, err)
+		message, err := identity.Proof{
+			Purpose: "register", WorkspaceID: testWorkspace, SubjectID: request.Attempt, ChallengeID: id, Nonce: issued[0],
+			Method: r.Method, Path: r.URL.Path, Fingerprint: request.Fingerprint, RegistrationBody: body,
+		}.Transcript(public)
+		assert.NoError(s.t, err)
+		if !ed25519.Verify(public, message, signature) {
+			s.t.Error("the proof does not match the request")
+			return
+		}
+		answer := s.answer
+		s.answer = nil
+		if answer != nil && !s.after {
+			answer(w)
+			return
+		}
+		server := s.servers[request.Attempt]
+		if server == nil {
+			for _, other := range s.servers {
+				assert.NotEqual(s.t, other.key, key, "two servers share a key")
+			}
+			server = &storedServer{id: uuid.NewString(), key: key, token: request.Secret, body: body}
+			s.servers[request.Attempt] = server
+		} else if server.key != key || !bytes.Equal(server.body, body) {
+			refuse(http.StatusBadRequest, "clone_invalid_request")
+			return
+		}
+		if answer != nil {
+			answer(w)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": server.id, "name": request.Name, "identity_protocol": 1, "registration_result": "created"})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func drop(w http.ResponseWriter) {
+	conn, _, _ := w.(http.Hijacker).Hijack()
+	_ = conn.Close()
+}
+
+// only returns the one server that was created.
+func (s *identityServer) only() *storedServer {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Len(s.t, s.servers, 1)
+	for _, server := range s.servers {
+		return server
+	}
+	return nil
+}
+
+func binding(t *testing.T, server string) (identity.Binding, error) {
+	t.Helper()
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close()) }()
+	return store.Binding(t.Context(), server)
+}
+
+// assertProtected checks that the agent can start as server.
+func assertProtected(t *testing.T, server *storedServer) {
+	t.Helper()
+	conf, err := config.ReadServer(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, server.id, conf.ID)
+	assert.Equal(t, server.token, conf.Key)
+	bound, err := binding(t, server.id)
+	require.NoError(t, err)
+	assert.Equal(t, server.key, bound.Keys[0].PublicKey)
+	assert.Equal(t, testWorkspace, bound.WorkspaceID)
+	assert.True(t, bound.SkipCloud, "--no-cloud-probe has to stay with the server")
+}
+
+// startsAgent stands in for the service, which needs the store that register had.
+func startsAgent(t *testing.T) *int {
+	t.Helper()
+	started := 0
+	startServiceFn = func() error {
+		conf, err := config.ReadServer(configPath)
+		require.NoError(t, err)
+		path, err := identityPathFn()
+		require.NoError(t, err)
+		store, err := identity.OpenAt(t.Context(), path)
+		require.NoError(t, err, "register still holds the store")
+		started++
+		return errors.Join(store.FinishRegistration(t.Context(), conf.ID), store.Close())
+	}
+	return &started
+}
+
+func TestAWorkspaceWithInstallationKeysProtectsANewServer(t *testing.T) {
+	server := newIdentityServer(t)
+	started := startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	assertProtected(t, server.only())
+	assert.Equal(t, 1, *started)
+	require.ErrorContains(t, runRegister(testCmd(), nil), "already registered")
+	assert.Empty(t, server.deleted)
+}
+
+// Without the feature a registration sends the same bytes as before, and leaves
+// nothing behind that says otherwise.
+func TestAWorkspaceWithoutInstallationKeysRegistersAsBefore(t *testing.T) {
+	var body, authorization string
+	var headers http.Header
+	cfg := withRecoveryTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body, authorization, headers = string(data), r.Header.Get("Authorization"), r.Header.Clone()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"new-id","key":"new-key","name":"test-server"}`)
+	})
+	tags = map[string]string{"env": "prod"}
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Equal(t, `{"name":"test-server","platform":"debian","tags":{"env":"prod"}}`, body)
+	assert.Equal(t, `token="test-token"`, authorization)
+	for name := range headers {
+		assert.False(t, strings.HasPrefix(name, "Alpacon-"), "%s was sent", name)
+	}
+	conf, err := config.ReadServer(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "new-id", conf.ID)
+	path, _ := identityPathFn()
+	assert.NoFileExists(t, path)
+}
+
+// A broken database never kept a server from being registered.
+func TestABrokenDatabaseWithoutAKeyChangesNothing(t *testing.T) {
+	withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
+	path, _ := identityPathFn()
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("broken", 500)), 0o600))
+	require.NoError(t, runRegister(testCmd(), nil))
+}
+
+func TestAnUnclearAnswerNeverRegistersWithoutAKey(t *testing.T) {
+	server := newIdentityServer(t)
+	server.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := testCmd()
+	cmd.SetContext(ctx)
+	require.Error(t, runRegister(cmd, nil))
+	assert.Empty(t, server.bodies)
+	assert.NoFileExists(t, configPath)
+}
+
+func TestALostAnswerNeverMakesASecondServer(t *testing.T) {
+	server := newIdentityServer(t)
+	server.answer, server.after = drop, true
+	require.NoError(t, runRegister(testCmd(), nil))
+	assertProtected(t, server.only())
+	assert.Len(t, server.bodies, 2)
+	assert.Equal(t, server.bodies[0], server.bodies[1])
+}
+
+// Each step can be the last one of a run. The next run ends with the same server.
+func TestTheNextRunFinishesARegistration(t *testing.T) {
+	for name, stop := range map[string]func(t *testing.T, server *identityServer, cancel func()){
+		"after the server was created": func(_ *testing.T, server *identityServer, cancel func()) {
+			server.answer, server.after = func(w http.ResponseWriter) { cancel(); drop(w) }, true
+		},
+		"before the configuration": func(*testing.T, *identityServer, func()) {
+			writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") }
+		},
+		"after the configuration": func(t *testing.T, _ *identityServer, _ func()) {
+			writeConfigFileFn = func(response *RegisterResponse) error {
+				require.NoError(t, writeConfigFile(response))
+				panic("crash")
+			}
+			noRollback = true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			started := startsAgent(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stop(t, server, cancel)
+			cmd := testCmd()
+			cmd.SetContext(ctx)
+			func() {
+				defer func() { _ = recover() }()
+				require.Error(t, runRegister(cmd, nil))
+			}()
+			created := server.only()
+			assert.Zero(t, *started)
+			writeConfigFileFn, noRollback = writeConfigFile, false
+			require.NoError(t, runRegister(testCmd(), nil))
+			assert.Same(t, created, server.only())
+			assertProtected(t, created)
+			assert.Equal(t, 1, *started)
+			assert.Empty(t, server.deleted, "a protected server was unregistered")
+		})
+	}
+}
+
+func TestARefusalEndsOnlyAnAttemptThatCannotSucceed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status  int
+		body    string
+		message string
+		again   bool // whether the next run repeats the attempt
+	}{
+		"plan limit":   {402, `{"code":"plan_limit"}`, "plan", true},
+		"invalid":      {400, `{"code":"clone_invalid_request"}`, "registration failed (status 400)", false},
+		"not allowed":  {403, `{"code":"permission_denied"}`, "registration failed (status 403)", false},
+		"missing tags": {409, `{"code":"server_tags_required_policy_key_missing"}`, "registration failed (status 409)", false},
+		"key in use":   {409, `{"code":"clone_identity_changed"}`, "use --force to give it up", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			server.answer = func(w http.ResponseWriter) { w.WriteHeader(tc.status); _, _ = io.WriteString(w, tc.body) }
+			require.ErrorContains(t, runRegister(testCmd(), nil), tc.message)
+			assert.NoFileExists(t, configPath)
+			require.NoError(t, runRegister(testCmd(), nil))
+			assertProtected(t, server.only())
+			require.Len(t, server.bodies, 2)
+			assert.Equal(t, tc.again, server.bodies[0] == server.bodies[1])
+		})
+	}
+}
+
+func TestForceGivesUpAKeyInUse(t *testing.T) {
+	server := newIdentityServer(t)
+	conflict := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"code":"clone_identity_changed"}`)
+	}
+	server.answer = conflict
+	require.Error(t, runRegister(testCmd(), nil))
+	force = true
+	server.answer = conflict
+	require.Error(t, runRegister(testCmd(), nil))
+	require.NoError(t, runRegister(testCmd(), nil))
+	require.Len(t, server.bodies, 3)
+	assert.Equal(t, server.bodies[0], server.bodies[1])
+	assert.NotEqual(t, server.bodies[1], server.bodies[2])
+}
+
+// A disk that was copied in the middle of a registration must not finish it.
+func TestACopyNeverFinishesTheRegistrationOfItsSource(t *testing.T) {
+	for name, lose := range map[string]func(server *identityServer, cancel func()){
+		"answer lost": func(server *identityServer, cancel func()) {
+			server.answer, server.after = func(w http.ResponseWriter) { cancel(); drop(w) }, true
+		},
+		"not configured": func(*identityServer, func()) {
+			writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			lose(server, cancel)
+			cmd := testCmd()
+			cmd.SetContext(ctx)
+			require.Error(t, runRegister(cmd, nil))
+			source := server.only()
+			writeConfigFileFn = writeConfigFile
+
+			onHost("host-b")
+			require.NoError(t, runRegister(testCmd(), nil))
+			conf, err := config.ReadServer(configPath)
+			require.NoError(t, err)
+			assert.NotEqual(t, source.id, conf.ID)
+			assert.NotEqual(t, source.token, conf.Key)
+			assert.Len(t, server.servers, 2)
+			_, err = binding(t, source.id)
+			require.ErrorIs(t, err, identity.ErrNotBound)
+		})
+	}
+}
+
+func TestAnUnrecognizedHostIsNotRegistered(t *testing.T) {
+	server := newIdentityServer(t)
+	collectFingerprintFn = func(context.Context, []byte, bool) (identity.Fingerprint, error) {
+		return identity.Fingerprint{Version: 1, Platform: "linux", MAC: "bWFj"}, nil
+	}
+	require.ErrorContains(t, runRegister(testCmd(), nil), "machine ID")
+	assert.Empty(t, server.bodies)
+}
+
+func TestForceReplacesAProtectedServerAndKeepsItInTheConsole(t *testing.T) {
+	server := newIdentityServer(t)
+	started := startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	first := server.only()
+
+	// The agent runs, so it holds the store until register stops it.
+	path, _ := identityPathFn()
+	running, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	stops := 0
+	stopServiceFn = func() error {
+		stops++
+		if running != nil {
+			require.NoError(t, running.Close())
+			running = nil
+		}
+		return nil
+	}
+	force = true
+	server.answer = func(w http.ResponseWriter) { w.WriteHeader(http.StatusForbidden) }
+	require.Error(t, runRegister(testCmd(), nil))
+	assertProtected(t, first)
+	assert.Equal(t, 2, *started, "the agent that was stopped runs again")
+
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Equal(t, 3, *started)
+	assert.GreaterOrEqual(t, stops, 2)
+	assert.Len(t, server.servers, 2)
+	conf, err := config.ReadServer(configPath)
+	require.NoError(t, err)
+	assert.NotEqual(t, first.id, conf.ID)
+	assert.Empty(t, server.deleted, "the previous server may still run somewhere")
+}
+
+// The credential of the previous server can come from a copied disk.
+func TestForceKeepsAnUnprotectedPreviousServer(t *testing.T) {
+	server := newIdentityServer(t)
+	writeConf(t, configPath, serverURL, "old-id", "old-key")
+	force = true
+	require.NoError(t, runRegister(testCmd(), nil))
+	assertProtected(t, server.only())
+	assert.Empty(t, server.deleted)
+}
+
+func TestARunningAgentThatStaysBlocksTheRegistration(t *testing.T) {
+	server := newIdentityServer(t)
+	path, _ := identityPathFn()
+	running, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, running.Close()) }()
+	require.ErrorContains(t, runRegister(testCmd(), nil), "still running")
+	assert.Empty(t, server.bodies)
+}
+
+func TestAProtectedServerIsNotReplacedByAnUnprotectedOne(t *testing.T) {
+	server := newIdentityServer(t)
+	startsAgent(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	server.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
+	force = true
+	require.ErrorContains(t, runRegister(testCmd(), nil), "does not offer that now")
+	assertProtected(t, server.only())
+	assert.Len(t, server.bodies, 1)
+
+	// Another workspace without the feature is a normal move, but the server of
+	// the first one is not touched.
+	var deleted []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/challenge/") {
+			http.NotFound(w, r)
+			return
+		}
+		mockRegisterServer("other-id", &deleted)(w, r)
+	}))
+	defer other.Close()
+	serverURL = other.URL
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Empty(t, deleted)
+	assert.Empty(t, server.deleted)
+}
+
+func TestAnUnfinishedRegistrationIsNotReplacedByAnUnprotectedOne(t *testing.T) {
+	server := newIdentityServer(t)
+	writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") }
+	require.Error(t, runRegister(testCmd(), nil))
+	server.refuse = func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }
+	writeConfigFileFn = writeConfigFile
+	require.ErrorContains(t, runRegister(testCmd(), nil), "not finished")
+	assert.Len(t, server.bodies, 1)
+}
+
+func TestUnregisterForgetsAServerThatNeverStarted(t *testing.T) {
+	server := newIdentityServer(t)
+	require.NoError(t, runRegister(testCmd(), nil))
+	first := server.only()
+	require.NoError(t, runUnregister(testCmd(), nil))
+	require.NoError(t, runRegister(testCmd(), nil))
+	assert.Len(t, server.servers, 2)
+	conf, err := config.ReadServer(configPath)
+	require.NoError(t, err)
+	assert.NotEqual(t, first.id, conf.ID)
+}
+
+func TestShowCodeWithNothingToCompare(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := effectiveUID
+	t.Cleanup(func() { effectiveUID = previous })
+	show := func() (string, error) {
+		var out strings.Builder
+		err := showCode(t.Context(), &out)
+		return out.String(), err
+	}
+	effectiveUID = func() int { return 1000 }
+	_, err := show()
+	require.ErrorContains(t, err, "only root")
+	effectiveUID = func() int { return 0 }
+	text, err := show()
+	require.NoError(t, err)
+	assert.Contains(t, text, "not registered")
+	writeConf(t, configPath, serverURL, "old-id", "old-key")
+	text, err = show()
+	require.NoError(t, err)
+	assert.Contains(t, text, "without an installation key")
+
+	require.NoError(t, os.Remove(configPath))
+	require.NoError(t, runRegister(testCmd(), nil))
+	text, err = show()
+	require.NoError(t, err)
+	assert.Contains(t, text, "no open claim")
+	assert.Contains(t, text, server.only().key)
+	assert.NotContains(t, text, server.only().token)
+}
+
+func TestShowCodeOfAPendingClaim(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := effectiveUID
+	t.Cleanup(func() { effectiveUID = previous })
+	effectiveUID = func() int { return 0 }
+	require.NoError(t, runRegister(testCmd(), nil))
+	id := server.only().id
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }() // the agent keeps running
+	candidate, err := store.ProposeCandidate(t.Context(), id, uuid.NewString())
+	require.NoError(t, err)
+	claim := uuid.NewString()
+	require.NoError(t, store.SetCase(t.Context(), id, claim))
+
+	status, state := http.StatusOK, "pending"
+	console := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, candidate.PublicKey, r.Header.Get("Alpacon-Identity-Key"))
+		assert.Empty(t, r.Header.Get("Authorization"))
+		if strings.HasSuffix(r.URL.Path, "/challenge/") {
+			nonce := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"protocol": 1, "workspace_id": testWorkspace, "salt": nonce, "challenge_id": uuid.NewString(), "nonce": nonce,
+			})
+			return
+		}
+		assert.Equal(t, "/api/servers/agent-identity/claims/"+claim+"/status/", r.URL.Path)
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"state": state})
+	}))
+	defer console.Close()
+	writeConf(t, configPath, console.URL, id, "secret")
+	show := func() (string, error) {
+		var out strings.Builder
+		err := showCode(t.Context(), &out)
+		return out.String(), err
+	}
+	text, err := show()
+	require.NoError(t, err)
+	assert.Regexp(t, `^Code: ([A-Z2-7]{5}-){4}[A-Z2-7]{6}\n`, text)
+	assert.Contains(t, text, candidate.PublicKey)
+	state = "blocked"
+	text, err = show()
+	require.NoError(t, err)
+	assert.Contains(t, text, "already decided")
+	status = http.StatusServiceUnavailable
+	text, err = show()
+	require.ErrorContains(t, err, candidate.PublicKey)
+	assert.Empty(t, text)
+}

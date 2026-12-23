@@ -46,8 +46,18 @@ func mockRegisterServer(newID string, deletedIDs *[]string) http.HandlerFunc {
 func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
 
-	server := httptest.NewServer(handler)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/servers/agent-identity/challenge/" {
+			http.NotFound(w, r) // as every released server answers
+			return
+		}
+		handler(w, r)
+	}))
 	t.Cleanup(server.Close)
+	previousPath := identityPathFn
+	t.Cleanup(func() { identityPathFn = previousPath })
+	database := filepath.Join(t.TempDir(), "alpamon.db")
+	identityPathFn = func() (string, error) { return database, nil }
 
 	cfg := filepath.Join(t.TempDir(), "alpamon.conf")
 

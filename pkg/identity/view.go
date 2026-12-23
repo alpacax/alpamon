@@ -18,6 +18,9 @@ import (
 type View struct {
 	path  string
 	store *Store
+	// unused is set when no key was ever kept here. A database that cannot be read
+	// then says nothing about an identity.
+	unused bool
 }
 
 // OpenView opens the database at path for reading. Without one the view is empty.
@@ -28,11 +31,15 @@ func OpenView(path string) (*View, error) {
 		}
 		return nil, err
 	}
+	names, err := os.ReadDir(filepath.Join(filepath.Dir(path), materialDirName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	client, err := db.OpenReadOnly(path)
 	if err != nil {
 		return nil, err
 	}
-	return &View{path: path, store: &Store{client: client, lock: &installationLock{}}}, nil
+	return &View{path: path, store: &Store{client: client, lock: &installationLock{}}, unused: len(names) == 0}, nil
 }
 
 // Close must follow the last use of a key that the view returned.
@@ -53,7 +60,17 @@ func (v *View) Protected(ctx context.Context, serverID string) (bool, error) {
 	if v.store == nil {
 		return false, nil
 	}
-	return known(v.store.client.IdentityBinding.Query().Where(identitybinding.IDEQ(serverID)).Exist(ctx))
+	return v.known(v.store.client.IdentityBinding.Query().Where(identitybinding.IDEQ(serverID)).Exist(ctx))
+}
+
+// Unconfigured reports whether the agent never started with serverID since its
+// registration.
+func (v *View) Unconfigured(ctx context.Context, serverID string) (bool, error) {
+	if v.store == nil {
+		return false, nil
+	}
+	return v.known(v.store.client.IdentityBinding.Query().
+		Where(identitybinding.IDEQ(serverID), identitybinding.Unconfigured(true)).Exist(ctx))
 }
 
 // Unfinished reports whether a registration in some workspace is pending.
@@ -61,17 +78,17 @@ func (v *View) Unfinished(ctx context.Context) (bool, error) {
 	if v.store == nil {
 		return false, nil
 	}
-	sent, err := known(v.store.client.IdentityRecord.Query().
+	sent, err := v.known(v.store.client.IdentityRecord.Query().
 		Where(identityrecord.WorkspaceIDNotNil(), identityrecord.WorkspaceIDNEQ("")).Exist(ctx))
 	if sent || err != nil {
 		return sent, err
 	}
-	return known(v.store.client.IdentityBinding.Query().Where(identitybinding.Unconfigured(true)).Exist(ctx))
+	return v.known(v.store.client.IdentityBinding.Query().Where(identitybinding.Unconfigured(true)).Exist(ctx))
 }
 
 // known takes a database from before these tables and columns as an empty one.
-func known(found bool, err error) (bool, error) {
-	if err != nil && (strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "no such column")) {
+func (v *View) known(found bool, err error) (bool, error) {
+	if err != nil && (v.unused || strings.Contains(err.Error(), "no such table") || strings.Contains(err.Error(), "no such column")) {
 		return false, nil
 	}
 	return found, err

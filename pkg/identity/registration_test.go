@@ -181,6 +181,9 @@ func TestAViewReadsBesideTheDaemon(t *testing.T) {
 	unfinished, err := view.Unfinished(t.Context())
 	require.NoError(t, err)
 	assert.True(t, unfinished)
+	unconfigured, err := view.Unconfigured(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.True(t, unconfigured)
 	require.NoError(t, store.FinishRegistration(t.Context(), testServer))
 	unfinished, err = view.Unfinished(t.Context())
 	require.NoError(t, err)
@@ -200,7 +203,7 @@ func TestAViewReadsBesideTheDaemon(t *testing.T) {
 	got, err := binding.Candidate.SignChallenge(t.Context(), challenge)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
-	require.Error(t, view.store.FinishRegistration(t.Context(), testServer), "a view changed the store")
+	require.Error(t, view.store.SetCase(t.Context(), testServer, testAssignment), "a view changed the store")
 	require.NoError(t, view.Close())
 	_, err = binding.Candidate.SignChallenge(t.Context(), challenge)
 	require.ErrorIs(t, err, ErrStoreClosed)
@@ -230,9 +233,14 @@ func TestAViewOfAnOlderInstallationIsEmpty(t *testing.T) {
 	_, err = os.Stat(missing)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 	require.NoError(t, os.WriteFile(missing, []byte(strings.Repeat("not a database", 100)), 0o600))
-	view, err := OpenView(missing)
-	require.NoError(t, err)
-	_, err = view.Protected(t.Context(), testServer)
-	require.Error(t, err)
-	require.NoError(t, view.Close())
+	for _, used := range []bool{false, true} {
+		if used {
+			require.NoError(t, os.MkdirAll(filepath.Join(filepath.Dir(missing), materialDirName, "key"), 0o700))
+		}
+		view, err := OpenView(missing)
+		require.NoError(t, err)
+		_, err = view.Protected(t.Context(), testServer)
+		assert.Equal(t, used, err != nil, "a broken database matters only where a key was kept")
+		require.NoError(t, view.Close())
+	}
 }
