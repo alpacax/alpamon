@@ -2,13 +2,20 @@ package command
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
+	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,5 +207,41 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 		assert.True(t, protected)
 		assert.Equal(t, third, restored.ID)
 		assert.True(t, restored.Key == secret)
+	}
+}
+
+func TestMetricsStartWithTheFirstAdmission(t *testing.T) {
+	previous := agentlease.Agent
+	t.Cleanup(func() { agentlease.Agent = previous })
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(server.Close)
+	session := &scheduler.Session{BaseURL: server.URL, Client: server.Client()}
+	ctxManager := agent.NewContextManager()
+	t.Cleanup(ctxManager.Shutdown)
+
+	agentlease.Agent = &agentlease.Lease{}
+	client := runner.NewWebsocketClient(nil, nil, nil)
+	running := startCollector(session, nil, ctxManager, client)
+	require.NotNil(t, running)
+	running.Stop()
+	assert.EqualValues(t, 1, requests.Load())
+	assert.Empty(t, client.CollectorRestartChan)
+
+	agentlease.Agent = &agentlease.Lease{}
+	agentlease.Agent.Protect()
+	start := time.Now()
+	require.Nil(t, startCollector(session, nil, ctxManager, client))
+	assert.Less(t, time.Since(start), time.Second, "the start waited for a grant that comes later")
+	assert.EqualValues(t, 1, requests.Load())
+	assert.Empty(t, client.CollectorRestartChan)
+	agentlease.Agent.Install("", "", time.Now().Add(time.Minute))
+	select {
+	case <-client.CollectorRestartChan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing starts the metrics")
 	}
 }

@@ -9,7 +9,9 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/collector"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
@@ -77,18 +79,38 @@ func newPrimaryLink(store *identity.Store, session *scheduler.Session, settings 
 	})
 }
 
+// startCollector starts the collection of metrics. Its settings need a lease, so a
+// protected agent has wsClient ask for the start once it is admitted.
+func startCollector(session *scheduler.Session, client *ent.Client, ctxManager *agent.ContextManager, wsClient *runner.WebsocketClient) *collector.Collector {
+	if agentlease.Agent.Protected() {
+		onceAdmitted(ctxManager, "metrics after admission", func(context.Context) { wsClient.RestartCollector() })
+		return nil
+	}
+	metricCollector := collector.InitCollector(session, client, ctxManager)
+	if metricCollector != nil {
+		metricCollector.Start()
+	}
+	return metricCollector
+}
+
 // commitOnceAdmitted reports the system as soon as a connection gives the lease
 // that the report needs. That can take until an administrator decides a claim.
 func commitOnceAdmitted(session *scheduler.Session, ctxManager *agent.ContextManager) {
-	safego.Go("system commit after admission", func() {
-		ctx := ctxManager.Root()
-		if _, err := agentlease.Agent.Wait(ctx); err != nil {
-			return
-		}
+	onceAdmitted(ctxManager, "system commit after admission", func(ctx context.Context) {
 		commissioned, err := session.WaitCommissioned(ctx)
 		if err != nil {
 			return
 		}
 		runner.CommitAsync(session, commissioned, ctxManager)
+	})
+}
+
+// onceAdmitted runs work after the first connection that gives a lease.
+func onceAdmitted(ctxManager *agent.ContextManager, name string, work func(context.Context)) {
+	safego.Go(name, func() {
+		ctx := ctxManager.Root()
+		if _, err := agentlease.Agent.Wait(ctx); err == nil {
+			work(ctx)
+		}
 	}, nil)
 }

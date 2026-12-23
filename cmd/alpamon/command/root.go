@@ -176,14 +176,10 @@ func runAgent(ready chan<- struct{}) {
 
 	log.Info().Msgf("%s initialized and running.", name)
 
-	// Collector - pass context manager for centralized context management
-	metricCollector := collector.InitCollector(session, client, ctxManager)
-	if metricCollector != nil {
-		metricCollector.Start()
-	}
-
 	// Websocket Client - pass context manager and worker pool for centralized management
 	wsClient := runner.NewWebsocketClient(session, ctxManager, workerPool)
+
+	metricCollector := startCollector(session, client, ctxManager, wsClient)
 
 	controlClient.SetWorkSessions(wsClient.WorkSessions())
 	// Commit - pass context manager for coordinated lifecycle management
@@ -271,13 +267,13 @@ func runAgent(ready chan<- struct{}) {
 			shutdown(restartAgent)
 			return
 		case <-wsClient.CollectorRestartChan:
-			log.Info().Msg("Collector restart command received. Restarting Collector...")
+			log.Info().Msg("Starting the collector with the current config...")
 			// Initialize the replacement before touching the running one: a
 			// bad config (e.g. a check type this build does not know about)
 			// must not leave the agent without a collector.
 			newCollector := collector.InitCollector(session, client, ctxManager)
 			if newCollector == nil {
-				log.Error().Msg("Failed to reinitialize collector with the new config. Keeping the previous collector running.")
+				log.Error().Msg("Failed to initialize the collector with the current config. A collector that was running keeps running.")
 				continue
 			}
 			if metricCollector != nil {
