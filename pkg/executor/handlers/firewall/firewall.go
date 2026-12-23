@@ -403,12 +403,14 @@ func (h *FirewallHandler) handleUpdateOperation(ctx context.Context, args *commo
 		deleteID = ruleID
 	}
 
-	var deleteErr error
+	// Adding the new rule beside one that is still there would leave two copies
+	// after a retry, so a failed deletion ends the update.
 	if deleteID != "" {
 		if err := backend.DeleteRule(ctx, deleteID, chainName); err != nil {
 			log.Warn().Err(err).Str("ruleID", deleteID).Msg("Failed to delete old rule during update")
 			if _, absent := errors.AsType[*ruleNotFoundError](err); !absent {
-				deleteErr = fmt.Errorf("failed to delete rule '%s': %w", deleteID, err)
+				err = fmt.Errorf("failed to delete rule '%s': %w", deleteID, err)
+				return 1, fmt.Sprintf("Failed to update rule '%s': %v", ruleID, err), err
 			}
 		}
 	}
@@ -420,17 +422,8 @@ func (h *FirewallHandler) handleUpdateOperation(ctx context.Context, args *commo
 			rule.Chain = chainName
 		}
 		if err := backend.AddRule(ctx, &rule); err != nil {
-			if deleteErr != nil {
-				err = fmt.Errorf("%w; %w", err, deleteErr)
-			}
 			return 1, fmt.Sprintf("Failed to add updated rule: %v", err), err
 		}
-		if deleteErr != nil {
-			return 1, fmt.Sprintf("Added the updated rule, but %v", deleteErr), deleteErr
-		}
-	}
-	if deleteErr != nil {
-		return 1, fmt.Sprintf("Failed to update rule '%s': %v", ruleID, deleteErr), deleteErr
 	}
 
 	return 0, fmt.Sprintf("Successfully updated rule '%s'", ruleID), nil

@@ -2,6 +2,8 @@ package firewall
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -370,16 +372,15 @@ func TestAnUpdateReportsAFailedDeletion(t *testing.T) {
 		code                            int
 		want                            []string
 	}{
-		"deleted":                         {nil, false, true, true, true, 0, []string{updated}},
-		"replaced":                        {rules, false, true, true, true, 0, []string{updated}},
-		"replaced, but absent before":     {rules, true, true, true, true, 0, []string{updated}},
-		"only deletes, absent":            {nil, true, true, true, true, 0, []string{updated}},
-		"only deletes, rules not listed":  {nil, false, false, true, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
-		"only deletes, deletion fails":    {nil, false, true, false, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
-		"added, rules not listed":         {rules, false, false, true, true, 1, []string{"Added the updated rule, but " + deleteFailed, "refused"}},
-		"added, deletion fails":           {rules, false, true, false, true, 1, []string{"Added the updated rule, but " + deleteFailed, "refused"}},
-		"deleted, addition fails":         {rules, false, true, true, false, 1, []string{addFailed, "refused"}},
-		"deletion and addition both fail": {rules, false, true, false, false, 1, []string{addFailed, deleteFailed, "refused"}},
+		"deleted":                        {nil, false, true, true, true, 0, []string{updated}},
+		"replaced":                       {rules, false, true, true, true, 0, []string{updated}},
+		"replaced, but absent before":    {rules, true, true, true, true, 0, []string{updated}},
+		"only deletes, absent":           {nil, true, true, true, true, 0, []string{updated}},
+		"only deletes, rules not listed": {nil, false, false, true, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"only deletes, deletion fails":   {nil, false, true, false, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"not added, rules not listed":    {rules, false, false, true, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"not added, deletion fails":      {rules, false, true, false, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"deleted, addition fails":        {rules, false, true, true, false, 1, []string{addFailed, "refused"}},
 	} {
 		for backend, lines := range backends {
 			t.Run(name+", "+backend, func(t *testing.T) {
@@ -410,6 +411,10 @@ func TestAnUpdateReportsAFailedDeletion(t *testing.T) {
 				for _, want := range tc.want {
 					assert.Contains(t, output, want)
 				}
+				added := slices.ContainsFunc(mock.GetExecutedCommands(), func(c common.ExecutedCommand) bool {
+					return c.Name+" "+strings.Join(c.Args, " ") == lines[2]
+				})
+				assert.Equal(t, tc.rules != nil && tc.listOK && tc.deleteOK, added)
 			})
 		}
 	}
