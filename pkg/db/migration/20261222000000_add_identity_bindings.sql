@@ -5,7 +5,7 @@ CREATE TABLE identity_bindings (
   proposed_records JSON NOT NULL,
   candidate_record TEXT,
   case_id TEXT,
-  replaces_server TEXT,
+  replaced_by TEXT,
   secret_record TEXT,
   skip_cloud BOOL NOT NULL DEFAULT false
 );

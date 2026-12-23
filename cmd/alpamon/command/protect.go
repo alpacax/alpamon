@@ -19,15 +19,23 @@ import (
 )
 
 // protectInstallation reports whether the configured server is bound to an
-// installation key. From then on no request leaves without a lease. A handoff
-// that the last run did not finish is put into settings first. Call it before
-// anything reads the server credentials.
+// installation key. From then on no request leaves without a lease. A server and
+// credential from an approved claim go into settings and the configuration first,
+// and the store keeps the credential until a start reads it from there. Call it
+// before anything reads the server credentials.
 func protectInstallation(ctx context.Context, store *identity.Store, settings *config.Settings) (bool, error) {
 	handoff, found, err := store.PendingHandoff(ctx, settings.ID)
+	if errors.Is(err, identity.ErrReplaced) {
+		return false, fmt.Errorf("%s is out of date; put the current one back or register this server again: %w", settings.ConfigPath, err)
+	}
 	if err != nil {
 		return false, err
 	}
-	if found && (handoff.ServerID != settings.ID || handoff.Secret != settings.Key) {
+	if found && handoff.ServerID == settings.ID && handoff.Secret == settings.Key {
+		if err := store.FinishHandoff(ctx, settings.ID); err != nil {
+			log.Warn().Err(err).Msg("Failed to delete the stored copy of the server credential. The next start tries again.")
+		}
+	} else if found {
 		if err := saveCredentials(settings.ConfigPath, handoff); err != nil {
 			// The store still has them, so the next start can save them.
 			log.Error().Err(err).Msg("Failed to save the new server identity.")

@@ -248,7 +248,7 @@ func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	require.NoError(t, store.CommitHandoff(ctx, testServer, testTarget))
 	store = reopen(t, store, path)
 	_, err = store.Binding(ctx, testServer)
-	require.ErrorIs(t, err, ErrNotBound)
+	require.ErrorIs(t, err, ErrReplaced)
 	assert.Equal(t, []string{candidate.PublicKey}, publicKeys(t, store, testTarget))
 	events, err := store.client.AccessEventOutbox.Query().Count(ctx)
 	require.NoError(t, err)
@@ -261,16 +261,28 @@ func TestHandoffReplacesTheSourceInOneWrite(t *testing.T) {
 	require.True(t, pending)
 	assert.Equal(t, testTarget, handoff.ServerID)
 	assert.True(t, secret == handoff.Secret)
-	_, pending, err = store.PendingHandoff(ctx, testTarget)
-	require.NoError(t, err)
-	assert.False(t, pending)
-
 	binding, err := store.Binding(ctx, testTarget)
 	require.NoError(t, err)
 	require.NoError(t, store.AcceptKey(ctx, testTarget, binding.Keys[0]))
-	_, pending, err = store.PendingHandoff(ctx, testServer)
+	for _, server := range []string{testServer, testTarget} {
+		again, pending, err := store.PendingHandoff(ctx, server)
+		require.NoError(t, err)
+		assert.True(t, pending, "an admission does not show that the configuration was saved")
+		assert.True(t, again == handoff)
+	}
+
+	require.NoError(t, store.FinishHandoff(ctx, testTarget))
+	require.NoError(t, store.FinishHandoff(ctx, testTarget))
+	store = reopen(t, store, path)
+	_, pending, err = store.PendingHandoff(ctx, testTarget)
 	require.NoError(t, err)
-	assert.False(t, pending, "the first admission ends the handoff")
+	assert.False(t, pending)
+	_, _, err = store.PendingHandoff(ctx, testServer)
+	require.ErrorIs(t, err, ErrReplaced)
+	assert.Equal(t, []string{candidate.PublicKey}, publicKeys(t, store, testTarget))
+	records, err := store.client.IdentityRecord.Query().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, records, "only the registration and the key of the new server remain")
 }
 
 func TestHandoffCanReplaceTheInstallationOfTheSameServer(t *testing.T) {

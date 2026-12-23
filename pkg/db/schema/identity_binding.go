@@ -28,9 +28,10 @@ func (IdentityBinding) Fields() []ent.Field {
 		field.Strings("proposed_records").Default([]string{}),
 		field.String("candidate_record").Optional(),
 		field.String("case_id").Optional(),
-		// Set until the first admission after this server replaced another one
-		// in the configuration.
-		field.String("replaces_server").Optional(),
+		// The server that an approved claim put in place of this one. The row then
+		// has no keys and only keeps an old configuration from being used.
+		field.String("replaced_by").Optional(),
+		// The credential that a claim gave, until the configuration holds it.
 		field.String("secret_record").Optional(),
 		field.Bool("skip_cloud").Default(false).Immutable(),
 	}

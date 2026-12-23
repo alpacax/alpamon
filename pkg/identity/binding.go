@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
-	"github.com/alpacax/alpamon/v2/pkg/db/ent/identitybinding"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/identityrecord"
 )
 
@@ -21,6 +20,10 @@ const maxProposals = 16
 
 // ErrNotBound means the store holds no identity for that server.
 var ErrNotBound = errors.New("no identity is bound to this server")
+
+// ErrReplaced means an approved claim gave this installation another server in
+// place of that one.
+var ErrReplaced = errors.New("this installation now has another server identity")
 
 // Binding is the identity this installation holds for one protected server.
 type Binding struct {
@@ -37,7 +40,7 @@ type Binding struct {
 }
 
 // Handoff is the server and credential that an approved claim gave to this
-// installation, until the first admission with it.
+// installation, until FinishHandoff.
 type Handoff struct {
 	ServerID string
 	Secret   string
@@ -164,7 +167,7 @@ func (s *Store) ProposeCandidate(ctx context.Context, serverID, probe string) (K
 }
 
 // AcceptKey records that the server admitted key. It becomes the active key in
-// the same write that ends every proposal, claim and handoff. Until that write
+// the same write that ends every proposal and claim. Until that write
 // commits, all the keys stay and the next connection tries them again.
 func (s *Store) AcceptKey(ctx context.Context, serverID string, key Key) error {
 	s.mu.Lock()
@@ -177,11 +180,11 @@ func (s *Store) AcceptKey(ctx context.Context, serverID string, key Key) error {
 		return errors.New("the admitted key is not one of this server")
 	}
 	if key.recordID == row.ActiveRecord && len(row.ProposedRecords) == 0 && row.CandidateRecord == "" &&
-		row.CaseID == "" && row.ReplacesServer == "" && row.SecretRecord == "" {
+		row.CaseID == "" {
 		return nil
 	}
 	err = row.Update().SetActiveRecord(key.recordID).SetProposedRecords([]string{}).
-		ClearCandidateRecord().ClearCaseID().ClearReplacesServer().ClearSecretRecord().Exec(ctx)
+		ClearCandidateRecord().ClearCaseID().Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("commit admitted key: %w", err)
 	}
@@ -224,11 +227,10 @@ func (s *Store) DropClaim(ctx context.Context, serverID string) error {
 	return s.purge(ctx)
 }
 
-// CommitHandoff replaces the binding of the source server with one for the server
-// that the approved claim gave to this installation. That is a new server, or the
-// source itself when this installation replaces the previous one. The same write
-// clears the work buffered for the source. The configuration is written after it,
-// from PendingHandoff.
+// CommitHandoff puts the server that the approved claim gave to this installation
+// in place of the source. That is a new server, or the source itself when this
+// installation replaces the previous one. The same write clears the work buffered
+// for the source. The configuration is written after it, from PendingHandoff.
 func (s *Store) CommitHandoff(ctx context.Context, sourceID, targetID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -244,21 +246,27 @@ func (s *Store) CommitHandoff(ctx context.Context, sourceID, targetID string) er
 		return fmt.Errorf("read handoff secret: %w", err)
 	}
 	return s.inTx(ctx, func(tx *ent.Tx) error {
-		if err := tx.IdentityBinding.DeleteOneID(sourceID).Exec(ctx); err != nil {
-			return err
+		source := tx.IdentityBinding.UpdateOneID(sourceID).SetProposedRecords([]string{}).ClearCandidateRecord().ClearCaseID()
+		if targetID == sourceID {
+			source.SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID)
+		} else {
+			source.SetActiveRecord("").ClearSecretRecord().SetReplacedBy(targetID)
+			err := tx.IdentityBinding.Create().SetID(targetID).SetWorkspaceID(row.WorkspaceID).
+				SetActiveRecord(row.CandidateRecord).SetSecretRecord(secret.ID).SetSkipCloud(row.SkipCloud).Exec(ctx)
+			if err != nil {
+				return err
+			}
 		}
-		err := tx.IdentityBinding.Create().SetID(targetID).SetWorkspaceID(row.WorkspaceID).
-			SetActiveRecord(row.CandidateRecord).SetReplacesServer(sourceID).SetSecretRecord(secret.ID).
-			SetSkipCloud(row.SkipCloud).Exec(ctx)
-		if err != nil {
+		if err := source.Exec(ctx); err != nil {
 			return err
 		}
 		return clearBufferedWork(ctx, tx)
 	})
 }
 
-// PendingHandoff returns the handoff that ended the use of serverID as it was
-// configured, if it committed and no connection was admitted since.
+// PendingHandoff returns the server and credential that belong in a configuration
+// which names serverID, while the store holds them. It fails with ErrReplaced when
+// serverID was replaced and the credential of its successor is no longer here.
 func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,12 +276,23 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 	if serverID == "" || s.unusable {
 		return Handoff{}, false, nil
 	}
-	row, err := s.client.IdentityBinding.Query().Where(identitybinding.ReplacesServerEQ(serverID)).Only(ctx)
+	row, err := s.client.IdentityBinding.Get(ctx, serverID)
 	if ent.IsNotFound(err) {
 		return Handoff{}, false, nil
 	}
+	seen := map[string]bool{}
+	for err == nil && row.ReplacedBy != "" && !seen[row.ID] {
+		seen[row.ID] = true
+		row, err = s.client.IdentityBinding.Get(ctx, row.ReplacedBy)
+	}
 	if err != nil {
-		return Handoff{}, false, err
+		return Handoff{}, false, fmt.Errorf("read server binding: %w", err)
+	}
+	if row.SecretRecord == "" {
+		if row.ID != serverID {
+			return Handoff{}, false, fmt.Errorf("%w: %s replaced %s", ErrReplaced, row.ID, serverID)
+		}
+		return Handoff{}, false, nil
 	}
 	record, err := s.client.IdentityRecord.Get(ctx, row.SecretRecord)
 	if err != nil {
@@ -285,6 +304,21 @@ func (s *Store) PendingHandoff(ctx context.Context, serverID string) (Handoff, b
 	}
 	defer clear(material)
 	return Handoff{ServerID: row.ID, Secret: base64.RawURLEncoding.EncodeToString(material)}, true, nil
+}
+
+// FinishHandoff deletes the credential from PendingHandoff. Call it only after the
+// agent has started from a configuration that holds it.
+func (s *Store) FinishHandoff(ctx context.Context, serverID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, err := s.binding(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	if err := row.Update().ClearSecretRecord().Exec(ctx); err != nil {
+		return err
+	}
+	return s.purge(ctx)
 }
 
 func (s *Store) binding(ctx context.Context, serverID string) (*ent.IdentityBinding, error) {
@@ -300,6 +334,9 @@ func (s *Store) binding(ctx context.Context, serverID string) (*ent.IdentityBind
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read server binding: %w", err)
+	}
+	if row.ReplacedBy != "" {
+		return nil, fmt.Errorf("%w: %s replaced %s", ErrReplaced, row.ReplacedBy, serverID)
 	}
 	return row, nil
 }

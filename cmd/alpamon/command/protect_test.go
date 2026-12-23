@@ -122,3 +122,83 @@ func TestAHandoffReachesTheConfiguration(t *testing.T) {
 		})
 	}
 }
+
+// handOff gives this installation the server target after a claim on source.
+func handOff(t *testing.T, store *identity.Store, source, target string) (secret string) {
+	t.Helper()
+	ctx, claim := t.Context(), uuid.NewString()
+	_, err := store.ProposeCandidate(ctx, source, uuid.NewString())
+	require.NoError(t, err)
+	require.NoError(t, store.SetCase(ctx, source, claim))
+	secret, err = store.PrepareHandoff(ctx, claim)
+	require.NoError(t, err)
+	require.NoError(t, store.CommitHandoff(ctx, source, target))
+	return secret
+}
+
+func admit(t *testing.T, store *identity.Store, server string) {
+	t.Helper()
+	binding, err := store.Binding(t.Context(), server)
+	require.NoError(t, err)
+	require.NoError(t, store.AcceptKey(t.Context(), server, binding.Keys[0]))
+}
+
+func TestAnUnsavedCredentialOutlivesTheAdmission(t *testing.T) {
+	for name, replace := range map[string]bool{"new server": false, "replacement": true} {
+		t.Run(name, func(t *testing.T) {
+			source, target := uuid.NewString(), uuid.NewString()
+			if replace {
+				target = source
+			}
+			store, settings := protectFixture(t, source)
+			writable := settings.ConfigPath
+			bindServer(t, store, source)
+			secret := handOff(t, store, source, target)
+			for range 3 { // each start admits a connection, and none can save the configuration
+				settings = &config.Settings{ConfigPath: filepath.Join(t.TempDir(), "missing"), ID: source, Key: "old-key"}
+				protected, err := protectInstallation(t.Context(), store, settings)
+				require.NoError(t, err)
+				require.True(t, protected)
+				require.Equal(t, target, settings.ID)
+				require.True(t, settings.Key == secret)
+				admit(t, store, target)
+			}
+			settings = &config.Settings{ConfigPath: writable, ID: source, Key: "old-key"}
+			_, err := protectInstallation(t.Context(), store, settings)
+			require.NoError(t, err)
+			saved, err := config.ReadServer(writable)
+			require.NoError(t, err)
+			assert.Equal(t, target, saved.ID)
+			assert.True(t, saved.Key == secret)
+		})
+	}
+}
+
+func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
+	source, second, third := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	store, settings := protectFixture(t, source)
+	bindServer(t, store, source)
+	handOff(t, store, source, second)
+	for range 2 { // the first start saves the configuration, the second one finds it saved
+		_, err := protectInstallation(t.Context(), store, settings)
+		require.NoError(t, err)
+	}
+	admit(t, store, second)
+	agentlease.Agent = &agentlease.Lease{}
+	restored := &config.Settings{ConfigPath: settings.ConfigPath, ID: source, Key: "old-key"}
+	_, err := protectInstallation(t.Context(), store, restored)
+	require.ErrorIs(t, err, identity.ErrReplaced)
+	assert.ErrorContains(t, err, second)
+	assert.Equal(t, source, restored.ID)
+
+	// While the store still has the last credential, any older configuration gets it.
+	secret := handOff(t, store, second, third)
+	for _, old := range []string{source, second} {
+		restored = &config.Settings{ConfigPath: settings.ConfigPath, ID: old, Key: "old-key"}
+		protected, err := protectInstallation(t.Context(), store, restored)
+		require.NoError(t, err)
+		assert.True(t, protected)
+		assert.Equal(t, third, restored.ID)
+		assert.True(t, restored.Key == secret)
+	}
+}
