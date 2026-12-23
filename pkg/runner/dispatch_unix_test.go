@@ -788,13 +788,13 @@ func TestASlowJournalHoldsBackOneCommand(t *testing.T) {
 		journal := &memJournal{hold: make(chan struct{})}
 		grant := admitted(useLease(t, true), connectionA, "1")
 		client := &WebsocketClient{deliveredUnder: grant, journal: journal}
-		take := func(id string) (ignore bool, err error, waited time.Duration) {
+		take := func(id string) (ignore bool, waited time.Duration, err error) {
 			start := time.Now()
 			ignore, err = client.acceptCommand(id)
-			return ignore, err, time.Since(start)
+			return ignore, time.Since(start), err
 		}
 		for i, id := range []string{"first", "second", "third"} { // and the cancels behind them
-			ignore, err, waited := take(id)
+			ignore, waited, err := take(id)
 			assert.False(t, ignore, id)
 			assert.ErrorContains(t, err, "not started", id)
 			assert.Equal(t, i == 0, waited > 0, "%s waited %s", id, waited)
@@ -803,17 +803,17 @@ func TestASlowJournalHoldsBackOneCommand(t *testing.T) {
 		close(journal.hold)
 		synctest.Wait()
 		for _, id := range []string{"first", "second", "third"} {
-			ignore, err, _ := take(id)
+			ignore, _, err := take(id)
 			assert.True(t, ignore, "%s was refused, so it must not start later", id)
 			assert.NoError(t, err)
 		}
-		ignore, err, _ := take("next")
+		ignore, _, err := take("next")
 		assert.False(t, ignore)
 		assert.NoError(t, err)
 
 		calls := journal.calls
 		grant.End()
-		ignore, err, _ = take("late")
+		ignore, _, err = take("late")
 		assert.False(t, ignore)
 		assert.ErrorIs(t, err, errGrantEnded)
 		assert.Equal(t, calls, journal.calls, "nothing is written for a connection that ended")
