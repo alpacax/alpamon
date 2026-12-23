@@ -69,6 +69,7 @@ type testAlpacon struct {
 	challenges map[string]testChallenge
 	owner      string // the only key it admits
 	grant      time.Duration
+	patience   time.Duration // for an answer, which saves a key first
 	primary    *testSocket
 	// halfOpen keeps a primary that went away until a probe finds it silent.
 	halfOpen         bool
@@ -116,7 +117,7 @@ func newTestAlpacon(t *testing.T, owner string) *testAlpacon {
 	t.Helper()
 	s := &testAlpacon{
 		t: t, salt: make([]byte, 32), challenges: map[string]testChallenge{}, owner: owner,
-		grant: 45 * time.Second, claims: map[string]*testClaim{}, vectors: map[string]bool{},
+		grant: 45 * time.Second, patience: 3 * time.Second, claims: map[string]*testClaim{}, vectors: map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+challengePath, s.serveChallenge)
@@ -322,7 +323,7 @@ func (s *testAlpacon) ask(socket *testSocket, query string, data map[string]any)
 		}
 		return reply
 	case <-socket.gone:
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(s.patience):
 	}
 	return nil
 }
