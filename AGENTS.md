@@ -130,6 +130,7 @@ Commands from the Alpacon console flow through:
 - `WebsocketClient`: WebSocket connection to Alpacon console
 - `command.go`: Command dispatch to executor handlers
 - `ftp.go`: WebFTP client for file operations over WebSocket
+- `ftp_session_unix.go`: For a protected agent, opens the WebFTP connection in the agent and passes its messages to the worker over an inherited socket, because the worker runs as the session's user
 - `terminal_manager.go`: PTY session lifecycle
 - `tunnel_client.go`, `tunnel_daemon.go`: Tunnel operations
 - `auth_manager.go`: PAM authentication and sudo approval
@@ -160,7 +161,7 @@ Commands from the Alpacon console flow through:
 - A server without a binding is unprotected. It sends no identity header, waits for no grant and starts as before
 
 **Internal packages (`internal/`)**
-- `agentlease/`: The grant of the current backhaul connection. Every request or socket that carries the server credentials takes its headers from `agentlease.Agent` and ends with that grant. Unprotected agents get an empty one
+- `agentlease/`: The grant of the current backhaul connection. Every request or socket that carries the server credentials takes its headers from `agentlease.Agent` and ends with that grant. Never hand the lease to a process that runs as another user, by argument, environment, stdin or file. Deadlines are `agentlease.Instant`, which also runs while the machine is suspended. Unprotected agents get an empty one
 - `protocol/`: Command and message protocol definitions
 - `pool/`: Worker pool for concurrent task execution
 - `safego/`: `Go` and `Recover` log a goroutine's panic and run a cleanup instead of ending the agent, and `Describe` names a panic value without printing data it may carry. A `pkg/runner` goroutine that runs agent code starts with `safego.Go`, or defers `safego.Recover` as its function's first defer; one that only waits on the standard library (`cmd.Wait`, `wg.Wait`, a channel `select`) needs neither

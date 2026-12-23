@@ -38,6 +38,7 @@ type FtpClient struct {
 	log              logger.FtpLogger
 	tlsConfig        *tls.Config
 	proxySocket      bool
+	agentSocket      bool
 	proxy            func(*http.Request) (*url.URL, error)
 	commandChan      chan []byte
 	responseChan     chan []byte
@@ -45,11 +46,15 @@ type FtpClient struct {
 	execute          func(ctx context.Context, command FtpCommand, data FtpData) (CommandResult, error)
 }
 
-func NewFtpClient(data FtpConfigData) *FtpClient {
-	headers := http.Header{
-		"Origin":     {data.ServerURL},
+func ftpHeader(serverURL string) http.Header {
+	return http.Header{
+		"Origin":     {serverURL},
 		"User-Agent": {utils.GetUserAgent("alpamon")},
 	}
+}
+
+func NewFtpClient(data FtpConfigData) *FtpClient {
+	headers := ftpHeader(data.ServerURL)
 	maps.Copy(headers, data.Header)
 
 	homeDir, err := utils.TransferPath(data.HomeDirectory, false)
@@ -75,6 +80,7 @@ func NewFtpClient(data FtpConfigData) *FtpClient {
 	}
 	client := &FtpClient{
 		proxySocket:      data.Connection.ProxySocket,
+		agentSocket:      data.Connection.AgentSocket,
 		requestHeader:    headers,
 		url:              data.URL,
 		serverURL:        data.ServerURL,
@@ -132,17 +138,20 @@ func (fc *FtpClient) connect() error {
 	// The proxy URL can carry credentials; it is needed for this dial only.
 	proxy := fc.proxy
 	fc.proxy = nil
-	target, err := resolveWebSocketURL(fc.url, fc.serverURL)
-	if err != nil {
-		return err
+	target := ftpAgentURL
+	if !fc.agentSocket {
+		var err error
+		if target, err = resolveWebSocketURL(fc.url, fc.serverURL); err != nil {
+			return err
+		}
 	}
 	dialer := websocket.Dialer{
 		Proxy:            proxy,
 		HandshakeTimeout: handshakeTimeout,
 		TLSClientConfig:  fc.tlsConfig,
 	}
-	if fc.proxySocket {
-		file := os.NewFile(3, "ftp-proxy")
+	if fc.proxySocket || fc.agentSocket {
+		file := os.NewFile(3, "ftp-socket")
 		if file == nil {
 			return errors.New("missing inherited FTP socket")
 		}
