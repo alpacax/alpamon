@@ -140,6 +140,15 @@ func runAgent(ready chan<- struct{}) {
 		reportInstallationError(err)
 		os.Exit(1)
 	}
+	protected, err := protectInstallation(ctx, installation, &settings)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			finishDaemon(func() bool { _ = os.Remove(pidFilePath); return false }, installation, nil)
+			return
+		}
+		reportInstallationError(err)
+		os.Exit(1)
+	}
 
 	// Create global worker pool for the entire application using config settings
 	workerPool := pool.NewPool(settings.PoolMaxWorkers, settings.PoolQueueSize)
@@ -150,7 +159,7 @@ func runAgent(ready chan<- struct{}) {
 	session := scheduler.InitSession()
 	controlClient := runner.NewControlClient()
 	authManager := runner.GetAuthManager(controlClient, session)
-	commissioned := session.CheckSession(ctx)
+	commissioned := !protected && session.CheckSession(ctx)
 
 	// Reporter - pass context manager for centralized context management
 	reporters := scheduler.StartReporters(session, ctxManager)
@@ -178,7 +187,12 @@ func runAgent(ready chan<- struct{}) {
 
 	controlClient.SetWorkSessions(wsClient.WorkSessions())
 	// Commit - pass context manager for coordinated lifecycle management
-	runner.CommitAsync(session, commissioned, ctxManager)
+	if protected {
+		wsClient.SetPrimaryLink(newPrimaryLink(installation, session, settings, wsClient.Restart))
+		commitOnceAdmitted(session, ctxManager)
+	} else {
+		runner.CommitAsync(session, commissioned, ctxManager)
+	}
 
 	if client != nil { // a store on a nil client would pass the nil check and panic
 		authManager.UseAccessEventStore(db.NewAccessEventOutboxStore(client))

@@ -160,3 +160,23 @@ func RenderConf(s ServerConfig, sslVerify bool, caCertPath string) (string, erro
 	}
 	return buf.String(), nil
 }
+
+// ReplaceCredentials returns the body of the configuration at path with another
+// server id and key. Everything else in it stays.
+func ReplaceCredentials(path, id, key string) ([]byte, error) {
+	f, err := ini.Load(path)
+	if err != nil {
+		return nil, fmt.Errorf("parse conf: %w", err)
+	}
+	section, err := f.GetSection("server")
+	if err != nil {
+		return nil, errors.New("[server] section missing")
+	}
+	section.Key("id").SetValue(id)
+	section.Key("key").SetValue(key)
+	var buf bytes.Buffer
+	if _, err := f.WriteTo(&buf); err != nil {
+		return nil, fmt.Errorf("render conf: %w", err)
+	}
+	return buf.Bytes(), nil
+}

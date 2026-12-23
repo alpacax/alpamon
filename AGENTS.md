@@ -154,7 +154,13 @@ Commands from the Alpacon console flow through:
 **Agent (`pkg/agent/`)**
 - `ContextManager`: Centralized lifecycle and graceful shutdown
 
+**Installation identity (`pkg/identity/`)**
+- `Store` holds the installation keys next to the database, under a lock that one process owns. `Binding` names the keys of a protected server: try them in order, and make a key active (`AcceptKey`) only after Alpacon admitted it. Save a key before you send it
+- `primary/` implements `runner.PrimaryLink`: it proves the key for each backhaul connection, renews its grant, answers probes on the exact socket that received them, and waits on a claim. Retire a connection before opening the next one
+- A server without a binding is unprotected. It sends no identity header, waits for no grant and starts as before
+
 **Internal packages (`internal/`)**
+- `agentlease/`: The grant of the current backhaul connection. Every request or socket that carries the server credentials takes its headers from `agentlease.Agent` and ends with that grant. Unprotected agents get an empty one
 - `protocol/`: Command and message protocol definitions
 - `pool/`: Worker pool for concurrent task execution
 - `safego/`: `Go` and `Recover` log a goroutine's panic and run a cleanup instead of ending the agent, and `Describe` names a panic value without printing data it may carry. A `pkg/runner` goroutine that runs agent code starts with `safego.Go`, or defers `safego.Recover` as its function's first defer; one that only waits on the standard library (`cmd.Wait`, `wg.Wait`, a channel `select`) needs neither
