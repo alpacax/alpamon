@@ -134,7 +134,7 @@ func (r *Request) ids() (uid, gid int, err error) {
 func Main(args []string, output io.Writer) int {
 	request, err := parse(args)
 	if err == nil {
-		err = system.install(request, output)
+		err = system.install(request)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintf(output, "%v.\n", err)

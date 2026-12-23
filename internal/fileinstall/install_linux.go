@@ -7,31 +7,32 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-const (
-	labelAttribute = "security.selinux"
-	aclAttribute   = "system.posix_acl_access"
-)
+const aclAttribute = "system.posix_acl_access"
 
-// host is the file system to write to. Tests use a directory in place of / and
-// their own user in place of root.
+// host is the system to write to. Tests use a directory in place of /, their
+// own user in place of root and an attribute that they may set.
 type host struct {
-	root  string
-	owner uint32
+	root           string
+	owner          uint32
+	labelAttribute string
+	// newLabel returns the SELinux label for a new file, or nil to leave the
+	// one that its directory gives.
+	newLabel func(target string) ([]byte, error)
 }
 
-var system = host{root: "/"}
+var system = host{root: "/", labelAttribute: "security.selinux", newLabel: policyLabel}
 
-func (h host) install(r *Request, output io.Writer) error {
+func (h host) install(r *Request) error {
 	uid, gid, err := r.ids()
 	if err != nil {
 		return err
@@ -46,24 +47,28 @@ func (h host) install(r *Request, output io.Writer) error {
 	}
 	defer func() { _ = unix.Close(dir) }()
 
+	var label []byte
+	if !exists {
+		if label, err = h.newLabel(r.Target); err != nil {
+			return fmt.Errorf("%s was not changed: could not find its SELinux label: %w", r.Target, err)
+		}
+	}
+
 	// The rest is short. Finish it or undo it, whatever sudo passes on.
 	signal.Ignore(unix.SIGHUP, unix.SIGINT, unix.SIGQUIT, unix.SIGTERM, unix.SIGALRM, unix.SIGPIPE,
 		unix.SIGUSR1, unix.SIGUSR2, unix.SIGTSTP, unix.SIGTTIN, unix.SIGTTOU, unix.SIGXFSZ)
-	if err := replace(dir, path.Base(r.Target), content, uid, gid, r.Mode); err != nil {
+	if err := h.replace(dir, path.Base(r.Target), exists, label, content, uid, gid, r.Mode); err != nil {
 		return fmt.Errorf("%s was not changed: %w", r.Target, err)
 	}
 	if err := unix.Fsync(dir); err != nil {
 		return fmt.Errorf("%s was replaced, but the change may be lost if the server loses power now: %w", r.Target, err)
 	}
-	if !exists {
-		restoreLabel(r.Target, output)
-	}
 	return nil
 }
 
-// readSource looks at the file first and opens it only if it has something to
-// read: opening a device can already do something, and the files of /proc have
-// the size 0. It then opens the file it looked at, whatever name has by then.
+// readSource looks at the file before opening it, because opening a device can
+// already do something. It then opens the file it looked at, whatever name has
+// by then, and does not wait for it.
 func (h host) readSource(name string) ([]byte, error) {
 	dir, err := h.walk(name, nil)
 	if err != nil {
@@ -82,19 +87,42 @@ func (h host) readSource(name string) ([]byte, error) {
 	if info.Mode&unix.S_IFMT != unix.S_IFREG || info.Size > MaxSize {
 		return nil, errSource
 	}
-	if info.Size == 0 {
-		return nil, nil
-	}
-	file, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", found))
+	fd, err := unix.Open(fmt.Sprintf("/proc/self/fd/%d", found), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = file.Close() }()
-	content, err := io.ReadAll(io.LimitReader(file, MaxSize+1))
-	if err == nil && len(content) > MaxSize {
+	defer func() { _ = unix.Close(fd) }()
+	// Files that the kernel makes up can have content although their size is 0.
+	// One byte is enough to tell.
+	limit := MaxSize
+	if info.Size == 0 {
+		limit = 0
+	}
+	content, err := readUpTo(fd, limit+1)
+	if err == nil && len(content) > limit {
 		err = errSource
 	}
 	return content, err
+}
+
+// readUpTo reads until the end of the file or until it has size bytes. An
+// os.File would wait where a read has nothing to return yet.
+func readUpTo(fd, size int) ([]byte, error) {
+	content, used := make([]byte, size), 0
+	for used < size {
+		n, err := unix.Read(fd, content[used:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			break
+		}
+		used += n
+	}
+	return content[:used], nil
 }
 
 func openDirectory(dir int, name string) (int, error) {
@@ -197,7 +225,7 @@ func removeLeftovers(dir int, prefix string) {
 
 // replace writes content to a new file in a new directory in dir and renames it
 // to base. If it returns an error, base is what it was.
-func replace(dir int, base string, content []byte, uid, gid int, mode uint32) (err error) {
+func (h host) replace(dir int, base string, exists bool, label, content []byte, uid, gid int, mode uint32) (err error) {
 	prefix := temporaryPrefix(base)
 	removeLeftovers(dir, prefix)
 	name := prefix + rand.Text()
@@ -228,19 +256,25 @@ func replace(dir int, base string, content []byte, uid, gid int, mode uint32) (e
 	}
 	file := os.NewFile(uintptr(fd), newFile)
 	defer func() { _ = file.Close() }()
-	if err := fill(dir, base, file, content, uid, gid, mode); err != nil {
+	if err := h.fill(dir, base, exists, label, file, content, uid, gid, mode); err != nil {
 		return err
 	}
 	return unix.Renameat(temporary, newFile, dir, base)
 }
 
-func fill(dir int, base string, file *os.File, content []byte, uid, gid int, mode uint32) error {
+func (h host) fill(dir int, base string, exists bool, label []byte, file *os.File, content []byte, uid, gid int, mode uint32) error {
 	fd := int(file.Fd())
 	if _, err := file.Write(content); err != nil {
 		return err
 	}
-	if err := keepLabel(dir, base, fd); err != nil {
-		return err
+	if exists {
+		if err := h.keepLabel(dir, base, fd); err != nil {
+			return err
+		}
+	} else if label != nil {
+		if err := unix.Fsetxattr(fd, h.labelAttribute, label, 0); err != nil {
+			return fmt.Errorf("could not set the SELinux label: %w", err)
+		}
 	}
 	// An entry inherited from the directory would allow more than mode says.
 	if err := unix.Fremovexattr(fd, aclAttribute); err != nil && !noAttribute(err) {
@@ -260,17 +294,14 @@ func noAttribute(err error) bool {
 }
 
 // keepLabel gives the new file the SELinux label of the one it replaces.
-func keepLabel(dir int, base string, fd int) error {
+func (h host) keepLabel(dir int, base string, fd int) error {
 	old, err := unix.Openat(dir, base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("could not read the SELinux label: %w", err)
 	}
 	defer func() { _ = unix.Close(old) }()
 	label := make([]byte, 4096)
-	size, err := unix.Fgetxattr(old, labelAttribute, label)
+	size, err := unix.Fgetxattr(old, h.labelAttribute, label)
 	if noAttribute(err) {
 		return nil
 	}
@@ -278,27 +309,47 @@ func keepLabel(dir int, base string, fd int) error {
 		return fmt.Errorf("could not read the SELinux label: %w", err)
 	}
 	current := make([]byte, 4096)
-	if n, err := unix.Fgetxattr(fd, labelAttribute, current); err == nil && bytes.Equal(current[:n], label[:size]) {
+	if n, err := unix.Fgetxattr(fd, h.labelAttribute, current); err == nil && bytes.Equal(current[:n], label[:size]) {
 		return nil
 	}
-	if err := unix.Fsetxattr(fd, labelAttribute, label[:size], 0); err != nil && !noAttribute(err) {
+	if err := unix.Fsetxattr(fd, h.labelAttribute, label[:size], 0); err != nil && !noAttribute(err) {
 		return fmt.Errorf("could not keep the SELinux label: %w", err)
 	}
 	return nil
 }
 
-// restoreLabel gives a new file the label that the SELinux policy has for its
-// path. Until then it has the one its directory gives.
-func restoreLabel(target string, output io.Writer) {
-	if _, err := os.Stat("/sys/fs/selinux/enforce"); err != nil {
-		return
+// policyLabel returns the label that the SELinux policy has for a regular file
+// at target.
+func policyLabel(target string) ([]byte, error) {
+	if _, err := os.Stat("/sys/fs/selinux/enforce"); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	cmd := exec.Command("/usr/sbin/restorecon", target)
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	return lookUpLabel("/usr/sbin/selabel_lookup", target)
+}
+
+func lookUpLabel(program, target string) ([]byte, error) {
+	cmd := exec.Command(program, "-r", "-b", "file", "-t", strconv.Itoa(unix.S_IFREG), "-k", target)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	cmd.Dir = "/"
-	if said, err := cmd.CombinedOutput(); err != nil {
-		_, _ = fmt.Fprintf(output, "Could not set the SELinux label: %v %s\n", err, bytes.TrimSpace(said))
+	var output, problem bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &problem
+	err := cmd.Run()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%s is missing. Install the package libselinux-utils, or selinux-utils on Debian and Ubuntu", program)
 	}
+	// The policy has no label for some paths.
+	if err != nil && strings.Contains(problem.String(), "failed to find a valid context") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", program, err, bytes.TrimSpace(problem.Bytes()))
+	}
+	label, found := strings.CutPrefix(strings.TrimSpace(output.String()), "Default context: ")
+	if !found || label == "" || strings.ContainsAny(label, " \n") {
+		return nil, fmt.Errorf("%s gave an unexpected answer", program)
+	}
+	// Labels are stored with a NUL at the end.
+	return append([]byte(label), 0), nil
 }
 
 // Available reports whether this process is root and the packaged alpamon.

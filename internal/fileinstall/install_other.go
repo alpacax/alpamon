@@ -2,16 +2,13 @@
 
 package fileinstall
 
-import (
-	"errors"
-	"io"
-)
+import "errors"
 
 type host struct{}
 
 var system host
 
-func (host) install(*Request, io.Writer) error {
+func (host) install(*Request) error {
 	return errors.New("this command is available on Linux only")
 }
 

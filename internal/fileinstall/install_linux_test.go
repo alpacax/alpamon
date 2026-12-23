@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -28,7 +29,12 @@ func testHost(t *testing.T) (host, string) {
 	dir := filepath.Join(root, "etc/app")
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "home/me"), 0o777))
-	return host{root: root, owner: uint32(os.Getuid())}, dir
+	return newTestHost(root), dir
+}
+
+func newTestHost(root string) host {
+	return host{root: root, owner: uint32(os.Getuid()), labelAttribute: "user.fileinstall-label",
+		newLabel: func(string) ([]byte, error) { return nil, nil }}
 }
 
 // request returns a request for a new source file with content.
@@ -64,7 +70,7 @@ func files(t *testing.T, dir string) map[string]string {
 
 func TestInstallCreatesTheTarget(t *testing.T) {
 	h, dir := testHost(t)
-	require.NoError(t, h.install(h.request(t, "new\n"), io.Discard))
+	require.NoError(t, h.install(h.request(t, "new\n")))
 	assert.Equal(t, map[string]string{"config": "new\n"}, files(t, dir))
 	info, err := os.Stat(filepath.Join(dir, "config"))
 	require.NoError(t, err)
@@ -74,7 +80,7 @@ func TestInstallCreatesTheTarget(t *testing.T) {
 func TestInstallAcceptsEmptyAndLargestContent(t *testing.T) {
 	for _, content := range []string{"", strings.Repeat("x", MaxSize)} {
 		h, dir := testHost(t)
-		require.NoError(t, h.install(h.request(t, content), io.Discard))
+		require.NoError(t, h.install(h.request(t, content)))
 		assert.Equal(t, sha256.Sum256([]byte(content)), sha256.Sum256([]byte(files(t, dir)["config"])))
 	}
 }
@@ -87,7 +93,7 @@ func TestInstallReplacesOnlyThisName(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = open.Close() }()
 
-	require.NoError(t, h.install(h.request(t, "new\n"), io.Discard))
+	require.NoError(t, h.install(h.request(t, "new\n")))
 
 	assert.Equal(t, map[string]string{"config": "new\n", "other": "old\n"}, files(t, dir))
 	old, err := io.ReadAll(open)
@@ -132,19 +138,134 @@ func TestInstallGivesOneAnswerForEverySourceProblem(t *testing.T) {
 			require.NoError(t, os.Chmod(dir, 0o775))
 			request := h.request(t, "new\n")
 			change(t, h, request)
-			assert.EqualError(t, h.install(request, io.Discard), want)
+			assert.EqualError(t, h.install(request), want)
 			assert.Equal(t, map[string]string{"config": "old\n"}, files(t, dir))
 		})
 	}
 }
 
-func TestReadSourceOpensNoDeviceOrKernelFile(t *testing.T) {
+func TestReadSourceOpensNoDevice(t *testing.T) {
 	_, err := system.readSource("/dev/zero")
 	assert.ErrorIs(t, err, errSource)
-	// Only root may open this one, so an attempt would fail.
-	content, err := system.readSource("/proc/kmsg")
-	assert.NoError(t, err)
-	assert.Empty(t, content)
+}
+
+func TestReadSourceRefusesContentInAFileOfSizeZero(t *testing.T) {
+	info, err := os.Stat("/proc/version")
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
+	_, err = system.readSource("/proc/version")
+	assert.ErrorIs(t, err, errSource)
+}
+
+func TestReadSourceDoesNotWait(t *testing.T) {
+	h, _ := testHost(t)
+	request := h.request(t, "new\n")
+	held, err := os.OpenFile(h.root+request.Source, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { _ = held.Close() }()
+	if _, err := unix.FcntlInt(held.Fd(), unix.F_SETLEASE, unix.F_WRLCK); err != nil {
+		t.Skipf("no leases here: %v", err)
+	}
+	_, err = h.readSource(request.Source)
+	assert.ErrorIs(t, err, unix.EAGAIN)
+	assert.ErrorIs(t, h.install(request), errSource)
+}
+
+func TestReadUpToReturnsReadErrors(t *testing.T) {
+	var pipe [2]int
+	require.NoError(t, unix.Pipe2(pipe[:], unix.O_NONBLOCK|unix.O_CLOEXEC))
+	defer func() { _, _ = unix.Close(pipe[0]), unix.Close(pipe[1]) }()
+	_, err := readUpTo(pipe[0], 1)
+	assert.ErrorIs(t, err, unix.EAGAIN)
+}
+
+// labelOf returns the label of a file, or "" if it has none.
+func (h host) labelOf(t *testing.T, name string) string {
+	t.Helper()
+	label := make([]byte, 100)
+	size, err := unix.Getxattr(name, h.labelAttribute, label)
+	if errors.Is(err, unix.ENODATA) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(label[:size])
+}
+
+func labelTestHost(t *testing.T) (host, string) {
+	t.Helper()
+	h, dir := testHost(t)
+	if err := unix.Setxattr(dir, h.labelAttribute, []byte("directory"), 0); err != nil {
+		t.Skipf("no user attributes here: %v", err)
+	}
+	return h, filepath.Join(dir, "config")
+}
+
+func TestInstallLabelsANewTargetForItsPath(t *testing.T) {
+	h, target := labelTestHost(t)
+	h.newLabel = func(name string) ([]byte, error) {
+		assert.NoFileExists(t, target)
+		return []byte("label of " + name), nil
+	}
+	require.NoError(t, h.install(h.request(t, "new\n")))
+	assert.Equal(t, "label of /etc/app/config", h.labelOf(t, target))
+}
+
+func TestInstallKeepsTheLabelOfAnOldTarget(t *testing.T) {
+	h, target := labelTestHost(t)
+	write(t, target, "old\n")
+	require.NoError(t, unix.Setxattr(target, h.labelAttribute, []byte("own"), 0))
+	h.newLabel = func(string) ([]byte, error) { return nil, errors.New("not needed") }
+	require.NoError(t, h.install(h.request(t, "new\n")))
+	assert.Equal(t, "own", h.labelOf(t, target))
+}
+
+func TestInstallCreatesNoTargetWithoutItsLabel(t *testing.T) {
+	for name, change := range map[string]func(*host){
+		"lookup fails": func(h *host) { h.newLabel = func(string) ([]byte, error) { return nil, errors.New("no answer") } },
+		// No file system has attributes with this prefix.
+		"setting fails": func(h *host) { h.labelAttribute = "none.label" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, target := labelTestHost(t)
+			h.newLabel = func(string) ([]byte, error) { return []byte("policy"), nil }
+			request, broken := h.request(t, "new\n"), h
+			change(&broken)
+
+			err := broken.install(request)
+			assert.ErrorContains(t, err, "/etc/app/config was not changed: could not ")
+			assert.ErrorContains(t, err, "SELinux label")
+			assert.Empty(t, files(t, filepath.Dir(target)))
+
+			require.NoError(t, h.install(request))
+			assert.Equal(t, "policy", h.labelOf(t, target))
+		})
+	}
+}
+
+func TestLookUpLabel(t *testing.T) {
+	const arguments = `[ "$*" = "-r -b file -t 32768 -k /etc/app/config" ] || exit 9; `
+	for _, tc := range []struct{ name, script, want, problem string }{
+		{"label", `echo "Default context: system_u:object_r:etc_t:s0"`, "system_u:object_r:etc_t:s0\x00", ""},
+		{"no label for the path", `echo "ERROR: selabel_lookup failed to find a valid context." >&2; exit 255`, "", ""},
+		{"no policy", `echo "ERROR: selabel_open - Could not obtain handle." >&2; exit 255`, "", "Could not obtain handle"},
+		{"no answer", `:`, "", "unexpected answer"},
+		{"another answer", `echo "system_u:object_r:etc_t:s0"`, "", "unexpected answer"},
+		{"two lines", `echo "Default context: a"; echo b`, "", "unexpected answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "lookup")
+			require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+arguments+tc.script+"\n"), 0o700))
+			label, err := lookUpLabel(script, "/etc/app/config")
+			assert.Equal(t, tc.want, string(label))
+			if tc.problem == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.problem)
+			}
+		})
+	}
+	_, err := lookUpLabel("/no/such/program", "/etc/app/config")
+	assert.EqualError(t, err, "/no/such/program is missing. Install the package libselinux-utils, or selinux-utils on Debian and Ubuntu")
 }
 
 func TestInstallRefusesTargets(t *testing.T) {
@@ -180,7 +301,7 @@ func TestInstallRefusesTargets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, dir := testHost(t)
 			prepare(t, &h, dir)
-			err := h.install(h.request(t, "new\n"), io.Discard)
+			err := h.install(h.request(t, "new\n"))
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, errSource)
 			assert.NotContains(t, err.Error(), "was not changed", "it was refused before anything was created")
@@ -193,7 +314,7 @@ func TestInstallRefusesTargets(t *testing.T) {
 func TestInstallNamesTheWayOnForASharedDirectory(t *testing.T) {
 	h, dir := testHost(t)
 	require.NoError(t, os.Chmod(dir, 0o775))
-	err := h.install(h.request(t, "new\n"), io.Discard)
+	err := h.install(h.request(t, "new\n"))
 	assert.EqualError(t, err, "/etc/app must belong to root and be writable by root only. "+
 		"Nothing was written. Plain `sudo install` still works, but it checks neither the content nor the directory")
 	assert.Empty(t, files(t, dir))
@@ -207,7 +328,7 @@ func TestInstallLeavesTheTargetWhenAStepFails(t *testing.T) {
 	write(t, filepath.Join(dir, "config"), "old\n")
 	request := h.request(t, "new\n")
 	request.Owner = "0"
-	assert.ErrorContains(t, h.install(request, io.Discard), "/etc/app/config was not changed: could not set the owner")
+	assert.ErrorContains(t, h.install(request), "/etc/app/config was not changed: could not set the owner")
 	assert.Equal(t, map[string]string{"config": "old\n"}, files(t, dir))
 }
 
@@ -224,7 +345,7 @@ func TestInstallWaitsForALeaseOnTheOldTarget(t *testing.T) {
 		t.Skipf("no leases here: %v", err)
 	}
 	request, done := h.request(t, "new\n"), make(chan error, 1)
-	go func() { done <- h.install(request, io.Discard) }()
+	go func() { done <- h.install(request) }()
 
 	require.Eventually(t, func() bool {
 		lease, err := unix.FcntlInt(held.Fd(), unix.F_GETLEASE, 0)
@@ -265,7 +386,7 @@ func TestInstallKeepsNoInheritedACL(t *testing.T) {
 	_, err := unix.Getxattr(control, aclAttribute, nil)
 	require.NoError(t, err, "a plain new file inherits the entries")
 
-	require.NoError(t, h.install(h.request(t, "new\n"), io.Discard))
+	require.NoError(t, h.install(h.request(t, "new\n")))
 
 	target := filepath.Join(dir, "config")
 	_, err = unix.Getxattr(target, aclAttribute, nil)
@@ -283,7 +404,7 @@ func TestInstallRefusesUnknownAccounts(t *testing.T) {
 	} {
 		request := h.request(t, "new\n")
 		change(request)
-		assert.ErrorContains(t, h.install(request, io.Discard), "no-such-")
+		assert.ErrorContains(t, h.install(request), "no-such-")
 	}
 	assert.Empty(t, files(t, dir))
 }
@@ -300,7 +421,7 @@ func TestInstallRemovesLeftoversForItsTarget(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = open.Close() }()
 
-	require.NoError(t, h.install(h.request(t, "new\n"), io.Discard))
+	require.NoError(t, h.install(h.request(t, "new\n")))
 	_, err = open.WriteString("late")
 	require.NoError(t, err)
 
@@ -311,7 +432,7 @@ func TestInstallRemovesLeftoversForItsTarget(t *testing.T) {
 func TestInstallAlwaysShowsOneWholeFile(t *testing.T) {
 	h, dir := testHost(t)
 	contents := []string{strings.Repeat("a", 40_000), strings.Repeat("b", 60_000)}
-	require.NoError(t, h.install(h.request(t, contents[0]), io.Discard))
+	require.NoError(t, h.install(h.request(t, contents[0])))
 
 	var writers sync.WaitGroup
 	done := make(chan struct{})
@@ -320,7 +441,7 @@ func TestInstallAlwaysShowsOneWholeFile(t *testing.T) {
 		writers.Go(func() {
 			for range 30 {
 				// A run may lose to the other one, and then changes nothing.
-				_ = h.install(request, io.Discard)
+				_ = h.install(request)
 			}
 		})
 	}
@@ -361,14 +482,14 @@ func TestInstallFinishesAfterTerminationSignals(t *testing.T) {
 	const variable = "FILEINSTALL_TEST_ROOT"
 	const content = "new\n"
 	if root := os.Getenv(variable); root != "" {
-		h := host{root: root, owner: uint32(os.Getuid())}
+		h := newTestHost(root)
 		request := h.request(t, content)
-		if err := h.install(request, io.Discard); err != nil {
+		if err := h.install(request); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = os.Stdout.WriteString("ready\n")
 		for range 200 {
-			if err := h.install(request, io.Discard); err != nil {
+			if err := h.install(request); err != nil {
 				t.Fatal(err)
 			}
 		}
