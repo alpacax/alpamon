@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -244,4 +246,42 @@ func TestMetricsStartWithTheFirstAdmission(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("nothing starts the metrics")
 	}
+}
+
+// endLink reports when the shutdown ends the grant of the primary connection.
+type endLink struct {
+	runner.PrimaryLink
+	stop func()
+}
+
+func (l endLink) Stop() { l.stop() }
+
+func TestTheGrantOutlivesTheReplies(t *testing.T) {
+	agentBefore, settings := agentlease.Agent, config.GlobalSettings
+	t.Cleanup(func() { agentlease.Agent, config.GlobalSettings = agentBefore, settings })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _, _ = conn.ReadMessage()
+	}))
+	t.Cleanup(server.Close)
+	config.GlobalSettings = config.Settings{ServerURL: server.URL, ControlWSPath: "ws" + strings.TrimPrefix(server.URL, "http")}
+	agentlease.Agent = &agentlease.Lease{}
+	agentlease.Agent.Protect()
+	agentlease.Agent.Install("", "", time.Now().Add(time.Minute))
+
+	control := runner.NewControlClient()
+	require.NoError(t, control.Connect(t.Context()))
+	client := runner.NewWebsocketClient(nil, nil, nil)
+	stopped := 0
+	client.SetPrimaryLink(endLink{stop: func() {
+		stopped++
+		// The replies go out over the control connection, which closes after the last one.
+		assert.False(t, control.IsConnected(), "the grant ended while replies could be on their way")
+	}})
+	gracefulShutdown(nil, client, control, nil, nil, nil, nil, filepath.Join(t.TempDir(), "pid"))
+	assert.Equal(t, 1, stopped)
 }

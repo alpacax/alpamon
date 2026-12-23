@@ -16,6 +16,7 @@ import (
 	migratecmd "github.com/alpacax/alpamon/v2/cmd/alpamon/command/migrate"
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/register"
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/setup"
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/collector"
@@ -330,7 +331,10 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 	if collector != nil {
 		timedOut = collector.StopAndReportTimeout()
 	}
-	if wsClient != nil {
+	// The grant of a protected agent ends with this connection, so it closes after
+	// everything that still sends. No new command starts: the root context has ended.
+	closeLast := wsClient != nil && agentlease.Agent.Protected()
+	if wsClient != nil && !closeLast {
 		wsClient.Close()
 	}
 	if controlClient != nil {
@@ -349,6 +353,9 @@ func gracefulShutdown(collector *collector.Collector, wsClient *runner.Websocket
 			timedOut = true
 			log.Error().Err(err).Msg("Failed to shutdown reporters gracefully")
 		}
+	}
+	if closeLast {
+		wsClient.Close()
 	}
 	// Shutdown the global worker pool
 	if workerPool != nil {
