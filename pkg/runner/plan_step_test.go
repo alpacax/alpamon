@@ -129,6 +129,70 @@ func TestPlanStepAdmissionConsumesBeforeACKAndFencesStart(t *testing.T) {
 	}
 }
 
+// A plan step can come with a new nonce for a command that was accepted before.
+func TestAPlanStepAsksTheJournalBeforeAnyAnswer(t *testing.T) {
+	previousStore, previousPrivileges := localPlanStepStore, planStepCanSetIdentity
+	t.Cleanup(func() { localPlanStepStore, planStepCanSetIdentity = previousStore, previousPrivileges })
+	planStepCanSetIdentity = func() bool { return true }
+	const base = "/api/events/commands/c1/"
+	for name, tc := range map[string]struct {
+		shell   string
+		state   string
+		journal string
+		sent    []string
+	}{
+		"new":                          {"system", workSessionActive, "", []string{base + "ack/", base + "fin/"}},
+		"repeated":                     {"system", workSessionActive, "has it", nil},
+		"cannot be recorded":           {"system", workSessionActive, "broken", []string{base + "fin/"}},
+		"cannot be looked up":          {"system", workSessionActive, "blind", nil},
+		"new, paused session":          {"system", workSessionPaused, "", []string{base + "fin/"}},
+		"repeated, paused session":     {"system", workSessionPaused, "has it", nil},
+		"new, without file steps":      {"file", workSessionActive, "", []string{base + "reject/"}},
+		"repeated, without file steps": {"file", workSessionActive, "has it", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, db := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonce.sqlite3"), 0)
+			localPlanStepStore = func() *planstep.Store { return store }
+			journal := &memJournal{broken: tc.journal == "broken", blind: tc.journal == "blind"}
+			if tc.journal == "has it" {
+				_, err := journal.AcceptCommand("c1", connectionB)
+				require.NoError(t, err)
+			}
+			dispatcher := &cancelTestDispatcher{}
+			client := newBoundClient(t, admitted(useLease(t, true), connectionA, "1"), journal, dispatcher)
+			client.apiSession = scheduler.InitSession()
+			client.planStepIdentity = func(string, string) (*syscall.SysProcAttr, error) { return &syscall.SysProcAttr{}, nil }
+			tracked := client.workSessions.session(wsID)
+			tracked.known, tracked.state, tracked.revision = true, tc.state, 7
+			now := time.Now().Unix()
+			grant := signing.PlanStepGrant{
+				CommandID: "c1", EnrollmentID: "e1", Shell: tc.shell, Line: "ignored", IssuedAt: now, ExpiresAt: now + 300,
+				WorkSessionID: wsID, WorkSessionExpiresAt: now + 600,
+			}
+			client.dispatchPlanStep(&grant, 7, make([]byte, 16), false)
+			require.Eventually(t, func() bool {
+				var consumed int
+				err := db.QueryRow("SELECT count(*) FROM consumed WHERE command_id='c1'").Scan(&consumed)
+				client.mu.Lock()
+				defer client.mu.Unlock()
+				return err == nil && consumed == 1 && len(client.paths) >= len(tc.sent)
+			}, 5*time.Second, time.Millisecond, "the nonce is used up in any case")
+			assert.ElementsMatch(t, tc.sent, client.sent())
+			assert.Equal(t, name == "new", dispatcher.calls.Load() == 1)
+
+			grant.CommandID = "c2"
+			client.dispatchPlanStep(&grant, 7, make([]byte, 16), true)
+			require.Eventually(t, func() bool {
+				client.mu.Lock()
+				defer client.mu.Unlock()
+				return len(client.paths) > len(tc.sent)
+			}, 5*time.Second, time.Millisecond)
+			assert.Contains(t, client.sent(), "/api/events/commands/c2/reject/", "its nonce belongs to the first command")
+			assert.False(t, journal.has("c2"))
+		})
+	}
+}
+
 func verifyRotatedPlanGrant(t *testing.T, now int64) *signing.PlanStepGrant {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(nil)

@@ -651,14 +651,16 @@ func TestAPlanStepStartsOnlyWhileItsConnectionIsCurrent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			grant := admitted(lease, connectionA, "1")
 			store, _ := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonce.sqlite3"), 0)
+			journal := &memJournal{}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				assert.True(t, journal.has("step"), "it is recorded before the ACK")
+				assert.False(t, tc.taken, "a repeat gets no ACK")
 				if tc.end {
 					grant.End()
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}))
 			t.Cleanup(server.Close)
-			journal := &memJournal{}
 			if tc.taken {
 				journal.commands = map[string]string{"step": connectionB}
 			}
@@ -672,7 +674,8 @@ func TestAPlanStepStartsOnlyWhileItsConnectionIsCurrent(t *testing.T) {
 			step.grant = grant
 			step.planStep = &planStepAdmission{
 				store: store, resolveIdentity: func(string, string) (*syscall.SysProcAttr, error) { return &syscall.SysProcAttr{}, nil },
-				claim: planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: "step", IssuedAt: now, ExpiresAt: now + 300, SessionExpiresAt: now + 600},
+				claim:   planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: "step", IssuedAt: now, ExpiresAt: now + 300, SessionExpiresAt: now + 600},
+				journal: func() (bool, error) { return client.journalCommand(grant, "step") },
 			}
 			state := &fakeControlServer{}
 			state.set(workSessionActive, 0)
@@ -682,7 +685,7 @@ func TestAPlanStepStartsOnlyWhileItsConnectionIsCurrent(t *testing.T) {
 			if tc.taken {
 				assert.NotContains(t, client.sent(), "/api/events/commands/step/fin/", "the first delivery reports the result")
 			} else {
-				assert.Equal(t, !tc.end, journal.has("step"), "nothing is written for a connection that ended")
+				assert.True(t, journal.has("step"))
 			}
 		})
 	}

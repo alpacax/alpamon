@@ -12,8 +12,9 @@ import (
 
 // ChildGrant returns the grant for one more connection. What a command opens
 // belongs to the connection that delivered the command. Anything else, such as a
-// terminal that reconnects, gets the current grant and waits briefly for a primary
-// connection that is being replaced. The grant is nil when unprotected.
+// Unix terminal that reconnects, gets the current grant and waits briefly for a
+// primary connection that is being replaced. A Windows terminal does not reconnect:
+// it ends with its connection. The grant is nil when unprotected.
 func ChildGrant(ctx context.Context) (*agentlease.Grant, error) {
 	if grant := agentlease.FromContext(ctx); grant != nil {
 		if !grant.Live() {

@@ -2,6 +2,7 @@ package primary
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -83,6 +84,64 @@ func runDaemon(t *testing.T, alpacon *testAlpacon, api, path string, dispatcher 
 		t.Fatal("the agent was not admitted")
 	}
 	return stop
+}
+
+func TestARepeatIsKnownWhileTheDatabaseCannotBeWritten(t *testing.T) {
+	previousLease, previousSettings := agentlease.Agent, config.GlobalSettings
+	t.Cleanup(func() { agentlease.Agent, config.GlobalSettings = previousLease, previousSettings })
+	answers := make(chan string, 10)
+	api := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if answer, found := strings.CutPrefix(r.URL.Path, "/api/events/commands/"); found {
+			answers <- answer
+		}
+	}))
+	t.Cleanup(api.Close)
+	path, owner := newInstallation(t)
+	alpacon := newTestAlpacon(t, owner)
+	send := func(id string) {
+		socket := alpacon.current()
+		socket.mu.Lock()
+		defer socket.mu.Unlock()
+		assert.NoError(t, socket.conn.WriteJSON(map[string]any{"query": "command", "command": map[string]any{
+			"id": id, "shell": "system", "line": "true", "host_generation": "7", "target_connection_id": socket.connection,
+		}}))
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		var got []string
+		for range want {
+			select {
+			case answer := <-answers:
+				got = append(got, answer)
+			case <-time.After(15 * time.Second):
+				t.Fatalf("got %v, not %v", got, want)
+			}
+		}
+		assert.ElementsMatch(t, want, got)
+	}
+	log := &startLog{}
+	stop := runDaemon(t, alpacon, api.URL, path, log)
+	send("done")
+	expect("done/ack/", "done/fin/")
+	stop()
+
+	stop = runDaemon(t, alpacon, api.URL, path, log)
+	other, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = other.Close() })
+	conn, err := other.Conn(t.Context())
+	require.NoError(t, err)
+	_, err = conn.ExecContext(t.Context(), "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+	send("done")
+	send("new")
+	expect("new/ack/", "new/fin/") // it is reported as not started
+	_, err = conn.ExecContext(t.Context(), "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	stop()
+	assert.Empty(t, answers)
+	assert.Equal(t, []string{"done"}, log.starts)
 }
 
 func TestACommandStartsOnceOnTheInstallationItIsMeantFor(t *testing.T) {

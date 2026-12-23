@@ -206,6 +206,39 @@ func TestAConnectionOpensUnderTheGrantThatDeliveredIt(t *testing.T) {
 	}
 }
 
+func TestAShellDoesNotStartWhenItsConnectionEndedMeanwhile(t *testing.T) {
+	previous := prepareTerminalGroup
+	t.Cleanup(func() { prepareTerminalGroup = previous })
+	for name, replaced := range map[string]bool{"still connected": false, "replaced": true} {
+		t.Run(name, func(t *testing.T) {
+			lease := useLease(t, true)
+			grant := admitted(lease, connectionA, "1")
+			prepareTerminalGroup = func(ctx context.Context) (context.Context, string, func()) {
+				if replaced {
+					grant.End()
+					admitted(lease, connectionB, "1")
+				}
+				return ctx, "", func() {}
+			}
+			server := newWshServerWith(t, func(_ int, conn *websocket.Conn) { _ = readUntilError(conn) })
+			client := NewPtyClient(protocol.CommandData{SessionID: "prepared", URL: server.wsURL(), Shell: "/bin/sh", Rows: 24, Cols: 80},
+				&scheduler.Session{BaseURL: server.ts.URL, Client: &http.Client{}}, NewTerminalManager(NewEmptyAuthManager()))
+			client.TrackCommand(agentlease.WithGrant(t.Context(), grant), "open")
+			t.Cleanup(client.close)
+			err := client.initializePtySession(t.Context())
+			if !replaced {
+				require.NoError(t, err)
+				assert.NotNil(t, client.cmd.Process)
+				return
+			}
+			assert.ErrorIs(t, err, errGrantEnded)
+			assert.Nil(t, client.cmd.Process)
+			assert.Nil(t, client.ptmx)
+			assert.Empty(t, client.manager.terminals)
+		})
+	}
+}
+
 func TestAnFtpWorkerEndsWithItsGrant(t *testing.T) {
 	lease := useLease(t, true)
 	grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))

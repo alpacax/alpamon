@@ -34,6 +34,16 @@ func NewDispatchJournal(client *ent.Client) *DispatchJournal {
 	return &DispatchJournal{client: client, now: time.Now}
 }
 
+// KnowsCommand reports whether a command was accepted before. A writer that has not
+// begun to commit does not hold it up.
+func (j *DispatchJournal) KnowsCommand(commandID string) (known bool, err error) {
+	err = whileBusy(func() (err error) {
+		known, err = j.client.CommandJournal.Query().Where(commandjournal.ID(commandID)).Exist(context.Background())
+		return err
+	})
+	return known, err
+}
+
 // AcceptCommand records that a command was accepted from a connection. It
 // reports false when the command was accepted before.
 func (j *DispatchJournal) AcceptCommand(commandID, connectionID string) (bool, error) {

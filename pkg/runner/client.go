@@ -77,11 +77,11 @@ type WebsocketClient struct {
 	// Only the goroutine that handles messages uses it.
 	deliveredUnder *agentlease.Grant
 	// journal records commands before they start, nil when not protected.
-	journal     DispatchJournal
-	journalSlow atomic.Bool
-	// unrecorded are the commands refused because the journal failed. Only the
-	// goroutine that handles messages uses it.
-	unrecorded map[string]struct{}
+	journal                 DispatchJournal
+	journalSlow, lookupSlow atomic.Bool
+	// unrecorded are the commands that were reported as not started without a record.
+	unrecordedMu sync.Mutex
+	unrecorded   map[string]struct{}
 	// reconnectAsked is the connection that a handled message asked to replace.
 	reconnectAsked atomic.Pointer[websocket.Conn]
 

@@ -114,6 +114,9 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 	}
 }
 
+// prepareTerminalGroup is a variable so that a test can act while it runs.
+var prepareTerminalGroup = commandgroup.Prepare
+
 // initializePtySession dials the Websh channel and starts the shell. ctx is the
 // session context: it bounds the channel's keepalive pings.
 func (pc *PtyClient) initializePtySession(ctx context.Context) error {
@@ -163,14 +166,11 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !grant.Live() {
-		return errGrantEnded
-	}
 	group := ""
 	finishStart := func() {}
 	if pc.manager.auth != nil {
 		var closeGroup func()
-		ctx, group, closeGroup = commandgroup.Prepare(ctx)
+		ctx, group, closeGroup = prepareTerminalGroup(ctx)
 		pc.closeSudoGroup = closeGroup
 		defer func() {
 			if pc.cmd == nil || pc.cmd.Process == nil {
@@ -187,6 +187,10 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		commandgroup.Configure(ctx, pc.cmd)
 	}
 	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
+		// Checked at each attempt, because preparing one may take time.
+		if !grant.Live() {
+			return errGrantEnded
+		}
 		var err error
 		pc.ptmx, err = startTerminal(cmd, initialSize)
 		return err

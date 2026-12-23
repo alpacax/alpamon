@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +38,8 @@ type memJournal struct {
 	mu       sync.Mutex
 	commands map[string]string
 	receipts map[string][]byte
-	broken   bool
+	broken   bool // it cannot be written
+	blind    bool // a command cannot be looked up
 	calls    int
 	hold     chan struct{} // while not nil, a write waits for it, whatever its context says
 }
@@ -53,6 +55,16 @@ func (j *memJournal) use() error {
 		return errors.New("disk full")
 	}
 	return nil
+}
+
+func (j *memJournal) KnowsCommand(commandID string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.blind {
+		return false, errors.New("disk I/O error")
+	}
+	_, found := j.commands[commandID]
+	return found, nil
 }
 
 func (j *memJournal) AcceptCommand(commandID, connectionID string) (bool, error) {
@@ -321,9 +333,13 @@ func TestNothingStartsWithoutARecord(t *testing.T) {
 	assert.Equal(t, []string{"/api/events/commands/lost/ack/", "/api/events/commands/lost/fin/"}, client.sent())
 	assert.Zero(t, dispatcher.calls.Load())
 
+	// Without a look at the journal, the agent cannot rule out an earlier result.
+	answered := client.sent()
+	journal.blind = true
+	client.command("unknown", "1", connectionA)
 	client.start(grant, nil, dispatcher)
 	client.command("none", "1", connectionA)
-	assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"])
+	assert.Equal(t, answered, client.sent())
 	assert.Zero(t, dispatcher.calls.Load())
 }
 
@@ -410,6 +426,25 @@ func TestTheGrantIsCheckedRightBeforeTheStart(t *testing.T) {
 		assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"])
 		assert.False(t, started)
 	})
+	t.Run("while the process is prepared", func(t *testing.T) {
+		grant := admitted(lease, connectionA, "1")
+		client := newBoundClient(t, grant, &memJournal{}, funcDispatcher(func(ctx context.Context) error {
+			guard, check := common.ProcessStartGuardFromContext(ctx), common.ProcessLaunchCheckFromContext(ctx)
+			release, err := guard()
+			require.NoError(t, err)
+			require.NotNil(t, check)
+			admitted(lease, connectionB, "1")
+			for range 2 { // a second attempt without the process group
+				assert.ErrorIs(t, check(), errGrantEnded)
+			}
+			release()
+			_, err = guard()
+			assert.ErrorIs(t, err, errGrantEnded, "the next process of the line")
+			return err
+		}))
+		client.command("preparing", "1", connectionA)
+		assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"])
+	})
 	t.Run("not between the processes of a started command", func(t *testing.T) {
 		grant := admitted(lease, connectionA, "1")
 		client := newBoundClient(t, grant, &memJournal{}, funcDispatcher(func(ctx context.Context) error {
@@ -421,8 +456,12 @@ func TestTheGrantIsCheckedRightBeforeTheStart(t *testing.T) {
 			release()
 			admitted(lease, connectionB, "1")
 			release, err = guard()
-			if err == nil {
-				release()
+			if err != nil {
+				return err
+			}
+			defer release()
+			if check := common.ProcessLaunchCheckFromContext(ctx); check != nil {
+				err = check()
 			}
 			return err
 		}))
@@ -781,6 +820,59 @@ func TestASlowJournalDelaysNoControl(t *testing.T) {
 		synctest.Wait()
 		assert.Len(t, journal.receipts, len(frames))
 	})
+}
+
+func TestLateReceiptsStillAnswerARepeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, lease, journal := &fakeControlServer{}, useLease(t, true), &memJournal{}
+		before, _ := boundControl(admitted(lease, connectionA, "1"), server, journal)
+		pause, stop := meantFor(t, pauseFrame(t, 1), "data", "1", connectionA), meantFor(t, stopFrame(t, 1), "data", "1", connectionA)
+		before.HandleMessage(pause)
+		before.HandleMessage(stop)
+		synctest.Wait()
+		require.Len(t, journal.receipts, 2)
+		for id, raw := range journal.receipts { // so that a new result differs
+			var saved WorkSessionControlResult
+			require.NoError(t, json.Unmarshal(raw, &saved))
+			saved.ObservedAt = "earlier"
+			journal.receipts[id], _ = json.Marshal(saved)
+		}
+
+		journal.hold = make(chan struct{})
+		start := time.Now()
+		socket, control := boundControl(admitted(lease, connectionA, "1"), server, journal)
+		assert.Equal(t, journalWait, time.Since(start), "the start goes on without the journal")
+		socket.HandleMessage(pause)
+		assert.Equal(t, journalWait, time.Since(start), "a control does not wait")
+		paused, effects := server.lastResult(t), control.total()
+
+		close(journal.hold)
+		synctest.Wait()
+		results := server.resultCount()
+		socket.HandleMessage(stop)
+		assert.Equal(t, "earlier", server.lastResult(t).ObservedAt, "the saved result")
+		socket.HandleMessage(pause)
+		assert.Equal(t, paused, server.lastResult(t), "a newer result stays")
+		assert.Equal(t, results+2, server.resultCount())
+		assert.Equal(t, effects, control.total())
+	})
+}
+
+func TestARefusedCommandIsAnsweredOnlyWhileItCanBeRemembered(t *testing.T) {
+	journal := &memJournal{broken: true}
+	client := &WebsocketClient{deliveredUnder: admitted(useLease(t, true), connectionA, "1"), journal: journal, unrecorded: map[string]struct{}{}}
+	for i := range cancelledCommandLimit - 1 {
+		client.unrecorded[strconv.Itoa(i)] = struct{}{}
+	}
+	ignore, err := client.acceptCommand("last")
+	assert.False(t, ignore)
+	require.ErrorContains(t, err, "not started")
+	for _, id := range []string{"last", "one more"} {
+		ignore, err = client.acceptCommand(id)
+		assert.True(t, ignore, id)
+		assert.NoError(t, err)
+	}
+	assert.Len(t, client.unrecorded, cancelledCommandLimit)
 }
 
 func TestASlowJournalHoldsBackOneCommand(t *testing.T) {

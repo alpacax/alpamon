@@ -20,8 +20,11 @@ import (
 // accepted. pkg/db implements it. A call may take as long as another user of the
 // database holds it, so nothing that must go on waits for one without a limit.
 type DispatchJournal interface {
+	// KnowsCommand reports whether a command was accepted before, by this process or
+	// an earlier one. It works while another writer holds the database.
+	KnowsCommand(commandID string) (bool, error)
 	// AcceptCommand records a command before it starts. It reports false when the
-	// command was accepted before, by this process or an earlier one.
+	// command was accepted before.
 	AcceptCommand(commandID, connectionID string) (accepted bool, err error)
 	// Receipts returns the saved results of Work Session controls by receipt ID.
 	Receipts() (map[string][]byte, error)
@@ -40,6 +43,8 @@ var (
 	errGrantEnded = errors.New("the connection that delivered the command ended before it started")
 	errNoJournal  = errors.New("no journal")
 	errSlow       = errors.New("the journal is slow")
+	// errNotRecorded is what Alpacon hears about a command that cannot be recorded.
+	errNotRecorded = errors.New("not started: the agent could not record the command")
 )
 
 // SetDispatchJournal gives a protected installation its journal, without which it
@@ -60,9 +65,7 @@ func meantForAgent(grant *agentlease.Grant, message []byte, member, kind, id str
 	return err == nil
 }
 
-// acceptCommand records a command before anything else happens to it. A repeated
-// command is ignored without an answer: only its first delivery may report on it.
-// Only the goroutine that handles messages calls it.
+// acceptCommand records a command before anything else happens to it.
 func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 	if wc.deliveredUnder == nil {
 		return false, nil
@@ -71,46 +74,81 @@ func (wc *WebsocketClient) acceptCommand(id string) (ignore bool, err error) {
 		log.Warn().Str("command_id", protocol.Preview(id)).Int("size", len(id)).Msg("Ignored a command without a valid ID.")
 		return true, nil
 	}
-	_, repeated := wc.unrecorded[id]
-	if !repeated {
-		repeated, err = wc.journalCommand(wc.deliveredUnder, id)
-	}
-	if repeated || err != nil && wc.cancellations.known(id) {
-		log.Warn().Str("command_id", id).Msg("Ignored a repeated command.")
-		return true, nil
-	}
-	if err != nil {
-		// Alpacon will hear that it did not start, so it must not start later.
-		if wc.unrecorded == nil {
-			wc.unrecorded = make(map[string]struct{})
-		}
-		wc.unrecorded[id] = struct{}{}
-	}
-	return false, err
+	return wc.journalCommand(wc.deliveredUnder, id)
 }
 
-// journalCommand records a command that a live grant delivered. While a slow write
-// goes on, others fail at once, so that it holds back what is behind them only once.
-func (wc *WebsocketClient) journalCommand(grant *agentlease.Grant, id string) (repeated bool, err error) {
+// journalCommand records a command that a live grant delivered. Nothing about the
+// command may be sent before. A repeated command is ignored without an answer: only
+// its first delivery may report on it. So is one that the agent cannot look up,
+// because it may have a result. Alpacon ends a command without an answer itself.
+func (wc *WebsocketClient) journalCommand(grant *agentlease.Grant, id string) (ignore bool, err error) {
+	known, err := wc.knowsCommand(id)
+	if err != nil {
+		log.Error().Err(err).Str("command_id", id).Msg("Could not look up a command, so it does not start and gets no answer.")
+		return true, nil
+	}
+	if !known {
+		known, err = wc.recordCommand(grant, id)
+	}
+	if err != nil && !wc.rememberRefused(id) {
+		log.Error().Str("command_id", id).Msg("Too many commands were refused, so this one gets no answer.")
+		return true, nil
+	}
+	if known {
+		log.Warn().Str("command_id", id).Msg("Ignored a repeated command.")
+	}
+	return known, err
+}
+
+// knowsCommand reports whether a command was accepted before, or refused by this
+// process. While one lookup is slow, others fail at once.
+func (wc *WebsocketClient) knowsCommand(id string) (bool, error) {
+	wc.unrecordedMu.Lock()
+	_, refused := wc.unrecorded[id]
+	wc.unrecordedMu.Unlock()
+	switch {
+	case refused:
+		return true, nil
+	case wc.journal == nil:
+		return false, errNoJournal
+	case wc.lookupSlow.Load():
+		return false, errSlow
+	}
+	return waitForJournal(&wc.lookupSlow, func() (bool, error) { return wc.journal.KnowsCommand(id) })
+}
+
+// recordCommand writes a command that was not known. While a slow write goes on,
+// others fail at once, so that it holds back what is behind them only once.
+func (wc *WebsocketClient) recordCommand(grant *agentlease.Grant, id string) (known bool, err error) {
 	if !grant.Live() {
 		return false, errGrantEnded
 	}
-	var accepted bool
-	switch {
-	case wc.journal == nil:
-		err = errNoJournal
-	case wc.journalSlow.Load():
-		err = errSlow
-	default:
+	accepted, err := false, errSlow
+	if !wc.journalSlow.Load() {
 		accepted, err = waitForJournal(&wc.journalSlow, func() (bool, error) {
 			return wc.journal.AcceptCommand(id, grant.Connection())
 		})
 	}
 	if err != nil {
 		log.Error().Err(err).Str("command_id", id).Msg("Could not record a command, so it does not start.")
-		return false, errors.New("not started: the agent could not record the command")
+		return false, errNotRecorded
 	}
 	return !accepted, nil
+}
+
+// rememberRefused keeps the ID of a command that Alpacon will hear did not start,
+// because it must not start later. It reports false when there is no room left.
+func (wc *WebsocketClient) rememberRefused(id string) bool {
+	wc.unrecordedMu.Lock()
+	defer wc.unrecordedMu.Unlock()
+	if len(wc.unrecorded) >= cancelledCommandLimit {
+		return false
+	}
+	if wc.unrecorded == nil {
+		wc.unrecorded = make(map[string]struct{})
+	}
+	wc.unrecorded[id] = struct{}{}
+	return true
 }
 
 // waitForJournal waits at most journalWait for use, which goes on after that. slow
@@ -146,15 +184,31 @@ func waitForJournal[T any](slow *atomic.Bool, use func() (T, error)) (value T, e
 	}
 }
 
-// startWhileLive checks the grant again right before the first process of a
-// command starts. A command that has started runs to its end.
+// startWhileLive checks the grant again before the first process of a command is
+// prepared and right before each attempt to launch it. A command that has started
+// runs to its end.
 func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Context {
 	if grant == nil {
 		return ctx
 	}
 	ctx = agentlease.WithGrant(ctx, grant)
-	guard := common.ProcessStartGuardFromContext(ctx)
-	var started atomic.Bool
+	guard, check := common.ProcessStartGuardFromContext(ctx), common.ProcessLaunchCheckFromContext(ctx)
+	var started, refused atomic.Bool
+	live := func() error {
+		if !started.Load() && !grant.Live() {
+			refused.Store(true)
+			return errGrantEnded
+		}
+		return nil
+	}
+	ctx = common.WithProcessLaunchCheck(ctx, func() error {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		return live()
+	})
 	return common.WithProcessStartGuard(ctx, func() (func(), error) {
 		release := func() {}
 		if guard != nil {
@@ -163,26 +217,44 @@ func startWhileLive(ctx context.Context, grant *agentlease.Grant) context.Contex
 				return nil, err
 			}
 		}
-		if !started.Load() && !grant.Live() {
+		if err := live(); err != nil {
 			release()
-			return nil, errGrantEnded
+			return nil, err
 		}
-		started.Store(true)
-		return release, nil
+		return func() { // the start is over
+			if !refused.Load() {
+				started.Store(true)
+			}
+			release()
+		}, nil
 	})
 }
 
 // useJournal loads the results that answer a repeated control. A journal that
-// cannot be read or written costs only that memory, never a control.
+// cannot be read or written costs only that memory, never a control. Results that
+// arrive after journalWait still count from then on.
 func (r *WorkSessionRegistry) useJournal(journal DispatchJournal) {
-	saved, err := waitForJournal(new(atomic.Bool), journal.Receipts)
+	r.mu.Lock()
+	r.journal, r.receipts = journal, make(map[string]WorkSessionControlResult)
+	r.mu.Unlock()
+	_, err := waitForJournal(new(atomic.Bool), func() (struct{}, error) {
+		saved, err := journal.Receipts()
+		r.addSaved(saved)
+		return struct{}{}, err
+	})
 	if err != nil {
 		log.Error().Err(err).Msg("Could not read the results of earlier work session controls.")
 	}
+}
+
+// addSaved adds saved results to those recorded since the start, which stay.
+func (r *WorkSessionRegistry) addSaved(saved map[string][]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.journal, r.receipts = journal, make(map[string]WorkSessionControlResult, len(saved))
 	for id, raw := range saved {
+		if _, newer := r.receipts[id]; newer {
+			continue
+		}
 		var result WorkSessionControlResult
 		if err := json.Unmarshal(raw, &result); err != nil {
 			log.Error().Err(err).Msg("Could not read the result of an earlier work session control.")
