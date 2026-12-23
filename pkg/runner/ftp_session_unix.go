@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +21,13 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/wsclient"
 	"github.com/gorilla/websocket"
+)
+
+const (
+	// maxFtpHandshake bounds what the agent reads before the worker's connection is open.
+	maxFtpHandshake = 64 << 10
+	// ftpRelayBuffer is how much of a message each direction holds at a time.
+	ftpRelayBuffer = 32 << 10
 )
 
 // ftpSession is a WebFTP channel that the agent opened for a worker. The worker
@@ -41,7 +49,10 @@ func openFtpSession(ctx context.Context, target string, grant *agentlease.Grant)
 	if err != nil {
 		return nil, fmt.Errorf("open local stream: %w", err)
 	}
-	dialer := websocket.Dialer{Proxy: utils.WebsocketProxy, HandshakeTimeout: handshakeTimeout, TLSClientConfig: websocketTLSConfig()}
+	dialer := websocket.Dialer{
+		Proxy: utils.WebsocketProxy, HandshakeTimeout: handshakeTimeout, TLSClientConfig: websocketTLSConfig(),
+		ReadBufferSize: ftpRelayBuffer, WriteBufferSize: ftpRelayBuffer,
+	}
 	bounded, finish := wsclient.Abortable(ctx, &dialer)
 	server, _, err := bounded.DialContext(ctx, resolved, grant.Apply(ftpHeader(config.GlobalSettings.ServerURL)))
 	finish()
@@ -123,11 +134,10 @@ func (s *ftpSession) relay() {
 	}, nil)
 }
 
-// passMessages copies messages, and at the end the reason of the close.
+// passMessages copies messages in parts, and at the end the reason of the close.
 func passMessages(from, to *websocket.Conn) {
 	for {
-		kind, message, err := from.ReadMessage()
-		if err != nil {
+		if err := passMessage(from, to); err != nil {
 			code := websocket.CloseGoingAway
 			if closed, ok := errors.AsType[*websocket.CloseError](err); ok && closed.Code != websocket.CloseAbnormalClosure && closed.Code != websocket.CloseNoStatusReceived {
 				code = closed.Code
@@ -135,11 +145,36 @@ func passMessages(from, to *websocket.Conn) {
 			_ = to.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(5*time.Second))
 			return
 		}
-		_ = to.SetWriteDeadline(time.Now().Add(ftpWriteTimeout))
-		if to.WriteMessage(kind, message) != nil {
-			return
-		}
 	}
+}
+
+// passMessage does not end the copy of a message that broke off.
+func passMessage(from, to *websocket.Conn) error {
+	kind, message, err := from.NextReader()
+	if err != nil {
+		return err
+	}
+	_ = to.SetWriteDeadline(time.Now().Add(ftpWriteTimeout))
+	part, err := to.NextWriter(kind)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(part, movingDeadline{message, to}); err != nil {
+		return err
+	}
+	return part.Close()
+}
+
+// movingDeadline gives the write that follows each read its own time.
+type movingDeadline struct {
+	io.Reader
+	to *websocket.Conn
+}
+
+func (m movingDeadline) Read(p []byte) (int, error) {
+	n, err := m.Reader.Read(p)
+	_ = m.to.SetWriteDeadline(time.Now().Add(ftpWriteTimeout))
+	return n, err
 }
 
 // acceptWorker answers the WebSocket handshake of the worker on conn.
@@ -147,13 +182,16 @@ func acceptWorker(conn net.Conn) (*websocket.Conn, error) {
 	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		return nil, err
 	}
-	buffered := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	// The limit ends with the handshake: the upgrade reads from conn itself.
+	buffered := bufio.NewReadWriter(bufio.NewReader(io.LimitReader(conn, maxFtpHandshake)), bufio.NewWriter(conn))
 	request, err := http.ReadRequest(buffered.Reader)
 	if err != nil {
 		return nil, err
 	}
 	accept := websocket.Upgrader{
 		HandshakeTimeout: handshakeTimeout,
+		ReadBufferSize:   ftpRelayBuffer,
+		WriteBufferSize:  ftpRelayBuffer,
 		CheckOrigin:      func(*http.Request) bool { return true }, // only the worker has the other end
 	}
 	return accept.Upgrade(hijackedResponse{conn, buffered}, request, nil) // it clears the deadline
