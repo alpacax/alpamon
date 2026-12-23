@@ -278,7 +278,7 @@ func (r *Runtime) admit(ctx context.Context, current *link, key identity.Key, fi
 		return err
 	}
 	if !current.admit(message, deadline, func() *agentlease.Grant {
-		return r.config.Lease.Install(fingerprint, message.connection+"."+secret, deadline)
+		return r.config.Lease.Install(fingerprint, message.connection+"."+secret, message.generation, deadline)
 	}) {
 		return errRetired
 	}

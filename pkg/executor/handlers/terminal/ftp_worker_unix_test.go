@@ -80,7 +80,7 @@ func TestTheFtpWorkerNeverGetsTheLease(t *testing.T) {
 			agentlease.Agent = &agentlease.Lease{}
 			if protected {
 				agentlease.Agent.Protect()
-				agentlease.Agent.Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+				agentlease.Agent.Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 			}
 			home := t.TempDir()
 			handler := NewTerminalHandler(common.NewMockCommandExecutor(t), nil, nil)

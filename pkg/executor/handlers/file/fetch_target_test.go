@@ -209,7 +209,7 @@ func TestFetchFromURL_CarriesTheLeaseOnlyToTheServer(t *testing.T) {
 	agentlease.Agent = &agentlease.Lease{}
 	assert.Empty(t, fetch("/file"))
 	agentlease.Agent.Protect()
-	agentlease.Agent.Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+	agentlease.Agent.Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 	assert.Equal(t, "id.secret", fetch("/file"))
 	assert.Empty(t, fetch("/away"))
 	assert.Empty(t, fetch(other.URL))

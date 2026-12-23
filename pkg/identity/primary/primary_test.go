@@ -865,7 +865,7 @@ func TestAStuckWriteEndsWithTheGrant(t *testing.T) {
 			message := admitted{connection: uuid.NewString(), generation: "7"}
 			var grant *agentlease.Grant
 			require.True(t, current.admit(message, sent.Add(issued), func() *agentlease.Grant {
-				grant = lease.Install("", "", sent.Add(issued))
+				grant = lease.Install("", "", "1", sent.Add(issued))
 				return grant
 			}))
 			written := make(chan error, 1)

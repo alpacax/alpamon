@@ -47,6 +47,7 @@ type Grant struct {
 	mu          sync.Mutex
 	fingerprint string
 	lease       string
+	generation  string
 	deadline    Instant
 	done        chan struct{}
 	ended       bool
@@ -71,10 +72,12 @@ func (l *Lease) Protected() bool {
 	return l.protected
 }
 
-// Install makes a new grant current and ends the previous one.
-func (l *Lease) Install(fingerprint, lease string, deadline Instant) *Grant {
+// Install makes a new grant current and ends the previous one. lease is the value
+// of LeaseHeader, which starts with the connection ID, and generation the host
+// generation that the connection was admitted for.
+func (l *Lease) Install(fingerprint, lease, generation string, deadline Instant) *Grant {
 	grant := &Grant{
-		fingerprint: fingerprint, lease: lease, deadline: deadline,
+		fingerprint: fingerprint, lease: lease, generation: generation, deadline: deadline,
 		done: make(chan struct{}), onEnd: make(map[int]func()),
 	}
 	l.mu.Lock()

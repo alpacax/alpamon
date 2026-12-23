@@ -465,7 +465,7 @@ func TestMetricsStartWithTheFirstAdmission(t *testing.T) {
 	assert.Less(t, time.Since(start), time.Second, "the start waited for a grant that comes later")
 	assert.EqualValues(t, 1, requests.Load())
 	assert.Empty(t, client.CollectorRestartChan)
-	agentlease.Agent.Install("", "", agentlease.Now().Add(time.Minute))
+	agentlease.Agent.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	select {
 	case <-client.CollectorRestartChan:
 	case <-time.After(5 * time.Second):
@@ -486,7 +486,7 @@ func TestMetricsStartAfterAFailedFetch(t *testing.T) {
 				agentlease.Agent = &agentlease.Lease{}
 				if protected {
 					agentlease.Agent.Protect()
-					agentlease.Agent.Install("", "", agentlease.Now().Add(time.Hour))
+					agentlease.Agent.Install("", "", "1", agentlease.Now().Add(time.Hour))
 				}
 				failures := 3
 				session := &scheduler.Session{BaseURL: "http://alpacon.example.com", Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -551,7 +551,7 @@ func TestTheGrantOutlivesTheReplies(t *testing.T) {
 	config.GlobalSettings = config.Settings{ServerURL: server.URL, ControlWSPath: "ws" + strings.TrimPrefix(server.URL, "http")}
 	agentlease.Agent = &agentlease.Lease{}
 	agentlease.Agent.Protect()
-	agentlease.Agent.Install("", "", agentlease.Now().Add(time.Minute))
+	agentlease.Agent.Install("", "", "1", agentlease.Now().Add(time.Minute))
 
 	control := runner.NewControlClient()
 	require.NoError(t, control.Connect(t.Context()))

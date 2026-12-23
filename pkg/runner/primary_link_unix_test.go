@@ -24,11 +24,11 @@ func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 	dispatcher := &cancelTestDispatcher{}
 	lease := useLease(t, true)
 	client, reports := cancelTestClient(t, dispatcher)
-	delivered := lease.Install("", "", agentlease.Now().Add(time.Minute))
+	delivered := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	release := make(chan struct{})
 	require.NoError(t, client.pool.Submit(t.Context(), func() error { <-release; return nil }))
 	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"queued","shell":"system","line":"ignored"}}`))
-	lease.Install("", "", agentlease.Now().Add(time.Minute)) // the agent reconnected while the command waited
+	lease.Install("", "", "1", agentlease.Now().Add(time.Minute)) // the agent reconnected while the command waited
 	require.False(t, delivered.Live())
 	close(release)
 	report := receiveCancelReport(t, reports)
@@ -54,12 +54,12 @@ func TestACommandEndsWithTheConnectionThatDeliveredIt(t *testing.T) {
 // connection ends before its turn.
 func TestACancelOutlivesItsConnection(t *testing.T) {
 	lease := useLease(t, true)
-	delivered := lease.Install("", "", agentlease.Now().Add(time.Minute))
+	delivered := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	client, reports := cancelTestClient(t, &cancelTestDispatcher{})
 	client.deliveredUnder = delivered
 	delivered.End()
 	client.commandRequestHandler([]byte(`{"query":"cancel","command":{"id":"cancelled"}}`))
-	client.deliveredUnder = lease.Install("", "", agentlease.Now().Add(time.Minute))
+	client.deliveredUnder = lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	client.commandRequestHandler([]byte(`{"query":"command","command":{"id":"cancelled","shell":"system","line":"ignored"}}`))
 	report := receiveCancelReport(t, reports)
 	assert.Equal(t, true, report["cancelled"])
@@ -126,7 +126,7 @@ func TestTheLinkOwnsTheConnection(t *testing.T) {
 		}
 	}))
 	shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
-	link := &fakeLink{grant: useLease(t, true).Install("", "", agentlease.Now().Add(time.Minute))}
+	link := &fakeLink{grant: useLease(t, true).Install("", "", "1", agentlease.Now().Add(time.Minute))}
 	client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Millisecond, time.Millisecond)}
 	client.SetPrimaryLink(link)
 	authenticated := make(chan struct{}, 4)
@@ -163,7 +163,7 @@ func TestAQueuedMessageStaysWithItsConnection(t *testing.T) {
 		_ = readUntilError(conn)
 	}))
 	shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
-	link := &fakeLink{grant: useLease(t, true).Install("", "", agentlease.Now().Add(time.Minute))}
+	link := &fakeLink{grant: useLease(t, true).Install("", "", "1", agentlease.Now().Add(time.Minute))}
 	client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Hour, time.Hour)} // a reconnect that is not asked for waits
 	client.SetPrimaryLink(link)
 	authenticated := make(chan struct{}, 4)
@@ -209,7 +209,7 @@ func TestAMessageThatWasReadIsHandled(t *testing.T) {
 				_ = readUntilError(conn)
 			}))
 			shrinkKeepalive(t, time.Minute, time.Minute, time.Millisecond)
-			link := &fakeLink{grant: useLease(t, true).Install("", "", agentlease.Now().Add(time.Minute))}
+			link := &fakeLink{grant: useLease(t, true).Install("", "", "1", agentlease.Now().Add(time.Minute))}
 			client := &WebsocketClient{connectBackoff: newAuthBackoff(time.Hour, time.Hour)}
 			client.SetPrimaryLink(link)
 			release := make(chan struct{})

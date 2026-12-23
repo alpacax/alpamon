@@ -69,7 +69,7 @@ func TestSessionCarriesTheLeaseOnlyToTheServer(t *testing.T) {
 				assert.False(t, strings.HasPrefix(field, "Alpacon-"), "an unprotected agent sent %s", field)
 			}
 
-			useLease(t, true).Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+			useLease(t, true).Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 			require.NoError(t, send())
 			protected := <-hits
 			if name == "get" || name == "post" || name == "upload" {
@@ -100,7 +100,7 @@ func TestReporterKeepsItsRetriesWhileThereIsNoGrant(t *testing.T) {
 		t.Fatal("the report did not wait for a grant")
 	case <-time.After(100 * time.Millisecond):
 	}
-	lease.Install("", "", agentlease.Now().Add(time.Minute))
+	lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	<-done
 	assert.EqualValues(t, 1, *hits)
 	assert.Zero(t, queueSize())

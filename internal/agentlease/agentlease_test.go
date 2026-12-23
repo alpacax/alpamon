@@ -43,7 +43,7 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 			waited <- grant
 		}()
 		synctest.Wait()
-		first := lease.Install("vector", "id.secret", Now().Add(10*time.Second))
+		first := lease.Install("vector", "id.secret", "1", Now().Add(10*time.Second))
 		assert.Same(t, first, <-waited)
 		shared := http.Header{"Origin": {"server"}}
 		assert.Equal(t, http.Header{
@@ -66,11 +66,11 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 func TestEndRunsEachCallbackOnce(t *testing.T) {
 	var lease Lease
 	lease.Protect()
-	first := lease.Install("vector", "one", Now().Add(time.Hour))
+	first := lease.Install("vector", "one", "1", Now().Add(time.Hour))
 	var ended, forgotten, late int
 	first.OnEnd(func() { ended++ })
 	first.OnEnd(func() { forgotten++ })()
-	second := lease.Install("vector", "two", Now().Add(time.Hour))
+	second := lease.Install("vector", "two", "1", Now().Add(time.Hour))
 	assert.Equal(t, 1, ended, "a new grant ends the previous one")
 	assert.Zero(t, forgotten)
 	first.OnEnd(func() { late++ })
@@ -102,7 +102,7 @@ func TestADeadlineRunsWhileTheMachineIsSuspended(t *testing.T) {
 		var lease Lease
 		lease.Protect()
 		sent := Now()
-		grant := lease.Install("vector", "id.secret", sent.Add(30*time.Second))
+		grant := lease.Install("vector", "id.secret", "1", sent.Add(30*time.Second))
 		time.Sleep(time.Second)
 		away = 28 * time.Second
 		assert.True(t, grant.Live())
@@ -115,11 +115,11 @@ func TestADeadlineRunsWhileTheMachineIsSuspended(t *testing.T) {
 		assert.True(t, sent.Add(30*time.Second).Passed(), "a reply after the suspension is late too")
 
 		// Where the system does not tell, the wall clock does.
-		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant = lease.Install("vector", "id.secret", "1", Now().Add(30*time.Second))
 		grant.deadline.wall = grant.deadline.wall.Add(-time.Hour)
 		assert.False(t, grant.Live())
 		// A wall clock that was set back gives no more time.
-		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant = lease.Install("vector", "id.secret", "1", Now().Add(30*time.Second))
 		grant.deadline.wall = grant.deadline.wall.Add(time.Hour)
 		assert.True(t, grant.Live())
 		time.Sleep(30 * time.Second)
