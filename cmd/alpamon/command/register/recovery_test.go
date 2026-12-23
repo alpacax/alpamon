@@ -89,7 +89,11 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	// Detection is stubbed rather than pinning platform: an explicit value is
 	// validated against the running host's OS, which would fail off-linux.
 	platform = ""
-	detectPlatformFn = func() (string, error) { return "debian", nil }
+	detected := "debian"
+	if runtime.GOOS == "darwin" {
+		detected = "darwin" // a second run in one test validates what the first one detected
+	}
+	detectPlatformFn = func() (string, error) { return detected, nil }
 	caCert = ""
 	sslVerify = true
 	force = false

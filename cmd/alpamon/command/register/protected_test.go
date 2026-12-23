@@ -287,7 +287,9 @@ func TestAWorkspaceWithoutInstallationKeysRegistersAsBefore(t *testing.T) {
 	})
 	tags = map[string]string{"env": "prod"}
 	require.NoError(t, runRegister(testCmd(), nil))
-	assert.Equal(t, `{"name":"test-server","platform":"debian","tags":{"env":"prod"}}`, body)
+	detected, err := detectPlatformFn()
+	require.NoError(t, err)
+	assert.Equal(t, `{"name":"test-server","platform":"`+detected+`","tags":{"env":"prod"}}`, body)
 	assert.Equal(t, `token="test-token"`, authorization)
 	// An older server has no error code for the unknown route, and ignores this.
 	for name, value := range headers {
