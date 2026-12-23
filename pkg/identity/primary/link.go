@@ -90,11 +90,17 @@ func (l *link) admit(message admitted, deadline agentlease.Instant, install func
 	return true
 }
 
-// write sends data by the deadline, if the link may still speak. before runs
-// just ahead of the write, under the same check.
+// write sends data by the deadline, if the link may still speak. It never runs
+// past the grant, because the renewal and the end of the link wait for it. before
+// runs just ahead of the write, under the same check.
 func (l *link) write(data any, deadline agentlease.Instant, before func()) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.grant != nil {
+		l.renewing.Lock()
+		deadline = agentlease.Earlier(deadline, l.deadline)
+		l.renewing.Unlock()
+	}
 	if l.retired() || (l.grant != nil && !l.grant.Live()) || deadline.Passed() {
 		return errRetired
 	}

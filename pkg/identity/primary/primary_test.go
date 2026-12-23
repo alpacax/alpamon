@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -801,4 +802,43 @@ func TestSlowWorkDoesNotDelayIdentityMessages(t *testing.T) {
 	for i := 1; i < 20; i++ {
 		assert.JSONEq(t, fmt.Sprintf(`{"query":"command","data":{"number":%d}}`, i), <-work)
 	}
+}
+
+// A write that hangs must not keep what was opened under the grant alive.
+func TestAStuckWriteEndsWithTheGrant(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		<-t.Context().Done() // reads nothing
+	}))
+	t.Cleanup(server.Close)
+	conn, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	const issued = time.Second
+	lease, current, sent := &agentlease.Lease{}, newLink(conn), agentlease.Now()
+	var grant *agentlease.Grant
+	require.True(t, current.admit(admitted{}, sent.Add(issued), func() *agentlease.Grant {
+		grant = lease.Install("", "", sent.Add(issued))
+		return grant
+	}))
+	written := make(chan error, 1)
+	go func() {
+		written <- current.write(strings.Repeat("x", 64<<20), agentlease.Now().Add(writeLimit), nil)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		if err := current.renew(issued, sent, admissionLimit); err != nil {
+			current.retire(false)
+		}
+	}()
+	select {
+	case <-grant.Done():
+	case <-time.After(3 * issued):
+		t.Error("the children of the grant are still open")
+		current.retire(false)
+	}
+	require.Error(t, <-written)
 }
