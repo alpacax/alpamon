@@ -16,6 +16,7 @@ import (
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/alpacax/alpamon/v2/internal/fileinstall"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/signing"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -23,6 +24,12 @@ import (
 
 // capabilityFileExec names the verified file lane: commands with shell "file".
 const capabilityFileExec = "file_exec"
+
+// capabilityInstallFile names the subcommand /usr/bin/alpamon install-file.
+const capabilityInstallFile = "install_file"
+
+// installFileAvailable is replaced in tests, which run without root.
+var installFileAvailable = fileinstall.Available
 
 var planStepCanSetIdentity = func() bool { return os.Getuid() == 0 && os.Geteuid() == 0 && platformPlanStepPrivileges() }
 
@@ -44,6 +51,9 @@ func agentCapabilities() []string {
 	capabilities := []string{}
 	if fileExecCompiled {
 		capabilities = append(capabilities, capabilityFileExec)
+	}
+	if installFileAvailable() {
+		capabilities = append(capabilities, capabilityInstallFile)
 	}
 	capabilities = append(capabilities, capabilityWorkSessionControl)
 	if planStepConfigured() {
