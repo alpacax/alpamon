@@ -20,6 +20,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -31,7 +32,8 @@ import (
 func protectInstallation(ctx context.Context, store *identity.Store, settings *config.Settings) (bool, error) {
 	handoff, found, err := store.PendingHandoff(ctx, settings.ID)
 	if errors.Is(err, identity.ErrReplaced) {
-		return false, fmt.Errorf("%s is out of date; put the current one back or register this server again: %w", settings.ConfigPath, err)
+		return false, fmt.Errorf("%s is from before this host took over another server in Alpacon (%w). Put the current file back and start Alpamon again, "+
+			"or register this host as a new server: alpamon register --force --url %s --token <token>", settings.ConfigPath, err, settings.ServerURL)
 	}
 	if err != nil {
 		return false, err
@@ -69,6 +71,15 @@ func saveCredentials(path string, handoff identity.Handoff) error {
 		return err
 	}
 	return migrate.WriteConfAtomic(path, body, info.Mode().Perm())
+}
+
+// startupExitCode keeps the service from restarting into a failure that only an
+// operator can clear.
+func startupExitCode(err error) int {
+	if errors.Is(err, identity.ErrReplaced) {
+		return utils.ConfigErrorExitCode
+	}
+	return utils.StartupExitCode(err)
 }
 
 // adopt moves the credential of an approved claim from the store to the

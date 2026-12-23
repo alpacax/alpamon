@@ -147,8 +147,8 @@ func runAgent(ready chan<- struct{}) {
 			finishDaemon(func() bool { _ = os.Remove(pidFilePath); return false }, installation, nil)
 			return
 		}
-		reportInstallationError(err)
-		os.Exit(1)
+		log.Error().Err(err).Msg("Alpamon cannot start with this configuration.")
+		os.Exit(startupExitCode(err))
 	}
 
 	// Create global worker pool for the entire application using config settings

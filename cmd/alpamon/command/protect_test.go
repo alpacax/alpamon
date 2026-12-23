@@ -19,6 +19,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -198,11 +199,15 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 	}
 	admit(t, store, second)
 	agentlease.Agent = &agentlease.Lease{}
-	restored := &config.Settings{ConfigPath: settings.ConfigPath, ID: source, Key: "old-key"}
+	restored := &config.Settings{ServerURL: "https://alpacon.example.com", ConfigPath: settings.ConfigPath, ID: source, Key: "old-key"}
 	_, err := protectInstallation(t.Context(), store, restored)
 	require.ErrorIs(t, err, identity.ErrReplaced)
 	assert.ErrorContains(t, err, second)
+	assert.ErrorContains(t, err, "Put the current file back")
+	assert.ErrorContains(t, err, "alpamon register --force --url https://alpacon.example.com --token <token>")
 	assert.Equal(t, source, restored.ID)
+	assert.Equal(t, utils.ConfigErrorExitCode, startupExitCode(err), "a restart cannot help")
+	assert.Equal(t, 1, startupExitCode(errors.New("another failure")))
 
 	// Until the last credential is saved, any older configuration gets it.
 	secret := handOff(t, store, second, third)
@@ -244,6 +249,51 @@ func TestASavedCredentialIsNotSavedAgain(t *testing.T) {
 			assert.True(t, protected)
 			assert.True(t, settings.Key == "newer-key", "an old credential replaced a newer one")
 		})
+	}
+}
+
+// Without an installation key the configuration alone says which server this is,
+// also an older one that a backup or a configuration tool put back.
+func TestARestoredConfigurationStartsWithoutAKey(t *testing.T) {
+	headers := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Clone()
+		if conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil); err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(server.Close)
+	first, second := uuid.NewString(), uuid.NewString()
+	store, settings := protectFixture(t, first)
+	for _, saved := range []struct{ name, id, key string }{
+		{"registered", first, "first-key"},
+		{"new credential", first, "second-key"},
+		{"new server", second, "third-key"},
+		{"older server", first, "second-key"},
+		{"older credential", first, "first-key"},
+	} {
+		conf := "[server]\nurl = " + server.URL + "\nid = " + saved.id + "\nkey = " + saved.key + "\n"
+		require.NoError(t, os.WriteFile(settings.ConfigPath, []byte(conf), 0o600))
+		current := config.LoadConfig([]string{settings.ConfigPath}, "/ws/servers/backhaul/", "/ws/servers/control/")
+		require.Equal(t, saved.id, current.ID)
+		config.InitSettings(current)
+		before := current
+		protected, err := protectInstallation(t.Context(), store, &current)
+		require.NoError(t, err, saved.name)
+		assert.False(t, protected, saved.name)
+		assert.Equal(t, before, current, saved.name)
+		after, err := os.ReadFile(settings.ConfigPath)
+		require.NoError(t, err)
+		assert.Equal(t, conf, string(after), "%s: the agent changed the configuration", saved.name)
+
+		client := runner.NewWebsocketClient(nil, nil, nil)
+		require.NoError(t, client.Connect(t.Context()), saved.name)
+		client.Close()
+		header := <-headers
+		assert.Equal(t, `id="`+saved.id+`", key="`+saved.key+`"`, header.Get("Authorization"), saved.name)
+		for name := range header {
+			assert.False(t, strings.HasPrefix(name, "Alpacon-"), "%s: %s was sent", saved.name, name)
+		}
 	}
 }
 
