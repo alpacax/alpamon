@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/gorilla/websocket"
@@ -353,12 +354,12 @@ func (cc *ControlClient) handleMessage(message []byte, waitForEffects bool) {
 		Type string `json:"type"`
 	}
 	kindErr := json.Unmarshal(ctrlMsg.Data, &kind)
-	if grant := cc.grant.Load(); !meantForAgent(grant, message, "data", kind.Type, "") || !grant.Live() {
+	if grant := cc.grant.Load(); !meantForAgent(grant, message, "data", protocol.Preview(kind.Type), "") || !grant.Live() {
 		return // Alpacon sends a safety action again, to the next connection
 	}
 	if kindErr == nil && isWorkSessionControl(kind.Type) {
 		if cc.workSessions == nil {
-			log.Warn().Str("type", kind.Type).Msg("Work session control is not available")
+			log.Warn().Str("type", protocol.Preview(kind.Type)).Msg("Work session control is not available")
 			return
 		}
 		if waitForEffects {

@@ -846,3 +846,78 @@ func TestAnOversizedCommandIDIsIgnored(t *testing.T) {
 	client.command(strings.Repeat("x", maxCommandID+1), nil, nil)
 	assert.Equal(t, true, receiveCancelReport(t, client.reports)["success"], "as before without protection")
 }
+
+func TestAnOversizedControlIDIsIgnored(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Logger
+	t.Cleanup(func() { log.Logger = previous })
+	log.Logger = zerolog.New(&logs)
+	lease := useLease(t, true)
+	server, journal := &fakeControlServer{}, &memJournal{}
+	socket, control := boundControl(admitted(lease, connectionA, "1"), server, journal)
+	with := func(frame []byte, field, value string) []byte {
+		var message struct {
+			Query string         `json:"query"`
+			Data  map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(frame, &message))
+		message.Data[field] = value
+		frame, err := json.Marshal(message)
+		require.NoError(t, err)
+		return frame
+	}
+	long := strings.Repeat("x", maxCommandID+1)
+	oversized := [][]byte{
+		with(pauseFrame(t, 1), "transition_id", long), with(resumeFrame(t, 2), "transition_id", long),
+		with(endFrame(t, 3), "transition_id", long), with(stopFrame(t, 1), "action_id", long),
+		with(pauseFrame(t, 1), "action_id", strings.Repeat("y", 1<<20)),
+	}
+	for _, frame := range oversized {
+		socket.HandleMessage(meantFor(t, frame, "data", "1", connectionA))
+	}
+	socket.HandleMessage(meantFor(t, with(pauseFrame(t, 1), "type", strings.Repeat("z", 1<<20)), "data", "1", connectionB))
+	assert.Zero(t, server.resultCount())
+	assert.Zero(t, control.total())
+	assert.Empty(t, socket.workSessions.sessions)
+	assert.Empty(t, socket.workSessions.receipts)
+	assert.Contains(t, logs.String(), "zzz")
+	assert.Less(t, logs.Len(), 8<<10)
+
+	socket.HandleMessage(meantFor(t, with(pauseFrame(t, 1), "transition_id", long[1:]), "data", "1", connectionA))
+	assert.Equal(t, controlResultConfirmed, server.lastResult(t).Result)
+
+	useLease(t, false)
+	unprotected := &ControlClient{workSessions: newTestRegistry(server)}
+	unprotected.HandleMessage(oversized[0])
+	assert.Equal(t, 2, server.resultCount(), "as before without protection")
+	assert.Equal(t, long, server.lastResult(t).TransitionID)
+}
+
+func TestARepeatOfACancelledCommandGetsNoAnswer(t *testing.T) {
+	grant := admitted(useLease(t, true), connectionA, "1")
+	journal := &memJournal{}
+	dispatcher := &cancelTestDispatcher{started: make(chan struct{}), block: true}
+	client := newBoundClient(t, grant, journal, dispatcher)
+	cancel := func(id string) {
+		client.commandRequestHandler(meantFor(t, []byte(`{"query":"cancel","command":{"id":"`+id+`"}}`), "command", "1", connectionA))
+	}
+	client.command("cancelled", "1", connectionA)
+	receive(t, dispatcher.started, "the start")
+	cancel("cancelled")
+	assert.Equal(t, true, receiveCancelReport(t, client.reports)["cancelled"])
+	answered := client.sent()
+
+	journal.breakDown(true)
+	client.command("cancelled", "1", connectionA)
+	assert.Equal(t, answered, client.sent(), "the journal failed")
+	cancel("early")
+	client.command("early", "1", connectionA)
+	assert.Equal(t, false, receiveCancelReport(t, client.reports)["success"], "a command that was never answered still is")
+
+	answered = client.sent()
+	grant.End()
+	admitted(agentlease.Agent, connectionB, "1")
+	client.command("cancelled", "1", connectionA)
+	assert.Equal(t, answered, client.sent(), "the connection ended")
+	assert.EqualValues(t, 1, dispatcher.calls.Load())
+}

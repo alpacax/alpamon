@@ -1131,6 +1131,11 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 	if msg.Type == workSessionStopProcesses {
 		msg.TransitionID = ""
 	}
+	// A protected agent keeps the IDs with the result, in memory and in the journal.
+	if agentlease.Agent.Protected() && max(len(msg.TransitionID), len(msg.ActionID)) > maxCommandID {
+		log.Warn().Str("type", msg.Type).Str("work_session_id", msg.WorkSessionID).Msg("Ignored a work session control with an oversized ID.")
+		return nil
+	}
 	r.mu.Lock()
 	posted, answered := r.answerRecordedLocked(msg)
 	r.mu.Unlock()

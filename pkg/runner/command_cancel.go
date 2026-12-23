@@ -84,11 +84,13 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	return e != nil && e.Value.(recentCommand).cancelled
 }
 
-// known reports whether this process has the command, or has finished it lately.
+// known reports whether this process has the command, or has lately finished it or
+// ended it on a cancel. A cancel that came before its command does not count.
 func (c *commandCancellations) known(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.active[id]) > 0 || c.finished[id] != nil
+	recent := c.recent[id]
+	return len(c.active[id]) > 0 || c.finished[id] != nil || recent != nil && recent.Value.(recentCommand).effective
 }
 
 func (c *commandCancellations) cancel(id string) {
