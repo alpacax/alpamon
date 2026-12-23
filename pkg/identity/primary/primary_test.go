@@ -3,6 +3,7 @@ package primary
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"slices"
@@ -227,6 +228,10 @@ func TestRefusalsAreFollowed(t *testing.T) {
 		{"shortest wait", testRefusal{status: 503, code: "identity_authority_unavailable", retryAfter: retryAfter(5)}, seconds(5.5), false},
 		{"wait out of range", testRefusal{status: 503, code: "identity_authority_unavailable", retryAfter: retryAfter(3600)}, seconds(132), false},
 		{"unreadable wait", testRefusal{status: 503, code: "identity_authority_unavailable", retryAfter: "soon"}, seconds(132), false},
+		{"primary wait", testRefusal{status: 409, code: "identity_wait", seconds: 45}, seconds(49.5), false},
+		{"longest primary wait", testRefusal{status: 409, code: "identity_wait", seconds: 120}, seconds(132), false},
+		{"primary wait out of range", testRefusal{status: 409, code: "identity_wait", seconds: 121}, seconds(132), false},
+		{"primary wait without seconds", testRefusal{status: 409, code: "identity_wait"}, seconds(132), false},
 		{"unavailable", testRefusal{status: 503, code: "identity_authority_unavailable"}, nil, true},
 		{"credential refused", testRefusal{status: 401}, nil, true},
 		{"unknown conflict", testRefusal{status: 409, code: "something_new"}, nil, true},
@@ -250,6 +255,64 @@ func TestRefusalsAreFollowed(t *testing.T) {
 			assert.Equal(t, []string{owner, owner}, alpacon.attempts(), "each attempt carries its own proof")
 		})
 	}
+}
+
+// The agent slows down to one attempt an hour while its credential is refused. A
+// proof is good for one attempt, so its refusal says nothing about the credential.
+func TestARefusedProofIsNotARefusedCredential(t *testing.T) {
+	path, owner := newInstallation(t)
+	alpacon := newTestAlpacon(t, owner)
+	spent := &testRefusal{status: 401, code: "invalid_agent_credential"}
+	alpacon.setRefusals(spent, spent, &testRefusal{status: 401})
+	agent := startAgent(t, alpacon, path)
+	agent.admitted(nil)
+	require.Len(t, agent.failures(), 3)
+	for _, err := range agent.failures() {
+		_, counted := errors.AsType[*runner.HandshakeError](err)
+		assert.False(t, counted, "%v", err)
+		assert.ErrorContains(t, err, "HTTP 401")
+	}
+
+	_, err := agent.runtime.requestChallenge(t.Context(), testWorkspace, "connect", random32(base64.RawURLEncoding), map[string]string{"Authorization": "revoked"})
+	refusal, counted := errors.AsType[*runner.HandshakeError](err)
+	require.True(t, counted, "%v", err)
+	assert.Equal(t, http.StatusUnauthorized, refusal.StatusCode)
+}
+
+func TestAClaimSurvivesAWait(t *testing.T) {
+	path, owner := newInstallation(t)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	candidate, err := store.ProposeCandidate(t.Context(), testServer, uuid.NewString())
+	require.NoError(t, err)
+	claim := &testClaim{id: uuid.NewString(), state: "pending", refusals: []testRefusal{
+		{status: 409, code: "identity_wait", seconds: 100}, {status: 409, code: "identity_wait", seconds: 5}, {status: 503}, {status: 401},
+	}}
+	require.NoError(t, store.SetCase(t.Context(), testServer, claim.id))
+	require.NoError(t, store.Close())
+	alpacon := newTestAlpacon(t, owner)
+	alpacon.claims[candidate.PublicKey] = claim
+	agent := startAgent(t, alpacon, path)
+	require.Eventually(t, func() bool { return len(agent.waited()) >= 5 }, 5*time.Second, time.Millisecond)
+	assert.Equal(t, seconds(110, 120, 240, 480, 900), agent.waited()[:5], "the longer of the interval and the wait")
+	binding, err := agent.store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.Equal(t, claim.id, binding.CaseID)
+	require.NotNil(t, binding.Candidate)
+	assert.Equal(t, candidate.PublicKey, binding.Candidate.PublicKey)
+	assert.Empty(t, alpacon.attempts())
+}
+
+// An unknown claim is not a refused credential either.
+func TestAMissingClaimIsNotARefusedCredential(t *testing.T) {
+	path, owner := newInstallation(t)
+	alpacon := newTestAlpacon(t, owner)
+	alpacon.setRefusals(&testRefusal{status: 409, code: "agent_identity_unbound"})
+	agent := startAgent(t, alpacon, path)
+	agent.admitted(nil)
+	require.Len(t, agent.failures(), 1)
+	_, counted := errors.AsType[*runner.HandshakeError](agent.failures()[0])
+	assert.False(t, counted)
 }
 
 func TestEndedIdentitiesStopReconnecting(t *testing.T) {

@@ -12,7 +12,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-var errRetired = errors.New("the connection has been retired")
+var (
+	errRetired      = errors.New("the connection has been retired")
+	errProofRefused = errors.New("the identity proof was refused")
+)
 
 // link is one socket. Once retired it writes nothing, whatever still holds it.
 type link struct {

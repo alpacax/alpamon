@@ -62,13 +62,18 @@ type HandshakeError struct {
 	Err        error
 }
 
-func newHandshakeError(resp *http.Response, err error) *HandshakeError {
+// NewHandshakeError reads what a refusal names. The header wins over the body.
+func NewHandshakeError(resp *http.Response, err error) *HandshakeError {
 	refusal := &HandshakeError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"), Err: err}
 	var body struct {
-		Code string `json:"code"`
+		Code       string          `json:"code"`
+		RetryAfter json.RawMessage `json:"retry_after_seconds"`
 	}
 	if resp.Body != nil && json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&body) == nil {
 		refusal.Code = body.Code
+		if refusal.RetryAfter == "" {
+			refusal.RetryAfter = string(body.RetryAfter)
+		}
 	}
 	return refusal
 }
@@ -136,7 +141,7 @@ func dialWebsocket(ctx context.Context, url string, header http.Header) (*websoc
 		if resp == nil {
 			return nil, err
 		}
-		return nil, newHandshakeError(resp, err)
+		return nil, NewHandshakeError(resp, err)
 	}
 
 	return conn, nil

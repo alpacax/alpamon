@@ -57,21 +57,10 @@ func (r *Runtime) post(ctx context.Context, path string, headers map[string]stri
 		return nil, utils.HostOnlyURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	reply, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
-		refusal := &runner.HandshakeError{
-			StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"),
-			Err: errors.New("identity request refused"),
-		}
-		if fields, err := parseMembers(reply); err == nil {
-			refusal.Code, _ = fields.text("code")
-		}
-		return nil, refusal
+		return nil, runner.NewHandshakeError(resp, errors.New("identity request refused"))
 	}
-	return reply, nil
+	return io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
 }
 
 func (r *Runtime) requestChallenge(ctx context.Context, workspace, purpose, clientNonce string, headers map[string]string) (challenge, error) {

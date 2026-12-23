@@ -41,6 +41,7 @@ func (r *Runtime) claimAfter(ctx context.Context, refusal error) error {
 // the first poll waits for its interval too.
 func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 	last := ""
+	var asked time.Duration // the wait that the last refusal named
 	for attempt := 0; ; attempt++ {
 		if delayed || attempt > 0 {
 			step := attempt
@@ -48,7 +49,8 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 				step--
 			}
 			interval := claimIntervals[min(step, len(claimIntervals)-1)]
-			if err := r.sleep(ctx, time.Duration(float64(interval)*(0.8+0.4*r.random()))); err != nil {
+			wait := max(time.Duration(float64(interval)*(0.8+0.4*r.random())), r.later(asked))
+			if err := r.sleep(ctx, wait); err != nil {
 				return err
 			}
 		}
@@ -70,8 +72,10 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 				return halt(ctx) // the restart is under way
 			}
 		}
+		asked = 0
 		if err != nil {
 			refusal, refused := errors.AsType[*runner.HandshakeError](err)
+			_, asked = classify(err)
 			switch {
 			case ctx.Err() != nil:
 				return ctx.Err()
@@ -83,7 +87,7 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 					return err // the connection was refused, so do not hurry back
 				}
 				return nil
-			case refused && refusal.StatusCode == http.StatusConflict:
+			case refused && refusal.StatusCode == http.StatusConflict && refusal.Code == "clone_identity_changed":
 				// More than one installation proved this key. The next probe gets a new one.
 				if err := r.config.Store.DropClaim(ctx, r.config.ServerID); err != nil {
 					return err
@@ -91,6 +95,9 @@ func (r *Runtime) waitForClaim(ctx context.Context, delayed bool) error {
 				return r.sleep(ctx, r.later(defaultWait))
 			case binding.CaseID == "" && !delayed:
 				r.discover = true
+				if asked > 0 {
+					return r.sleep(ctx, r.later(asked))
+				}
 				return err // it is not known that there is a claim
 			}
 			log.Debug().Err(err).Msg("Failed to read the state of the claim.")

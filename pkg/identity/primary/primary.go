@@ -112,7 +112,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 		if binding.CaseID != "" || (binding.Candidate != nil && r.discover) {
 			r.discover = false
 			if err := r.waitForClaim(ctx, false); err != nil {
-				return nil, err
+				return nil, withoutStatus(err)
 			}
 			continue
 		}
@@ -127,7 +127,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 		case actionWait:
 			err = r.sleep(ctx, r.later(wait))
 		case actionClaim:
-			err = r.claimAfter(ctx, err)
+			err = withoutStatus(r.claimAfter(ctx, err))
 		case actionNextKey:
 			refused++
 			if refused < len(binding.Keys) {
@@ -140,7 +140,7 @@ func (r *Runtime) Dial(ctx context.Context, url string, header http.Header, dial
 			if binding.Candidate != nil {
 				claimed := r.claimAfter(ctx, err)
 				if refusal, ok := errors.AsType[*runner.HandshakeError](claimed); !ok || refusal.StatusCode != http.StatusNotFound {
-					err = claimed
+					err = withoutStatus(claimed)
 					break
 				}
 			}
@@ -178,6 +178,10 @@ func (r *Runtime) connect(ctx context.Context, binding identity.Binding, key ide
 	dialCtx, cancel := context.WithDeadline(ctx, sent.Add(admissionLimit))
 	conn, err := dial(dialCtx, url, header)
 	cancel()
+	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok && refusal.StatusCode == http.StatusUnauthorized {
+		// The credential just got a challenge, so it is the proof that was refused.
+		return nil, fmt.Errorf("%w: %w", errProofRefused, withoutStatus(err))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +447,9 @@ func classify(err error) (action, time.Duration) {
 	}
 	switch refusal.StatusCode {
 	case http.StatusConflict:
+		if refusal.Code == "identity_wait" {
+			return actionWait, parseWait(refusal.RetryAfter)
+		}
 		if refusal.Code == "agent_clone_pending" || refusal.Code == "agent_identity_unbound" {
 			return actionClaim, 0
 		}
@@ -470,9 +477,18 @@ func parseWait(text string) time.Duration {
 	return wait
 }
 
+// withoutStatus keeps the text of a refusal that says nothing about the
+// credential, so that the reconnect backoff does not count it as one that does.
+func withoutStatus(err error) error {
+	if refusal, ok := errors.AsType[*runner.HandshakeError](err); ok {
+		return fmt.Errorf("%w (HTTP %d)", refusal.Err, refusal.StatusCode)
+	}
+	return err
+}
+
 func isUnauthorized(err error) bool {
 	refusal, ok := errors.AsType[*runner.HandshakeError](err)
-	return ok && slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden}, refusal.StatusCode)
+	return errors.Is(err, errProofRefused) || ok && slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden}, refusal.StatusCode)
 }
 
 // halt blocks until ctx ends.

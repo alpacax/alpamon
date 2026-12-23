@@ -40,8 +40,22 @@ type testRefusal struct {
 	status     int
 	code       string
 	retryAfter string
+	seconds    int // sent in the body
 	closeCode  int
 	closeText  string
+}
+
+func (f testRefusal) write(w http.ResponseWriter) {
+	if f.retryAfter != "" {
+		w.Header().Set("Retry-After", f.retryAfter)
+	}
+	body := map[string]any{"code": f.code}
+	if f.seconds != 0 {
+		body["retry_after_seconds"] = f.seconds
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(f.status)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 // testAlpacon checks every proof as the server does, admits one connection at a
@@ -79,6 +93,7 @@ type testClaim struct {
 	secrets           []string
 	loseReply         bool
 	conflict          bool
+	refusals          []testRefusal // answered before the state
 }
 
 type testSocket struct {
@@ -120,9 +135,7 @@ func random32(encoding *base64.Encoding) string {
 }
 
 func refuseJSON(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"code": code})
+	testRefusal{status: status, code: code}.write(w)
 }
 
 func (s *testAlpacon) serveChallenge(w http.ResponseWriter, r *http.Request) {
@@ -221,10 +234,7 @@ func (s *testAlpacon) serveConnect(w http.ResponseWriter, r *http.Request) {
 		refusal = &testRefusal{status: http.StatusForbidden, code: "agent_lease_required"}
 	}
 	if refusal != nil && refusal.status != 0 {
-		if refusal.retryAfter != "" {
-			w.Header().Set("Retry-After", refusal.retryAfter)
-		}
-		refuseJSON(w, refusal.status, refusal.code)
+		refusal.write(w)
 		return
 	}
 	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -355,6 +365,12 @@ func (s *testAlpacon) serveClaim(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	s.statusPath = append(s.statusPath, r.URL.Path)
 	claim := s.claims[issued.key]
+	if len(claim.refusals) > 0 {
+		next := claim.refusals[0]
+		claim.refusals = claim.refusals[1:]
+		next.write(w)
+		return
+	}
 	reply := map[string]string{"state": claim.state}
 	switch id := r.PathValue("claim"); {
 	case claim.conflict:
@@ -537,11 +553,7 @@ func testDial(ctx context.Context, url string, header http.Header) (*websocket.C
 	if err == nil || resp == nil {
 		return conn, err
 	}
-	refusal := &runner.HandshakeError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After"), Err: err}
-	var body struct{ Code string }
-	_ = json.NewDecoder(resp.Body).Decode(&body)
-	refusal.Code = body.Code
-	return nil, refusal
+	return nil, runner.NewHandshakeError(resp, err)
 }
 
 func (a *testAgent) run(ctx context.Context) {
