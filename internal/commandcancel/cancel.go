@@ -72,11 +72,11 @@ func (s *State) RecordTermination(survivors []int, err error) {
 }
 
 // Effective reports whether execution acted on the server's cancellation
-// request, also when the end of the command is unconfirmed.
+// request, also when it left survivors that no signal reached.
 func (s *State) Effective() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cancelled || s.unconfirmed
+	return s.cancelled || len(s.survivors) > 0
 }
 
 func (s *State) AddSurvivors(pids []int) {

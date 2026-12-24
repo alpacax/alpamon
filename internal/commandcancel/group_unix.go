@@ -96,6 +96,10 @@ func matchingProcesses(matches func(int) (bool, error)) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	// An unmounted /proc reads as an empty directory.
+	if !slices.Contains(pids, int32(os.Getpid())) {
+		return nil, errors.New("process list is incomplete: it lacks this process")
+	}
 	var alive []int
 	var errs []error
 	for _, pid := range pids {

@@ -131,6 +131,26 @@ func TestTerminateSessionSignalsOnlyTheLeadersGroupOfAnUnlistedSession(t *testin
 	assertRuns(t, member)
 }
 
+// An unmounted /proc is an empty directory: it opens, and lists no process.
+func TestTerminationTreatsAnEmptyProcessListAsFailed(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		terminate func(int, time.Duration) ([]int, bool, error)
+	}{
+		{name: "group", terminate: TerminateGroup},
+		{name: "session", terminate: TerminateSession},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			leader, _ := startSession(t)
+			t.Setenv("HOST_PROC", t.TempDir())
+			survivors, signalled, err := tt.terminate(leader, 50*time.Millisecond)
+			assert.ErrorIs(t, err, ErrEndUnconfirmed)
+			assert.True(t, signalled)
+			assert.Equal(t, []int{leader}, survivors)
+		})
+	}
+}
+
 func TestTerminateSessionSendsNothingWithoutAListOrAHeldLeader(t *testing.T) {
 	leader, member := startSession(t)
 	failProcessList(t)

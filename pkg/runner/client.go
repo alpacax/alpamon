@@ -819,6 +819,10 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		)
 
 		if wc.cancellations.wasCancelled(msg.Command.ID) {
+			if wc.cancellations.mayStillRun(msg.Command.ID) {
+				log.Debug().Str("command_id", msg.Command.ID).Msg("Ignored a duplicate of a cancelled command that may still run.")
+				return outcomeContinue
+			}
 			payload := protocol.NewCommandResponse(false, "Command cancelled before execution", 0, 1)
 			payload.Cancelled = true
 			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, msg.Command.ID), payload, 11, time.Time{})

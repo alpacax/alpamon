@@ -16,10 +16,11 @@ const (
 )
 
 type recentCommand struct {
-	id        string
-	cancelled bool
-	effective bool
-	expires   time.Time
+	id          string
+	cancelled   bool
+	effective   bool
+	unconfirmed bool // a run was cancelled and may not have ended
+	expires     time.Time
 }
 
 type commandCancellations struct {
@@ -46,12 +47,13 @@ func (c *commandCancellations) remember(id string, cancelled bool, now time.Time
 	if c.recent == nil {
 		c.recent = make(map[string]*list.Element)
 	}
-	effective := false
+	entry := recentCommand{id: id}
 	if e := c.recent[id]; e != nil {
-		effective = e.Value.(recentCommand).effective
+		entry = e.Value.(recentCommand)
 		c.order.Remove(e)
 	}
-	c.recent[id] = c.order.PushBack(recentCommand{id: id, cancelled: cancelled, effective: effective, expires: now.Add(cancelledCommandTTL)})
+	entry.cancelled, entry.expires = cancelled, now.Add(cancelledCommandTTL)
+	c.recent[id] = c.order.PushBack(entry)
 	c.prune(now)
 }
 
@@ -80,6 +82,15 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	c.prune(time.Now())
 	e := c.recent[id]
 	return e != nil && e.Value.(recentCommand).cancelled
+}
+
+// mayStillRun reports whether a delivery of id is active or was cancelled
+// without a confirmed end. A duplicate must then not report that it ended.
+func (c *commandCancellations) mayStillRun(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.recent[id]
+	return len(c.active[id]) > 0 || e != nil && e.Value.(recentCommand).unconfirmed
 }
 
 func (c *commandCancellations) cancel(id string) {
@@ -118,6 +129,7 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 		if e := c.recent[id]; e != nil {
 			entry := e.Value.(recentCommand)
 			entry.effective = true
+			entry.unconfirmed = entry.unconfirmed || !cancelled
 			e.Value = entry
 		}
 	}
