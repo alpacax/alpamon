@@ -626,6 +626,8 @@ def parse(arguments):
 def main(arguments=None):
     options = parse(arguments)
     handle_stop_signals(interrupt)
+    # It would make Docker pull, build and run for another architecture than the server's.
+    os.environ.pop("DOCKER_DEFAULT_PLATFORM", None)
     try:
         if options.command == "fixture":
             fixture(options)

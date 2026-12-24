@@ -10,7 +10,7 @@ on:
         type: string
         required: false
       prefix:
-        description: Path under apt/ and yum/
+        description: Path under apt/ and yum/ (the test repository has only stable)
         type: string
         default: stable
       key-url:
@@ -52,8 +52,8 @@ jobs:
           matrix=.github/scripts/client_matrix.py
           args=(--prefix "$PREFIX" --older-version "$OLDER_VERSION" --logs "$RUNNER_TEMP/logs")
           if [[ -z "$URL" ]]; then
-            if [[ -n "$KEY_URL$KEY_SHA256" ]]; then
-              echo '::error::A key file needs a repository URL'
+            if [[ -n "$KEY_URL$KEY_SHA256" || "$PREFIX" != stable ]]; then
+              echo '::error::A key file or another prefix needs a repository URL'
               exit 1
             fi
             python3 "$matrix" fixture --out "$RUNNER_TEMP/fixture"

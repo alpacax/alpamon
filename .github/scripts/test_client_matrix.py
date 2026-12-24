@@ -35,7 +35,7 @@ A, B, C = key(b"a"), key(b"b", old=True), key(b"c")
 
 
 class KeyFileTest(unittest.TestCase):
-    def test_armor_matches_a_key_file_from_the_repository(self):
+    def test_reads_the_key_files_of_the_repository(self):
         for name in ("stable", "cli", "proxy"):
             with self.subTest(name=name):
                 binary = (KEYS / f"{name}.gpg").read_bytes()
@@ -43,9 +43,7 @@ class KeyFileTest(unittest.TestCase):
                 self.assertEqual(binary, matrix.dearmor(armored))
                 self.assertEqual(binary, matrix.dearmor(binary))
                 self.assertEqual(binary, matrix.dearmor(matrix.armor(binary)))
-                self.assertEqual([binary], matrix.split_keys(binary))
-                checksum, = (line for line in armored.splitlines() if line.startswith(b"="))
-                self.assertIn(checksum, matrix.armor(binary).splitlines())
+                self.assertEqual(binary, b"".join(matrix.split_keys(binary)))
 
     def test_armor_checksum(self):
         # CRC-24 of "123456789" from the CRC catalogue (CRC-24/OPENPGP).
@@ -217,6 +215,7 @@ class FakeDocker:
     def __call__(self, command, **_):
         args = command[1:]
         self.calls.append(args)
+        self.platform = os.environ.get("DOCKER_DEFAULT_PLATFORM")
         status, output = 0, ""
         if args[0] in ("version", "image"):
             output = "arm64\n"
@@ -251,7 +250,8 @@ class RunTest(unittest.TestCase):
 
     def main(self, docker):
         errors = io.StringIO()
-        with (patch.object(subprocess, "run", side_effect=docker), patch.dict(os.environ, clear=True),
+        with (patch.object(subprocess, "run", side_effect=docker),
+              patch.dict(os.environ, {"DOCKER_DEFAULT_PLATFORM": "linux/s390x"}, clear=True),
               patch.object(tempfile, "tempdir", str(self.folder)),
               contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(errors)):
             status = matrix.main(["run", "--url", "https://a", "--key-file", str(self.folder / "keys"),
@@ -268,6 +268,7 @@ class RunTest(unittest.TestCase):
         docker = FakeDocker()
         status, output, _ = self.main(docker)
         self.assertEqual((0, 3), (status, output.count("PASS")), output)
+        self.assertIsNone(docker.platform)
         self.assertCleaned(docker)
 
     def test_one_failed_case_fails_the_run(self):

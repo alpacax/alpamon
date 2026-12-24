@@ -153,7 +153,7 @@ step() {
 }
 
 run_case() {
-  local newest older versions
+  local newest older pattern versions
   report_client
   fetch_key
   add_repository
@@ -168,7 +168,10 @@ run_case() {
   newest=$(sed -n 1p <<< "$versions")
   older=$(sed -n 2p <<< "$versions")
   if [[ -n "$OLDER_VERSION" ]]; then
-    older=$(grep -Ex -- "${OLDER_VERSION//./[.]}(-[0-9]+)?" <<< "$versions" | head -n1 || true)
+    # The other characters of a version have no meaning in a pattern.
+    pattern=${OLDER_VERSION//./[.]}
+    pattern=${pattern//+/[+]}
+    older=$(grep -Ex -- "$pattern(-[0-9]+)?" <<< "$versions" | head -n1 || true)
   fi
   report "requested $OLDER_VERSION"
   report "newest $newest"
