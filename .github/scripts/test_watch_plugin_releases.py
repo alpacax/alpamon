@@ -113,6 +113,15 @@ class WatchPluginReleasesTest(unittest.TestCase):
             self.assertEqual(1, self.output.getvalue().count(f"maintainer must rerun https://example.org/{channel}"))
         self.dispatch.assert_not_called()
 
+    def test_failed_probes_while_a_newer_version_is_incomplete(self):
+        self.debs("power", "1.10.0", "1.9.0", arm64="1.9.0")
+        self.runs = [{"display_title": "Mirror power v1.9.0", "head_branch": "v2.12.0",
+                      "status": "completed", "conclusion": "failure", "html_url": "https://example.org/run"}]
+        self.assertEqual(1, watch.watch_releases(NOW))
+        self.assertIn("Waiting for the remaining power packages for v1.10.0", self.output.getvalue())
+        self.assertIn("maintainer must rerun https://example.org/run", self.output.getvalue())
+        self.dispatch.assert_not_called()
+
     def test_successful_rerun_clears_failure(self):
         run = {"display_title": "Mirror dns v1.9.0", "head_branch": "v2.12.0",
                "status": "completed", "conclusion": "failure", "html_url": "https://example.org/run"}

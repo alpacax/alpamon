@@ -160,17 +160,16 @@ def watch_plugin(channel, config):
     latest = newest_stable(deb_versions(f"{source}/any", config))
     current = newest_stable(deb_versions(f"{PUBLIC}/apt/{config.prefix}", config))
     print(f"{channel}: Packagecloud {latest}, mirror {current}")
-    if latest and latest == current:
-        return f"v{latest}"
+    mirrored_tag = f"v{current}" if current else None
     if not latest or (current and version_key(latest) <= version_key(current)):
-        return
+        return mirrored_tag
 
     # Match Snapshot.release before requesting approval, even when uploads arrive out of order.
     if latest not in deb_versions(f"{source}/any", config, "arm64") or (
         not config.deb_only and not all(rpm_uploaded(source, config, arch, latest) for arch in ARCHES.values())
     ):
         print(f"Waiting for the remaining {channel} packages for v{latest}")
-        return
+        return mirrored_tag
     request_mirror(channel, f"v{latest}")
 
 
@@ -186,7 +185,7 @@ def watch_releases(now):
                 mirrored_tag = watch_plugin(channel, config)
             else:
                 continue
-            # Publication precedes the install probes. Check their outcome even when the indexes agree.
+            # Publication precedes the install probes. Check their outcome until a newer version is requested.
             if mirrored_tag:
                 if runs is None:
                     runs = mirror_runs()
