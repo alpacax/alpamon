@@ -553,7 +553,8 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 20
-    continue-on-error: ${{ matrix.best-effort }}
+    # The repository plugin needs nginx, which the default Amazon Linux 2 repositories lack.
+    continue-on-error: ${{ matrix.best-effort || needs.mirror-packages.outputs.channel == 'repository' && startsWith(matrix.image, 'amazonlinux:2@') }}
     strategy:
       fail-fast: false
       matrix:
