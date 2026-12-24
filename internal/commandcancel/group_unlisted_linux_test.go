@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -76,17 +77,23 @@ func TestTerminateGroupSendsNothingToAnEmptyGroup(t *testing.T) {
 }
 
 // startSession starts a session leader and a member in a group of its own, both
-// sleeping, and returns their PIDs.
+// sleeping, and returns their PIDs. The member is not this process's child, so
+// its PID can be reused: only a pidfd is kept to end it.
 func startSession(t *testing.T) (leader, member int) {
 	t.Helper()
+	if !PinnedSignalsHeld() {
+		t.Skip("this kernel has no pidfd")
+	}
 	cmd := exec.Command("perl", "-e", `if (fork() == 0) { setpgrp(0, 0); exec "sleep", "30" } exec "sleep", "30"`)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	require.NoError(t, cmd.Start())
 	leader = cmd.Process.Pid
 	HoldLeader(leader)
+	memberFD := -1
 	t.Cleanup(func() {
-		if member != 0 {
-			_ = syscall.Kill(member, syscall.SIGKILL)
+		if memberFD >= 0 {
+			_ = linuxPidfd.send(memberFD, syscall.SIGKILL)
+			_ = linuxPidfd.close(memberFD)
 		}
 		_ = cmd.Process.Kill()
 		_ = ReapLeader(leader, cmd.Wait)
@@ -97,13 +104,28 @@ func startSession(t *testing.T) (leader, member int) {
 			return false
 		}
 		other := members[0] + members[1] - leader
-		if pgid, err := syscall.Getpgid(other); err != nil || pgid != other {
+		fd, err := linuxPidfd.open(other)
+		if err != nil {
 			return false
 		}
-		member = other
+		// Checked after the open, so the pidfd holds the process that was checked.
+		if !sessionMemberOf(leader, other, other, systemPinnedSignalOps()) || !isChildOf(other, leader) {
+			_ = linuxPidfd.close(fd)
+			return false
+		}
+		member, memberFD = other, fd
 		return true
 	}, 5*time.Second, 20*time.Millisecond, "the member creates its own group")
 	return leader, member
+}
+
+func isChildOf(pid, parent int) bool {
+	p, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return false
+	}
+	ppid, err := p.Ppid()
+	return err == nil && int(ppid) == parent
 }
 
 func assertRuns(t *testing.T, pid int) {

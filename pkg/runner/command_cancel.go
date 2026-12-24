@@ -16,11 +16,11 @@ const (
 )
 
 type recentCommand struct {
-	id          string
-	cancelled   bool
-	effective   bool
-	unconfirmed bool // a run was cancelled and may not have ended
-	expires     time.Time
+	id        string
+	cancelled bool
+	effective bool
+	survivors bool // a cancelled run left processes that may still run
+	expires   time.Time
 }
 
 type commandCancellations struct {
@@ -84,13 +84,13 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	return e != nil && e.Value.(recentCommand).cancelled
 }
 
-// mayStillRun reports whether a delivery of id is active or was cancelled
-// without a confirmed end. A duplicate must then not report that it ended.
+// mayStillRun reports whether a delivery of id is active or left survivors when
+// it was cancelled. A duplicate would report none, so it must not report then.
 func (c *commandCancellations) mayStillRun(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.recent[id]
-	return len(c.active[id]) > 0 || e != nil && e.Value.(recentCommand).unconfirmed
+	return len(c.active[id]) > 0 || e != nil && e.Value.(recentCommand).survivors
 }
 
 func (c *commandCancellations) cancel(id string) {
@@ -129,7 +129,7 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 		if e := c.recent[id]; e != nil {
 			entry := e.Value.(recentCommand)
 			entry.effective = true
-			entry.unconfirmed = entry.unconfirmed || !cancelled
+			entry.survivors = entry.survivors || len(survivors) > 0
 			e.Value = entry
 		}
 	}

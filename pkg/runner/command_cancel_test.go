@@ -178,13 +178,15 @@ func TestCancelQueuedCommandAndReportSurvivors(t *testing.T) {
 	assert.Equal(t, int32(1), d.calls.Load())
 }
 
-func TestDuplicateOfAnUnconfirmedCancelNeitherRunsNorReports(t *testing.T) {
+func TestDuplicateOfACancelWithSurvivorsNeitherRunsNorReports(t *testing.T) {
 	for _, tt := range []struct {
-		name string
-		err  error
+		name      string
+		err       error
+		signalled bool
 	}{
 		{name: "end unconfirmed", err: commandcancel.ErrEndUnconfirmed},
 		{name: "survivors that no signal reached"},
+		{name: "survivors of a signal", signalled: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// The dispatcher returns no error, so nothing says that the cancel was acted on.
@@ -202,12 +204,19 @@ func TestDuplicateOfAnUnconfirmedCancelNeitherRunsNorReports(t *testing.T) {
 			wc.cancellations.mu.Lock()
 			for state := range wc.cancellations.active["left"] {
 				state.RecordTermination([]int{987}, tt.err)
+				if tt.signalled {
+					state.Observe()
+				}
 			}
 			wc.cancellations.mu.Unlock()
 			close(d.hold)
 			report := receiveCancelReport(t, reports)
-			assert.NotContains(t, report, "cancelled", "a duplicate must not report while the first run is active")
-			assert.Equal(t, []any{float64(987)}, report["survivors"])
+			assert.Equal(t, []any{float64(987)}, report["survivors"], "a duplicate must not report while the first run is active")
+			if tt.signalled {
+				assert.Equal(t, true, report["cancelled"])
+			} else {
+				assert.NotContains(t, report, "cancelled")
+			}
 
 			// Also after another cancel. The invalid command shows that nothing was sent before it.
 			wc.commandRequestHandler([]byte(`{"query":"cancel","command":{"id":"left"}}`))
