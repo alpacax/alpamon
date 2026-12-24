@@ -5,7 +5,8 @@
   client_matrix.py run (--url URL | --dir DIR) --key-file FILE [--prefix stable]
       Install from the repository on every target. DIR is served over HTTP.
 
-The repository holds apt/<prefix> and yum/<prefix>/<arch>, as packages.alpacax.com does. Needs Docker and Python 3.
+The repository holds apt/<prefix> and yum/<prefix>/<arch>, as packages.alpacax.com does. Needs Docker, curl and
+Python 3.11 or later.
 
 Cases, each in a fresh container:
   trusted      The key file as given: install the newest version, then an older one.
@@ -20,6 +21,7 @@ a signature by the next key itself, run against a repository that key signed (fi
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -32,16 +34,17 @@ import subprocess
 import sys
 import tempfile
 import threading
-from urllib.request import urlopen
 import uuid
+
+from mirror_packages import ARCHES, fetch, verify_digest
 
 
 SCRIPTS = Path(__file__).resolve().parent
 TOOLS_IMAGE = "alpamon-client-matrix-tools"
 RELEASES = "https://github.com/alpacax/alpamon/releases/download"
 FIXTURE_VERSIONS = ("2.12.0", "2.11.3")
-ARCHES = {"amd64": "x86_64", "arm64": "aarch64"}
 CASE_TIMEOUT = 600
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,7 @@ JUDGED_CASES = ("trusted", "second-key", "untrusted")
 
 
 class MatrixError(Exception):
-    """The run cannot give an answer for any target."""
+    """A failure whose message is enough for the user."""
 
 
 # --- Key files ---
@@ -96,11 +99,16 @@ ARMOR = re.compile(rb"-----BEGIN PGP PUBLIC KEY BLOCK-----\r?\n(.*?)-----END PGP
 
 def dearmor(data):
     """Return the binary key packets of an armored or binary key file."""
+    # The file is served to the containers and stays readable on the host while the matrix runs.
+    if b"PRIVATE KEY BLOCK" in data:
+        raise MatrixError("The key file holds a private key")
     blocks = ARMOR.findall(data)
     if not blocks:
         if data.lstrip().startswith(b"-----BEGIN"):
             raise MatrixError("The key file is armored but holds no public key block")
         return data
+    if not ARMOR.sub(b"", data).isascii():
+        raise MatrixError("The key file holds binary data next to an armored key")
     decoded = b""
     for block in blocks:
         # Armor headers end at the first blank line. The checksum line starts with "=".
@@ -124,7 +132,7 @@ def armor(data):
 
 
 def packets(data):
-    """Yield (tag, start, end) for each OpenPGP packet."""
+    """Yield (tag, start) for each OpenPGP packet."""
     position = 0
     while position < len(data):
         start, header = position, data[position]
@@ -152,21 +160,23 @@ def packets(data):
         position += size + length
         if position > len(data):
             raise MatrixError("The key file is truncated")
-        yield tag, start, position
+        yield tag, start
 
 
 def split_keys(data):
     """Split binary key packets into one byte string per primary key, unchanged."""
-    starts = [start for tag, start, _ in packets(data) if tag == 6]
+    found = list(packets(data))
+    if any(tag in (5, 7) for tag, _ in found):
+        raise MatrixError("The key file holds a private key")
+    starts = [start for tag, start in found if tag == 6]
     if not starts or starts[0] != 0:
         raise MatrixError("The key file does not start with a public key")
     return [data[start:end] for start, end in zip(starts, starts[1:] + [len(data)])]
 
 
-def case_key_files(given, signer, spare):
+def case_key_files(given, keys, signer, spare):
     """Return {case: (binary, armored)}. The given bytes are used as they are where the form matches."""
-    binary = dearmor(given)
-    keys = split_keys(binary)
+    binary = b"".join(keys)
     others = keys[:signer] + keys[signer + 1:] or [spare]
     second = b"".join([others[0], keys[signer], *others[1:]])
     untrusted = b"".join(others)
@@ -227,7 +237,7 @@ def judge(target, case, output):
     if not newest or installed != newest or seen.get("install") != "exit=0":
         return False, f"expected to install {newest or 'a version'}, got {installed or 'nothing'}"
     if not older or older == newest:
-        return False, "the repository has no older version to pin"
+        return False, f"the repository has no {seen.get('requested') or 'version'} older than {newest}"
     if pinned != older or seen.get("pin") != "exit=0":
         return False, f"expected to pin {older}, got {pinned or 'nothing'}"
     # Packages spell a prerelease 1.0.0~rc.1, and the binary reports 1.0.0-rc.1.
@@ -238,49 +248,44 @@ def judge(target, case, output):
 
 # --- Docker ---
 
-def docker(*args, **options):
-    return subprocess.run(["docker", *map(str, args)], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          errors="replace", **options)
+def docker(*args, stderr=subprocess.STDOUT, **options):
+    # In its own session, Ctrl-C does not reach the CLI. The daemon would still finish creating the container that an
+    # interrupted "docker run" asked for, after the cleanup looked for it.
+    return subprocess.run(["docker", *args], text=True, errors="replace", stdout=subprocess.PIPE, stderr=stderr,
+                          start_new_session=True, **options)
 
 
 def docker_checked(*args, **options):
-    result = docker(*args, **options)
-    if result.returncode:
-        raise MatrixError(f"docker {args[0]} failed:\n{result.stdout.strip()}")
-    return result.stdout.strip()
-
-
-def docker_value(*args):
     """Return stdout alone: the CLI can succeed and still warn on stderr."""
-    result = subprocess.run(["docker", *args], capture_output=True, text=True)
+    result = docker(*args, stderr=subprocess.PIPE, **options)
     if result.returncode:
-        raise MatrixError(f"docker {args[0]} failed:\n{result.stderr.strip()}")
+        raise MatrixError(f"docker {args[0]} failed:\n{(result.stdout + result.stderr).strip()}")
     return result.stdout.strip()
 
 
-def platform_image(image, arch):
+def cached_arch(image):
+    return docker("image", "inspect", "--format", "{{.Architecture}}", image, stderr=subprocess.PIPE).stdout.strip()
+
+
+def native_digest(image, arch):
+    for manifest in json.loads(docker_checked("manifest", "inspect", image)).get("manifests", []):
+        if (manifest["platform"]["os"], manifest["platform"]["architecture"]) == ("linux", arch):
+            return f"{re.sub(r'(:[^:/@]+)?@.*', '', image)}@{manifest['digest']}"
+    raise MatrixError(f"{image} has no linux/{arch} image")
+
+
+def native_image(image, arch):
     """Return a name for the image that runs natively.
 
     Docker's classic image store holds one architecture per digest. With another one cached under the pinned digest,
     "docker run" emulates it, and "--platform" fails with "cannot overwrite digest". Only then is the registry asked
     for the digest of the native image, because each lookup counts toward its rate limit.
     """
-    cached = subprocess.run(["docker", "image", "inspect", "--format", "{{.Architecture}}", image],
-                            capture_output=True, text=True)
-    if cached.returncode or cached.stdout.strip() == arch:
-        return image
-    for manifest in json.loads(docker_value("manifest", "inspect", image))["manifests"]:
-        if (manifest["platform"]["os"], manifest["platform"]["architecture"]) == ("linux", arch):
-            return f"{re.sub(r'(:[^:/@]+)?@.*', '', image)}@{manifest['digest']}"
-    raise MatrixError(f"{image} has no linux/{arch} image")
+    return image if cached_arch(image) in ("", arch) else native_digest(image, arch)
 
 
 def build_tools():
     docker_checked("build", "-q", "-t", TOOLS_IMAGE, "-", input=(SCRIPTS / "client_matrix_tools.Dockerfile").read_text())
-
-
-def user():
-    return f"{os.getuid()}:{os.getgid()}"
 
 
 # --- Fixture ---
@@ -319,30 +324,21 @@ done
 
 
 def make_keys(out, names, algorithm="rsa4096", then=""):
-    docker_checked("run", "--rm", "--user", user(), "-e", "HOME=/tmp", "-e", f"NAMES={' '.join(names)}",
-                   "-e", f"ALGORITHM={algorithm}", "-e", f"SIGNER={names[0]}", "-v", f"{out}:/out",
-                   TOOLS_IMAGE, "bash", "-c", MAKE_KEYS + then)
+    docker_checked("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+                   "-e", f"NAMES={' '.join(names)}", "-e", f"ALGORITHM={algorithm}", "-e", f"SIGNER={names[0]}",
+                   "-v", f"{out}:/out", TOOLS_IMAGE, "bash", "-c", MAKE_KEYS + then)
 
 
-def fetch(url):
-    with urlopen(url, timeout=60) as response:
-        return response.read()
-
-
-def download_release(repo, version):
-    base = f"{RELEASES}/v{version}"
-    listed = fetch(f"{base}/alpamon-{version}-checksums.sha256").decode()
+def download_release(out, version):
+    base, repo = f"{RELEASES}/v{version}", out / "repo"
+    listed = fetch(f"{base}/alpamon-{version}-checksums.sha256", out / f"{version}.sha256").read_text()
     checksums = {name: digest for digest, name in (line.split() for line in listed.splitlines() if line)}
     wanted = {}
     for arch, rpm_arch in ARCHES.items():
         wanted[f"alpamon_{version}_linux_{arch}.deb"] = repo / "apt/stable/pool"
         wanted[f"alpamon-{version}-1.linux.{arch}.rpm"] = repo / "yum/stable" / rpm_arch
     for name, folder in wanted.items():
-        data = fetch(f"{base}/{name}")
-        if hashlib.sha256(data).hexdigest() != checksums.get(name):
-            raise MatrixError(f"{name} does not match the release checksums")
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / name).write_bytes(data)
+        verify_digest(fetch(f"{base}/{name}", folder / name), checksums.get(name), "sha256")
 
 
 def fixture(options):
@@ -352,12 +348,11 @@ def fixture(options):
     out.mkdir(parents=True, exist_ok=True)
     build_tools()
     with ThreadPoolExecutor() as pool:
-        list(pool.map(lambda version: download_release(out / "repo", version), options.versions))
+        list(pool.map(lambda version: download_release(out, version), FIXTURE_VERSIONS))
     other = "next" if options.sign_with == "current" else "current"
     # The private keys exist only inside this container.
     make_keys(out, [options.sign_with, other], options.algorithm, BUILD_REPOSITORY)
     keys = b"".join((out / f"{name}.gpg").read_bytes() for name in ("current", "next"))
-    (out / "keys.gpg").write_bytes(keys)
     (out / "keys.asc").write_bytes(armor(keys))
     print(f"Repository: {out / 'repo'}\nKey file: {out / 'keys.asc'}")
 
@@ -372,10 +367,31 @@ curl -fsSL --retry 10 --retry-delay 1 --retry-connrefused "$BASE/apt/$PREFIX/dis
 curl -fsSL "$BASE/yum/$PREFIX/$ARCH/repodata/repomd.xml" -o repomd.xml
 curl -fsSL "$BASE/yum/$PREFIX/$ARCH/repodata/repomd.xml.asc" -o repomd.xml.asc
 for (( i = 0; i < COUNT; i++ )); do
-  ! gpgv --keyring "/work/split/$i.gpg" InRelease 2>/dev/null >&2 || echo "apt $i"
-  ! gpgv --keyring "/work/split/$i.gpg" repomd.xml.asc repomd.xml 2>/dev/null >&2 || echo "yum $i"
+  ! gpgv --keyring "/srv/work/split/$i.gpg" InRelease 2>/dev/null >&2 || echo "apt $i"
+  ! gpgv --keyring "/srv/work/split/$i.gpg" repomd.xml.asc repomd.xml 2>/dev/null >&2 || echo "yum $i"
 done
 """
+
+
+@contextmanager
+def held_stop_signals():
+    """Deliver an interrupt only after the block, where the cleanup knows everything that the block created."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
+
+def handle_stop_signals(handler):
+    for number in STOP_SIGNALS:
+        signal.signal(number, handler)
+
+
+def interrupt(_number, _frame):
+    """Raise once: a second interrupt would cut the cleanup short."""
+    handle_stop_signals(signal.SIG_IGN)
+    raise KeyboardInterrupt
 
 
 class Matrix:
@@ -387,7 +403,7 @@ class Matrix:
         self.lines = []
         self.pins = {}
         self.cancelled = threading.Event()
-        self.arch = docker_value("version", "--format", "{{.Server.Arch}}")
+        self.arch = docker_checked("version", "--format", "{{.Server.Arch}}")
         if self.arch not in ARCHES:
             raise MatrixError(f"alpamon has no packages for {self.arch}")
 
@@ -399,15 +415,17 @@ class Matrix:
 
     def start(self):
         build_tools()
-        docker_checked("network", "create", self.id)
-        mounts = ["-v", f"{self.work}:/srv/work:ro", "-v", f"{self.work}:/work:ro"]
+        mounts = ["-v", f"{self.work}:/srv/work:ro"]
         if self.options.dir:
             mounts += ["-v", f"{self.options.dir.resolve()}:/srv/repo:ro"]
-        docker_checked("run", "-d", "--name", f"{self.id}-repo", "--network", self.id, "--network-alias", "repo",
-                       *mounts, TOOLS_IMAGE, "python3", "-m", "http.server", "80", "--directory", "/srv")
+        with held_stop_signals():
+            docker_checked("network", "create", self.id)
+            docker_checked("run", "-d", "--name", f"{self.id}-repo", "--network", self.id, "--network-alias", "repo",
+                           *mounts, TOOLS_IMAGE, "python3", "-m", "http.server", "80", "--directory", "/srv")
 
     def remove_containers(self):
-        names = docker_value("ps", "-aq", "--filter", f"name={self.id}").split()
+        # A failure here must not hide the error that led to the cleanup, nor stop the rest of it.
+        names = docker("ps", "-aq", "--filter", f"name={self.id}", stderr=subprocess.PIPE).stdout.split()
         if names:
             docker("rm", "-f", *names)
 
@@ -442,10 +460,29 @@ class Matrix:
             print("The key file holds one key, so second-key and untrusted use a throwaway key as the other one.")
         folder = self.work / "keys"
         folder.mkdir()
-        for case, (binary, armored) in case_key_files(given, signer, spare).items():
+        for case, (binary, armored) in case_key_files(given, keys, signer, spare).items():
             for suffix, data in (("gpg", binary), ("asc", armored)):
                 (folder / f"{case}.{suffix}").write_bytes(data)
                 self.pins[case, suffix] = hashlib.sha256(data).hexdigest()
+
+    def pull(self, image):
+        """Pull ahead of "docker run", which the cleanup cannot stop before its container exists."""
+        if cached_arch(image):
+            return
+        with subprocess.Popen(["docker", "pull", "-q", image], text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, start_new_session=True) as process:
+            output = "stopped"
+            for _ in range(CASE_TIMEOUT):
+                if self.cancelled.is_set():
+                    break
+                try:
+                    output, _ = process.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+            process.kill()
+        if process.returncode:
+            raise MatrixError(f"docker pull failed:\n{output.strip()}")
 
     def container(self, name, target, image, mode, env, *flags):
         args = ["run", *flags, "--name", name, "--network", self.id, "--entrypoint", "/bin/bash",
@@ -459,8 +496,7 @@ class Matrix:
             return result.returncode, result.stdout
         except subprocess.TimeoutExpired as expired:
             docker("rm", "-f", name)
-            output = expired.stdout or b""
-            output = output if isinstance(output, str) else output.decode(errors="replace")
+            output = (expired.stdout or b"").decode(errors="replace")
             return 124, f"{output}\nTimed out after {CASE_TIMEOUT} seconds\n"
 
     def run_target(self, name):
@@ -468,7 +504,8 @@ class Matrix:
         cases = JUDGED_CASES + (("gpgkey-only",) if target.family == "suse" else ())
         prepared, image = f"{self.id}-{name}-prepare", f"{self.id}:{name}"
         try:
-            base = platform_image(target.image, self.arch)
+            base = native_image(target.image, self.arch)
+            self.pull(base)
             status, output = self.container(prepared, target, base, "prepare", {})
         except MatrixError as error:
             status, output = 1, str(error)
@@ -493,6 +530,8 @@ class Matrix:
                    "KEY_URL": f"http://repo/work/keys/{key_case}.{suffix}", "KEY_SHA256": self.pins[key_case, suffix]}
             _, output = self.container(f"{self.id}-{name}-{case}", target, image, "case", env, "--rm")
             (self.logs / f"{name}-{case}.log").write_text(output)
+            if self.cancelled.is_set():
+                return False
             ok, reason = judge(target, key_case, output)
             if case == "trusted":
                 self.say("INFO", name, "client", facts(output).get("client", "unknown"))
@@ -516,11 +555,12 @@ class Matrix:
             self.start()
             self.write_keys()
             with ThreadPoolExecutor(self.options.parallel) as pool:
-                futures = [pool.submit(self.run_target, name) for name in self.options.target]
+                futures = []
                 try:
+                    with held_stop_signals():
+                        futures += [pool.submit(self.run_target, name) for name in self.options.target]
                     return all([future.result() for future in futures])
                 except BaseException:
-                    signal.signal(signal.SIGINT, signal.SIG_IGN)
                     self.cancelled.set()
                     for future in futures:
                         future.cancel()
@@ -529,7 +569,7 @@ class Matrix:
                         self.remove_containers()
                     raise
         finally:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            handle_stop_signals(signal.SIG_IGN)
             self.stop()
 
 
@@ -555,7 +595,6 @@ def parse(arguments):
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("fixture", help="build a signed test repository")
     build.add_argument("--out", type=Path, required=True)
-    build.add_argument("--versions", nargs="+", default=FIXTURE_VERSIONS)
     build.add_argument("--sign-with", choices=("current", "next"), default="current")
     build.add_argument("--algorithm", default="rsa4096", help="gpg key algorithm (default: rsa4096)")
     check = commands.add_parser("run", help="run the matrix")
@@ -586,7 +625,7 @@ def parse(arguments):
 
 def main(arguments=None):
     options = parse(arguments)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    handle_stop_signals(interrupt)
     try:
         if options.command == "fixture":
             fixture(options)

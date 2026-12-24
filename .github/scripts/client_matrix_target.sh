@@ -57,7 +57,7 @@ installed_version() {
     # shellcheck disable=SC2016
     dpkg-query -W -f='${db:Status-Status} ${Version}' alpamon 2>/dev/null | sed -n 's/^installed //p'
   else
-    rpm -q --qf '%{VERSION}-%{RELEASE}' alpamon 2>/dev/null || true
+    rpm -q --qf '%{VERSION}-%{RELEASE}' alpamon 2>/dev/null
   fi | grep -v 'not installed' || true
 }
 
@@ -104,21 +104,19 @@ refresh() {
       apt-get update -o Dir::Etc::sourcelist=sources.list.d/alpacax_alpamon_any.list -o Dir::Etc::sourceparts=- \
         -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any
       ;;
-    rpm) yum -y --disablerepo='*' --enablerepo=alpamon --setopt=alpamon.skip_if_unavailable=false makecache ;;
+    rpm) yum -y --setopt=alpamon.skip_if_unavailable=false makecache ;;
     suse) zypper --non-interactive refresh alpamon ;;
   esac
 }
 
-# Newest first, from our repository only.
+# Newest first.
 list_versions() {
   case "$FAMILY" in
     apt)
-      apt-cache madison alpamon | awk -F'|' -v origin="$BASE/apt/$PREFIX" '
-        {gsub(/^ +/, "", $3); split($3, source, " "); sub(/\/$/, "", source[1])}
-        source[1] == origin {gsub(/ /, "", $2); print $2}'
+      apt-cache madison alpamon | awk -F'|' '{gsub(/ /, "", $2); print $2}'
       ;;
     rpm)
-      yum -y --disablerepo='*' --enablerepo=alpamon list --showduplicates alpamon |
+      yum -y list --showduplicates alpamon |
         awk '$1 ~ /^alpamon[.]/ {sub(/^[0-9]+:/, "", $2); print $2}'
       ;;
     suse)
@@ -172,6 +170,7 @@ run_case() {
   if [[ -n "$OLDER_VERSION" ]]; then
     older=$(grep -Ex -- "${OLDER_VERSION//./[.]}(-[0-9]+)?" <<< "$versions" | head -n1 || true)
   fi
+  report "requested $OLDER_VERSION"
   report "newest $newest"
   report "older $older"
   step install install_newest || true
