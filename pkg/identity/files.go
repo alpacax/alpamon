@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/alpacax/alpamon/v2/internal/filemark"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -72,19 +73,14 @@ func readProtected(root *os.Root, name string, limit int) ([]byte, error) {
 	return data, errors.Join(err, file.Close())
 }
 
-// fileMark tells a file from its copies. It stays as long as the file does, also when
-// the agent, its host or its container starts again. It is empty when it cannot be read.
-func fileMark(root *os.Root, name string) string {
+// fileMark returns the filemark of a protected file.
+func fileMark(root *os.Root, name string) (string, error) {
 	file, err := root.Open(name)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	defer func() { _ = file.Close() }()
-	inode, seconds, nanoseconds, err := readFileMark(file)
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%d %d.%09d", inode, seconds, nanoseconds)
+	mark, err := filemark.Read(file)
+	return mark, errors.Join(err, file.Close())
 }
 
 func writeProtected(root *os.Root, name string, data []byte) error {

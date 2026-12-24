@@ -278,7 +278,7 @@ func (s *Store) NewRecoveryKey(ctx context.Context, serverID string, host Finger
 	}
 	evidence, err := s.saveEvidence(record, host.Evidence)
 	if err != nil {
-		return err
+		return errors.Join(err, s.purge(ctx))
 	}
 	if err := s.client.IdentityRecord.UpdateOneID(record).SetHostEvidence(evidence).Exec(ctx); err != nil {
 		return fmt.Errorf("save the host of the recovery key: %w", err)

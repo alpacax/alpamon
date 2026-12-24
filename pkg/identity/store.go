@@ -328,12 +328,16 @@ func (s *Store) SealRegistration(ctx context.Context, id string, registration Re
 				return Attempt{}, errors.New("another registration in this workspace is pending")
 			}
 		}
+		evidence, err := s.saveEvidence(row.ID, registration.Fingerprint.Evidence)
+		if err != nil {
+			return Attempt{}, err
+		}
 		if existing == nil {
 			if err := s.writeChecksummed(row.ID+".body", body); err != nil {
 				return Attempt{}, err
 			}
 		}
-		row, err = s.markSealed(ctx, row, body, registration)
+		row, err = s.markSealed(ctx, row, body, registration.WorkspaceID, evidence)
 		if err != nil {
 			return Attempt{}, err
 		}
@@ -551,18 +555,14 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Regi
 	}, nil
 }
 
-func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte, registration Registration) (*ent.IdentityRecord, error) {
-	evidence, err := s.saveEvidence(row.ID, registration.Fingerprint.Evidence)
-	if err != nil {
-		return nil, err
-	}
+func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte, workspaceID, evidence string) (*ent.IdentityRecord, error) {
 	if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		return nil, fmt.Errorf("sync registration body: %w", err)
 	}
 	digest := sha256.Sum256(body)
 	update := row.Update().SetState(identityrecord.StateSealed).SetBodyDigest(digest[:]).SetHostEvidence(evidence)
-	if registration.WorkspaceID != "" {
-		update.SetWorkspaceID(registration.WorkspaceID)
+	if workspaceID != "" {
+		update.SetWorkspaceID(workspaceID)
 	}
 	result, err := update.Save(ctx)
 	if err != nil {
@@ -670,7 +670,7 @@ func (s *Store) recoverRecord(ctx context.Context, row *ent.IdentityRecord) erro
 	defer clear(body)
 	if row.State == identityrecord.StatePrepared && body != nil {
 		// Without its workspace the attempt was never sent, so it is not pending.
-		_, err = s.markSealed(ctx, row, body, Registration{})
+		_, err = s.markSealed(ctx, row, body, "", "")
 	}
 	return err
 }

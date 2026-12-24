@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/filemark"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -178,6 +179,68 @@ func TestACopyOfTheFilesIsAnotherInstallation(t *testing.T) {
 			require.NoError(t, store.Close())
 		})
 	}
+}
+
+func marksAs(t *testing.T, mark string, err error) {
+	t.Helper()
+	previous := filemark.Read
+	t.Cleanup(func() { filemark.Read = previous })
+	filemark.Read = func(*os.File) (string, error) { return mark, err }
+}
+
+// An update between the registration and the first connection can add the time.
+func TestAMarkThatGetsATimeStaysTheSame(t *testing.T) {
+	store, _ := emptyStore(t)
+	marksAs(t, "7", nil)
+	attempt, err := store.NewRegistration(t.Context())
+	require.NoError(t, err)
+	registration := testRegistration
+	registration.WorkspaceID = testWorkspace
+	registration.Fingerprint.Firmware = fingerprintDigest(nil, "test", []byte("a"))
+	_, err = store.SealRegistration(t.Context(), attempt.ID, registration)
+	require.NoError(t, err)
+	for mark, same := range map[string]bool{"7": true, "7 5.000000001": true, "8": false, "8 5.000000001": false} {
+		marksAs(t, mark, nil)
+		pending, found, err := store.PendingRegistration(t.Context(), testWorkspace)
+		require.NoError(t, err)
+		require.True(t, found)
+		got, _ := SameInstallation(pending.Fingerprint, registration.Fingerprint)
+		assert.Equal(t, same, got, mark)
+	}
+}
+
+// Without a mark this host could not connect later, so it gets no key to register or
+// recover with.
+func TestNoKeyIsSavedWithoutAMark(t *testing.T) {
+	store, path := boundStore(t)
+	attempt, err := store.NewRegistration(t.Context())
+	require.NoError(t, err)
+	registration := testRegistration
+	registration.WorkspaceID = testWorkspace
+	readable := filemark.Read
+	marksAs(t, "", os.ErrPermission)
+	_, err = store.SealRegistration(t.Context(), attempt.ID, registration)
+	require.ErrorIs(t, err, os.ErrPermission)
+	files := func() int {
+		entries, err := os.ReadDir(filepath.Join(filepath.Dir(path), materialDirName))
+		require.NoError(t, err)
+		return len(entries)
+	}
+	before := files()
+	require.ErrorIs(t, store.NewRecoveryKey(t.Context(), testServer, registration.Fingerprint), os.ErrPermission)
+	assert.Equal(t, before, files(), "the unused key stayed")
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	assert.Nil(t, binding.Recovery)
+
+	store = reopen(t, store, path)
+	_, err = store.RegistrationBody(t.Context(), attempt.ID)
+	require.Error(t, err, "the attempt could be sent")
+	filemark.Read = readable
+	attempt, err = store.NewRegistration(t.Context())
+	require.NoError(t, err)
+	_, err = store.SealRegistration(t.Context(), attempt.ID, registration)
+	require.NoError(t, err, "a later run can register")
 }
 
 // The server does not know this evidence, so it stays out of every request.

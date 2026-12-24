@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/filemark"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/google/uuid"
@@ -687,6 +688,25 @@ func TestACopiedContainerNeverTakesARegistration(t *testing.T) {
 			assert.Len(t, server.bodies, 1)
 		})
 	}
+}
+
+// The agent would refuse to connect later, and the server would stay offline.
+func TestAHostThatCannotMarkItsKeyIsNotRegistered(t *testing.T) {
+	server := newIdentityServer(t)
+	previous := filemark.Read
+	t.Cleanup(func() { filemark.Read = previous })
+	for _, force = range []bool{false, true} {
+		filemark.Read = func(*os.File) (string, error) { return "", syscall.EACCES }
+		err := runRegister(testCmd(), nil)
+		require.ErrorIs(t, err, syscall.EACCES)
+		assert.Contains(t, err.Error(), "then try again")
+		assert.Empty(t, server.bodies, "the registration was sent")
+		assert.Empty(t, server.servers)
+		assert.NoFileExists(t, configPath)
+	}
+	filemark.Read, force = previous, false
+	require.NoError(t, runRegister(testCmd(), nil))
+	assertProtected(t, server.only())
 }
 
 func TestARerunTellsWhatTheEarlierRunRegistered(t *testing.T) {

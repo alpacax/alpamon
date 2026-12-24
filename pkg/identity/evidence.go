@@ -2,9 +2,11 @@ package identity
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"slices"
 
+	"github.com/alpacax/alpamon/v2/internal/filemark"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 )
 
@@ -55,9 +57,14 @@ func (e *Evidence) add(address net.HardwareAddr) {
 	}
 }
 
-// saveEvidence encodes the evidence of the host that made a key.
+// saveEvidence encodes the evidence of the host that made a key. Without the mark of the
+// key this host would not be recognized later, so that is an error.
 func (s *Store) saveEvidence(record string, evidence Evidence) (string, error) {
-	evidence.File = fileMark(s.files, record+".material")
+	mark, err := fileMark(s.files, record+".material")
+	if err != nil {
+		return "", fmt.Errorf("cannot read the details of a key file in %s: %w. Check the disk and the access to this directory, then try again", s.files.Name(), err)
+	}
+	evidence.File = mark
 	data, err := json.Marshal(evidence)
 	return string(data), err
 }
@@ -68,7 +75,8 @@ func (s *Store) savedEvidence(row *ent.IdentityRecord) Evidence {
 	if json.Unmarshal([]byte(row.HostEvidence), &result) != nil {
 		result = Evidence{}
 	}
-	result.copied = result.File == "" || result.File != fileMark(s.files, row.ID+".material")
+	mark, err := fileMark(s.files, row.ID+".material")
+	result.copied = err != nil || !filemark.Same(result.File, mark)
 	result.File = ""
 	return result
 }
