@@ -226,14 +226,18 @@ rpm_install() {
   fi
   assert_binary "${installed%-1}"
   if [[ "$mode" == by-name && "$PACKAGE" == alpamon ]]; then
-    if [[ "$FAMILY" == suse ]]; then
+    if rpm -q alpamon-pam >/dev/null; then
+      record 'PAM installed as a recommendation'
+      return
+    elif [[ ${IMAGE%%@*} == amazonlinux:2 ]]; then
+      probe_amazon_linux_2_pam "$manager"
+      return
+    elif [[ "$FAMILY" == suse ]]; then
       native=$(zypper --non-interactive search -s -r alpamon -x alpamon-pam || true)
     else
       native=$(rpm_versions "$manager" alpamon-pam || true)
     fi
-    if rpm -q alpamon-pam >/dev/null; then
-      record 'PAM installed as a recommendation'
-    elif [[ -z "$native" || "$native" == *'No matching items found'* ]]; then
+    if [[ -z "$native" || "$native" == *'No matching items found'* ]]; then
       record 'PAM not yet published'
     elif install_rpm alpamon-pam && rpm -q alpamon-pam; then
       record 'PAM installed explicitly'
@@ -242,6 +246,38 @@ rpm_install() {
       return 1
     fi
   fi
+}
+
+probe_amazon_linux_2_pam() {
+  local manager=$1 output status=0
+  output=$("$manager" -y install alpamon-pam 2>&1) || status=$?
+  printf '%s\n' "$output"
+  if (( status == 0 )) && rpm -q alpamon-pam; then
+    record 'PAM installed explicitly'
+  elif (( status == 1 )) && missing_pam_requirement <<< "$output"; then
+    record "PAM isn't available on Amazon Linux 2"
+  else
+    record 'PAM installation failed'
+    return 1
+  fi
+}
+
+missing_pam_requirement() {
+  # Yum also prints dependencies it can satisfy. Only accept its final errors for alpamon-pam.
+  awk '
+    function known(dep) { return dep ~ /^libjansson[.]so[.]4(\(|$)/ || dep == "rpmlib(PayloadIsZstd)" }
+    /^Error: Package: alpamon-pam-[0-9]/ { pam = 1; next }
+    /^Error:/ { other = 1 }
+    $1 == "Requires:" {
+      if (pam && known($2)) missing = 1
+      else other = 1
+    }
+    / is needed by / {
+      if ($NF ~ /^alpamon-pam-[0-9]/ && known($1)) missing = 1
+      else other = 1
+    }
+    END { exit !(missing && !other) }
+  '
 }
 
 rpm_versions() {
