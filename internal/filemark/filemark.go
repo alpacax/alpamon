@@ -24,11 +24,11 @@ func read(file *os.File) (string, error) {
 	return fmt.Sprintf("%d %d.%09d", inode, seconds, nanoseconds), nil
 }
 
-// Same reports whether two marks are of one file. An update of the system can add the
-// time later, so it counts only when both have one. Without it only the inode number is
-// compared, so a copy in another container passes if its file has the same number.
-func Same(a, b string) bool {
-	inode, made, _ := strings.Cut(a, " ")
-	otherInode, otherMade, _ := strings.Cut(b, " ")
-	return inode != "" && inode == otherInode && (made == "" || otherMade == "" || made == otherMade)
+// Same reports whether the file marked now is the one a saved mark was made of. An update
+// of the system can add the time later, so a saved mark without one compares only the
+// inode number, and a copy in another container passes if its file has the same number.
+func Same(saved, now string) bool {
+	inode, made, _ := strings.Cut(saved, " ")
+	inodeNow, madeNow, _ := strings.Cut(now, " ")
+	return inode != "" && inode == inodeNow && (made == "" || made == madeNow)
 }

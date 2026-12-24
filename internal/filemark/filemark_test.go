@@ -34,8 +34,8 @@ func TestAMarkStaysWithItsFile(t *testing.T) {
 
 func TestSame(t *testing.T) {
 	for name, tc := range map[string]struct {
-		a, b string
-		same bool
+		saved, now string
+		same       bool
 	}{
 		"both with the time":     {"7 5.000000001", "7 5.000000001", true},
 		"another time":           {"7 5.000000001", "7 5.000000002", false},
@@ -43,12 +43,13 @@ func TestSame(t *testing.T) {
 		"no time":                {"7", "7", true},
 		"no time, another inode": {"7", "77", false},
 		"the time came later":    {"7", "7 5.000000001", true},
+		"the time is gone":       {"7 5.000000001", "7", false},
 		"nothing saved":          {"", "7", false},
+		"nothing now":            {"7", "", false},
 		"nothing on both":        {"", "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.same, Same(tc.a, tc.b))
-			assert.Equal(t, tc.same, Same(tc.b, tc.a))
+			assert.Equal(t, tc.same, Same(tc.saved, tc.now))
 		})
 	}
 }
