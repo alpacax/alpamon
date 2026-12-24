@@ -818,8 +818,10 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 			time.Time{},
 		)
 
+		// Read first: a run that ends in between sends its own report.
+		mayStillRun := wc.cancellations.mayStillRun(msg.Command.ID)
 		if wc.cancellations.wasCancelled(msg.Command.ID) {
-			if wc.cancellations.mayStillRun(msg.Command.ID) {
+			if mayStillRun {
 				log.Debug().Str("command_id", msg.Command.ID).Msg("Ignored a duplicate of a cancelled command that may still run.")
 				return outcomeContinue
 			}
