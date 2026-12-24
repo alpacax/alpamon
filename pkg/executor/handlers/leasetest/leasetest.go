@@ -39,7 +39,6 @@ var reads = []string{
 	"nft -j list ",
 	"nft list ",
 	"rpm -q ",
-	"sh -c brew outdated ",
 	"systemctl cat ",
 	"systemctl is-active ",
 	"systemctl list-unit-files ",

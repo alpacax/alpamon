@@ -50,7 +50,7 @@ func (k Key) SignProof(ctx context.Context, proof Proof) (string, error) {
 			if !isRegistrationScope(row.Scope) || row.State != identityrecord.StateSealed || proof.SubjectID != row.ID {
 				return "", errors.New("proof does not match a sealed registration attempt")
 			}
-			body, fingerprint, err := k.store.readBody(row, material)
+			body, registration, err := k.store.readBody(row, material)
 			if err != nil {
 				return "", err
 			}
@@ -58,7 +58,7 @@ func (k Key) SignProof(ctx context.Context, proof Proof) (string, error) {
 			if proof.RegistrationBody != nil && !bytes.Equal(proof.RegistrationBody, body) {
 				return "", errors.New("proof body differs from the registration journal")
 			}
-			proof.Fingerprint = fingerprint
+			proof.Fingerprint = registration.Fingerprint
 			proof.RegistrationBody = body
 		}
 		return proof.Sign(private)
@@ -108,6 +108,9 @@ type Registration struct {
 	Fingerprint Fingerprint
 	Tags        map[string]string
 	Intent      string
+	// WorkspaceID names the workspace that issued the challenge. With it the
+	// attempt stays pending there until it is bound or abandoned.
+	WorkspaceID string
 }
 
 type registrationBody struct {
@@ -313,12 +316,28 @@ func (s *Store) SealRegistration(ctx context.Context, id string, registration Re
 		return Attempt{}, errors.New("registration body differs from the journaled attempt")
 	}
 	if row.State != identityrecord.StateSealed {
+		if registration.WorkspaceID != "" {
+			if !validID(registration.WorkspaceID) {
+				return Attempt{}, errors.New("invalid workspace ID")
+			}
+			pending, err := s.client.IdentityRecord.Query().Where(identityrecord.WorkspaceIDEQ(registration.WorkspaceID)).Exist(ctx)
+			if err != nil {
+				return Attempt{}, err
+			}
+			if pending {
+				return Attempt{}, errors.New("another registration in this workspace is pending")
+			}
+		}
+		evidence, err := s.saveEvidence(row.ID, registration.Fingerprint.Evidence)
+		if err != nil {
+			return Attempt{}, err
+		}
 		if existing == nil {
 			if err := s.writeChecksummed(row.ID+".body", body); err != nil {
 				return Attempt{}, err
 			}
 		}
-		row, err = s.markSealed(ctx, row, body)
+		row, err = s.markSealed(ctx, row, body, registration.WorkspaceID, evidence)
 		if err != nil {
 			return Attempt{}, err
 		}
@@ -503,24 +522,24 @@ func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
 	return material, nil
 }
 
-func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fingerprint, error) {
+func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Registration, error) {
 	blob, err := readProtected(s.files, row.ID+".body", maxRegistrationBody+sha256.Size)
 	if errors.Is(err, os.ErrNotExist) && row.State != identityrecord.StateSealed {
-		return nil, Fingerprint{}, nil
+		return nil, Registration{}, nil
 	}
 	if errors.Is(err, errProtectedOwnerMismatch) {
-		return nil, Fingerprint{}, err
+		return nil, Registration{}, err
 	}
 	if err != nil || len(blob) <= sha256.Size || !isRegistrationScope(row.Scope) || row.State == identityrecord.StateReserved {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
 	body, checksum := blob[:len(blob)-sha256.Size], blob[len(blob)-sha256.Size:]
 	digest := sha256.Sum256(body)
 	if !bytes.Equal(digest[:], checksum) ||
 		(row.State == identityrecord.StateSealed && !bytes.Equal(digest[:], row.BodyDigest)) {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
 	var stored registrationBody
 	err = json.Unmarshal(body, &stored)
@@ -529,17 +548,23 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 		stored.Fingerprint.Version != 1 || stored.Name == "" || stored.Tags == nil ||
 		!validRegistrationIntent(stored.Intent) || !matchesRegistrationSecret(stored.ProspectiveSecret, material) {
 		clear(blob)
-		return nil, Fingerprint{}, errCorruptStore
+		return nil, Registration{}, errCorruptStore
 	}
-	return body, stored.Fingerprint, nil
+	return body, Registration{
+		Name: stored.Name, Platform: stored.Platform, Tags: stored.Tags, Fingerprint: stored.Fingerprint, Intent: stored.Intent,
+	}, nil
 }
 
-func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte) (*ent.IdentityRecord, error) {
+func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte, workspaceID, evidence string) (*ent.IdentityRecord, error) {
 	if err := utils.SyncDirectory(s.files.Name()); err != nil {
 		return nil, fmt.Errorf("sync registration body: %w", err)
 	}
 	digest := sha256.Sum256(body)
-	result, err := row.Update().SetState(identityrecord.StateSealed).SetBodyDigest(digest[:]).Save(ctx)
+	update := row.Update().SetState(identityrecord.StateSealed).SetBodyDigest(digest[:]).SetHostEvidence(evidence)
+	if workspaceID != "" {
+		update.SetWorkspaceID(workspaceID)
+	}
+	result, err := update.Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("commit registration body: %w", err)
 	}
@@ -644,7 +669,8 @@ func (s *Store) recoverRecord(ctx context.Context, row *ent.IdentityRecord) erro
 	}
 	defer clear(body)
 	if row.State == identityrecord.StatePrepared && body != nil {
-		_, err = s.markSealed(ctx, row, body)
+		// Without its workspace the attempt was never sent, so it is not pending.
+		_, err = s.markSealed(ctx, row, body, "", "")
 	}
 	return err
 }

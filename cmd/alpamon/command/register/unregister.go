@@ -2,6 +2,7 @@ package register
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
@@ -45,6 +47,9 @@ var UnregisterCmd = &cobra.Command{
 Reads the existing config, best-effort deletes the server record on the Alpacon
 console, stops and removes the OS service, and deletes the local config file.
 Data/log directories and the agent binary are left in place.
+
+A server that was registered with an installation key stays in Alpacon;
+remove it there. Its key and credential files stay on this host.
 
 Run this on the server itself (locally or via an out-of-band console such as
 RDP / cloud serial console / SSM)—not over Websh, since stopping the service
@@ -95,14 +100,30 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	srv, readErr := config.ReadServer(configPath)
 
 	prompt := fmt.Sprintf("Remove local registration state at %s?", configPath)
+	// A server with an installation key refuses the credential alone. When it is not
+	// clear whether it has one, it is not deleted either.
+	protected, err := isProtected(cmd.Context(), srv)
+	protected = protected || err != nil
 	if srv != nil {
 		prompt = fmt.Sprintf("Unregister server %s from %s and remove local state?", srv.ID, srv.URL)
+	}
+	switch err := checkHandoff(cmd.Context(), srv); {
+	case errors.Is(err, identity.ErrOtherServer):
+		fmt.Printf("Warning: %v. Without that, the stored credential stays unused.\n", err)
+	case err != nil:
+		fmt.Printf("Warning: it is not clear whether this host stores a new credential for another server: %v\n", err)
+	}
+	if protected {
+		prompt = fmt.Sprintf("Remove server %s from this host? It stays in Alpacon until you remove it there.", srv.ID)
 	}
 	if !unregisterYes && !confirm(prompt) {
 		return fmt.Errorf("aborted")
 	}
 
-	if srv != nil {
+	switch {
+	case protected:
+		fmt.Printf("Server %s is registered with an installation key, so this command cannot remove it from Alpacon.\n", srv.ID)
+	case srv != nil:
 		// Talk to the server with its OWN recorded TLS settings by default, so
 		// the DELETE works on self-signed / private-CA workspaces. The flags
 		// override the config only when the operator explicitly sets them.
@@ -116,7 +137,7 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		// Remote delete first (smallest-orphan ordering); best-effort, never fatal.
 		fmt.Printf("Unregistering %s from %s ...\n", srv.ID, srv.URL)
 		migrate.BestEffortUnregister(srv.URL, srv.ID, srv.Key, sslVerify, caCert)
-	} else {
+	default:
 		fmt.Printf("Config at %s is present but unreadable (%v); skipping the remote unregister.\n", configPath, readErr)
 		fmt.Println("Remove the server from the Alpacon console manually if it lingers.")
 	}
@@ -129,6 +150,7 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("clear local sudo policy: %w", err)
 	}
 	if !unregisterKeepConfig {
+		forgetRegistration(cmd.Context(), srv)
 		if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove config %s: %w", configPath, err)
 		}
@@ -136,8 +158,16 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 
 	// The remote DELETE is best-effort (logged, not surfaced), so be honest that
 	// the local side is cleared but the console record should be verified.
-	fmt.Println("Local registration state removed. Any remote record was deleted on a")
-	fmt.Println("best-effort basis; verify in the Alpacon console if it still appears.")
+	if protected {
+		fmt.Printf("Local registration state removed. Server %s stays in Alpacon; remove it there.\n", srv.ID)
+		if path, err := identityPathFn(); err == nil {
+			fmt.Printf("The registration key and the credential files stay on this host, in %s and %s.\n",
+				path, filepath.Join(filepath.Dir(path), "identity"))
+		}
+	} else {
+		fmt.Println("Local registration state removed. Any remote record was deleted on a")
+		fmt.Println("best-effort basis; verify in the Alpacon console if it still appears.")
+	}
 	fmt.Println("You can run 'alpamon register' again.")
 	return nil
 }

@@ -17,6 +17,10 @@ var (
 	errRetired = errors.New("the connection has been retired")
 	// Only a challenge for a new connection shows whether the credential is good.
 	errCredentialRefused = errors.New("the server credential was refused")
+	// The disk came from the host that registered the server or made the key.
+	errCopiedRegistration = errors.New("another host registered this server")
+	errUnclearHost        = errors.New("it is not clear that this host registered this server")
+	errCopiedKey          = errors.New("another host made this key")
 )
 
 // link is one socket. Once retired it writes nothing, whatever still holds it.

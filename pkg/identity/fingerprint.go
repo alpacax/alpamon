@@ -32,6 +32,8 @@ type Fingerprint struct {
 	OSInstall string `json:"os_install,omitempty"`
 	Cloud     string `json:"cloud,omitempty"`
 	MAC       string `json:"mac,omitempty"`
+	// Evidence is never part of what is sent.
+	Evidence Evidence `json:"-"`
 }
 
 func (f *Fingerprint) UnmarshalJSON(data []byte) error {
@@ -128,7 +130,37 @@ func CollectFingerprint(ctx context.Context, salt []byte, skipCloud bool) (Finge
 		OSInstall: fingerprintDigest(salt, "os_install", canonicalOSInstall(runtime.GOOS, osInstall)),
 		Cloud:     fingerprintDigest(salt, "cloud", cloudObservation(ctx, skipCloud)),
 		MAC:       fingerprintDigest(salt, "mac", primaryMAC()),
+		Evidence:  collectEvidence(),
 	}, nil
+}
+
+// SameHost compares two fingerprints from one workspace. Without known, the
+// observations do not tell whether they come from one host. An equal firmware or cloud
+// ID is enough, so it compares machines, and not the containers on one machine.
+func SameHost(a, b Fingerprint) (same, known bool) {
+	matched, strong := false, false
+	for _, pair := range [][2]string{{a.Firmware, b.Firmware}, {a.Cloud, b.Cloud}} {
+		strong = strong || pair[0] != "" || pair[1] != ""
+		if pair[0] == "" || pair[1] == "" {
+			continue
+		}
+		if pair[0] != pair[1] {
+			return false, true
+		}
+		matched = true
+	}
+	switch {
+	case matched:
+		return true, true
+	case strong, a.OSInstall == "", b.OSInstall == "":
+		return false, false
+	}
+	if a.OSInstall != b.OSInstall {
+		return false, true
+	}
+	// A copied disk has the same OS installation.
+	same = a.Evidence.sameHost(b.Evidence)
+	return same, same
 }
 
 func cloudObservation(ctx context.Context, skipCloud bool) []byte {
@@ -262,4 +294,23 @@ func fingerprintDigest(salt []byte, dimension string, observation []byte) string
 	mac.Write([]byte("alpamon/host/v1\x00" + dimension + "\x00"))
 	mac.Write(observation)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// SameInstallation is SameHost for what belongs to one installation. Containers on one
+// machine share its firmware, so when the OS installations differ, or the saved files
+// are copies, it is unknown whether a host that looks the same is the same.
+func SameInstallation(a, b Fingerprint) (same, known bool) {
+	differ := a.OSInstall != "" && b.OSInstall != "" && a.OSInstall != b.OSInstall
+	if !differ && !a.Evidence.copied && !b.Evidence.copied {
+		return SameHost(a, b)
+	}
+	a.OSInstall, b.OSInstall = "", ""
+	same, known = SameHost(a, b)
+	return false, known && !same
+}
+
+// Recognizable reports whether a later fingerprint of this host can match this one.
+func (f Fingerprint) Recognizable() bool {
+	_, known := SameInstallation(f, f)
+	return known
 }

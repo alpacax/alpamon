@@ -31,6 +31,9 @@ func platformIdentifiers(ctx context.Context) (string, string) {
 	return firmware, machine
 }
 
+// bootID is empty: the firmware ID tells these hosts apart.
+func bootID() string { return "" }
+
 func eligibleAdapter(iface *net.Interface) bool {
 	row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
 	if err := windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row); err != nil {

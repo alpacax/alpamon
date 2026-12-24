@@ -26,3 +26,8 @@ func processState(pid int) (procState, error) {
 	}
 	return procRunning, nil
 }
+
+func processParent(pid int) (int, error) {
+	parent, err := (&process.Process{Pid: int32(pid)}).Ppid()
+	return int(parent), err
+}

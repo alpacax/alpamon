@@ -40,6 +40,8 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/db"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -69,6 +71,7 @@ var (
 
 	// Test seam mirroring register's: no side effect, and it lets a detection failure be injected on any host.
 	detectPlatformFn = utils.DetectRegistrationPlatform
+	identityPathFn   = db.Path
 )
 
 // Cmd is the migrate subcommand exported for registration in root.go.
@@ -116,6 +119,36 @@ func init() {
 	_ = Cmd.MarkFlagRequired("token")
 }
 
+// refuseProtected keeps a server that has an installation key where it is. The key
+// belongs to its workspace, and the other one would register the host without it.
+func refuseProtected(ctx context.Context, configPath string, current *config.ServerConfig) error {
+	path, err := identityPathFn()
+	if err != nil {
+		return err
+	}
+	view, err := identity.OpenView(path)
+	if err != nil {
+		return fmt.Errorf("read the identity of this installation: %w", err)
+	}
+	protected, err := view.Protected(ctx, current.ID)
+	if err == nil {
+		err = view.CheckHandoff(ctx, configPath, current)
+	}
+	err = errors.Join(err, view.Close())
+	if errors.Is(err, identity.ErrOtherServer) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("read the identity of this installation: %w", err)
+	}
+	if protected {
+		return fmt.Errorf("this server is registered with an installation key, which belongs to %s, so it cannot migrate; "+
+			"to register this host in the other workspace as a new server, run over SSH or on the console: %s",
+			current.URL, config.RegisterCommand(newURL, caCert))
+	}
+	return nil
+}
+
 func runMigrate(cmd *cobra.Command, _ []string) error {
 	if !utils.HasSystemd() {
 		return errors.New(
@@ -154,8 +187,12 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("read current server from conf: %w", err)
 	}
-	if normalizeURL(current.URL) == normalizeURL(newURL) {
+	err = refuseProtected(cmd.Context(), configPath, current)
+	if normalizeURL(current.URL) == normalizeURL(newURL) && !errors.Is(err, identity.ErrOtherServer) {
 		return fmt.Errorf("already pointed at %s; nothing to migrate", current.URL)
+	}
+	if err != nil {
+		return err
 	}
 	oldURL := current.URL
 
@@ -187,8 +224,11 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		serverName = normalizeHostname(hn)
 	}
 
+	// A signal ends the request. After it the switch goes on to its restart.
+	ctx, release := utils.UntilSignal(cmd.Context())
+	defer release()
 	fmt.Printf("Registering on %s ...\n", newURL)
-	resp, err := registerOnTarget(cmd.Context())
+	resp, err := registerOnTarget(ctx)
 	if err != nil {
 		return fmt.Errorf("registration on target workspace failed: %w", err)
 	}

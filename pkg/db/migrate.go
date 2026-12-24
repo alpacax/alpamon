@@ -27,6 +27,7 @@ var migrations embed.FS
 var protectionMigrations = map[string]bool{
 	"20261204000000": true, // identity records
 	"20261222000000": true, // identity bindings
+	"20261223000000": true, // progress of a registration
 	"20261223010000": true, // dispatch journal
 }
 

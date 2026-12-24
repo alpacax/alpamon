@@ -102,7 +102,7 @@ func TestTheOldConnectionEndsBeforeTheNextOneOpens(t *testing.T) {
 
 // The source and a copy of its disk hold the same keys and run at once.
 func TestACopyIsSeparatedFromTheSource(t *testing.T) {
-	path, original := newInstallation(t)
+	path, original := admittedInstallation(t)
 	copied := copyInstallation(t, path)
 	alpacon := newTestAlpacon(t, original)
 	source := startAgent(t, alpacon, path)
@@ -599,7 +599,7 @@ func TestAFullListOfProposalsEndsWithTheNextAdmission(t *testing.T) {
 func TestAnApprovedClaimIsActivatedOnce(t *testing.T) {
 	for name, target := range map[string]string{"new server": testTarget, "replacement": testServer} {
 		t.Run(name, func(t *testing.T) {
-			path, owner := newInstallation(t)
+			path, owner := admittedInstallation(t)
 			copied := copyInstallation(t, path)
 			alpacon := newTestAlpacon(t, owner)
 			source := startAgent(t, alpacon, path)
@@ -635,7 +635,7 @@ func TestAnApprovedClaimIsActivatedOnce(t *testing.T) {
 }
 
 func TestADroppedOverlapAnswerIsLookedUp(t *testing.T) {
-	path, owner := newInstallation(t)
+	path, owner := admittedInstallation(t)
 	copied := copyInstallation(t, path)
 	alpacon := newTestAlpacon(t, owner)
 	startAgent(t, alpacon, path).admitted(nil)
@@ -731,7 +731,7 @@ func serveClient(t *testing.T, alpacon *testAlpacon, path string, handle func(me
 	client.SetPrimaryLink(New(Config{
 		Store: store, Lease: lease, Client: &http.Client{}, ServerURL: alpacon.url, ServerID: testServer, Authorization: testBearer,
 		Fingerprint: func(context.Context, []byte, bool) (identity.Fingerprint, error) {
-			return identity.Fingerprint{Version: 1, Platform: "linux"}, nil
+			return testHost, nil
 		},
 	}))
 	admitted := make(chan struct{}, 8)
@@ -828,6 +828,7 @@ func TestACloseAfterTheAdmissionIsFollowed(t *testing.T) {
 			agent := startAgent(t, alpacon, path)
 			grant := agent.admitted(nil)
 			socket := alpacon.current()
+			alpacon.release(socket)
 			require.NoError(t, socket.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(tc.code, tc.text), time.Now().Add(time.Second)))
 			if tc.stops {
 				<-grant.Done()

@@ -1,6 +1,7 @@
 package primary
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -69,8 +70,10 @@ type testAlpacon struct {
 	challenges map[string]testChallenge
 	owner      string // the only key it admits
 	grant      time.Duration
-	patience   time.Duration // for an answer, which saves a key first
-	primary    *testSocket
+	// patience is for an answer, which saves a key first. A test that expects silence
+	// shortens it.
+	patience time.Duration
+	primary  *testSocket
 	// halfOpen keeps a primary that went away until a probe finds it silent.
 	halfOpen         bool
 	challengeRefusal *testRefusal // answers every connect challenge
@@ -95,6 +98,8 @@ type testClaim struct {
 	secrets           []string
 	loseReply         bool
 	conflict          bool
+	noCode            bool
+	digest            string        // of the published code
 	refusals          []testRefusal // answered before the state, a zero one with it
 }
 
@@ -117,7 +122,7 @@ func newTestAlpacon(t *testing.T, owner string) *testAlpacon {
 	t.Helper()
 	s := &testAlpacon{
 		t: t, salt: make([]byte, 32), challenges: map[string]testChallenge{}, owner: owner,
-		grant: 45 * time.Second, patience: 3 * time.Second, claims: map[string]*testClaim{}, vectors: map[string]bool{},
+		grant: 45 * time.Second, patience: time.Minute, claims: map[string]*testClaim{}, vectors: map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+challengePath, s.serveChallenge)
@@ -276,13 +281,19 @@ func (s *testAlpacon) serveConnect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// drop loses a connection that the server already knows is gone.
-func (s *testAlpacon) drop(socket *testSocket) {
+// release makes the server give up a connection. Until then a new one counts as a
+// second host.
+func (s *testAlpacon) release(socket *testSocket) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.primary == socket {
 		s.primary = nil
 	}
-	s.mu.Unlock()
+}
+
+// drop loses a connection that the server already knows is gone.
+func (s *testAlpacon) drop(socket *testSocket) {
+	s.release(socket)
 	_ = socket.conn.Close()
 }
 
@@ -316,16 +327,23 @@ func (s *testAlpacon) read(socket *testSocket) {
 func (s *testAlpacon) ask(socket *testSocket, query string, data map[string]any) map[string]any {
 	data["nonce"] = random32(base64.StdEncoding)
 	socket.send(query, data)
+	var reply map[string]any
 	select {
-	case reply := <-socket.replies:
+	case reply = <-socket.replies:
+	case <-socket.gone:
+		// The agent may close right after its answer.
+		select {
+		case reply = <-socket.replies:
+		default:
+		}
+	case <-time.After(s.patience):
+	}
+	if reply != nil {
 		for name, value := range data {
 			assert.Equal(s.t, value, reply[name], "%s changed in the answer to %s", name, query)
 		}
-		return reply
-	case <-socket.gone:
-	case <-time.After(s.patience):
 	}
-	return nil
+	return reply
 }
 
 func (s *testAlpacon) probeIncumbent(incumbent *testSocket, probe string) map[string]any {
@@ -416,7 +434,18 @@ func (s *testAlpacon) serveClaim(w http.ResponseWriter, r *http.Request) {
 		}
 		reply = map[string]string{"server_id": claim.target, "generation": "3"}
 	} else {
-		assert.JSONEq(s.t, `{}`, string(raw))
+		var body map[string]string
+		assert.NoError(s.t, json.Unmarshal(raw, &body))
+		if digest, published := body["code_digest"]; published {
+			assert.Equal(s.t, digest, issued.clientNonce)
+			if claim.noCode || claim.state != "pending" {
+				refuseJSON(w, http.StatusConflict, "clone_identity_changed")
+				return
+			}
+			claim.digest = digest
+			delete(body, "code_digest")
+		}
+		assert.Empty(s.t, body)
 		if claim.state == "ready" {
 			reply["target_id"], reply["generation"] = claim.target, "3"
 		}
@@ -484,6 +513,13 @@ type testAgent struct {
 
 // newInstallation registers a server and returns the path of its store with the
 // key that owns the server.
+// testHost is the host of every installation unless a test replaces it.
+var testHost = identity.Fingerprint{Version: 1, Platform: "linux", Firmware: hostID(1), OSInstall: hostID(1)}
+
+func hostID(id byte) string {
+	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{id}, 32))
+}
+
 func newInstallation(t *testing.T) (path, key string) {
 	t.Helper()
 	path = filepath.Join(t.TempDir(), "alpamon.db")
@@ -492,12 +528,25 @@ func newInstallation(t *testing.T) (path, key string) {
 	attempt, err := store.PrepareRegistration(t.Context())
 	require.NoError(t, err)
 	attempt, err = store.SealRegistration(t.Context(), attempt.ID, identity.Registration{
-		Name: "test", Platform: "debian", Fingerprint: identity.Fingerprint{Version: 1, Platform: "linux"},
+		Name: "test", Platform: "debian", Fingerprint: testHost,
 	})
 	require.NoError(t, err)
 	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, testWorkspace, testServer, true))
 	require.NoError(t, store.Close())
 	return path, attempt.PublicKey
+}
+
+// admittedInstallation was admitted before, so only the server tells its copies apart.
+func admittedInstallation(t *testing.T) (path, owner string) {
+	t.Helper()
+	path, owner = newInstallation(t)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	require.NoError(t, store.AcceptKey(t.Context(), testServer, binding.Keys[0]))
+	require.NoError(t, store.Close())
+	return path, owner
 }
 
 // copyInstallation copies the closed store at path, as a disk image does.
@@ -555,7 +604,7 @@ func startAgent(t *testing.T, alpacon *testAlpacon, path string, options ...func
 		Fingerprint: func(_ context.Context, salt []byte, skipCloud bool) (identity.Fingerprint, error) {
 			assert.Equal(t, alpacon.salt, salt)
 			assert.True(t, skipCloud)
-			return identity.Fingerprint{Version: 1, Platform: "linux", MAC: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}, nil
+			return testHost, nil
 		},
 	})
 	a.runtime.random = func() float64 { return 0.5 }

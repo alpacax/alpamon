@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,6 +23,8 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
@@ -118,7 +121,8 @@ Options:
   --ca-cert         CA certificate path
   --tag             Server tags in key=value format (repeatable, or comma-separated: "k1=v1,k2=v2")
   --no-cloud-probe  Skip cloud metadata IMDS probe
-  --force           Recover a stuck server: register anew, then retire the previous registration
+  --force           Recover a stuck server: register anew, then retire the previous registration.
+                    With an installation key, the previous server stays in Alpacon; remove it there
   --no-rollback     On failure, leave partial state in place instead of cleaning it up (debug)`,
 	RunE: runRegister,
 }
@@ -135,7 +139,8 @@ func init() {
 	RegisterCmd.Flags().StringVar(&caCert, "ca-cert", "", "CA certificate path")
 	RegisterCmd.Flags().StringToStringVar(&tags, "tag", nil, "Server tags in key=value format (repeatable, or comma-separated: \"k1=v1,k2=v2\")")
 	RegisterCmd.Flags().BoolVar(&noCloudProbe, "no-cloud-probe", false, "Skip cloud metadata IMDS probe at registration")
-	RegisterCmd.Flags().BoolVar(&force, "force", false, "Recover a stuck server: register anew, then retire the previous registration once the new one is committed")
+	RegisterCmd.Flags().BoolVar(&force, "force", false, "Recover a stuck server: register anew, then retire the previous registration once the new one is committed.\n"+
+		"With an installation key, the previous server stays in Alpacon; remove it there.")
 	RegisterCmd.Flags().BoolVar(&noRollback, "no-rollback", false, "On failure, leave partial state in place instead of cleaning it up (for debugging)")
 
 	_ = RegisterCmd.MarkFlagRequired("url")
@@ -187,7 +192,20 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	// 1. Reject a re-register when a live config already exists (skipped under
-	// --force, which intentionally replaces an existing registration).
+	// --force, which intentionally replaces an existing registration). An earlier
+	// run that stopped before the first connection only has the start left, also
+	// with --force: another registration would leave its server behind.
+	var failed *uncheckedError
+	if server, found := neverStarted(cmd.Context()); found {
+		kept, err := checkRegisteredHere(cmd.Context(), server)
+		if err == nil {
+			return startRegistered(cmd, server, kept)
+		}
+		if !force {
+			return err
+		}
+		failed, _ = errors.AsType[*uncheckedError](err)
+	}
 	if !force {
 		if err := ensureNotAlreadyRegistered(); err != nil {
 			return err
@@ -203,6 +221,24 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Registering server: %s\n", serverURL)
 
+	protected, answered, err := findProtection(cmd.Context())
+	if err != nil {
+		return err
+	}
+	if protected != nil {
+		protected.failed = failed
+	} else {
+		if err := checkUnprotected(cmd.Context(), priorReg); err != nil {
+			return err
+		}
+	}
+	// A protected server is only ever removed in the console: another copy of this
+	// disk may still be using it.
+	keepPrior, err := isProtected(cmd.Context(), priorReg)
+	if err != nil {
+		return err
+	}
+
 	// Within-run rollback: unless --no-rollback, undo state THIS invocation
 	// created if a later step fails. Compensations run LIFO (local cleanup
 	// first, the single remote DELETE last—matching the saga ordering in
@@ -212,6 +248,19 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// start is recoverable, and tearing it down would be hostile).
 	var rollbacks []func() error
 	committed := false
+	ctx := cmd.Context()
+	if protected != nil {
+		var release context.CancelFunc
+		ctx, release = utils.UntilSignal(ctx)
+		defer release()
+		// Also with --no-rollback: that is about what this run leaves behind, and the
+		// agent ran before it.
+		defer func() {
+			if !committed {
+				protected.restart(ctx)
+			}
+		}()
+	}
 	defer func() {
 		if committed || noRollback {
 			return
@@ -227,15 +276,29 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	// 6. API call (creates the remote server record).
-	resp, err := sendRegisterRequest(reqBody)
+	// 6. API call (creates the remote server record). A protected registration
+	// stays pending on failure, and the next run finishes it.
+	var resp *RegisterResponse
+	if protected != nil {
+		keepPrior = true
+		if err = protected.open(ctx); err == nil {
+			resp, err = protected.create(ctx, reqBody, priorReg)
+		}
+		if err != nil && ctx.Err() != nil {
+			err = errors.New("the registration was interrupted; run the same command again to finish it")
+		}
+	} else {
+		resp, err = sendRegisterRequest(reqBody, answered)
+	}
 	if err != nil {
 		return err
 	}
-	rollbacks = append(rollbacks, func() error {
-		migrate.BestEffortUnregister(serverURL, resp.ID, resp.Key, sslVerify, caCert)
-		return nil
-	})
+	if protected == nil {
+		rollbacks = append(rollbacks, func() error {
+			migrate.BestEffortUnregister(serverURL, resp.ID, resp.Key, sslVerify, caCert)
+			return nil
+		})
+	}
 
 	// 7. Write the config via atomic replace (temp + rename, see writeConfigFile).
 	// Under --force the previous config stays intact until the new one is renamed
@@ -272,21 +335,63 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// Registration is durably usable from here (config + dirs written).
 	committed = true
+	if protected != nil {
+		protected.close()
+	} else {
+		// From here on the agent is stopped until it starts with the new server.
+		var release context.CancelFunc
+		ctx, release = utils.UntilSignal(ctx)
+		defer release()
+	}
 
 	// 8b. --force: now that the new registration is committed, retire the old one.
 	if force {
+		if keepPrior && priorReg != nil && priorReg.ID != resp.ID {
+			if !failed.refused() {
+				fmt.Printf("--force: the previous server record %s stays in Alpacon; remove it there if this host no longer uses it.\n", priorReg.ID)
+			}
+			priorReg = nil
+		}
 		retirePriorRegistration(priorReg, resp.ID, oldSSLVerify, oldCACert)
 	}
 
 	// 9. Start service
-	fmt.Println("\nStarting alpamon service...")
-	if err := startServiceFn(); err != nil {
-		fmt.Printf("Warning: Failed to start service: %v\n", err)
-		printManualStartHint()
-	}
+	startRegisteredService(ctx)
 
 	// 10. Success message
 	printRegisterSuccess(resp)
+	return nil
+}
+
+func startRegisteredService(ctx context.Context) {
+	fmt.Println("\nStarting alpamon service...")
+	if err := startStopped(ctx); err != nil {
+		fmt.Printf("Warning: Failed to start service: %v\n", err)
+		printManualStartHint()
+	}
+}
+
+// startRegistered ends an earlier run that wrote the configuration and stopped.
+func startRegistered(cmd *cobra.Command, server *config.ServerConfig, kept identity.PendingRegistration) error {
+	ctx, release := utils.UntilSignal(cmd.Context())
+	defer release()
+	if err := sudopolicy.RevokeWriter(localSudoPolicyPath, policyRetryPath); err != nil {
+		return fmt.Errorf("retire previous registration's sudo policy writer: %w", err)
+	}
+	fmt.Println("An earlier run registered this server, and it has not connected yet. To register a new server instead, run 'alpamon unregister' first.")
+	name := kept.Name
+	if serverName != "" {
+		name = normalizeServerName(serverName)
+	}
+	printKept(kept, name, mergeCloudAndUserTags(kept.Tags, tags))
+	if force {
+		// The agent may still run with an earlier configuration.
+		if err := stopServiceFn(); err != nil {
+			fmt.Printf("Warning: failed to stop the previous service: %v\n", err)
+		}
+	}
+	startRegisteredService(ctx)
+	printRegisterSuccess(&RegisterResponse{ID: server.ID})
 	return nil
 }
 
@@ -382,7 +487,9 @@ func printRegisterSuccess(resp *RegisterResponse) {
 	fmt.Printf("\n==========================================\n")
 	fmt.Printf("Server registered successfully!\n")
 	fmt.Printf("==========================================\n")
-	fmt.Printf("  Name: %s\n", resp.Name)
+	if resp.Name != "" { // unknown when an earlier run received it
+		fmt.Printf("  Name: %s\n", resp.Name)
+	}
 	fmt.Printf("  ID:   %s\n", resp.ID)
 	fmt.Printf("  Config: %s\n", configPath)
 	fmt.Printf("==========================================\n")
@@ -491,27 +598,44 @@ func normalizeServerName(value string) string {
 	return strings.TrimRight(n, "-")
 }
 
-func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
+// protocolHeader asks a workspace that protects its servers to refuse a request
+// without a key. Every other server ignores it.
+const protocolHeader = "Alpacon-Identity-Protocol"
+
+const registerPath = "/api/servers/servers/register/"
+
+// sendRegisterRequest registers without an installation key. Without answered it is
+// not known whether the workspace allows that, and the server has to decide.
+func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse, error) {
 	jsonBody, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/api/servers/servers/register/", config.NormalizeServerURL(serverURL))
-	httpReq, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
+	httpReq, err := http.NewRequest("POST", config.NormalizeServerURL(serverURL)+registerPath, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP request: %w", err)
 	}
 
 	httpReq.Header.Set("Authorization", fmt.Sprintf(`token="%s"`, apiToken))
 	httpReq.Header.Set("Content-Type", "application/json")
+	if !answered {
+		httpReq.Header.Set(protocolHeader, "1")
+	}
 
 	client, err := createHTTPClient()
 	if err != nil {
 		return nil, err
 	}
+	client.CheckRedirect = staysOnTLS
 
 	httpResp, err := client.Do(httpReq)
+	if refused, ok := errors.AsType[*withoutTLSError](err); ok {
+		return nil, refused
+	}
+	if failed, ok := errors.AsType[*url.Error](err); ok && failed.URL != httpReq.URL.String() {
+		err = utils.HostOnlyURLError(err) // it failed after a redirect
+	}
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -526,7 +650,22 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 		if httpResp.StatusCode == http.StatusPaymentRequired {
 			return nil, errors.New(migrate.PlanLimitMessage(body, serverURL))
 		}
-		return nil, fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
+		var refusal struct{ Code string }
+		if !answered && httpResp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &refusal) == nil && refusal.Code == "clone_invalid_request" {
+			if final := primary.RedirectText(httpReq.URL, httpResp.Request.URL); final != "" {
+				if httpResp.Request.URL.Scheme != "https" {
+					return nil, errUnverified("use an https:// URL")
+				}
+				return nil, errors.New("this workspace registers servers with an installation key, and that needs its final address; " + final)
+			}
+			return nil, errors.New("this workspace registers servers with an installation key, but the request for it did not reach Alpacon; " +
+				"a proxy or load balancer in front of it has to let /api/servers/agent-identity/ through")
+		}
+		err := fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
+		if final := httpResp.Request.URL; !primary.SameOrigin(httpReq.URL, final) {
+			err = fmt.Errorf("%w\n%s (the token goes only to the address that was entered)", err, primary.RedirectText(httpReq.URL, final))
+		}
+		return nil, err
 	}
 
 	var resp RegisterResponse
@@ -537,7 +676,23 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 	return &resp, nil
 }
 
-func createHTTPClient() (*http.Client, error) {
+// withoutTLSError refuses a redirect that leaves TLS.
+type withoutTLSError struct{ text string }
+
+func (e *withoutTLSError) Error() string { return e.text }
+
+// staysOnTLS follows redirects, but it never leaves TLS, and the token goes only to
+// the address that was entered.
+func staysOnTLS(next *http.Request, via []*http.Request) error {
+	if last := via[len(via)-1].URL; last.Scheme == "https" && next.URL.Scheme != "https" {
+		return &withoutTLSError{primary.RedirectText(last, next.URL)}
+	}
+	return utils.OriginOnlyAuthorization(next, via)
+}
+
+func createHTTPClient() (*http.Client, error) { return newHTTPClient(sslVerify, caCert) }
+
+func newHTTPClient(sslVerify bool, caCert string) (*http.Client, error) {
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: !sslVerify,
 	}

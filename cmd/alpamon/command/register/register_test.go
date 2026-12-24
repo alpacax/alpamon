@@ -136,7 +136,7 @@ func TestSendRegisterRequest_WithTags(t *testing.T) {
 				Tags:     tt.tags,
 			}
 
-			resp, err := sendRegisterRequest(req)
+			resp, err := sendRegisterRequest(req, true)
 			require.NoError(t, err)
 			assert.Equal(t, "test-id", resp.ID)
 			assert.Equal(t, "test-key", resp.Key)
@@ -175,7 +175,7 @@ func TestSendRegisterRequest_ServerError(t *testing.T) {
 		Tags:     map[string]string{"env": "prod"},
 	}
 
-	resp, err := sendRegisterRequest(req)
+	resp, err := sendRegisterRequest(req, true)
 	assert.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "registration failed (status 400)")
@@ -245,7 +245,7 @@ func TestSendRegisterRequest_PlanLimit(t *testing.T) {
 			sslVerify = true
 
 			req := RegisterRequest{Name: "test-server", Platform: "debian"}
-			resp, err := sendRegisterRequest(req)
+			resp, err := sendRegisterRequest(req, true)
 
 			require.Error(t, err)
 			assert.Nil(t, resp)

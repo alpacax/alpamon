@@ -664,12 +664,7 @@ type outsideChildTable struct {
 
 func outsideSessionChildren(sid int, parents map[int]int64) (map[int]int64, error) {
 	return scanOutsideSessionChildren(sid, parents, outsideChildTable{
-		pids: process.Pids, sid: unix.Getsid, started: processStartTime, state: processState,
-		ppid: func(pid int) (int, error) {
-			child := &process.Process{Pid: int32(pid)}
-			ppid, err := child.Ppid()
-			return int(ppid), err
-		},
+		pids: process.Pids, sid: unix.Getsid, ppid: processParent, started: processStartTime, state: processState,
 	})
 }
 

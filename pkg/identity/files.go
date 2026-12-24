@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/alpacax/alpamon/v2/internal/filemark"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -19,6 +20,18 @@ func openProtectedFiles(root string) (*os.Root, error) {
 	if err := createProtectedDir(path); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("create protected identity directory: %w", err)
 	}
+	files, err := openExistingFiles(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := utils.SyncDirectory(root); err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	return files, nil
+}
+
+func openExistingFiles(root string) (*os.Root, error) {
+	path := filepath.Join(root, materialDirName)
 	info, err := os.Lstat(path)
 	if err != nil || !info.IsDir() {
 		return nil, errCorruptStore
@@ -33,9 +46,6 @@ func openProtectedFiles(root string) (*os.Root, error) {
 	}
 	err = errors.Join(checkProtected(dir, info, true), dir.Close())
 	if err != nil {
-		return nil, errors.Join(err, files.Close())
-	}
-	if err := utils.SyncDirectory(root); err != nil {
 		return nil, errors.Join(err, files.Close())
 	}
 	return files, nil
@@ -61,6 +71,16 @@ func readProtected(root *os.Root, name string, limit int) ([]byte, error) {
 		err = errCorruptStore
 	}
 	return data, errors.Join(err, file.Close())
+}
+
+// fileMark returns the filemark of a protected file.
+func fileMark(root *os.Root, name string) (string, error) {
+	file, err := root.Open(name)
+	if err != nil {
+		return "", err
+	}
+	mark, err := filemark.Read(file)
+	return mark, errors.Join(err, file.Close())
 }
 
 func writeProtected(root *os.Root, name string, data []byte) error {

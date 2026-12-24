@@ -86,6 +86,28 @@ func TestOnlyABoundServerIsProtected(t *testing.T) {
 	assert.True(t, agentlease.Agent.Protected())
 }
 
+// Only an admission ends the registration. A copy can start before its source does.
+func TestAStartDoesNotEndTheRegistration(t *testing.T) {
+	server, workspace := uuid.NewString(), uuid.NewString()
+	store, settings := protectFixture(t, server)
+	attempt, err := store.NewRegistration(t.Context())
+	require.NoError(t, err)
+	attempt, err = store.SealRegistration(t.Context(), attempt.ID, identity.Registration{
+		Name: "test", Platform: "debian", Fingerprint: identity.Fingerprint{Version: 1, Platform: "linux"}, WorkspaceID: workspace,
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, workspace, server, false))
+	_, pending, err := store.PendingRegistration(t.Context(), workspace)
+	require.NoError(t, err)
+	assert.True(t, pending)
+	protected, err := protectInstallation(t.Context(), store, settings)
+	require.NoError(t, err)
+	assert.True(t, protected)
+	_, pending, err = store.PendingRegistration(t.Context(), workspace)
+	require.NoError(t, err)
+	assert.True(t, pending)
+}
+
 func TestAnUnreadableBindingStopsTheStart(t *testing.T) {
 	server := uuid.NewString()
 	store, settings := protectFixture(t, server)
