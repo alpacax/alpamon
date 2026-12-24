@@ -13,15 +13,20 @@ const GracePeriod = 5 * time.Second
 
 var ErrCancelled = errors.New("command cancelled by server")
 
+// ErrEndUnconfirmed reports that the processes of a terminated command could not
+// be listed, so some may still run.
+var ErrEndUnconfirmed = errors.New("command end could not be confirmed")
+
 type contextKey struct{}
 
 type State struct {
-	mu        sync.Mutex
-	cancel    context.CancelCauseFunc
-	requested bool
-	cancelled bool
-	finished  bool
-	survivors []int
+	mu          sync.Mutex
+	cancel      context.CancelCauseFunc
+	requested   bool
+	cancelled   bool
+	unconfirmed bool
+	finished    bool
+	survivors   []int
 }
 
 func NewContext(parent context.Context) (context.Context, *State) {
@@ -44,12 +49,34 @@ func (s *State) Cancel() {
 	}
 }
 
+// Finish returns what to report: whether the command was cancelled, and the
+// processes that may still run. A command whose end is unconfirmed has survivors
+// and is not reported as cancelled.
 func (s *State) Finish() (bool, []int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.finished = true
 	s.cancel(context.Canceled)
-	return s.cancelled, slices.Clone(s.survivors)
+	return s.cancelled && !s.unconfirmed, slices.Clone(s.survivors)
+}
+
+// RecordTermination keeps what terminating the command's processes left:
+// survivors, and whether err says that their end is unconfirmed.
+func (s *State) RecordTermination(survivors []int, err error) {
+	s.AddSurvivors(survivors)
+	if errors.Is(err, ErrEndUnconfirmed) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.unconfirmed = true
+	}
+}
+
+// Effective reports whether execution acted on the server's cancellation
+// request, also when the end of the command is unconfirmed.
+func (s *State) Effective() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cancelled || s.unconfirmed
 }
 
 func (s *State) AddSurvivors(pids []int) {

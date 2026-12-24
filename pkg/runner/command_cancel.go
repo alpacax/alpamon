@@ -113,7 +113,8 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cancelled, survivors := state.Finish()
-	if cancelled {
+	effective := state.Effective()
+	if effective {
 		if e := c.recent[id]; e != nil {
 			entry := e.Value.(recentCommand)
 			entry.effective = true
@@ -123,14 +124,14 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 	delete(c.active[id], state)
 	if len(c.active[id]) == 0 {
 		delete(c.active, id)
-		if finished && !cancelled {
+		if finished && !effective {
 			if e := c.recent[id]; e != nil && !e.Value.(recentCommand).effective {
 				delete(c.recent, id)
 				c.order.Remove(e)
 			}
 		}
 	}
-	if finished && id != "" && len(id) <= 128 && !cancelled {
+	if finished && id != "" && len(id) <= 128 && !effective {
 		if c.finished == nil {
 			c.finished = make(map[string]*list.Element)
 		}

@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 
 	"github.com/alpacax/alpamon/v2/pkg/agent"
@@ -169,6 +171,32 @@ func TestCancelQueuedCommandAndReportSurvivors(t *testing.T) {
 	assert.Equal(t, []any{float64(123), float64(987)}, first["survivors"])
 	assert.Equal(t, true, queued["cancelled"])
 	assert.Equal(t, int32(1), d.calls.Load())
+}
+
+func TestUnconfirmedCancelReportsSurvivorsOnly(t *testing.T) {
+	d := &cancelTestDispatcher{started: make(chan struct{}), block: true}
+	wc, reports := cancelTestClient(t, d)
+	command := []byte(`{"query":"command","command":{"id":"unlisted","shell":"system","line":"wait"}}`)
+	wc.commandRequestHandler(command)
+	select {
+	case <-d.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("command did not start")
+	}
+	wc.cancellations.mu.Lock()
+	for state := range wc.cancellations.active["unlisted"] {
+		state.RecordTermination([]int{987}, fmt.Errorf("list: %w", commandcancel.ErrEndUnconfirmed))
+	}
+	wc.cancellations.mu.Unlock()
+	wc.commandRequestHandler([]byte(`{"query":"cancel","command":{"id":"unlisted"}}`))
+	report := receiveCancelReport(t, reports)
+	assert.NotContains(t, report, "cancelled")
+	assert.Equal(t, []any{float64(987)}, report["survivors"])
+	assert.Equal(t, false, report["success"])
+
+	wc.commandRequestHandler(command)
+	receiveCancelReport(t, reports)
+	assert.Equal(t, int32(1), d.calls.Load(), "a command that may still run must not start again")
 }
 
 func TestCancellationRegistrationFinishAndDuplicates(t *testing.T) {

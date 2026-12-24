@@ -18,6 +18,8 @@ import (
 
 // TerminateGroup requires an owned, unreaped group leader. The caller must not
 // Wait until this returns: the zombie leader pins the PGID throughout the grace period.
+// It signals the group even when its members can't be listed, and then reports as
+// ownedSurvivors does.
 func TerminateGroup(pgid int, grace time.Duration) ([]int, bool, error) {
 	if pgid <= 1 {
 		return nil, false, fmt.Errorf("invalid owned process group %d", pgid)
@@ -25,8 +27,8 @@ func TerminateGroup(pgid int, grace time.Duration) ([]int, bool, error) {
 	signalled := false
 	signal := func(sig syscall.Signal) error {
 		alive, err := GroupMembers(pgid)
-		if err != nil || len(alive) == 0 {
-			return err
+		if err == nil && len(alive) == 0 {
+			return nil
 		}
 		err = syscall.Kill(-pgid, sig)
 		if errors.Is(err, syscall.ESRCH) {
@@ -37,8 +39,27 @@ func TerminateGroup(pgid int, grace time.Duration) ([]int, bool, error) {
 		}
 		return err
 	}
-	survivors, err := terminate(signal, func() ([]int, error) { return GroupMembers(pgid) }, grace)
+	survivors, err := ownedSurvivors(pgid, signal, GroupMembers, grace)
 	return survivors, signalled, err
+}
+
+// ownedSurvivors terminates the group or session id, whose leader the caller holds
+// unreaped. If the last listing failed, the error wraps ErrEndUnconfirmed, and the
+// leader stands for members that no listing named.
+func ownedSurvivors(id int, signal func(syscall.Signal) error, list func(int) ([]int, error), grace time.Duration) ([]int, error) {
+	var listErr error
+	survivors, err := terminate(signal, func() ([]int, error) {
+		var alive []int
+		alive, listErr = list(id)
+		return alive, listErr
+	}, grace)
+	if listErr == nil {
+		return survivors, err
+	}
+	if len(survivors) == 0 {
+		survivors = []int{id}
+	}
+	return survivors, fmt.Errorf("%w: %w", ErrEndUnconfirmed, err)
 }
 
 func terminate(signal func(syscall.Signal) error, members func() ([]int, error), grace time.Duration) ([]int, error) {
@@ -59,7 +80,7 @@ func terminate(signal func(syscall.Signal) error, members func() ([]int, error),
 	deadline = time.Now().Add(100 * time.Millisecond)
 	for {
 		alive, err := members()
-		if len(alive) == 0 || !time.Now().Before(deadline) || err != nil {
+		if err == nil && len(alive) == 0 || !time.Now().Before(deadline) {
 			return alive, errors.Join(termErr, killErr, err)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -124,17 +145,18 @@ func matchingProcesses(matches func(int) (bool, error)) ([]int, error) {
 // PGIDs are never retained across the grace period.
 // Each signal goes through SignalSessionGroups, so a job group is reached
 // only through its members' pidfds, or not at all where the host has none:
-// its members are then reported as survivors.
+// its members are then reported as survivors. Without a snapshot no signal is
+// sent, and the report is the one ownedSurvivors makes.
 func TerminateSession(sid int, grace time.Duration) ([]int, bool, error) {
 	if sid <= 1 {
 		return nil, false, fmt.Errorf("invalid owned session %d", sid)
 	}
 	signalled := false
-	survivors, err := terminate(func(sig syscall.Signal) error {
+	survivors, err := ownedSurvivors(sid, func(sig syscall.Signal) error {
 		sent, err := signalSession(sid, sig)
 		signalled = signalled || sent
 		return err
-	}, func() ([]int, error) { return SessionMembers(sid) }, grace)
+	}, SessionMembers, grace)
 	return survivors, signalled, err
 }
 
