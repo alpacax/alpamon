@@ -86,6 +86,11 @@ func showCode(ctx context.Context, out io.Writer) error {
 			}
 			message = "Alpacon has no open claim of this host, so there is no code to compare."
 		}
+		host, address := thisHost(server.URL)
+		message += fmt.Sprintf("\nThis host is %s, with the IP address %s.", host, address)
+		if _, pending, err := view.Registration(ctx, server.ID); err == nil {
+			message += fmt.Sprintf("\nIt has not connected yet. It is registered under the name %s.", pending.Name)
+		}
 		_, err = fmt.Fprintf(out, "%s\nPublic key of this host: %s\n", message, key.PublicKey)
 		return err
 	})

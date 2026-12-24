@@ -49,7 +49,7 @@ console, stops and removes the OS service, and deletes the local config file.
 Data/log directories and the agent binary are left in place.
 
 A server that was registered with an installation key stays in Alpacon;
-remove it there.
+remove it there. Its key and credential files stay on this host.
 
 Run this on the server itself (locally or via an out-of-band console such as
 RDP / cloud serial console / SSM)—not over Websh, since stopping the service
@@ -160,6 +160,10 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	// the local side is cleared but the console record should be verified.
 	if protected {
 		fmt.Printf("Local registration state removed. Server %s stays in Alpacon; remove it there.\n", srv.ID)
+		if path, err := identityPathFn(); err == nil {
+			fmt.Printf("The registration key and the credential files stay on this host, in %s and %s.\n",
+				path, filepath.Join(filepath.Dir(path), "identity"))
+		}
 	} else {
 		fmt.Println("Local registration state removed. Any remote record was deleted on a")
 		fmt.Println("best-effort basis; verify in the Alpacon console if it still appears.")

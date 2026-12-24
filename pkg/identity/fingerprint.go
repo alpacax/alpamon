@@ -135,7 +135,8 @@ func CollectFingerprint(ctx context.Context, salt []byte, skipCloud bool) (Finge
 }
 
 // SameHost compares two fingerprints from one workspace. Without known, the
-// observations do not tell whether they come from one host.
+// observations do not tell whether they come from one host. An equal firmware or cloud
+// ID is enough, so it compares machines, and not the containers on one machine.
 func SameHost(a, b Fingerprint) (same, known bool) {
 	matched, strong := false, false
 	for _, pair := range [][2]string{{a.Firmware, b.Firmware}, {a.Cloud, b.Cloud}} {
@@ -295,9 +296,11 @@ func fingerprintDigest(salt []byte, dimension string, observation []byte) string
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// SameInstallation is SameHost for what must not move to a copy. Containers on one
+// SameInstallation is SameHost for what belongs to one installation. Containers on one
 // machine share its firmware, so when the OS installations differ, it is unknown
-// whether a host that looks the same is the same.
+// whether a host that looks the same is the same. When they are equal, or one is
+// missing, SameHost decides alone, so two containers on one machine can compare as
+// the same.
 func SameInstallation(a, b Fingerprint) (same, known bool) {
 	if a.OSInstall == "" || b.OSInstall == "" || a.OSInstall == b.OSInstall {
 		return SameHost(a, b)

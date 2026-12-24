@@ -3,6 +3,7 @@ package primary
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,8 +53,9 @@ type Registered struct {
 // always printed.
 type RefusedError struct {
 	StatusCode int
-	Code       string
-	Body       []byte
+	// Code is empty when it is not clear that Alpacon answered.
+	Code string
+	Body []byte
 	// Ended means that the attempt can never succeed.
 	Ended bool
 	// Unsure means that an earlier send of the attempt had no clear answer, so its
@@ -248,7 +250,8 @@ func parseRegistered(reply []byte) (Registered, error) {
 
 // refuse sorts an unwanted answer: a permanent *RefusedError when it is clear, or
 // a *runner.HandshakeError to try again after. Only the answer to a sent attempt
-// can end it.
+// can end it, and only with an error code of Alpacon: without one, a proxy may have
+// answered.
 func refuse(resp *http.Response, body []byte, sent bool) error {
 	refusal := runner.NewHandshakeError(resp, errors.New("the registration was not accepted"))
 	status := resp.StatusCode
@@ -258,9 +261,11 @@ func refuse(resp *http.Response, body []byte, sent bool) error {
 	case sent && (status == http.StatusUnauthorized || status == http.StatusNotFound):
 		return refusal // 401 is about the challenge, and the next try has a new one
 	}
-	ended := sent && (status == http.StatusBadRequest || status == http.StatusForbidden ||
-		status == http.StatusConflict && refusal.Code == "server_tags_required_policy_key_missing")
-	return retry.Permanent(&RefusedError{StatusCode: status, Code: refusal.Code, Body: body, Ended: ended, redirect: redirectText(resp)})
+	var reply struct{ Code string }
+	_ = json.Unmarshal(body, &reply)
+	ended := sent && reply.Code != "" && (status == http.StatusBadRequest || status == http.StatusForbidden ||
+		status == http.StatusConflict && reply.Code == "server_tags_required_policy_key_missing")
+	return retry.Permanent(&RefusedError{StatusCode: status, Code: reply.Code, Body: body, Ended: ended, redirect: redirectText(resp)})
 }
 
 // retry repeats try until its error is permanent or the time is up. It waits as

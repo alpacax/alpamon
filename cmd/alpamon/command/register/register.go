@@ -663,7 +663,7 @@ func sendRegisterRequest(req RegisterRequest, answered bool) (*RegisterResponse,
 		}
 		err := fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
 		if final := httpResp.Request.URL; !primary.SameOrigin(httpReq.URL, final) {
-			err = fmt.Errorf("%w\n%s", err, primary.RedirectText(httpReq.URL, final))
+			err = fmt.Errorf("%w\n%s (the token goes only to the address that was entered)", err, primary.RedirectText(httpReq.URL, final))
 		}
 		return nil, err
 	}
@@ -681,15 +681,13 @@ type withoutTLSError struct{ text string }
 
 func (e *withoutTLSError) Error() string { return e.text }
 
-// staysOnTLS is the default redirect policy, except that it never leaves TLS.
+// staysOnTLS follows redirects, but it never leaves TLS, and the token goes only to
+// the address that was entered.
 func staysOnTLS(next *http.Request, via []*http.Request) error {
 	if last := via[len(via)-1].URL; last.Scheme == "https" && next.URL.Scheme != "https" {
 		return &withoutTLSError{primary.RedirectText(last, next.URL)}
 	}
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
-	}
-	return nil
+	return utils.OriginOnlyAuthorization(next, via)
 }
 
 func createHTTPClient() (*http.Client, error) { return newHTTPClient(sslVerify, caCert) }

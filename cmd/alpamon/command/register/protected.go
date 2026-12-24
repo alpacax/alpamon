@@ -18,6 +18,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/identity/primary"
 	"github.com/alpacax/alpamon/v2/pkg/migrate"
+	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/rs/zerolog/log"
 )
 
@@ -144,10 +145,19 @@ func (e *uncheckedError) Unwrap() error { return e.err }
 // server is deleted.
 func (e *uncheckedError) refused() bool { return e != nil && primary.RefusesServer(e.err) }
 
+// causes names what a refused credential can mean. Alpacon has one answer for all.
+func (e *uncheckedError) causes() string {
+	if refusal, ok := errors.AsType[*runner.HandshakeError](e.err); !ok || refusal.StatusCode != http.StatusUnauthorized {
+		return "If the old server is still in Alpacon, remove it there."
+	}
+	return "The old server was deleted, it is disabled, or it does not allow the IP address of this host. " +
+		"In the last two cases it still exists in Alpacon; remove it there if it is not needed."
+}
+
 func (e *uncheckedError) Error() string {
 	if e.refused() {
 		return fmt.Sprintf("%s holds a registration that never connected, and Alpacon refuses its server; "+
-			"use --force to register this host as a new server: %v", configPath, e.err)
+			"use --force to register this host as a new server: %v\n%s", configPath, e.err, e.causes())
 	}
 	return fmt.Sprintf("%s holds a registration that never connected, and it could not be checked that this host made it; "+
 		"run the same command again later, or use --force to go on without this check: %v", configPath, e.err)
@@ -336,8 +346,8 @@ func (p *protectedRegistration) create(ctx context.Context, request RegisterRequ
 		inConfig := prior != nil && pending.ServerID == prior.ID
 		if inConfig && p.failed != nil {
 			if p.failed.refused() {
-				fmt.Printf("Alpacon refuses the server %s of the earlier registration, so this host is registered as a new one. "+
-					"If the earlier one is still in Alpacon, remove it there.\n", prior.ID)
+				fmt.Printf("Alpacon refuses the server %s of the earlier registration, so this host is registered as a new one. %s\n",
+					prior.ID, p.failed.causes())
 			} else if known && same {
 				fmt.Printf("It is not clear whether Alpacon still has the server %s of the earlier registration: %v\n", prior.ID, p.failed.err)
 			}
@@ -401,6 +411,14 @@ func (p *protectedRegistration) refused(ctx context.Context, attempt string, err
 		return err
 	}
 	err = explain(err)
+	if refusal.Code == "" {
+		// Also with --force: the server may exist, and a proxy says nothing about it.
+		if refusal.StatusCode == http.StatusBadRequest || refusal.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w\nthis answer has no Alpacon error code, so a proxy may have sent it; "+
+				"this attempt stays saved, and when you run the same command again, it sends the same one", err)
+		}
+		return err
+	}
 	if refusal.Unsure && (refusal.StatusCode == http.StatusBadRequest || refusal.StatusCode == http.StatusForbidden) && !force {
 		return fmt.Errorf("%w\nan earlier try got no answer, so Alpacon may already have this server; run the command again with the token of that try, "+
 			"or use --force to give it up and register a new server", err)

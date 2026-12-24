@@ -150,6 +150,10 @@ func (s *identityServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case r.URL.Path == "/api/servers/servers/register/":
 		id, key := r.Header.Get("Alpacon-Identity-Challenge"), r.Header.Get("Alpacon-Identity-Key")
+		if r.Header.Get("Authorization") == "" {
+			refuse(http.StatusUnauthorized, "auth_not_authenticated")
+			return
+		}
 		s.bodies = append(s.bodies, string(body))
 		if id == "" && r.Header.Get("Alpacon-Identity-Protocol") == "1" {
 			refuse(http.StatusBadRequest, "clone_invalid_request")
@@ -502,7 +506,10 @@ func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
 				require.Error(t, runRegister(cmd, nil))
 				created := server.only()
 
-				server.answer, server.after = func(w http.ResponseWriter) { w.WriteHeader(status) }, false
+				server.answer, server.after = func(w http.ResponseWriter) {
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"code":"permission_denied"}`)
+				}, false
 				force = giveUp
 				message := map[bool]string{false: "with the token of that try", true: "was given up"}[giveUp]
 				require.ErrorContains(t, runRegister(testCmd(), nil), message)
@@ -514,6 +521,33 @@ func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
 				}
 				assertProtected(t, created)
 				assert.Same(t, created, server.only())
+			})
+		}
+	}
+}
+
+// A proxy can answer after the server was created.
+func TestAnAnswerWithoutACodeNeverEndsAnAttempt(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		for _, giveUp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d force=%t", status, giveUp), func(t *testing.T) {
+				server := newIdentityServer(t)
+				server.after = true
+				for _, force = range []bool{false, giveUp} {
+					server.answer = func(w http.ResponseWriter) {
+						w.WriteHeader(status)
+						_, _ = io.WriteString(w, "<h1>Refused</h1>")
+					}
+					err := runRegister(testCmd(), nil)
+					require.ErrorContains(t, err, fmt.Sprintf("registration failed (status %d)", status))
+					assert.Contains(t, err.Error(), "run the same command again")
+				}
+				force = false
+				require.NoError(t, runRegister(testCmd(), nil))
+				assertProtected(t, server.only())
+				require.Len(t, server.bodies, 3)
+				assert.Equal(t, server.bodies[0], server.bodies[1])
+				assert.Equal(t, server.bodies[0], server.bodies[2])
 			})
 		}
 	}
@@ -627,6 +661,14 @@ func TestUnregisterLeavesAProtectedServerInTheConsole(t *testing.T) {
 	assert.NotContains(t, text, "best-effort")
 	assert.Empty(t, server.deleted, "the server refuses this request")
 	assert.NoFileExists(t, configPath)
+	path, err := identityPathFn()
+	require.NoError(t, err)
+	files := filepath.Join(filepath.Dir(path), "identity")
+	assert.Contains(t, text, "The registration key and the credential files stay on this host, in "+path+" and "+files+".")
+	assert.FileExists(t, path)
+	kept, err := os.ReadDir(files)
+	require.NoError(t, err)
+	assert.NotEmpty(t, kept)
 }
 
 // The agent does not start in this state, so the commands say what to put back. None
@@ -982,6 +1024,8 @@ func TestForceGivesUpAServerThatAlpaconRefuses(t *testing.T) {
 			require.NoError(t, err)
 			assert.NotNil(t, bound.RegisteredOn)
 			assert.Contains(t, text, "Alpacon refuses")
+			causes := "The old server was deleted, it is disabled, or it does not allow the IP address of this host. In the last two cases it still exists in Alpacon"
+			assert.Equal(t, name == "401", strings.Contains(text, causes), text)
 		})
 	}
 }
@@ -1027,6 +1071,7 @@ func TestAProtectedRegistrationNeedsTheFinalAddress(t *testing.T) {
 			server.prefix = "/chosen"
 			err := runRegister(testCmd(), nil)
 			require.ErrorContains(t, err, "--url "+final)
+			assert.Contains(t, err.Error(), "status 401", "the token went to another address")
 			assert.NotContains(t, err.Error(), "chosen")
 			assert.Empty(t, server.servers)
 			assert.Empty(t, server.challenges, "the question went to another address")
@@ -1076,15 +1121,86 @@ func TestALaterRedirectNeverLeavesTLS(t *testing.T) {
 	require.ErrorContains(t, staysOnTLS(plain, []*http.Request{plain, secure}), "an address without TLS")
 }
 
-// The released versions follow such a redirect.
-func TestAnOrdinaryRegistrationStillFollowsARedirect(t *testing.T) {
-	withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
-	serverURL = redirectsTo(t, serverURL, http.StatusPermanentRedirect)
-	require.NoError(t, runRegister(testCmd(), nil))
-	conf, err := config.ReadServer(configPath)
-	require.NoError(t, err)
-	assert.Equal(t, "new-id", conf.ID)
-	assert.Equal(t, serverURL, conf.URL)
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTheTokenStaysWithTheEnteredAddress(t *testing.T) {
+	const entered = "https://alpacon.example.com"
+	for name, tc := range map[string]struct {
+		from, to, token string
+	}{
+		"another port":  {entered, entered + ":8443", ""},
+		"a subdomain":   {entered, "https://eu.alpacon.example.com", ""},
+		"http to https": {"http://alpacon.example.com", entered, ""},
+		"another path":  {entered, entered + "/chosen", "token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sent []*http.Request
+			client := &http.Client{CheckRedirect: staysOnTLS, Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				sent = append(sent, r)
+				answer := httptest.NewRecorder()
+				if len(sent) == 1 {
+					http.Redirect(answer, r, tc.to+"/register/", http.StatusPermanentRedirect)
+				}
+				return answer.Result(), nil
+			})}
+			request, err := http.NewRequest(http.MethodPost, tc.from+"/register/", strings.NewReader("{}"))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "token")
+			resp, err := client.Do(request)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Len(t, sent, 2)
+			assert.Equal(t, "token", sent[0].Header.Get("Authorization"))
+			assert.Equal(t, tc.token, sent[1].Header.Get("Authorization"))
+		})
+	}
+}
+
+func TestAnOrdinaryRegistrationNamesTheAddressBehindARedirect(t *testing.T) {
+	register := func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/challenge/") {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"code":"auth_not_authenticated"}`)
+			return
+		}
+		mockRegisterServer("new-id", nil)(w, r)
+	}
+	for name, start := range map[string]func(http.Handler) *httptest.Server{
+		"another port": httptest.NewServer, "http to https": httptest.NewTLSServer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			withRecoveryTestEnv(t, nil)
+			final := start(http.HandlerFunc(register))
+			defer final.Close()
+			sslVerify = false
+			serverURL = redirectsTo(t, final.URL, http.StatusPermanentRedirect)
+			require.ErrorContains(t, runRegister(testCmd(), nil), "run the command again with --url "+final.URL)
+			assert.NoFileExists(t, configPath)
+
+			serverURL = final.URL
+			require.NoError(t, runRegister(testCmd(), nil))
+		})
+	}
+	t.Run("another path", func(t *testing.T) {
+		withRecoveryTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, "/chosen/") {
+				http.Redirect(w, r, "/chosen"+r.URL.Path, http.StatusPermanentRedirect)
+				return
+			}
+			register(w, r)
+		})
+		require.NoError(t, runRegister(testCmd(), nil))
+		conf, err := config.ReadServer(configPath)
+		require.NoError(t, err)
+		assert.Equal(t, "new-id", conf.ID)
+		assert.Equal(t, serverURL, conf.URL)
+	})
 }
 
 // Such a host would never be allowed to connect.
@@ -1243,6 +1359,10 @@ func TestShowCodeWithNothingToCompare(t *testing.T) {
 	assert.Contains(t, text, "no open claim")
 	assert.Contains(t, text, server.only().key)
 	assert.NotContains(t, text, server.only().token)
+	host, err := os.Hostname()
+	require.NoError(t, err)
+	assert.Contains(t, text, "This host is "+host+", with the IP address 127.0.0.1.")
+	assert.Contains(t, text, "registered under the name test-server")
 }
 
 func TestShowCodeOfAPendingClaim(t *testing.T) {
@@ -1288,6 +1408,7 @@ func TestShowCodeOfAPendingClaim(t *testing.T) {
 	require.NoError(t, err)
 	assert.Regexp(t, `^Code: ([A-Z2-7]{5}-){4}[A-Z2-7]{6}\n`, text)
 	assert.Contains(t, text, candidate.PublicKey)
+	assert.Contains(t, text, "with the IP address 127.0.0.1.")
 	state = "blocked"
 	text, err = show()
 	require.NoError(t, err)
