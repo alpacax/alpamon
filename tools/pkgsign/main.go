@@ -135,6 +135,9 @@ func newBundleCommand() *cobra.Command {
 		Short: "Join the current and the next public key into one key file (no KMS call)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := refuseInputs([]string{current, next}, out.armored, out.binary); err != nil {
+				return err
+			}
 			a, err := readKeyFile(current)
 			if err != nil {
 				return err
@@ -166,6 +169,9 @@ func newSignCommand(use, short string, sign func(*pkgsign.Signer, []byte) ([]byt
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			h, err := parseHash(hash)
 			if err != nil {
+				return err
+			}
+			if err := refuseInputs([]string{keys, in}, out); err != nil {
 				return err
 			}
 			keyFile, err := readKeyFile(keys)
@@ -247,6 +253,23 @@ func sameFile(a, b string) bool {
 	dirA, errA := os.Stat(filepath.Dir(a))
 	dirB, errB := os.Stat(filepath.Dir(b))
 	return errA == nil && errB == nil && os.SameFile(dirA, dirB)
+}
+
+// refuseInputs fails if an output is one of the input files. Replacing an input
+// loses it, and a rerun would then read the output instead.
+func refuseInputs(inputs []string, outputs ...string) error {
+	for _, out := range outputs {
+		outInfo, err := os.Stat(out)
+		if err != nil {
+			continue // no file to lose; an unusable path fails when it is written
+		}
+		for _, in := range inputs {
+			if inInfo, err := os.Stat(in); err == nil && os.SameFile(inInfo, outInfo) {
+				return fmt.Errorf("output %s is also an input file", out)
+			}
+		}
+	}
+	return nil
 }
 
 // writeFiles writes every file under a temporary name before it renames any of

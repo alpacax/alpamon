@@ -94,7 +94,7 @@ func ExportKey(signer crypto.Signer, opts KeyOptions) (*KeyFile, error) {
 	return ParseKeyFile(buf.Bytes())
 }
 
-// ParseKeyFile reads a binary key file or one or more armored blocks. It
+// ParseKeyFile reads a binary key file or armored blocks of one key each. It
 // refuses anything besides the packets ExportKey writes, private keys included.
 func ParseKeyFile(data []byte) (*KeyFile, error) {
 	raw := data
@@ -223,6 +223,14 @@ func dearmorKeys(data []byte) ([]byte, error) {
 		body, err := io.ReadAll(block.Body)
 		if err != nil {
 			return nil, fmt.Errorf("decode key block: %w", err)
+		}
+		entities, err := openpgp.ReadKeyRing(bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("read public keys: %w", err)
+		}
+		// Clients on an older rpm would not trust the later keys; see Armored.
+		if len(entities) > 1 {
+			return nil, errors.New("an armored block holds more than one key")
 		}
 		raw = append(raw, body...)
 		rest = bytes.TrimSpace(rest[i+len(end):])

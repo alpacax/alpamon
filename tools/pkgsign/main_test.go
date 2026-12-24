@@ -81,7 +81,7 @@ func startKMS(t *testing.T) {
 	t.Cleanup(srv.Close)
 	none := filepath.Join(t.TempDir(), "none")
 	for name, value := range map[string]string{
-		"AWS_ENDPOINT_URL_KMS": srv.URL, "AWS_REGION": "us-east-1", "AWS_PROFILE": "",
+		"AWS_ENDPOINT_URL_KMS": srv.URL, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "false", "AWS_REGION": "us-east-1", "AWS_PROFILE": "",
 		"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_SESSION_TOKEN": "",
 		"AWS_ROLE_ARN":    "arn:aws:iam::111122223333:role/secret-role",
 		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_EC2_METADATA_DISABLED": "true",
@@ -211,6 +211,45 @@ func TestBundleCommand_FailsWithoutWriting(t *testing.T) {
 	}
 }
 
+func TestCommands_RefuseToOverwriteInputs(t *testing.T) {
+	startKMS(t)
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	export(t, dir, "current", currentID)
+	export(t, dir, "next", nextID)
+	t.Setenv(kmssigner.KeyIDEnv, currentID)
+	require.NoError(t, os.WriteFile(path("Release"), []byte("Origin: test\n"), 0o600))
+	inputs := []string{"current.asc", "next.asc", "Release"}
+	before := map[string][]byte{}
+	for _, name := range inputs {
+		before[name] = read(t, path(name))
+	}
+	t.Chdir(dir)
+
+	bundle := []string{"bundle", "--current", path("current.asc"), "--next", path("next.asc")}
+	tests := map[string][]string{
+		"bundle over the current key": append(bundle[:5:5], "--out-armored", "current.asc", "--out-binary", path("keys.gpg")),
+		"bundle over the next key":    append(bundle[:5:5], "--out-armored", path("keys.asc"), "--out-binary", "next.asc"),
+	}
+	for _, use := range []string{"clearsign", "detach-sign"} {
+		tests[use+" over the input"] = []string{use, "--keys", path("current.asc"), "--in", path("Release"), "--out", "Release"}
+		tests[use+" over the key file"] = []string{use, "--keys", path("current.asc"), "--in", path("Release"), "--out", "current.asc"}
+	}
+	if runtime.GOOS != "windows" { // creating a symlink there needs a privilege
+		require.NoError(t, os.Symlink(path("Release"), path("link")))
+		tests["input read through a symlink"] = []string{"detach-sign", "--keys", path("current.asc"), "--in", path("link"), "--out", path("Release")}
+	}
+	for name, args := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := run(t, args...)
+			assert.ErrorContains(t, err, "is also an input file")
+			for _, name := range inputs {
+				assert.Equal(t, before[name], read(t, path(name)), name)
+			}
+		})
+	}
+}
+
 func TestCommands_RefuseBadValues(t *testing.T) {
 	_, err := run(t, "clearsign", "--hash", "md5", "--keys", "k", "--in", "i", "--out", "o")
 	assert.ErrorContains(t, err, "--hash must be")
@@ -228,6 +267,7 @@ func TestSignCommand_FailsWithoutWriting(t *testing.T) {
 		"key outside the file": {unknownID, "us-east-1", "not in the key file"},
 		"denied":               {deniedID, "us-east-1", "KMS GetPublicKey failed: AccessDeniedException"},
 		"no key ID":            {"", "us-east-1", kmssigner.KeyIDEnv + " is not set"},
+		"blank key ID":         {" \n", "us-east-1", kmssigner.KeyIDEnv + " is not set"},
 		"no region":            {currentID, "", "AWS_REGION is not set"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -160,6 +160,12 @@ func TestParseKeyFile_Refuses(t *testing.T) {
 	ed.Subkeys = nil
 	var notRSA bytes.Buffer
 	require.NoError(t, ed.Serialize(&notRSA))
+	var oneBlock bytes.Buffer
+	w, err := armor.Encode(&oneBlock, openpgp.PublicKeyType, nil)
+	require.NoError(t, err)
+	_, err = w.Write(binary(t, pkgsigntest.Bundle(t)))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
 	brokenSelf := bytes.Clone(binary(t, good))
 	brokenSelf[len(brokenSelf)-1] ^= 1
 
@@ -174,6 +180,7 @@ func TestParseKeyFile_Refuses(t *testing.T) {
 		"private after public":  {append(binary(t, good), secret.Bytes()...), "holds data besides"},
 		"broken self-signature": {brokenSelf, "read public keys"},
 		"trailing text":         {append(armoredKeys(t, good), "extra"...), "not a sequence of armored public key blocks"},
+		"two keys in one block": {oneBlock.Bytes(), "more than one key"},
 		"truncated":             {binary(t, good)[:200], "read public keys"},
 	} {
 		t.Run(name, func(t *testing.T) {

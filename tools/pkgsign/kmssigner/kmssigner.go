@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -52,7 +53,7 @@ type Signer struct {
 
 // FromEnv connects to the key that the environment names.
 func FromEnv(ctx context.Context) (*Signer, error) {
-	keyID := os.Getenv(KeyIDEnv)
+	keyID := strings.TrimSpace(os.Getenv(KeyIDEnv))
 	if keyID == "" {
 		return nil, fmt.Errorf("%s is not set", KeyIDEnv)
 	}
