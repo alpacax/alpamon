@@ -297,12 +297,11 @@ func fingerprintDigest(salt []byte, dimension string, observation []byte) string
 }
 
 // SameInstallation is SameHost for what belongs to one installation. Containers on one
-// machine share its firmware, so when the OS installations differ, it is unknown
-// whether a host that looks the same is the same. When they are equal, or one is
-// missing, SameHost decides alone, so two containers on one machine can compare as
-// the same.
+// machine share its firmware, so when the OS installations differ, or the saved files
+// are copies, it is unknown whether a host that looks the same is the same.
 func SameInstallation(a, b Fingerprint) (same, known bool) {
-	if a.OSInstall == "" || b.OSInstall == "" || a.OSInstall == b.OSInstall {
+	differ := a.OSInstall != "" && b.OSInstall != "" && a.OSInstall != b.OSInstall
+	if !differ && !a.Evidence.copied && !b.Evidence.copied {
 		return SameHost(a, b)
 	}
 	a.OSInstall, b.OSInstall = "", ""

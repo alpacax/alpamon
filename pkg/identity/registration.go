@@ -99,7 +99,7 @@ func (s *Store) sealed(row *ent.IdentityRecord, material []byte) (Registration, 
 		err = errCorruptStore
 	}
 	clear(body)
-	registration.Fingerprint.Evidence = decodeEvidence(row.HostEvidence)
+	registration.Fingerprint.Evidence = s.savedEvidence(row)
 	return registration, err
 }
 

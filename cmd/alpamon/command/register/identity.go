@@ -89,7 +89,7 @@ func showCode(ctx context.Context, out io.Writer) error {
 		host, address := thisHost(server.URL)
 		message += fmt.Sprintf("\nThis host is %s, with the IP address %s.", host, address)
 		if _, pending, err := view.Registration(ctx, server.ID); err == nil {
-			message += fmt.Sprintf("\nIt has not connected yet. It is registered under the name %s.", pending.Name)
+			message += fmt.Sprintf("\nIt has not connected yet. This host asked for the name %s, and Alpacon can have added characters to it.", pending.Name)
 		}
 		_, err = fmt.Fprintf(out, "%s\nPublic key of this host: %s\n", message, key.PublicKey)
 		return err

@@ -105,6 +105,16 @@ func checkOwnerSecurity(handle windows.Handle, path string) error {
 	return nil
 }
 
+// readFileMark returns the index of file on its volume and when it was made.
+func readFileMark(file *os.File) (inode uint64, seconds, nanoseconds int64, err error) {
+	var attributes windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &attributes); err != nil {
+		return 0, 0, 0, err
+	}
+	made := attributes.CreationTime.Nanoseconds()
+	return uint64(attributes.FileIndexHigh)<<32 | uint64(attributes.FileIndexLow), made / 1e9, made % 1e9, nil
+}
+
 func commitProtectedFile(root *os.Root, tmp, name string) error {
 	source, err := windows.UTF16PtrFromString(filepath.Join(root.Name(), tmp))
 	if err != nil {

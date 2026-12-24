@@ -552,7 +552,7 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Regi
 }
 
 func (s *Store) markSealed(ctx context.Context, row *ent.IdentityRecord, body []byte, registration Registration) (*ent.IdentityRecord, error) {
-	evidence, err := registration.Fingerprint.Evidence.encode()
+	evidence, err := s.saveEvidence(row.ID, registration.Fingerprint.Evidence)
 	if err != nil {
 		return nil, err
 	}

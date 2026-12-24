@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -92,6 +93,93 @@ func TestTheEvidenceOfARunningHostStays(t *testing.T) {
 	}
 }
 
+// copyFiles copies a directory as a container image does: with its modes, into new files.
+func copyFiles(t *testing.T, from string) string {
+	t.Helper()
+	to := filepath.Join(t.TempDir(), "copy")
+	require.NoError(t, os.CopyFS(to, os.DirFS(from)))
+	require.NoError(t, filepath.WalkDir(from, func(name string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(from, name)
+		if err != nil {
+			return err
+		}
+		return os.Chmod(filepath.Join(to, relative), info.Mode().Perm())
+	}))
+	return to
+}
+
+// Two containers on one machine can have the same identifiers, kernel and network. The
+// files of a copy are new ones.
+func TestACopyOfTheFilesIsAnotherInstallation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the copy would not keep the owner; the tests of the agent cover it")
+	}
+	digest := func(value string) string { return fingerprintDigest(nil, "test", []byte(value)) }
+	bare := Fingerprint{Version: 1, Platform: "linux", OSInstall: digest("x"), Evidence: Evidence{BootID: testBoot, Global: []string{"g1"}}}
+	machine, rebooted, elsewhere := bare, bare, bare
+	machine.Firmware, elsewhere.Firmware = digest("a"), digest("b")
+	rebooted.Evidence.BootID = testNextBoot
+	for name, tc := range map[string]struct {
+		registered, current Fingerprint
+		others              bool // whether the copy is known to be on another machine
+	}{
+		"machine ID only":              {bare, bare, false},
+		"machine ID only, next boot":   {bare, rebooted, false},
+		"firmware ID":                  {machine, machine, false},
+		"firmware ID, another machine": {machine, elsewhere, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, path := emptyStore(t)
+			attempt, err := store.NewRegistration(t.Context())
+			require.NoError(t, err)
+			registration := testRegistration
+			registration.WorkspaceID, registration.Fingerprint = testWorkspace, tc.registered
+			_, err = store.SealRegistration(t.Context(), attempt.ID, registration)
+			require.NoError(t, err)
+			check := func(store *Store, same, known bool) {
+				t.Helper()
+				hosts := map[string]Fingerprint{}
+				if pending, found, err := store.PendingRegistration(t.Context(), testWorkspace); assert.NoError(t, err) && assert.True(t, found) {
+					hosts["pending"] = pending.Fingerprint
+				}
+				if binding, err := store.Binding(t.Context(), testServer); err == nil {
+					hosts["registered on"], hosts["recovery"] = *binding.RegisteredOn, binding.Recovery.Host
+				}
+				for name, host := range hosts {
+					gotSame, gotKnown := SameInstallation(host, tc.current)
+					assert.Equal(t, [2]bool{same, known}, [2]bool{gotSame, gotKnown}, name)
+				}
+			}
+			copied := func() *Store {
+				require.NoError(t, store.Close())
+				other, err := OpenAt(t.Context(), filepath.Join(copyFiles(t, filepath.Dir(path)), filepath.Base(path)))
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, other.Close()) })
+				store, err = OpenAt(t.Context(), path)
+				require.NoError(t, err)
+				return other
+			}
+			check(store, !tc.others, true)
+			check(copied(), false, tc.others)
+			check(store, !tc.others, true)
+
+			require.NoError(t, store.BindRegistration(t.Context(), attempt.ID, testWorkspace, testServer, true))
+			require.NoError(t, store.NewRecoveryKey(t.Context(), testServer, tc.registered))
+			check(store, !tc.others, true)
+			check(copied(), false, tc.others)
+			check(store, !tc.others, true)
+			require.NoError(t, store.Close())
+		})
+	}
+}
+
 // The server does not know this evidence, so it stays out of every request.
 func TestEvidenceIsSavedAndNeverSent(t *testing.T) {
 	store, path := emptyStore(t)
@@ -130,7 +218,8 @@ func TestEvidenceIsSavedAndNeverSent(t *testing.T) {
 	assert.Equal(t, host, *binding.RegisteredOn)
 	assert.Equal(t, host, binding.Recovery.Host)
 
-	// What cannot be read counts as missing.
+	// What cannot be read counts as missing, and never as this installation.
+	plain.Evidence.copied = true
 	require.NoError(t, store.client.IdentityRecord.Update().SetHostEvidence("{").Exec(t.Context()))
 	binding, err = store.Binding(t.Context(), testServer)
 	require.NoError(t, err)

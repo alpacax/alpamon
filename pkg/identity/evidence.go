@@ -4,16 +4,24 @@ import (
 	"encoding/json"
 	"net"
 	"slices"
+
+	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 )
 
-// Evidence tells hosts apart that have neither a firmware nor a cloud ID. It is
-// saved on the host and never sent. What could not be read is empty.
+// Evidence tells installations apart that have the same identifiers. It is saved on the
+// host and never sent. What could not be read is empty. Only the files tell containers
+// apart that share a kernel and a network. A clone of a whole file system, such as a ZFS
+// or LVM snapshot, keeps the files as they are, so there the rest has to differ.
 type Evidence struct {
 	BootID string `json:"boot_id,omitempty"`
 	// Global and Local are the hardware addresses of all network cards, by who
 	// administers them. Two hosts can have the same local one.
 	Global []string `json:"global,omitempty"`
 	Local  []string `json:"local,omitempty"`
+	// File is the fileMark of the key that this was saved with. Only a Store sets it.
+	File string `json:"file,omitempty"`
+	// copied means that the key is in another file now, or that this is not known.
+	copied bool
 }
 
 func collectEvidence() Evidence {
@@ -47,6 +55,24 @@ func (e *Evidence) add(address net.HardwareAddr) {
 	}
 }
 
+// saveEvidence encodes the evidence of the host that made a key.
+func (s *Store) saveEvidence(record string, evidence Evidence) (string, error) {
+	evidence.File = fileMark(s.files, record+".material")
+	data, err := json.Marshal(evidence)
+	return string(data), err
+}
+
+// savedEvidence returns what saveEvidence saved. What cannot be read counts as none.
+func (s *Store) savedEvidence(row *ent.IdentityRecord) Evidence {
+	var result Evidence
+	if json.Unmarshal([]byte(row.HostEvidence), &result) != nil {
+		result = Evidence{}
+	}
+	result.copied = result.File == "" || result.File != fileMark(s.files, row.ID+".material")
+	result.File = ""
+	return result
+}
+
 // sameHost reports whether both were read on one host. If not, it is unknown.
 func (e Evidence) sameHost(other Evidence) bool {
 	shared := share(e.Global, other.Global)
@@ -67,18 +93,4 @@ func (e Evidence) hasAddress() bool { return len(e.Global)+len(e.Local) > 0 }
 
 func share(a, b []string) bool {
 	return slices.ContainsFunc(a, func(address string) bool { return slices.Contains(b, address) })
-}
-
-func (e Evidence) encode() (string, error) {
-	data, err := json.Marshal(e)
-	return string(data), err
-}
-
-// decodeEvidence takes evidence that cannot be read as none.
-func decodeEvidence(data string) Evidence {
-	var result Evidence
-	if json.Unmarshal([]byte(data), &result) != nil {
-		return Evidence{}
-	}
-	return result
 }

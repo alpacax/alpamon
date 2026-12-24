@@ -39,6 +39,7 @@ func TestACopyThatStartsFirstNeverTakesARegistration(t *testing.T) {
 		"another machine":         {fingerprint(2, 2), true},
 		"an image of the machine": {fingerprint(2, 1), true},
 		"another container":       {fingerprint(1, 2), false},
+		"a copy of the container": {fingerprint(1, 1), false},
 		"no identifiers":          {identity.Fingerprint{Version: 1, Platform: "linux"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -119,19 +120,23 @@ func TestAHostWithoutAFirmwareIDConnects(t *testing.T) {
 }
 
 func TestACopyWithoutAFirmwareIDNeverConnects(t *testing.T) {
-	onTestHost(t, bareHost(cardA))
-	path, owner := newInstallation(t)
-	copied := copyInstallation(t, path)
-	alpacon := newTestAlpacon(t, owner)
-	clone := startAgent(t, alpacon, copied, onHost(bareHost(cardB)))
-	require.Eventually(t, func() bool { return len(clone.failures()) > 1 }, 5*time.Second, time.Millisecond)
-	assert.Empty(t, alpacon.attempts())
-	for _, err := range clone.failures() {
-		require.ErrorIs(t, err, errUnclearHost)
+	for name, evidence := range map[string]identity.Evidence{"another host": cardB, "the same host": cardA, "the next boot": rebootedA} {
+		t.Run(name, func(t *testing.T) {
+			onTestHost(t, bareHost(cardA))
+			path, owner := newInstallation(t)
+			copied := copyInstallation(t, path)
+			alpacon := newTestAlpacon(t, owner)
+			clone := startAgent(t, alpacon, copied, onHost(bareHost(evidence)))
+			require.Eventually(t, func() bool { return len(clone.failures()) > 1 }, 5*time.Second, time.Millisecond)
+			assert.Empty(t, alpacon.attempts())
+			for _, err := range clone.failures() {
+				require.ErrorIs(t, err, errUnclearHost)
+			}
+			assert.NotNil(t, bindingOf(t, clone).RegisteredOn)
+			startAgent(t, alpacon, path).admitted(nil)
+			assert.Equal(t, []string{owner}, alpacon.attempts())
+		})
 	}
-	assert.NotNil(t, bindingOf(t, clone).RegisteredOn)
-	startAgent(t, alpacon, path).admitted(nil)
-	assert.Equal(t, []string{owner}, alpacon.attempts())
 }
 
 func TestTheNewKeyOfAHostWithoutAFirmwareID(t *testing.T) {

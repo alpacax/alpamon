@@ -536,6 +536,19 @@ func newInstallation(t *testing.T) (path, key string) {
 	return path, attempt.PublicKey
 }
 
+// admittedInstallation was admitted before, so only the server tells its copies apart.
+func admittedInstallation(t *testing.T) (path, owner string) {
+	t.Helper()
+	path, owner = newInstallation(t)
+	store, err := identity.OpenAt(t.Context(), path)
+	require.NoError(t, err)
+	binding, err := store.Binding(t.Context(), testServer)
+	require.NoError(t, err)
+	require.NoError(t, store.AcceptKey(t.Context(), testServer, binding.Keys[0]))
+	require.NoError(t, store.Close())
+	return path, owner
+}
+
 // copyInstallation copies the closed store at path, as a disk image does.
 func copyInstallation(t *testing.T, path string) string {
 	t.Helper()

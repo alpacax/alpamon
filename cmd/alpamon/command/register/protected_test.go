@@ -461,7 +461,7 @@ func TestARefusalEndsOnlyAnAttemptThatCannotSucceed(t *testing.T) {
 		message string
 		again   bool // whether the next run repeats the attempt
 	}{
-		"plan limit":   {402, `{"code":"plan_limit"}`, "plan", true},
+		"plan limit":   {402, `{"code":"server_limit_exceeded"}`, "plan", true},
 		"invalid":      {400, `{"code":"clone_invalid_request"}`, "registration failed (status 400)", false},
 		"not allowed":  {403, `{"code":"permission_denied"}`, "registration failed (status 403)", false},
 		"missing tags": {409, `{"code":"server_tags_required_policy_key_missing"}`, "registration failed (status 409)", false},
@@ -494,7 +494,7 @@ func TestARegistrationWithAKeyNeedsVerifiedTLS(t *testing.T) {
 
 // The server may exist after a try without an answer, whatever comes next.
 func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+	for status, code := range map[int]string{http.StatusBadRequest: "server_invalid_name", http.StatusForbidden: "permission_denied"} {
 		for _, giveUp := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d force=%t", status, giveUp), func(t *testing.T) {
 				server := newIdentityServer(t)
@@ -508,7 +508,7 @@ func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
 
 				server.answer, server.after = func(w http.ResponseWriter) {
 					w.WriteHeader(status)
-					_, _ = io.WriteString(w, `{"code":"permission_denied"}`)
+					_, _ = io.WriteString(w, `{"code":"`+code+`"}`)
 				}, false
 				force = giveUp
 				message := map[bool]string{false: "with the token of that try", true: "was given up"}[giveUp]
@@ -527,19 +527,29 @@ func TestARefusalNeverEndsAnAttemptThatMayHaveSucceeded(t *testing.T) {
 }
 
 // A proxy can answer after the server was created.
-func TestAnAnswerWithoutACodeNeverEndsAnAttempt(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+func TestAnUnknownAnswerNeverEndsAnAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{400, "<h1>Refused</h1>"},
+		{403, "<h1>Refused</h1>"},
+		{400, `{"code":"refused_by_filter"}`},
+		{403, `{"code":"refused_by_filter"}`},
+		{409, `{"code":"refused_by_filter"}`},
+		{403, `{"code":"clone_invalid_request"}`}, // Alpacon sends it with a 400
+	} {
 		for _, giveUp := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%d force=%t", status, giveUp), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%d %s force=%t", tc.status, tc.body, giveUp), func(t *testing.T) {
 				server := newIdentityServer(t)
 				server.after = true
 				for _, force = range []bool{false, giveUp} {
 					server.answer = func(w http.ResponseWriter) {
-						w.WriteHeader(status)
-						_, _ = io.WriteString(w, "<h1>Refused</h1>")
+						w.WriteHeader(tc.status)
+						_, _ = io.WriteString(w, tc.body)
 					}
 					err := runRegister(testCmd(), nil)
-					require.ErrorContains(t, err, fmt.Sprintf("registration failed (status %d)", status))
+					require.ErrorContains(t, err, fmt.Sprintf("registration failed (status %d): %s", tc.status, tc.body))
 					assert.Contains(t, err.Error(), "run the same command again")
 				}
 				force = false
@@ -631,8 +641,56 @@ func TestAnotherContainerNeverTakesARegistration(t *testing.T) {
 	}
 }
 
+// copyFiles copies a directory as a container image does: with its modes, into new files.
+func copyFiles(t *testing.T, from string) string {
+	t.Helper()
+	to := filepath.Join(t.TempDir(), "copy")
+	require.NoError(t, os.CopyFS(to, os.DirFS(from)))
+	require.NoError(t, filepath.WalkDir(from, func(name string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(from, name)
+		if err != nil {
+			return err
+		}
+		return os.Chmod(filepath.Join(to, relative), info.Mode().Perm())
+	}))
+	return to
+}
+
+// A copied container can look like its source in everything but its files.
+func TestACopiedContainerNeverTakesARegistration(t *testing.T) {
+	for name, stop := range map[string]func(){
+		"not configured": func() { writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") } },
+		"never started":  func() { startServiceFn = func() error { return errors.New("no service manager") } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			stop()
+			_ = runRegister(testCmd(), nil)
+			source := server.only()
+			writeConfigFileFn = writeConfigFile
+			started := startsAgent(t)
+
+			path, err := identityPathFn()
+			require.NoError(t, err)
+			copied := copyFiles(t, filepath.Dir(path))
+			identityPathFn = func() (string, error) { return filepath.Join(copied, filepath.Base(path)), nil }
+			require.ErrorContains(t, runRegister(testCmd(), nil), "use --force to register this host as a new server")
+			assert.Zero(t, *started)
+			assert.Same(t, source, server.only())
+			assert.Len(t, server.bodies, 1)
+		})
+	}
+}
+
 func TestARerunTellsWhatTheEarlierRunRegistered(t *testing.T) {
-	const kept = "registered the name web-1 and the tags env=prod, role=web, and the server keeps them"
+	const kept = "asked for the name web-1 and the tags env=prod, role=web, and the server keeps what it got then"
 	for name, stop := range map[string]func(){
 		"not configured": func() { writeConfigFileFn = func(*RegisterResponse) error { return errors.New("disk full") } },
 		"never started":  func() { startServiceFn = func() error { return errors.New("no service manager") } },
@@ -1032,24 +1090,54 @@ func TestForceGivesUpAServerThatAlpaconRefuses(t *testing.T) {
 
 // A check that failed for a moment says nothing about the host.
 func TestForceAfterAFailedCheckFinishesTheRegistration(t *testing.T) {
-	server := newIdentityServer(t)
-	startServiceFn = func() error { return errors.New("no service manager") }
-	require.NoError(t, runRegister(testCmd(), nil))
-	created := server.only()
-	started := startsAgent(t)
+	for name, tc := range map[string]struct {
+		host func()
+		stop func()
+	}{
+		"never started": {func() {}, func() { startServiceFn = func() error { return errors.New("no service manager") } }},
+		"interrupted after the configuration": {func() {}, func() {
+			writeConfigFileFn = func(response *RegisterResponse) error {
+				require.NoError(t, writeConfigFile(response))
+				panic("killed")
+			}
+		}},
+		"interrupted, machine ID only": {func() { onBareHost(identity.Evidence{BootID: "boot-1"}) }, func() {
+			writeConfigFileFn = func(response *RegisterResponse) error {
+				require.NoError(t, writeConfigFile(response))
+				panic("killed")
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newIdentityServer(t)
+			tc.host()
+			tc.stop()
+			noRollback = true
+			func() {
+				defer func() { _ = recover() }()
+				require.NoError(t, runRegister(testCmd(), nil))
+			}()
+			created := server.only()
+			before, err := config.ReadServer(configPath)
+			require.NoError(t, err)
+			assert.Equal(t, created.id, before.ID)
+			writeConfigFileFn, noRollback = writeConfigFile, false
+			started := startsAgent(t)
 
-	force = true
-	server.refuse = func(w http.ResponseWriter) {
-		server.refuse = nil
-		w.WriteHeader(http.StatusServiceUnavailable)
+			force = true
+			server.refuse = func(w http.ResponseWriter) {
+				server.refuse = nil
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			require.NoError(t, runRegister(testCmd(), nil))
+			assert.Nil(t, server.refuse)
+			assert.Same(t, created, server.only())
+			assert.Len(t, server.bodies, 1, "a second registration was sent")
+			assertProtected(t, created)
+			assert.Equal(t, 1, *started)
+			assert.Empty(t, server.deleted)
+		})
 	}
-	require.NoError(t, runRegister(testCmd(), nil))
-	assert.Nil(t, server.refuse)
-	assert.Same(t, created, server.only())
-	assert.Len(t, server.bodies, 1, "a second registration was sent")
-	assertProtected(t, created)
-	assert.Equal(t, 1, *started)
-	assert.Empty(t, server.deleted)
 }
 
 // redirectsTo puts a server that redirects every request in front of target.
@@ -1362,7 +1450,7 @@ func TestShowCodeWithNothingToCompare(t *testing.T) {
 	host, err := os.Hostname()
 	require.NoError(t, err)
 	assert.Contains(t, text, "This host is "+host+", with the IP address 127.0.0.1.")
-	assert.Contains(t, text, "registered under the name test-server")
+	assert.Contains(t, text, "This host asked for the name test-server, and Alpacon can have added characters to it.")
 }
 
 func TestShowCodeOfAPendingClaim(t *testing.T) {

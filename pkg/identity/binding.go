@@ -173,7 +173,7 @@ func (s *Store) Binding(ctx context.Context, serverID string) (Binding, error) {
 		if err != nil {
 			return Binding{}, err
 		}
-		result.Recovery.Host.Evidence = decodeEvidence(record.HostEvidence)
+		result.Recovery.Host.Evidence = s.savedEvidence(record)
 	}
 	if row.Unconfigured {
 		record, err := s.client.IdentityRecord.Get(ctx, row.ActiveRecord)
@@ -276,7 +276,7 @@ func (s *Store) NewRecoveryKey(ctx context.Context, serverID string, host Finger
 	if err != nil {
 		return err
 	}
-	evidence, err := host.Evidence.encode()
+	evidence, err := s.saveEvidence(record, host.Evidence)
 	if err != nil {
 		return err
 	}

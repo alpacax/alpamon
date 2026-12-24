@@ -53,9 +53,11 @@ type Registered struct {
 // always printed.
 type RefusedError struct {
 	StatusCode int
-	// Code is empty when it is not clear that Alpacon answered.
-	Code string
-	Body []byte
+	Code       string
+	Body       []byte
+	// Known means that Alpacon sends this code with this status. Any other answer can
+	// come from a proxy, and it says nothing about the attempt.
+	Known bool
 	// Ended means that the attempt can never succeed.
 	Ended bool
 	// Unsure means that an earlier send of the attempt had no clear answer, so its
@@ -63,6 +65,32 @@ type RefusedError struct {
 	Unsure bool
 	// redirect replaces Body in the text. Such a body can hold the whole target.
 	redirect string
+}
+
+// refusals are the answers of Alpacon that refuse a registration, and whether they end
+// the attempt. The others leave it for a later run.
+var refusals = map[int]map[string]bool{
+	http.StatusBadRequest: {
+		"clone_invalid_request":             true,
+		"clone_invalid_fingerprint":         true,
+		"registration_token_no_access_path": true,
+		"server_invalid_name":               true,
+		"server_tags_invalid_type":          true,
+		"server_tags_key_invalid":           true,
+		"server_tags_key_too_long":          true,
+		"server_tags_too_many":              true,
+		"server_tags_value_too_long":        true,
+	},
+	http.StatusPaymentRequired: {"server_limit_exceeded": false},
+	http.StatusForbidden: {
+		"api_token_scope_missing": true,
+		"permission_denied":       true,
+		"workspace_suspended":     true,
+	},
+	http.StatusConflict: {
+		"clone_identity_changed":                  false,
+		"server_tags_required_policy_key_missing": true,
+	},
 }
 
 func (e *RefusedError) Error() string {
@@ -250,8 +278,7 @@ func parseRegistered(reply []byte) (Registered, error) {
 
 // refuse sorts an unwanted answer: a permanent *RefusedError when it is clear, or
 // a *runner.HandshakeError to try again after. Only the answer to a sent attempt
-// can end it, and only with an error code of Alpacon: without one, a proxy may have
-// answered.
+// can end it, and only one of refusals.
 func refuse(resp *http.Response, body []byte, sent bool) error {
 	refusal := runner.NewHandshakeError(resp, errors.New("the registration was not accepted"))
 	status := resp.StatusCode
@@ -263,9 +290,8 @@ func refuse(resp *http.Response, body []byte, sent bool) error {
 	}
 	var reply struct{ Code string }
 	_ = json.Unmarshal(body, &reply)
-	ended := sent && reply.Code != "" && (status == http.StatusBadRequest || status == http.StatusForbidden ||
-		status == http.StatusConflict && reply.Code == "server_tags_required_policy_key_missing")
-	return retry.Permanent(&RefusedError{StatusCode: status, Code: reply.Code, Body: body, Ended: ended, redirect: redirectText(resp)})
+	ends, known := refusals[status][reply.Code]
+	return retry.Permanent(&RefusedError{StatusCode: status, Code: reply.Code, Body: body, Known: known, Ended: sent && ends, redirect: redirectText(resp)})
 }
 
 // retry repeats try until its error is permanent or the time is up. It waits as

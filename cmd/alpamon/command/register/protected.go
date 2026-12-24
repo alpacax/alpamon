@@ -206,7 +206,7 @@ func printKept(kept identity.PendingRegistration, name string, tags map[string]s
 		}
 		list = "the tags " + strings.Join(pairs, ", ")
 	}
-	fmt.Printf("The earlier run registered the name %s and %s, and the server keeps them. Change them in Alpacon.\n", kept.Name, list)
+	fmt.Printf("The earlier run asked for the name %s and %s, and the server keeps what it got then. Change it in Alpacon.\n", kept.Name, list)
 }
 
 // forgetRegistration ends a registration that the server never admitted, so that
@@ -411,13 +411,14 @@ func (p *protectedRegistration) refused(ctx context.Context, attempt string, err
 		return err
 	}
 	err = explain(err)
-	if refusal.Code == "" {
+	if !refusal.Known {
 		// Also with --force: the server may exist, and a proxy says nothing about it.
-		if refusal.StatusCode == http.StatusBadRequest || refusal.StatusCode == http.StatusForbidden {
-			return fmt.Errorf("%w\nthis answer has no Alpacon error code, so a proxy may have sent it; "+
-				"this attempt stays saved, and when you run the same command again, it sends the same one", err)
+		switch status := refusal.StatusCode; {
+		case status < http.StatusBadRequest, status == http.StatusUnauthorized, status == http.StatusPaymentRequired:
+			return err // it says enough: the address to use, the token or the plan
 		}
-		return err
+		return fmt.Errorf("%w\nthis answer has no Alpacon error code that is known here, so a proxy may have sent it; "+
+			"this attempt stays saved, and when you run the same command again, it sends the same one", err)
 	}
 	if refusal.Unsure && (refusal.StatusCode == http.StatusBadRequest || refusal.StatusCode == http.StatusForbidden) && !force {
 		return fmt.Errorf("%w\nan earlier try got no answer, so Alpacon may already have this server; run the command again with the token of that try, "+
