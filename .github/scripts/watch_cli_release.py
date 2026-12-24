@@ -88,19 +88,29 @@ def rpm_uploaded(source, config, arch, version):
     return False
 
 
-def already_requested(channel, tag, published=None):
-    label = "CLI" if channel == "cli" else channel
+def mirror_runs():
     results = pages(f"{WORKFLOW}/runs?event=workflow_dispatch&per_page=100")
     runs = [run for page in results for run in page["workflow_runs"]]
     if len(runs) != results[0]["total_count"]:
         raise ValueError("Incomplete release workflow history")
-    tag_runs = [run for run in runs if RELEASE_TAG.fullmatch(run["head_branch"])]
+    return [run for run in runs if RELEASE_TAG.fullmatch(run["head_branch"])]
+
+
+def check_mirror_run(tag_runs, channel, tag):
     for run in tag_runs:
         if run["display_title"] == f"Mirror {channel} {tag}":
             if run["status"] == "completed" and run["conclusion"] != "success":
+                label = "CLI" if channel == "cli" else channel
                 raise RuntimeError(f"{label} mirror for {tag} ended with {run['conclusion']}. "
                                    f"A maintainer must rerun {run['html_url']}")
             return True
+    return False
+
+
+def already_requested(channel, tag, published=None):
+    tag_runs = mirror_runs()
+    if check_mirror_run(tag_runs, channel, tag):
+        return True
 
     for run in tag_runs:
         if run["display_title"] != "Release":
@@ -115,6 +125,7 @@ def already_requested(channel, tag, published=None):
         if f"mirror-packages-{channel}" in names:
             return True
         if not any(name.startswith("mirror-packages-") for name in names):
+            label = "CLI" if channel == "cli" else channel
             print(f"::warning::Cannot rule out a {label} mirror in release run {run['id']}")
             return True
     return False
@@ -139,6 +150,7 @@ def main(now):
         print(f"Waiting for the Packagecloud upload of {tag}")
     elif mirrored(tag):
         print(f"CLI {tag} is already mirrored")
+        return tag
     else:
         request_mirror("cli", tag, published)
 
@@ -148,6 +160,8 @@ def watch_plugin(channel, config):
     latest = newest_stable(deb_versions(f"{source}/any", config))
     current = newest_stable(deb_versions(f"{PUBLIC}/apt/{config.prefix}", config))
     print(f"{channel}: Packagecloud {latest}, mirror {current}")
+    if latest and latest == current:
+        return f"v{latest}"
     if not latest or (current and version_key(latest) <= version_key(current)):
         return
 
@@ -162,13 +176,21 @@ def watch_plugin(channel, config):
 
 def watch_releases(now):
     failed = False
+    runs = None
     for channel, config in CHANNELS.items():
         try:
             if channel == "cli":
-                main(now)
+                mirrored_tag = main(now)
             # Only plugins have no public release checksums.
             elif config.release_checksums is None:
-                watch_plugin(channel, config)
+                mirrored_tag = watch_plugin(channel, config)
+            else:
+                continue
+            # Publication precedes the install probes. Check their outcome even when the indexes agree.
+            if mirrored_tag:
+                if runs is None:
+                    runs = mirror_runs()
+                check_mirror_run(runs, channel, mirrored_tag)
         except Exception as error:
             print(f"::error::{channel}: {error}")
             failed = True

@@ -250,6 +250,16 @@ rpm_install() {
 
 probe_amazon_linux_2_pam() {
   local manager=$1 output status=0
+  # Yum exits with an error for an empty match. Include the agent so an unpublished PAM package is unambiguous.
+  if ! output=$("$manager" -y --disablerepo='*' "--enablerepo=$PACKAGE" "--setopt=$PACKAGE.skip_if_unavailable=false" \
+    list --showduplicates all "$PACKAGE" alpamon-pam) || ! grep -q '^alpamon\.' <<< "$output"; then
+    record 'PAM repository query failed'
+    return 1
+  fi
+  if ! grep -q '^alpamon-pam\.' <<< "$output"; then
+    record 'PAM not yet published'
+    return 0
+  fi
   output=$("$manager" -y install alpamon-pam 2>&1) || status=$?
   printf '%s\n' "$output"
   if (( status == 0 )) && rpm -q alpamon-pam; then
