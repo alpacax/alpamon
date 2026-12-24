@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -236,10 +237,11 @@ func readKeyFile(path string) (*pkgsign.KeyFile, error) {
 	return keys, nil
 }
 
-// sameFile reports whether writing a and b would replace one file. Only the
+// sameFile reports whether writing a and b could replace one file. Only the
 // directories are resolved: the rename replaces a symlink at the last element.
+// Names that differ only by case count as one, as Windows and macOS treat them.
 func sameFile(a, b string) bool {
-	if filepath.Base(a) != filepath.Base(b) {
+	if !strings.EqualFold(filepath.Base(a), filepath.Base(b)) {
 		return false
 	}
 	dirA, errA := os.Stat(filepath.Dir(a))

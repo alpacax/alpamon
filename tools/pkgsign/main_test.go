@@ -195,6 +195,7 @@ func TestBundleCommand_FailsWithoutWriting(t *testing.T) {
 		"second file is a directory":    {path("directory"), "is not a file path"},
 		"second file has no name":       {"", "is not a file path"},
 		"one file by two names":         {"keys.asc", "must be different files"},
+		"names differ only by case":     {path("KEYS.ASC"), "must be different files"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(path("keys.asc"), []byte("old"), 0o600))
