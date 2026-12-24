@@ -145,8 +145,9 @@ func matchingProcesses(matches func(int) (bool, error)) ([]int, error) {
 // PGIDs are never retained across the grace period.
 // Each signal goes through SignalSessionGroups, so a job group is reached
 // only through its members' pidfds, or not at all where the host has none:
-// its members are then reported as survivors. Without a snapshot no signal is
-// sent, and the report is the one ownedSurvivors makes.
+// its members are then reported as survivors. Without a snapshot only the
+// leader's own group is signalled, by PGID and only while alpamon holds the
+// leader unreaped (HoldLeader), and the report is the one ownedSurvivors makes.
 func TerminateSession(sid int, grace time.Duration) ([]int, bool, error) {
 	if sid <= 1 {
 		return nil, false, fmt.Errorf("invalid owned session %d", sid)
@@ -154,6 +155,15 @@ func TerminateSession(sid int, grace time.Duration) ([]int, bool, error) {
 	signalled := false
 	survivors, err := ownedSurvivors(sid, func(sig syscall.Signal) error {
 		sent, err := signalSession(sid, sig)
+		if errors.Is(err, errSessionUnlisted) {
+			var leaderErr error
+			sent, leaderErr = signalLeaderGroup(sid, sid, sid, sig, systemPinnedSignalOps())
+			if sent {
+				err = nil
+			} else if leaderErr != nil && !processGone(leaderErr) {
+				err = errors.Join(err, leaderErr)
+			}
+		}
 		signalled = signalled || sent
 		return err
 	}, SessionMembers, grace)
@@ -163,6 +173,10 @@ func TerminateSession(sid int, grace time.Duration) ([]int, bool, error) {
 // ErrSessionUnverified reports members left in a session whose identity
 // could no longer be proven, so they were not signalled.
 var ErrSessionUnverified = errors.New("session identity no longer verified")
+
+// errSessionUnlisted reports that a session's members could not be listed, so
+// none was signalled.
+var errSessionUnlisted = errors.New("session members could not be listed")
 
 // HangupSession sends only SIGHUP. Jobs that ignore it may outlive the terminal.
 // The caller retains the unreaped session leader until this returns.
@@ -437,7 +451,7 @@ func signalSessionGroups(sid int, sig syscall.Signal, ops pinnedSignalOps) ([]in
 	}
 	pids, err := ops.members(sid)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errSessionUnlisted, err)
 	}
 	var signalled []int
 	tried := make(map[int]bool)

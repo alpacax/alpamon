@@ -18,11 +18,8 @@ func TestRemoteCancelReportsAnUnconfirmedEnd(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
 		sessionLeader bool
-		// A session's members are only signalled one by one, so a failed list
-		// leaves nothing to signal.
-		signalled bool
 	}{
-		{name: "group", signalled: true},
+		{name: "group"},
 		{name: "session", sessionLeader: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -63,18 +60,10 @@ func TestRemoteCancelReportsAnUnconfirmedEnd(t *testing.T) {
 			cancelled, survivors := state.Finish()
 			assert.False(t, cancelled, "an end that was not confirmed is not reported as a cancelled command")
 			assert.Equal(t, []int{pid}, survivors, "the report must say that the command may still run")
-			if tt.signalled {
-				select {
-				case <-exited:
-				case <-time.After(time.Second):
-					assert.Fail(t, "the group was not signalled")
-				}
-				return
-			}
 			select {
 			case <-exited:
-				assert.Fail(t, "a session member was signalled without a list")
-			default:
+			case <-time.After(time.Second):
+				assert.Fail(t, "the command was not signalled")
 			}
 		})
 	}

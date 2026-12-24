@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -74,14 +75,79 @@ func TestTerminateGroupSendsNothingToAnEmptyGroup(t *testing.T) {
 	assert.Empty(t, survivors)
 }
 
-func TestTerminateSessionReportsAnUnlistedSession(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
+// startSession starts a session leader and a member in a group of its own, both
+// sleeping, and returns their PIDs.
+func startSession(t *testing.T) (leader, member int) {
+	t.Helper()
+	cmd := exec.Command("perl", "-e", `if (fork() == 0) { setpgrp(0, 0); exec "sleep", "30" } exec "sleep", "30"`)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	leader = cmd.Process.Pid
+	HoldLeader(leader)
+	t.Cleanup(func() {
+		if member != 0 {
+			_ = syscall.Kill(member, syscall.SIGKILL)
+		}
+		_ = cmd.Process.Kill()
+		_ = ReapLeader(leader, cmd.Wait)
+	})
+	require.Eventually(t, func() bool {
+		members, err := SessionMembers(leader)
+		if err != nil || len(members) != 2 {
+			return false
+		}
+		other := members[0] + members[1] - leader
+		if pgid, err := syscall.Getpgid(other); err != nil || pgid != other {
+			return false
+		}
+		member = other
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "the member creates its own group")
+	return leader, member
+}
+
+func assertRuns(t *testing.T, pid int) {
+	t.Helper()
+	state, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(state), ") Z ", "process %d has exited", pid)
+}
+
+func TestTerminateSessionSignalsOnlyTheLeadersGroupOfAnUnlistedSession(t *testing.T) {
+	leader, member := startSession(t)
 	failProcessList(t)
-	survivors, signalled, err := TerminateSession(cmd.Process.Pid, 50*time.Millisecond)
+	survivors, signalled, err := TerminateSession(leader, 50*time.Millisecond)
+	assert.ErrorIs(t, err, ErrEndUnconfirmed)
+	assert.True(t, signalled)
+	assert.Equal(t, []int{leader}, survivors, "the leader stands for the members that could not be listed")
+	exited := make(chan error, 1)
+	go func() { exited <- WaitExited(leader) }()
+	select {
+	case err := <-exited:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		assert.Fail(t, "the leader's group was not signalled")
+	}
+	assertRuns(t, member)
+}
+
+func TestTerminateSessionSendsNothingWithoutAListOrAHeldLeader(t *testing.T) {
+	leader, member := startSession(t)
+	failProcessList(t)
+	// Forget the leader without reaping it.
+	require.NoError(t, ReapLeader(leader, func() error { return nil }))
+	survivors, signalled, err := TerminateSession(leader, 50*time.Millisecond)
 	assert.ErrorIs(t, err, ErrEndUnconfirmed)
 	assert.False(t, signalled)
-	assert.Equal(t, []int{cmd.Process.Pid}, survivors)
+	assert.Equal(t, []int{leader}, survivors)
+	assertRuns(t, leader)
+	assertRuns(t, member)
+}
+
+func TestHangupSessionSendsNothingWithoutAList(t *testing.T) {
+	leader, member := startSession(t)
+	failProcessList(t)
+	assert.ErrorIs(t, HangupSession(leader), os.ErrNotExist)
+	assertRuns(t, leader)
+	assertRuns(t, member)
 }
