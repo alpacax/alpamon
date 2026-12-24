@@ -51,7 +51,9 @@ def read_checksums(paths):
             if not match:
                 raise ValueError(f"Invalid checksum entry in {path.name}: {line!r}")
             if match[2].endswith((".deb", ".rpm")):
-                listed[match[1].lower()] = match[2]
+                name = listed.setdefault(match[1].lower(), match[2])
+                if name != match[2]:
+                    raise ValueError(f"The checksum files list the same SHA-256 for {name} and {match[2]}")
     if not listed:
         raise ValueError("The checksum files list no packages")
     return listed

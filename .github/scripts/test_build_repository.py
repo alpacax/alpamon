@@ -21,24 +21,24 @@ TIMESTAMP = 1798000000
 VERSIONS = (("1.0.0", "1.0.0"), ("1.1.0~rc.1", "1.1.0~rc.1"))
 
 
-def write_deb(directory, version, arch, *, name="alpamon", filename=None):
+def write_deb(directory, version, arch, *, name="alpamon", filename=None, summary="Test"):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / "root"
         (root / "DEBIAN").mkdir(parents=True, mode=0o755)
         root.chmod(0o755)
         (root / "DEBIAN/control").write_text(
             f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
-            f"Maintainer: Test <test@example.org>\nDescription: Test package\n")
+            f"Maintainer: Test <test@example.org>\nDescription: {summary}\n")
         path = directory / (filename or f"{name}_{version.replace('~', '-')}_linux_{arch}.deb")
         subprocess.run(["dpkg-deb", "--root-owner-group", "--build", root, path], check=True, capture_output=True)
     return path
 
 
-def write_rpm(directory, version, arch, *, name="alpamon", filename=None, source=False):
+def write_rpm(directory, version, arch, *, name="alpamon", filename=None, summary="Test", source=False):
     with tempfile.TemporaryDirectory() as temp:
         spec = Path(temp) / "test.spec"
         noarch = "BuildArch: noarch\n" if arch == "noarch" else ""
-        spec.write_text(f"Name: {name}\nVersion: {version}\nRelease: 1\nSummary: Test\nLicense: MIT\n{noarch}"
+        spec.write_text(f"Name: {name}\nVersion: {version}\nRelease: 1\nSummary: {summary}\nLicense: MIT\n{noarch}"
                         "%description\nTest\n%files\n")
         subprocess.run(["rpmbuild", "-bs" if source else "-bb", "--target", arch, "--define", f"_topdir {temp}",
                         "--define", "use_source_date_epoch_as_buildtime 1", spec],
@@ -76,6 +76,17 @@ class ChecksumsTest(unittest.TestCase):
         for line in ("", "abc  one.deb", f"{'a' * 64}", f"{'a' * 64}  one.deb extra"):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "Invalid checksum entry"):
                 self.parse(line + "\n")
+
+    def test_rejects_different_packages_with_the_same_checksum(self):
+        # One file would satisfy both entries, so the other package could be missing unnoticed.
+        first, second = f"{'a' * 64}  one.deb\n", f"{'A' * 64}  two.deb\n"
+        for contents in ((first + second,), (first, second)):
+            with self.subTest(files=len(contents)), self.assertRaisesRegex(ValueError, "one.deb and two.deb"):
+                self.parse(*contents)
+
+    def test_accepts_a_package_that_two_manifests_repeat(self):
+        entry = f"{'a' * 64}  one.deb\n"
+        self.assertEqual({"a" * 64: "one.deb"}, self.parse(entry, entry))
 
     def test_rejects_manifests_without_packages(self):
         with self.assertRaisesRegex(ValueError, "list no packages"):
@@ -273,7 +284,7 @@ class BuildRepositoryTest(unittest.TestCase):
     def test_rejects_two_files_for_one_package(self):
         for write, arch, filename in ((write_deb, "amd64", "again.deb"), (write_rpm, "x86_64", "again.rpm")):
             with self.subTest(write=write.__name__):
-                duplicate = write(self.packages, "1.0.0", arch, filename=filename)
+                duplicate = write(self.packages, "1.0.0", arch, filename=filename, summary="Rebuilt")
                 self.assert_rejected("Two packages would be published as")
                 duplicate.unlink()
 
