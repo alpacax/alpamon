@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
@@ -22,12 +23,16 @@ func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == archiveWorkerCommand {
 		os.Exit(utils.RunArchiveWorker(context.Background(), os.Stdin, os.Stdout, os.Stderr, transferio.WorkerProgress()))
 	}
-	if len(os.Args) == 5 && os.Args[1] == transferio.WriteWorkerCommand {
+	if len(os.Args) >= 5 && os.Args[1] == transferio.WriteWorkerCommand {
 		if os.Args[4] == transferio.WriteWorkerCleanup {
 			os.Exit(transferio.RunWriteCleanup(os.Args[2], os.Args[3], os.Stderr))
 		}
+		var size int64
+		if len(os.Args) == 6 {
+			size, _ = strconv.ParseInt(os.Args[5], 10, 64)
+		}
 		commit := os.NewFile(3, "commit")
-		os.Exit(transferio.RunWriteWorker(os.Args[2], os.Args[3], os.Args[4] == "true", os.Stdin, commit, os.Stdout, os.Stderr))
+		os.Exit(transferio.RunWriteWorker(os.Args[2], os.Args[3], os.Args[4] == "true", size, os.Stdin, commit, os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())
 }
