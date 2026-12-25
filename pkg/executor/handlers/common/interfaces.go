@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"io"
+	"net/http"
 	"os"
 	"time"
 )
@@ -87,12 +88,13 @@ type SystemInfoManager interface {
 	SyncSystemInfo(keys []string)
 }
 
-// APISession is the console API subset handlers use: file upload, server
+// APISession is the console API subset handlers use: file transfer, server
 // unregister and upgrade reports.
 type APISession interface {
 	MultipartRequest(ctx context.Context, url string, body io.Reader, contentType string, contentLength int64) ([]byte, int, error)
 	Delete(url string, rawBody any, timeout time.Duration) ([]byte, int, error)
 	Post(url string, rawBody any, timeout time.Duration) ([]byte, int, error)
+	PostWithContext(ctx context.Context, url string, rawBody any, timeout time.Duration) ([]byte, int, http.Header, error)
 }
 
 // VersionResolver provides version information for upgrade decisions.
