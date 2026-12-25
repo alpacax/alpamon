@@ -52,7 +52,7 @@ func (w fileWrite) replace(path, temporary string, requested os.FileMode) error 
 		return err
 	}
 	defer func() { _ = staged.Close() }()
-	if err := CheckSpace(parent, w.size); err != nil {
+	if err := checkStagedReplaceSpace(file, staged, w.size); err != nil {
 		return err
 	}
 	if _, err := w.ready.Write([]byte{WriteWorkerReplacing}); err != nil {
@@ -95,7 +95,7 @@ func (w fileWrite) replaceContent(file, staged *os.File, size int64) error {
 	}
 	if err == nil {
 		// Not every filesystem can sync.
-		if err = file.Sync(); operationUnsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+		if err = SyncWithProgress(file.Sync, progress); operationUnsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
 			err = nil
 		}
 	}
@@ -136,6 +136,22 @@ func (w fileWrite) awaitCommit(want byte) error {
 		return errors.New("file write canceled before publication")
 	}
 	return nil
+}
+
+// checkStagedReplaceSpace fails unless size bytes fit in staged and, while they
+// are still there, in file as well.
+func checkStagedReplaceSpace(file, staged *os.File, size int64) error {
+	var from, to unix.Stat_t
+	if err := errors.Join(unix.Fstat(int(staged.Fd()), &from), unix.Fstat(int(file.Fd()), &to)); err != nil {
+		return err
+	}
+	needed := size
+	if from.Dev == to.Dev {
+		needed += max(0, size-int64(to.Blocks)*512)
+	} else if err := checkReplaceSpace(file, size); err != nil {
+		return err
+	}
+	return CheckSpace(filepath.Dir(staged.Name()), needed)
 }
 
 // checkReplaceSpace fails unless the file's volume can hold size bytes in it,

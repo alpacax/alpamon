@@ -118,8 +118,14 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
 	}
 
-	if report != nil {
-		// The server has the whole file; a limit that ran out since changes nothing.
+	return commandOutcome(ctx, mayUseParts(cmd, args), code, message, err)
+}
+
+// commandOutcome replaces the result of a command that ran out of time.
+func commandOutcome(ctx context.Context, mayUseParts bool, code int, message string, err error) (int, string, error) {
+	if code == 0 && err == nil && mayUseParts {
+		// The file has arrived and the report says so; a limit that ran out
+		// since changes nothing.
 		return code, message, err
 	}
 	if context.Cause(ctx) == errFileIdle {

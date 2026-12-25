@@ -116,6 +116,18 @@ func TestSizedWriteChecksTheSpaceBeforeReading(t *testing.T) {
 	require.NoError(t, WriteFile(t.Context(), fresh, ".temporary", true, 0, strings.NewReader(newContent), nil, io.Discard), "a write of unknown size is not checked")
 }
 
+func TestReplacingNeedsRoomForBothCopies(t *testing.T) {
+	path, check := existingFile(t)
+	const size = 10 << 20
+	unread := iotest.ErrReader(errors.New("the source was read"))
+	stubAvailableSpace(t, size*3/2)
+	require.ErrorContains(t, WriteFile(t.Context(), path, ".temporary", true, size, unread, nil, io.Discard), "not enough free space")
+	check(oldContent)
+	stubAvailableSpace(t, size*2)
+	require.ErrorContains(t, WriteFile(t.Context(), path, ".temporary", true, size, unread, nil, io.Discard), "the source was read")
+	check(oldContent)
+}
+
 func TestReplaceSpaceCountsTheBlocksTheFileHas(t *testing.T) {
 	file, err := os.Create(filepath.Join(t.TempDir(), "file"))
 	require.NoError(t, err)

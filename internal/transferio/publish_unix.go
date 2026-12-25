@@ -352,7 +352,11 @@ func (w fileWrite) publishByCopy(dir int, name, path string, staged *os.File, si
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := destination.Sync(); err != nil {
+	if w.size == 0 {
+		// A write of unknown size keeps the plain idle limit.
+		progress = nil
+	}
+	if err := SyncWithProgress(destination.Sync, progress); err != nil {
 		return err
 	}
 	matches, err := sameDirectoryEntry(dir, name, identity)

@@ -293,10 +293,11 @@ Websh is treated today.
 **Large WebFTP files.** A file that Alpacon sends in parts is first
 received beside its destination, under a name that starts with
 a dot and contains `.alpamon-`, and checked against its SHA-256. The
-volume therefore needs free space for a full second copy while an
-existing file is being replaced. The existing file keeps its access
-control list. If the agent is killed during the transfer, that temporary
-file stays and can be deleted.
+volume therefore needs free space for the received copy, plus whatever
+an existing file grows by when it is replaced. The existing file keeps
+its access control list, and only administrators can open the received
+copy meanwhile. If the agent is killed while it receives a new file, that
+temporary file stays and can be deleted.
 
 ## Upgrade
 

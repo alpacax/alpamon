@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -82,7 +84,8 @@ func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAt
 		return err
 	}
 	replacing := false
-	if _, err := os.Stat(path); err == nil {
+	var existing int64
+	if _, err := os.Lstat(path); err == nil {
 		if !allowOverwrite {
 			return os.ErrExist
 		}
@@ -92,27 +95,53 @@ func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAt
 		if err != nil {
 			return err
 		}
-		if err := f.Close(); err != nil {
+		info, err := f.Stat()
+		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
+		existing = info.Size()
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 
 	temporary := filepath.Join(parent, temporaryWriteName(filepath.Base(path)))
-	staged, err := os.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+	var staged *os.File
+	var err error
+	if replacing {
+		staged, err = createPrivate(temporary)
+	} else {
+		// The rename keeps the access control list a new file gets here.
+		staged, err = os.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+	}
 	if replacing && os.IsPermission(err) {
 		// Someone who may write the file but not create one next to it still
 		// gets it written in place, without the protection above.
+		if err := transferio.CheckSpace(parent, size-existing); err != nil {
+			return err
+		}
 		return writeFileAs(ctx, path, src, sysProcAttr, allowOverwrite)
 	}
 	if err != nil {
 		return err
 	}
-	// After a rename both are no-ops.
+	// Without a rename these remove the file; after one they are no-ops.
 	defer func() { _ = os.Remove(temporary) }()
 	defer func() { _ = staged.Close() }()
-	if err := transferio.CheckSpace(parent, size); err != nil {
+	needed := size
+	if replacing {
+		// The received copy is still there while the file is written over.
+		growth := max(0, size-existing)
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(filepath.VolumeName(target), filepath.VolumeName(path)) {
+			needed += growth
+		} else if err := transferio.CheckSpace(filepath.Dir(target), growth); err != nil {
+			return err
+		}
+	}
+	if err := transferio.CheckSpace(parent, needed); err != nil {
 		return err
 	}
 	if err := copyTransfer(ctx, staged, src); err != nil {
@@ -143,6 +172,30 @@ func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAt
 	return nil
 }
 
+// createPrivate creates a file that only administrators, SYSTEM and its owner
+// may open, and nobody while it is open here. The directory's access control
+// list may let more people read or change it than the file it will replace, and
+// its content is not checked again. Windows deletes it when the handle closes,
+// also when the agent is killed.
+func createPrivate(path string) (*os.File, error) {
+	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)")
+	if err != nil {
+		return nil, err
+	}
+	attributes := &windows.SecurityAttributes{SecurityDescriptor: descriptor}
+	attributes.Length = uint32(unsafe.Sizeof(*attributes))
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, attributes,
+		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(handle), path), nil
+}
+
 // replaceContent runs to the end once started: from its first write on, the
 // old content is gone and stopping would leave neither file.
 func replaceContent(ctx context.Context, path string, staged *os.File) error {
@@ -170,7 +223,7 @@ func replaceContent(ctx context.Context, path string, staged *os.File) error {
 		err = file.Truncate(size)
 	}
 	if err == nil {
-		err = file.Sync()
+		err = transferio.SyncWithProgress(file.Sync, transferProgress(ctx))
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
 		return fmt.Errorf("the existing file may be damaged: %w", err)

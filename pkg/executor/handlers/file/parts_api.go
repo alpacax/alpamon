@@ -236,6 +236,11 @@ func waitToRetry(ctx context.Context, retries, failed int, err error) error {
 	var delayed delayedError
 	if errors.As(err, &delayed) {
 		delay = max(delay, delayed.after)
+		if progress := transferProgress(ctx); progress != nil && delayed.after > 0 {
+			// The other side answered and asked for this wait, so it is not idle time.
+			progress(1)
+			defer progress(1)
+		}
 	}
 	return sleep(ctx, delay)
 }

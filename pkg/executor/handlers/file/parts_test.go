@@ -491,6 +491,50 @@ func TestIdleLimitCoversTheLastPart(t *testing.T) {
 	})
 }
 
+func TestWaitTheServerAskedForIsNotIdle(t *testing.T) {
+	args, _ := uploadArgs(t, testContent(2500))
+	synctest.Test(t, func(t *testing.T) {
+		s := &partsServer{t: t, answer: func(_ *http.Request, call string, count int) (*http.Response, error) {
+			if call == "sign 2" && count <= 5 {
+				resp := answerStatus(http.StatusTooManyRequests)
+				resp.Header.Set("Retry-After", "60")
+				return resp, nil
+			}
+			return nil, nil
+		}}
+		got := s.run(t.Context(), common.Upload, args)
+		require.NoError(t, got.err)
+		assert.Zero(t, got.code, got.message)
+		assert.Equal(t, 150*time.Second, got.elapsed)
+	})
+}
+
+// The report has already said that the file arrived, so a limit that runs out
+// before the command returns must not turn it into a failure.
+func TestLimitDoesNotUndoAFinishedTransfer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		parts    bool
+		code     int
+		wantCode int
+	}{
+		{"idle after success", errFileIdle, true, 0, 0},
+		{"limit after success", transferLimitError{time.Hour}, true, 0, 0},
+		{"idle after failure", errFileIdle, true, 1, 124},
+		{"limit after failure", transferLimitError{time.Hour}, true, 1, 124},
+		{"idle without parts", errFileIdle, false, 0, 124},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			cancel(tc.cause)
+			code, _, err := commandOutcome(ctx, tc.parts, tc.code, "", nil)
+			assert.Equal(t, tc.wantCode, code)
+			assert.Equal(t, tc.wantCode != 0, err != nil)
+		})
+	}
+}
+
 func TestCompletionMayTakeLongerThanTheIdleLimit(t *testing.T) {
 	args, _ := uploadArgs(t, testContent(2500))
 	synctest.Test(t, func(t *testing.T) {
