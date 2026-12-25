@@ -31,6 +31,15 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 	return f, st.Size(), nil
 }
 
+// fileSizeAs returns the size of a file.
+func fileSizeAs(_ context.Context, path string, _ *syscall.SysProcAttr) (int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
 // writeFileAs streams src into a file directly on Windows (no privilege demotion available).
 func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *syscall.SysProcAttr, allowOverwrite bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

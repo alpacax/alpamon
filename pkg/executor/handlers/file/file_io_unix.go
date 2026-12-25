@@ -54,24 +54,13 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 		}
 		return f, st.Size(), nil
 	}
-	env, err := fileHelperEnvironment(sysProcAttr)
+	size, err := fileSizeAs(ctx, path, sysProcAttr)
 	if err != nil {
 		return nil, 0, err
 	}
-	statArgs := []string{"-L", "-c", "%s", "--", path}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		statArgs = []string{"-L", "-f", "%z", "--", path}
-	}
-	stat := fileHelperCommand(ctx, "/usr/bin/stat", statArgs...)
-	stat.SysProcAttr = sysProcAttr
-	stat.Env = env
-	output, err := stat.Output()
+	env, err := fileHelperEnvironment(sysProcAttr)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to stat source file: %w", err)
-	}
-	size, err := strconv.ParseInt(strings.TrimSpace(string(output)), 10, 64)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to parse source file size: %w", err)
+		return nil, 0, err
 	}
 	cmd := fileHelperCommand(ctx, "/bin/cat", "--", path)
 	cmd.SysProcAttr = sysProcAttr
@@ -83,6 +72,37 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 		return nil, 0, fmt.Errorf("failed to start cat: %w", err)
 	}
 	return rc, size, nil
+}
+
+// fileSizeAs returns the size of a file, with the requested credentials.
+func fileSizeAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) (int64, error) {
+	if sysProcAttr == nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			return 0, err
+		}
+		return info.Size(), nil
+	}
+	env, err := fileHelperEnvironment(sysProcAttr)
+	if err != nil {
+		return 0, err
+	}
+	statArgs := []string{"-L", "-c", "%s", "--", path}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
+		statArgs = []string{"-L", "-f", "%z", "--", path}
+	}
+	stat := fileHelperCommand(ctx, "/usr/bin/stat", statArgs...)
+	stat.SysProcAttr = sysProcAttr
+	stat.Env = env
+	output, err := stat.Output()
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat source file: %w", err)
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(string(output)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse source file size: %w", err)
+	}
+	return size, nil
 }
 
 // firstMissingAncestor returns the highest ancestor of dir that mkdir -p would create,

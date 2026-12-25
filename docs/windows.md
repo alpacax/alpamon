@@ -290,6 +290,14 @@ Operators should treat WebFTP on Windows as "SYSTEM-level filesystem
 access labeled with the operator's identity for audit", in the same way
 Websh is treated today.
 
+**Large WebFTP files.** A file that Alpacon sends in parts is first
+received beside its destination, in a hidden-style name that starts with
+a dot and contains `.alpamon-`, and checked against its SHA-256. The
+volume therefore needs free space for a full second copy while an
+existing file is being replaced. The existing file keeps its access
+control list. If the agent is killed during the transfer, that temporary
+file stays and can be deleted.
+
 ## Upgrade
 
 To upgrade a registered host, issue an `upgrade` command from the
