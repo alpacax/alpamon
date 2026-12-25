@@ -71,7 +71,10 @@ func (h *FileHandler) uploadInParts(ctx context.Context, args *common.CommandArg
 		if _, err := io.ReadFull(source, part); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				// A demoted read that failed also ends early, and says why.
-				return nil, errors.Join(errSourceChanged, closeSource())
+				if err := closeSource(); err != nil {
+					return nil, err
+				}
+				return nil, errSourceChanged
 			}
 			return nil, fmt.Errorf("read the file: %w", err)
 		}

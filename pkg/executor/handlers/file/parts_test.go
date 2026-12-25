@@ -170,7 +170,13 @@ func (s *partsServer) respond(req *http.Request) (*http.Response, error) {
 	}
 	s.calls = append(s.calls, call)
 	if s.answer != nil {
-		if resp, err := s.answer(req, call, s.count(call)); resp != nil || err != nil {
+		count := s.count(call)
+		// An answer may block until its request ends, and a goroutine waiting
+		// for the lock would keep the bubble's clock from reaching that point.
+		s.mu.Unlock()
+		resp, err := s.answer(req, call, count)
+		s.mu.Lock()
+		if resp != nil || err != nil {
 			return resp, err
 		}
 	}
@@ -807,11 +813,11 @@ func (o *slowObject) Read(p []byte) (int, error) {
 }
 
 func TestDownloadRunsPastAnHourWhenItsSizeAllows(t *testing.T) {
-	// Ten files share one limit, so none of them needs much free space.
-	const each = 2_000_000_000
+	// A hundred files share one limit, so none of them needs much free space.
+	const each = 200_000_000
 	args, _ := downloadArgs(t, testContent(2500))
 	file := common.File{Type: "url", Content: args.Content, Path: args.Path, URL: "/api/webftp/transfer/", Multipart: common.Multipart{
-		InParts: true, DeclaredSize: each, PartSize: 16 << 20, PartsSHA256: strings.Repeat("A", 43) + "=-120",
+		InParts: true, DeclaredSize: each, PartSize: 16 << 20, PartsSHA256: strings.Repeat("A", 43) + "=-12",
 	}}
 	synctest.Test(t, func(t *testing.T) {
 		s := &partsServer{t: t, answer: func(*http.Request, string, int) (*http.Response, error) {
@@ -821,7 +827,7 @@ func TestDownloadRunsPastAnHourWhenItsSizeAllows(t *testing.T) {
 			resp.Body = io.NopCloser(&slowObject{rest: each, speed: 1000})
 			return resp, nil
 		}}
-		got := s.run(t.Context(), common.Download, &common.CommandArgs{Files: slices.Repeat([]common.File{file}, 10)})
+		got := s.run(t.Context(), common.Download, &common.CommandArgs{Files: slices.Repeat([]common.File{file}, 100)})
 		assert.ErrorIs(t, got.err, context.DeadlineExceeded)
 		assert.Equal(t, "Command timed out after 1h3m35s", got.message)
 	})
