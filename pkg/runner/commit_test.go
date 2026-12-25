@@ -797,9 +797,9 @@ func TestLoginCaptureWireShape(t *testing.T) {
 func TestCapabilitiesWireShape(t *testing.T) {
 	// Restates the build constraint on purpose: deriving want from
 	// fileExecCompiled would make the check agree with itself.
-	want := `["work_session_control_v1"]`
+	want := `["work_session_control_v1","webftp_multipart"]`
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		want = `["file_exec","work_session_control_v1"]`
+		want = `["file_exec","work_session_control_v1","webftp_multipart"]`
 	}
 
 	bodies := []any{serverDataWithCapabilities(0.5, agentCapabilities()), collectData()}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -908,6 +910,35 @@ func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol
 	wc.submitCommand(command, data, nil)
 }
 
+// commandSafetyTimeout bounds a command from outside its handler. Zero means no bound.
+// When PoolDefaultTimeout > 0, ensure it always exceeds the longest fixed handler
+// timeout (ShellTimeout) so handler-level timeouts fire before the safety net.
+// When PoolDefaultTimeout == 0, the safety net is explicitly disabled by config.
+//
+// A file transfer in parts gets none: its handler's limit grows with the file,
+// which an upload measures only once it runs.
+func commandSafetyTimeout(command protocol.Command, data protocol.CommandData) time.Duration {
+	timeout := time.Duration(config.GlobalSettings.PoolDefaultTimeout) * time.Second
+	if timeout <= 0 || transfersInParts(command, data) {
+		return 0
+	}
+	return max(timeout, common.ShellTimeout+5*time.Minute)
+}
+
+func transfersInParts(command protocol.Command, data protocol.CommandData) bool {
+	fields := strings.Fields(command.Line)
+	if command.Shell != "internal" || len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case common.Upload.String():
+		return data.InParts
+	case common.Download.String():
+		return data.InParts || slices.ContainsFunc(data.Files, func(f protocol.File) bool { return f.InParts })
+	}
+	return false
+}
+
 func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol.CommandData, plan *planStepAdmission) {
 	// Create CommandRunner with dispatcher for direct execution
 	commandRunner := NewCommandRunner(wc, wc.apiSession, command, data, wc.dispatcher)
@@ -915,17 +946,7 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 	commandRunner.planStep = plan
 
 	// Each handler manages its own timeout; safety net prevents leaked goroutines.
-	// When PoolDefaultTimeout > 0, ensure it always exceeds the longest handler
-	// timeout (ShellTimeout) so handler-level timeouts fire before the safety net.
-	// When PoolDefaultTimeout == 0, the safety net is explicitly disabled by config.
-	safetyTimeout := time.Duration(config.GlobalSettings.PoolDefaultTimeout) * time.Second
-	if safetyTimeout > 0 {
-		minSafetyTimeout := common.ShellTimeout + 5*time.Minute
-		if safetyTimeout < minSafetyTimeout {
-			safetyTimeout = minSafetyTimeout
-		}
-	}
-	baseCtx, cancel := wc.ctxManager.NewContext(safetyTimeout)
+	baseCtx, cancel := wc.ctxManager.NewContext(commandSafetyTimeout(command, data))
 	ctx, state := wc.cancellations.register(baseCtx, command.ID)
 	ctx = context.WithValue(ctx, cancellationRegistryKey{}, &wc.cancellations)
 	commandRunner.finishCancellation = func() (bool, []int) {
