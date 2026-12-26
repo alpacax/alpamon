@@ -380,14 +380,14 @@ jobs:
         if: matrix.pkg_manager == 'apt-get'
         run: |
           apt-get update -o Acquire::Retries=3
-          apt-get install -y -o Acquire::Retries=3 --no-install-recommends git curl gcc libc6-dev ca-certificates
+          apt-get install -y -o Acquire::Retries=3 --no-install-recommends git curl gcc libc6-dev ca-certificates gpgv
 
       - name: Install dependencies (yum)
         if: matrix.pkg_manager == 'yum'
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            yum install -y git curl gcc glibc-devel tar && exit 0
+            yum install -y git curl gcc glibc-devel tar /usr/bin/gpgv && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             yum clean metadata || true
             sleep $((attempt * 15))
@@ -398,7 +398,7 @@ jobs:
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            dnf install -y --allowerasing git curl gcc glibc-devel tar && exit 0
+            dnf install -y --allowerasing git curl gcc glibc-devel tar /usr/bin/gpgv && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             dnf clean metadata || true
             sleep $((attempt * 15))
@@ -410,7 +410,7 @@ jobs:
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            zypper --non-interactive install git curl gcc glibc-devel tar gzip && exit 0
+            zypper --non-interactive install git curl gcc glibc-devel tar gzip gpg2 && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             zypper --non-interactive clean --metadata || true
             sleep $((attempt * 15))
@@ -429,7 +429,10 @@ jobs:
         run: go build -v .
         working-directory: ./cmd/alpamon
 
+      # gpgv 2.2 and 2.4 differ in the armor they accept, so no distro may skip it.
       - name: Run Tests
+        env:
+          PKGSIGN_REQUIRE_GPGV: "1"
         run: go test -v ./... -p 1
 
       - name: Test exposure with the distro OpenSSH server
