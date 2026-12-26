@@ -80,6 +80,7 @@ type ServerData struct {
 	// from which it never reads a host as covered. Servers that predate the
 	// key ignore it.
 	LoginCapture *utils.LoginCapture `json:"login_capture,omitempty"`
+	Sudo         *utils.SudoReport   `json:"sudo,omitempty"`
 	// Leave off omitempty so an empty list distinguishes an agent with no
 	// capabilities from one that predates the key.
 	Capabilities []string `json:"capabilities"`
@@ -190,6 +191,7 @@ type commitData struct {
 	Load       float64 `json:"load"`
 	// LoginCapture is omitted when nil; see ServerData.
 	LoginCapture *utils.LoginCapture `json:"login_capture,omitempty"`
+	Sudo         *utils.SudoReport   `json:"sudo,omitempty"`
 	Capabilities []string            `json:"capabilities"` // no omitempty; see ServerData
 	Info         SystemData          `json:"info"`
 	OS           OSData              `json:"os"`
