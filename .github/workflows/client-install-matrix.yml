@@ -1,0 +1,78 @@
+# Runs .github/scripts/client_matrix.py by hand: every supported package manager must accept a repository signed with
+# our key and refuse one that is not. Without a URL it builds a test repository from two releases.
+name: Client install matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Repository base URL (empty builds a test repository)
+        type: string
+        required: false
+      prefix:
+        description: Path under apt/ and yum/ (the test repository has only stable)
+        type: string
+        default: stable
+      key-url:
+        description: Public key file URL (required with a repository URL)
+        type: string
+        required: false
+      key-sha256:
+        description: SHA-256 of the key file (required with a repository URL)
+        type: string
+        required: false
+      older-version:
+        description: Version to pin (empty takes the second newest)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: Install from a signed repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the matrix
+        env:
+          URL: ${{ inputs.url }}
+          PREFIX: ${{ inputs.prefix || 'stable' }}
+          KEY_URL: ${{ inputs.key-url }}
+          KEY_SHA256: ${{ inputs.key-sha256 }}
+          OLDER_VERSION: ${{ inputs.older-version }}
+        run: |
+          set -euo pipefail
+          matrix=.github/scripts/client_matrix.py
+          args=(--prefix "$PREFIX" --older-version "$OLDER_VERSION" --logs "$RUNNER_TEMP/logs")
+          if [[ -z "$URL" ]]; then
+            if [[ -n "$KEY_URL$KEY_SHA256" || "$PREFIX" != stable ]]; then
+              echo '::error::A key file or another prefix needs a repository URL'
+              exit 1
+            fi
+            python3 "$matrix" fixture --out "$RUNNER_TEMP/fixture"
+            args+=(--dir "$RUNNER_TEMP/fixture/repo" --key-file "$RUNNER_TEMP/fixture/keys.asc")
+          else
+            if [[ "$KEY_URL" != https://* || ! "$KEY_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo '::error::A repository URL needs an https key-url and its key-sha256'
+              exit 1
+            fi
+            curl -fsSL --proto '=https' --proto-redir '=https' "$KEY_URL" -o "$RUNNER_TEMP/keys"
+            printf '%s  %s\n' "$KEY_SHA256" "$RUNNER_TEMP/keys" | sha256sum -c -
+            args+=(--url "$URL" --key-file "$RUNNER_TEMP/keys")
+          fi
+          python3 "$matrix" run "${args[@]}"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client-install-matrix-logs
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore

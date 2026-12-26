@@ -101,7 +101,14 @@ go run ./cmd/alpamon
 
 # Run specific distribution
 docker run alpamon:ubuntu-22.04
+
+# Check that apt, dnf and zypper accept a repository signed with our key and
+# refuse one that is not. Builds a test repository, then installs from it.
+python3 .github/scripts/client_matrix.py fixture --out /tmp/signed-repo
+python3 .github/scripts/client_matrix.py run --dir /tmp/signed-repo/repo --key-file /tmp/signed-repo/keys.asc
 ```
+
+Point `run` at a published repository with `--url` and `--prefix` instead of `--dir`. The `Client install matrix` workflow does the same by manual dispatch.
 
 ## Architecture overview
 
