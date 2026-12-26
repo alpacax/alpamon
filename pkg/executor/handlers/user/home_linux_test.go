@@ -1223,3 +1223,13 @@ func TestArchiveRefusesBeforeDeletingAccount(t *testing.T) {
 		})
 	}
 }
+
+func TestHomeOwners_GivenScanThatPanics_WhenScanned_ThenItFailsAndTheNextScanRuns(t *testing.T) {
+	h, _ := newHomeTestHandler(t, "debian")
+	h.scanHomeOwners = func(context.Context, string, string, string, bool) homeScanResult { panic("broken") }
+
+	require.ErrorContains(t, h.homeOwners(t.Context(), "/home/alice", "", false).err, "panicked")
+
+	h.scanHomeOwners = func(context.Context, string, string, string, bool) homeScanResult { return homeScanResult{} }
+	assert.NoError(t, h.homeOwners(t.Context(), "/home/alice", "", false).err)
+}

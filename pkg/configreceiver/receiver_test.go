@@ -271,3 +271,23 @@ func TestApplyReportWireFormat(t *testing.T) {
 	require.NoError(t, err, "marshal applyError")
 	require.Equal(t, `{"error":"boom","success":false}`, string(errBytes), "applyError")
 }
+
+type panickingApplier struct{}
+
+func (panickingApplier) Apply(context.Context, Envelope) error { panic("broken applier") }
+
+func TestHandle_GivenApplierThatPanics_WhenUpdatesArrive_ThenEachIsReportedAsFailed(t *testing.T) {
+	fs := newFakeServer(t, envelopeJSON(t, map[string]string{"dhcpd.conf": dhcpdConf}, nil), 0, "")
+	r := newReceiver(fs, panickingApplier{})
+
+	for range 2 {
+		require.NotPanics(t, func() { r.Handle(t.Context(), pluginConfigID) })
+	}
+
+	calls := fs.appliedCalls()
+	require.Len(t, calls, 2)
+	for _, call := range calls {
+		assert.Equal(t, false, call["success"])
+		assert.Equal(t, "config update panicked", call["error"])
+	}
+}

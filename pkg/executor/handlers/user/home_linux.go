@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/archiveopen"
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -403,11 +404,11 @@ func (l *linuxAccountLocker) checkSharedHome(ctx context.Context, name, home str
 		return errors.New("archive_refused: a previous shared-home lookup is still running")
 	}
 	result := make(chan error, 1)
-	go func() {
-		err := l.resolveSharedHome(ctx, name, home)
-		<-sharedHomeLookup
-		result <- err
-	}()
+	safego.Go("shared home lookup", func() {
+		err := errors.New("the shared-home lookup panicked")
+		defer func() { <-sharedHomeLookup; result <- err }()
+		err = l.resolveSharedHome(ctx, name, home)
+	}, nil)
 	select {
 	case err := <-result:
 		return err

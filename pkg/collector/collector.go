@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
@@ -33,6 +34,8 @@ const (
 	// hold the restart open behind a network that is not coming back.
 	flushTimeout = 2 * time.Second
 )
+
+var errSendPanicked = errors.New("the metric send panicked")
 
 type Collector struct {
 	transporter transporter.TransportStrategy
@@ -185,6 +188,13 @@ func (c *Collector) Start() {
 	c.wg.Go(func() { c.failureQueueWorker(ctx) })
 }
 
+// send turns a panic in the transporter into an error, so one metric cannot end the agent.
+func (c *Collector) send(metric base.MetricData) (err error) {
+	err = errSendPanicked
+	defer safego.Recover("metric send", nil)
+	return c.transporter.Send(metric)
+}
+
 func (c *Collector) successQueueWorker(ctx context.Context) {
 	for {
 		select {
@@ -195,7 +205,7 @@ func (c *Collector) successQueueWorker(ctx context.Context) {
 			// and would refuse it again, so it is handled like success here:
 			// left off the retry queue. flushPending is what still needs to
 			// tell the two apart, off Send's return value directly.
-			err := c.transporter.Send(metric)
+			err := c.send(metric)
 			if err != nil && !errors.Is(err, transporter.ErrRejected) {
 				if pubErr := c.buffer.PublishFailure(ctx, metric); pubErr != nil {
 					return
@@ -241,7 +251,7 @@ func (c *Collector) retryWithBackoff(ctx context.Context, metric base.MetricData
 			// ErrRejected stops the retry loop the same way success does:
 			// the server has already refused this metric and would refuse
 			// it again.
-			err := c.transporter.Send(metric)
+			err := c.send(metric)
 			if err != nil && !errors.Is(err, transporter.ErrRejected) {
 				retryCount++
 				continue
@@ -349,7 +359,7 @@ func (c *Collector) flushPending(ctx context.Context) (sent int, dropped int, ti
 			// transporter.ErrRejected is a distinct non-nil error, so a
 			// metric the server rejected with 400 counts as dropped below,
 			// the same as one a timeout or a dead connection took down.
-			if err := c.transporter.Send(metric); err == nil {
+			if err := c.send(metric); err == nil {
 				flushed.Add(1)
 			}
 		}

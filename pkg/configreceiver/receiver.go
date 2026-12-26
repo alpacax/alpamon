@@ -32,6 +32,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/rs/zerolog/log"
 )
@@ -94,6 +95,8 @@ func (r *Receiver) Handle(ctx context.Context, pluginConfigID string) {
 		return
 	}
 
+	// A panic is reported to the server as a failed update instead of ending the agent.
+	defer safego.Recover("plugin config update", func() { r.reportError(pluginConfigID, "config update panicked") })
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
