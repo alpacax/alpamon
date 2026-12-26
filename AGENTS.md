@@ -213,6 +213,9 @@ dispatcher := executor.NewCommandDispatcher(pool, ctxManager)
 ```go
 // Ent client usage
 client, err := db.Open(ctx, dbPath)
+if err != nil {
+    return err
+}
 cpu := client.CPU.Create().SetUsage(usage).SetTimestamp(time.Now()).SaveX(ctx)
 ```
 
