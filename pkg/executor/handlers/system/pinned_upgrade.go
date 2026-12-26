@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -45,7 +46,7 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 
 	// Before the already-at-target shortcut: a request for the version just
 	// installed must not claim success while that attempt is still pending.
-	if err := updater.CheckNoPending(h.serviceManager, h.now()); err != nil {
+	if err := updater.CheckNoPending(ctx, h.serviceManager, h.now()); err != nil {
 		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
 	}
 
@@ -56,6 +57,9 @@ func (h *SystemHandler) handlePinnedUpgrade(ctx context.Context, target *common.
 		return 0, withTLSNotice(ctx, fmt.Sprintf("Already running %s.", tag)), nil
 	}
 
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
+	}
 	log.Info().Str("target", tag).Str("attempt_id", target.AttemptID).Msg("Pinned upgrade requested.")
 
 	switch utils.PackageManager {
@@ -158,6 +162,9 @@ func (h *SystemHandler) pinnedPackageUpgrade(ctx context.Context, report updater
 	env := packageProxyEnv(packageProxy)
 
 	previous := h.installedAlpamonVersion(ctx)
+	if err := agentlease.Begin(ctx); err != nil {
+		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
+	}
 	if !updater.PackageVersionRe.MatchString(previous) {
 		err := fmt.Errorf("the package database does not report a usable installed alpamon version (%q), so a rollback would be impossible", previous)
 		return h.failPinned(report, updater.Classify(updater.ClassPackageManager, err), "")
@@ -174,7 +181,7 @@ func (h *SystemHandler) pinnedPackageUpgrade(ctx context.Context, report updater
 	}
 	// The install is bounded by the command timeout; the deadline and the
 	// guard count from its end, and are re-armed once it has finished.
-	abort, err := updater.BeginTransition(marker, h.serviceManager, common.UpgradeTimeout, grace, h.now())
+	abort, err := updater.BeginTransition(ctx, marker, h.serviceManager, common.UpgradeTimeout, grace, h.now())
 	if err != nil {
 		return h.failPinned(report, updater.Classify(updater.ClassUnknown, err), "")
 	}
@@ -265,7 +272,7 @@ func (h *SystemHandler) installPinnedPackage(ctx context.Context, marker *update
 				return out, commandFailed("apt-get update", code, err)
 			}
 		}
-		code, out, err := run("apt-cache", "madison", "alpamon")
+		code, out, err := h.Executor.Exec(agentlease.Probe(ctx), []string{"apt-cache", "madison", "alpamon"}, "root", "root", env, 0)
 		if code != 0 {
 			return out, commandFailed("apt-cache madison", code, err)
 		}
@@ -318,9 +325,9 @@ func (h *SystemHandler) installedAlpamonVersion(ctx context.Context) string {
 	var out string
 	var err error
 	if utils.PackageManager == utils.PkgApt {
-		code, out, err = h.Executor.RunAsUser(ctx, "root", "dpkg-query", "-W", "-f=${Version}", "alpamon")
+		code, out, err = h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "dpkg-query", "-W", "-f=${Version}", "alpamon")
 	} else {
-		code, out, err = h.Executor.RunAsUser(ctx, "root", "rpm", "-q", "--qf", "%{VERSION}", "alpamon")
+		code, out, err = h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "rpm", "-q", "--qf", "%{VERSION}", "alpamon")
 	}
 	if err != nil || code != 0 {
 		return ""

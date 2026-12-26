@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/planstep"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -49,6 +50,9 @@ type CommandRunner struct {
 	// governed commands are refused.
 	workSessions *WorkSessionRegistry
 	planStep     *planStepAdmission
+	// grant belongs to the connection that delivered the command, nil when the
+	// installation is not protected. Nothing starts after it ended.
+	grant *agentlease.Grant
 }
 
 func NewCommandRunner(wsClient *WebsocketClient, apiSession *scheduler.Session, command protocol.Command, data protocol.CommandData, dispatcher CommandDispatcher) *CommandRunner {
@@ -279,6 +283,13 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 		}
 		ctx = startCtx
 	}
+	if !cr.grant.Live() {
+		log.Warn().Str("command_id", cr.command.ID).Msg("Refused a command whose connection ended before it started.")
+		exitCode = 1
+		result = errGrantEnded.Error()
+		return nil
+	}
+	ctx = startWhileLive(ctx, cr.grant)
 
 	log.Debug().Msgf("Executing %s command: %s", cr.command.Shell, command)
 

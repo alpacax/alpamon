@@ -74,7 +74,7 @@ func TestBeginTransition_WritesMarkerThenArmsGuard(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	p := binaryMarker(t, t.TempDir())
 
-	abort, err := BeginTransition(p, sm, 0, 3*time.Minute, now)
+	abort, err := BeginTransition(t.Context(), p, sm, 0, 3*time.Minute, now)
 	require.NoError(t, err)
 	require.NotNil(t, abort)
 
@@ -101,7 +101,7 @@ func TestBeginTransition_RefusesWhileAnotherIsPending(t *testing.T) {
 	require.NoError(t, WritePending(earlier))
 	sm := &fakeServiceManager{}
 
-	_, err := BeginTransition(binaryMarker(t, dir), sm, 0, time.Minute, time.Now())
+	_, err := BeginTransition(t.Context(), binaryMarker(t, dir), sm, 0, time.Minute, time.Now())
 	assert.ErrorIs(t, err, ErrUpgradePending)
 	_, guards, _ := sm.snapshot()
 	assert.Empty(t, guards)
@@ -119,7 +119,7 @@ func TestBeginTransition_DiscardsAStaleMarker(t *testing.T) {
 	require.NoError(t, WritePending(abandoned))
 	sm := &fakeServiceManager{}
 
-	_, err := BeginTransition(binaryMarker(t, dir), sm, 0, time.Minute, now)
+	_, err := BeginTransition(t.Context(), binaryMarker(t, dir), sm, 0, time.Minute, now)
 	require.NoError(t, err)
 	stored, err := LoadPending()
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestBeginTransition_SettleDelaysDeadlineAndGuard(t *testing.T) {
 	now := time.Now()
 	p := binaryMarker(t, t.TempDir())
 
-	_, err := BeginTransition(p, sm, 30*time.Minute, 2*time.Minute, now)
+	_, err := BeginTransition(t.Context(), p, sm, 30*time.Minute, 2*time.Minute, now)
 	require.NoError(t, err)
 	assert.Equal(t, now.UTC().Add(30*time.Minute+RestartDelay+2*time.Minute), p.Deadline)
 	_, guards, _ := sm.snapshot()
@@ -160,7 +160,7 @@ func TestRearm_FailureKeepsTheFirstGuardInCharge(t *testing.T) {
 	sm := &fakeServiceManager{}
 	p := binaryMarker(t, t.TempDir())
 	now := time.Now()
-	_, err := BeginTransition(p, sm, 30*time.Minute, time.Minute, now)
+	_, err := BeginTransition(t.Context(), p, sm, 30*time.Minute, time.Minute, now)
 	require.NoError(t, err)
 	first, firstDeadline := p.GuardUnit, p.Deadline
 
@@ -179,7 +179,7 @@ func TestRearm_FailureKeepsTheFirstGuardInCharge(t *testing.T) {
 
 func TestBeginTransition_WithoutServiceManager(t *testing.T) {
 	useTempMarkerDir(t)
-	_, err := BeginTransition(binaryMarker(t, t.TempDir()), noServiceManager{}, 0, time.Minute, time.Now())
+	_, err := BeginTransition(t.Context(), binaryMarker(t, t.TempDir()), noServiceManager{}, 0, time.Minute, time.Now())
 	require.NoError(t, err)
 	stored, err := LoadPending()
 	require.NoError(t, err)
@@ -190,7 +190,7 @@ func TestBeginTransition_GuardFailureAborts(t *testing.T) {
 	useTempMarkerDir(t)
 	sm := &fakeServiceManager{guardErr: errors.New("systemd-run: boom")}
 
-	_, err := BeginTransition(binaryMarker(t, t.TempDir()), sm, 0, time.Minute, time.Now())
+	_, err := BeginTransition(t.Context(), binaryMarker(t, t.TempDir()), sm, 0, time.Minute, time.Now())
 	assert.ErrorContains(t, err, "arm upgrade guard")
 	stored, err := LoadPending()
 	require.NoError(t, err)
@@ -204,7 +204,7 @@ func TestBeginTransition_AbortUndoesEverything(t *testing.T) {
 	require.NoError(t, os.WriteFile(p.RollbackPath, []byte("old"), 0600))
 	sm := &fakeServiceManager{}
 
-	abort, err := BeginTransition(p, sm, 0, time.Minute, time.Now())
+	abort, err := BeginTransition(t.Context(), p, sm, 0, time.Minute, time.Now())
 	require.NoError(t, err)
 	abort()
 
@@ -553,7 +553,7 @@ func TestGuardScript(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, "yum"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+shellQuote(yumLog)+"\n"), 0755))
 		sm := &fakeServiceManager{}
 		now := time.Now()
-		_, err := BeginTransition(p, sm, time.Minute, time.Minute, now)
+		_, err := BeginTransition(t.Context(), p, sm, time.Minute, time.Minute, now)
 		require.NoError(t, err)
 		p.DisabledYumRepos = []string{"base", "epel-7_x86.64:a"}
 		sm.guardErr = errors.New("systemd-run failed")

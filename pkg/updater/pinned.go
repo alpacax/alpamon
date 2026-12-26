@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/rs/zerolog/log"
 )
 
@@ -243,10 +244,13 @@ func PinnedSelfUpdate(ctx context.Context, req PinnedRequest, opts Options) erro
 		return err
 	}
 
+	if err := agentlease.Begin(ctx); err != nil { // the download may have taken long
+		return Classify(ClassUnknown, err)
+	}
 	// Only now, with a verified binary in hand, touch state outside the temp
 	// directory: on Windows the preflight may repair the service's recovery
 	// actions, and the cleanup removes the previous update's ".old" binary.
-	if err := ensureSelfRestartable(); err != nil {
+	if err := ensureSelfRestartable(ctx); err != nil {
 		return Classify(ClassUnknown, err)
 	}
 	CleanupStaleOld()
@@ -257,7 +261,7 @@ func PinnedSelfUpdate(ctx context.Context, req PinnedRequest, opts Options) erro
 	}
 	// Before staging: the rollback copy of an attempt still in flight must
 	// not be overwritten.
-	if err := CheckNoPending(sm, time.Now()); err != nil {
+	if err := CheckNoPending(ctx, sm, time.Now()); err != nil {
 		return Classify(ClassUnknown, err)
 	}
 	rollbackPath, err := stageRollbackCopy(currentPath)
@@ -272,7 +276,7 @@ func PinnedSelfUpdate(ctx context.Context, req PinnedRequest, opts Options) erro
 		BinaryPath:   currentPath,
 		RollbackPath: rollbackPath,
 	}
-	abort, err := BeginTransition(marker, sm, 0, ClampHealthGrace(req.HealthGrace), time.Now())
+	abort, err := BeginTransition(ctx, marker, sm, 0, ClampHealthGrace(req.HealthGrace), time.Now())
 	if err != nil {
 		_ = os.Remove(rollbackPath)
 		return Classify(ClassUnknown, err)

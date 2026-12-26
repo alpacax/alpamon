@@ -107,6 +107,9 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 	case common.Download.String():
 		code, message, err = h.handleDownload(ctx, args)
 	case common.Rm.String():
+		if err := agentlease.Begin(ctx); err != nil {
+			return 1, err.Error(), nil
+		}
 		code, message = h.handleRm(args)
 	default:
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
@@ -172,12 +175,18 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 		return 1, err.Error()
 	}
 
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error()
+	}
 	paths, bulk, recursive, err := h.parsePaths(ctx, homeDirectory, args.Paths, sysProcAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to parse paths")
 		return 1, err.Error()
 	}
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return 1, err.Error()
+	}
 	name, cleanupPath, skipped, err := h.makeArchive(ctx, paths, bulk, recursive, sysProcAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to create archive")
@@ -246,6 +255,7 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 		// per file to get the correct sysProcAttr and home directory
 		// for that entry. Reusing the outer args.Username's demotion
 		// would mix up ownership and containment roots on Unix.
+		var failed []string
 		for _, file := range args.Files {
 			if ctx.Err() != nil {
 				return 1, "", ctx.Err()
@@ -267,10 +277,19 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 				code = 1
 				message = err.Error()
 				h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+				failed = append(failed, fmt.Sprintf("%s: %s", file.Path, message))
 				continue
 			}
 			code, message = h.fileDownload(ctx, cmdArgs, sysProcAttr)
 			h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+			if code != 0 {
+				failed = append(failed, fmt.Sprintf("%s: %s", file.Path, message))
+			}
+		}
+		// Without an installation key the last file decides, as it always has.
+		if len(failed) > 0 && agentlease.FromContext(ctx) != nil {
+			code = 1
+			message = fmt.Sprintf("%d of %d files failed: %s", len(failed), len(args.Files), strings.Join(failed, "; "))
 		}
 	}
 
@@ -288,6 +307,9 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 	}
 	native, err := utils.TransferPath(args.Path, false)
 	if err != nil {
+		return 1, err.Error()
+	}
+	if err := agentlease.CheckStart(ctx); err != nil {
 		return 1, err.Error()
 	}
 	src, err := h.getFileData(ctx, args)
@@ -316,6 +338,9 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		}
 	}
 
+	if err := agentlease.Begin(ctx); err != nil { // the request may have taken long
+		return 1, err.Error()
+	}
 	// Write file, preserving privilege demotion on Unix when available.
 	if err := writeFileAs(ctx, args.Path, src, sysProcAttr, args.AllowOverwrite); err != nil {
 		if !args.AllowOverwrite && errors.Is(err, os.ErrExist) {
@@ -616,7 +641,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 
 	if utils.IsServerURL(parsedRequestURL, parsedServerURL) {
 		waitCtx, cancel := context.WithTimeout(ctx, scheduler.DefaultRequestTimeout)
-		grant, err := agentlease.Agent.Wait(waitCtx)
+		grant, err := agentlease.ForRequest(waitCtx)
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)
@@ -633,7 +658,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 	if err != nil {
 		// The path and query may carry a token or a signature; name only the host.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, urlErr.Err)
+			err = fmt.Errorf("%s %s: %w", urlErr.Op, parsedRequestURL.Host, utils.DownloadFailure(ctx, urlErr.Err))
 		}
 		return nil, fmt.Errorf("failed to download content from URL: %w", err)
 	}
@@ -644,6 +669,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 		return nil, errors.New("downloading content failed")
 	}
 
+	body := &downloadBody{resp.Body, ctx}
 	// Apply size cap only when configured (0 = unlimited).
 	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 {
 		if resp.ContentLength > limit {
@@ -651,10 +677,24 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 			return nil, fmt.Errorf("download too large: %d bytes (max %d)", resp.ContentLength, limit)
 		}
 		// limitedReadCloser catches servers that lie in Content-Length or use chunked encoding.
-		return &limitedReadCloser{r: io.LimitReader(resp.Body, limit+1), rc: resp.Body, limit: limit}, nil
+		return &limitedReadCloser{r: io.LimitReader(body, limit+1), rc: body, limit: limit}, nil
 	}
 
-	return resp.Body, nil
+	return body, nil
+}
+
+// downloadBody is the body of a reply, without the text of the reply in its errors.
+type downloadBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *downloadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = utils.DownloadFailure(b.ctx, err)
+	}
+	return n, err
 }
 
 // statFileTransfer reports the file transfer status

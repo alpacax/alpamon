@@ -135,7 +135,7 @@ func TestRenewalsMatchTheVectors(t *testing.T) {
 				lease.Protect()
 				current := &link{
 					connection: request["connection_id"].(string), generation: request["host_generation"].(string),
-					deadline: at(tc.OldDeadlineMS), grant: lease.Install("", "", at(tc.OldDeadlineMS)),
+					deadline: at(tc.OldDeadlineMS), grant: lease.Install("", "", "1", at(tc.OldDeadlineMS)),
 					end: time.AfterFunc(time.Hour, func() {}),
 				}
 				current.pending = &pendingRenewal{

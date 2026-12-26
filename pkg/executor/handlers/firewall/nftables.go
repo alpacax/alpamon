@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -36,7 +38,7 @@ func (s *NftablesBackend) Name() string {
 
 // Detect checks if nftables is available
 func (s *NftablesBackend) Detect(ctx context.Context) bool {
-	exitCode, _, _ := s.executor.RunWithTimeout(ctx, 5*time.Second, "which", "nft")
+	exitCode, _, _ := s.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "which", "nft")
 	return exitCode == 0
 }
 
@@ -125,7 +127,7 @@ func (s *NftablesBackend) DeleteRule(ctx context.Context, ruleID, chainName stri
 	}
 
 	// Get rule handle by listing rules with handles
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "nft", "-a", "list", "chain", s.tableName, chainName)
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "nft", "-a", "list", "chain", s.tableName, chainName)
 	if err != nil {
 		return fmt.Errorf("failed to list nftables chain: %w", err)
 	}
@@ -159,7 +161,7 @@ func (s *NftablesBackend) DeleteRule(ctx context.Context, ruleID, chainName stri
 		}
 	}
 
-	return fmt.Errorf("rule with ID %s not found in chain %s", ruleID, chainName)
+	return &ruleNotFoundError{ruleID, chainName}
 }
 
 // FlushChain removes all rules from a chain
@@ -196,7 +198,7 @@ func (s *NftablesBackend) DeleteChain(ctx context.Context, chainName string) err
 
 // ListRules returns all rules in a chain
 func (s *NftablesBackend) ListRules(ctx context.Context, chainName string) ([]common.FirewallRule, error) {
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "nft", "-j", "list", "ruleset")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "nft", "-j", "list", "ruleset")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list nftables ruleset: %w", err)
 	}
@@ -377,7 +379,7 @@ func (s *NftablesBackend) ReorderChains(ctx context.Context, chainNames []string
 	log.Debug().Msg("Starting nftables chain reordering")
 
 	// Get current INPUT chain rules with handles
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "nft", "-a", "list", "chain", s.tableName, "INPUT")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "nft", "-a", "list", "chain", s.tableName, "INPUT")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list INPUT chain: %w", err)
 	}
@@ -462,7 +464,7 @@ func (s *NftablesBackend) ReorderRules(ctx context.Context, chainName string, ru
 
 // Backup creates a backup of current firewall state
 func (s *NftablesBackend) Backup(ctx context.Context) (string, error) {
-	exitCode, output, err := s.executor.RunAsUser(ctx, "root", "nft", "list", "ruleset")
+	exitCode, output, err := s.executor.RunAsUser(agentlease.Probe(ctx), "root", "nft", "list", "ruleset")
 	if err != nil {
 		return "", fmt.Errorf("failed to run nft list ruleset: %w", err)
 	}
@@ -481,8 +483,11 @@ func (s *NftablesBackend) Restore(ctx context.Context, backup string) error {
 
 	log.Warn().Msg("Restoring nftables backup")
 
+	if err := agentlease.Begin(ctx); err != nil {
+		return err
+	}
 	// Write backup to temp file
-	tmpFile := fmt.Sprintf("/tmp/nft-backup-%d-%d.nft", os.Getpid(), time.Now().UnixNano())
+	tmpFile := filepath.Join(restoreDir, fmt.Sprintf("nft-backup-%d-%d.nft", os.Getpid(), time.Now().UnixNano()))
 	f, err := os.OpenFile(tmpFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)

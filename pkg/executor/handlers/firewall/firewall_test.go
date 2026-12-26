@@ -2,8 +2,12 @@ package firewall
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -329,4 +333,89 @@ func TestFirewallDetector_SuSEfirewall2DisablesManagement(t *testing.T) {
 	assert.Equal(t, HighLevelSuSEfirewall2, result.HighLevel)
 	assert.True(t, result.Disabled, "an active high-level firewall must disable Alpacon firewall management")
 	assert.Equal(t, BackendNone, result.Backend, "expected no backend")
+}
+
+func TestADetectionThatCouldNotStartIsNotRemembered(t *testing.T) {
+	orig := hasSystemd
+	hasSystemd = func() bool { return false }
+	t.Cleanup(func() { hasSystemd = orig })
+
+	lease := &agentlease.Lease{}
+	lease.Protect()
+	ended := agentlease.WithGrant(t.Context(), lease.Install("", "first", "1", agentlease.Now().Add(time.Minute)))
+	live := agentlease.WithGrant(t.Context(), lease.Install("", "second", "2", agentlease.Now().Add(time.Minute)))
+
+	mockExec := common.NewMockCommandExecutor(t)
+	detector := NewFirewallDetector(mockExec)
+	for _, probe := range []string{"ufw status", "firewall-cmd --state", "iptables-save", "iptables -S", "which nft"} {
+		mockExec.SetResult(probe, 1, "", agentlease.ErrEnded)
+	}
+	assert.Equal(t, BackendNone, detector.Detect(ended).Backend)
+
+	mockExec.SetResult("iptables-save", 0, "-A INPUT -j ACCEPT", nil)
+	assert.Equal(t, BackendIptables, detector.Detect(live).Backend)
+	assert.Same(t, detector.GetResult(), detector.Detect(live))
+}
+
+func TestAnUpdateReportsAFailedDeletion(t *testing.T) {
+	rules := []common.FirewallRule{{Protocol: "tcp", PortStart: 443, RuleID: "new", Chain: "INPUT"}}
+	backends := map[string][3]string{ // how each lists, deletes and adds a rule
+		"iptables": {"iptables -L INPUT --line-numbers -n -v", "iptables -D INPUT 1",
+			"iptables -A INPUT -p tcp --dport 443 -j ACCEPT -m comment --comment rule_id:new"},
+		"nftables": {"nft -a list chain inet filter INPUT", "nft delete rule inet filter INPUT handle 1",
+			`nft add rule inet filter INPUT meta l4proto tcp tcp dport 443 accept comment "rule_id:new"`},
+	}
+	const updated, addFailed, deleteFailed = "Successfully updated rule 'new'", "Failed to add updated rule: ", "failed to delete rule 'old': "
+	for name, tc := range map[string]struct {
+		rules                           []common.FirewallRule
+		absent, listOK, deleteOK, addOK bool
+		code                            int
+		want                            []string
+	}{
+		"deleted":                        {nil, false, true, true, true, 0, []string{updated}},
+		"replaced":                       {rules, false, true, true, true, 0, []string{updated}},
+		"replaced, but absent before":    {rules, true, true, true, true, 0, []string{updated}},
+		"only deletes, absent":           {nil, true, true, true, true, 0, []string{updated}},
+		"only deletes, rules not listed": {nil, false, false, true, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"only deletes, deletion fails":   {nil, false, true, false, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"not added, rules not listed":    {rules, false, false, true, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"not added, deletion fails":      {rules, false, true, false, true, 1, []string{"Failed to update rule 'new': " + deleteFailed, "refused"}},
+		"deleted, addition fails":        {rules, false, true, true, false, 1, []string{addFailed, "refused"}},
+	} {
+		for backend, lines := range backends {
+			t.Run(name+", "+backend, func(t *testing.T) {
+				mock := common.NewMockCommandExecutor(t)
+				set := func(line string, ok bool, output string) {
+					if ok {
+						mock.SetResult(line, 0, output, nil)
+					} else {
+						mock.SetResult(line, 1, "refused", nil)
+					}
+				}
+				listed := "1 ACCEPT old # handle 1"
+				if tc.absent {
+					listed = ""
+				}
+				set(lines[0], tc.listOK, listed)
+				set(lines[1], tc.deleteOK, "")
+				set(lines[2], tc.addOK, "")
+				h := NewFirewallHandler(mock)
+				h.backend = NewIptablesBackend(mock)
+				if backend == "nftables" {
+					h.backend = NewNftablesBackend(mock)
+				}
+				h.backup = NewBackupManager(h.backend)
+				code, output, err := h.handleUpdateOperation(t.Context(), &common.CommandArgs{RuleID: "new", OldRuleID: "old", ChainName: "INPUT", Rules: tc.rules})
+				assert.Equal(t, tc.code, code, output)
+				assert.Equal(t, tc.code != 0, err != nil)
+				for _, want := range tc.want {
+					assert.Contains(t, output, want)
+				}
+				added := slices.ContainsFunc(mock.GetExecutedCommands(), func(c common.ExecutedCommand) bool {
+					return c.Name+" "+strings.Join(c.Args, " ") == lines[2]
+				})
+				assert.Equal(t, tc.rules != nil && tc.listOK && tc.deleteOK, added)
+			})
+		}
+	}
 }

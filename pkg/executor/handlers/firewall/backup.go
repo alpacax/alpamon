@@ -5,7 +5,12 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 )
+
+// restoreDir is where a rollback writes the rules for the tool that loads them.
+var restoreDir = "/tmp"
 
 // BackupManager manages firewall state backups for atomic operations with rollback
 type BackupManager struct {
@@ -13,6 +18,12 @@ type BackupManager struct {
 	lastBackup string
 	backupTime time.Time
 	mu         sync.RWMutex
+
+	// taking is held while a backup is read, so that backups keep their order and a
+	// rollback waits for one. Lock it before mu; the start of a command takes only mu.
+	taking sync.RWMutex
+	taken  uint64 // how many backups were read; only under taking
+	last   uint64 // which of them lastBackup is
 }
 
 // NewBackupManager creates a new backup manager
@@ -29,32 +40,47 @@ func (bm *BackupManager) SetBackend(backend FirewallBackend) {
 	bm.backend = backend
 }
 
-// CreateBackup creates a backup of current firewall state
+// CreateBackup creates a backup of current firewall state. It replaces the last one
+// when the command of ctx starts, so a command that never starts leaves that one.
 func (bm *BackupManager) CreateBackup(ctx context.Context) error {
-	bm.mu.Lock()
-	defer bm.mu.Unlock()
+	bm.taking.Lock()
+	defer bm.taking.Unlock()
 
-	if bm.backend == nil {
+	bm.mu.RLock()
+	backend := bm.backend
+	bm.mu.RUnlock()
+
+	if backend == nil {
 		return fmt.Errorf("no firewall backend configured")
 	}
 
-	backup, err := bm.backend.Backup(ctx)
+	backup, err := backend.Backup(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to create backup: %w", err)
 	}
 
-	bm.lastBackup = backup
-	bm.backupTime = time.Now()
-
+	backupTime := time.Now()
+	bm.taken++
+	number := bm.taken
+	agentlease.OnStart(ctx, func() {
+		bm.mu.Lock()
+		defer bm.mu.Unlock()
+		if number < bm.last {
+			return // a later one belongs to a command that started first
+		}
+		bm.lastBackup, bm.backupTime, bm.last = backup, backupTime, number
+	})
 	return nil
 }
 
 // Rollback restores the last backup
 func (bm *BackupManager) Rollback(ctx context.Context) error {
+	bm.taking.RLock()
 	bm.mu.RLock()
 	backup := bm.lastBackup
 	backend := bm.backend
 	bm.mu.RUnlock()
+	bm.taking.RUnlock()
 
 	if backend == nil {
 		return fmt.Errorf("no firewall backend configured")
@@ -73,6 +99,8 @@ func (bm *BackupManager) Rollback(ctx context.Context) error {
 
 // HasBackup checks if a backup exists
 func (bm *BackupManager) HasBackup() bool {
+	bm.taking.RLock()
+	defer bm.taking.RUnlock()
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
 	return bm.lastBackup != ""
@@ -96,6 +124,7 @@ func (bm *BackupManager) ClearBackup() {
 	defer bm.mu.Unlock()
 	bm.lastBackup = ""
 	bm.backupTime = time.Time{}
+	bm.last = 0
 }
 
 // BackupAge returns the age of the current backup

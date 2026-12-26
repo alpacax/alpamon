@@ -1,8 +1,10 @@
 package updater
 
 import (
+	"context"
 	"os"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/rs/zerolog/log"
 )
 
@@ -14,22 +16,32 @@ import (
 // Safe to call unconditionally at startup; no-op when the file is
 // absent.
 func CleanupStaleOld() {
+	_ = cleanupStaleOld(context.Background())
+}
+
+// cleanupStaleOld is CleanupStaleOld for the command of ctx. It fails only when the
+// command may no longer start.
+func cleanupStaleOld(ctx context.Context) error {
 	exe, err := os.Executable()
 	if err != nil {
-		return
+		return nil
 	}
 	oldPath := exe + ".old"
 	info, err := os.Stat(oldPath)
 	if err != nil {
-		return
+		return nil
 	}
 	if info.IsDir() {
-		return
+		return nil
+	}
+	if err := agentlease.Begin(ctx); err != nil {
+		return err
 	}
 	if err := os.Remove(oldPath); err != nil {
 		log.Debug().Err(err).Str("path", oldPath).
 			Msg("Could not remove stale .old binary; reboot will clear it.")
-		return
+		return nil
 	}
 	log.Debug().Str("path", oldPath).Msg("Removed stale .old binary.")
+	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,8 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 		require.NoError(t, err)
 		_, err = client.CPU.Query().Count(t.Context())
 		require.NoError(t, err, "the other tables still work")
+		_, err = db.NewDispatchJournal(client).AcceptCommand("command", "connection")
+		require.Error(t, err, "a protected agent starts nothing without its tables")
 		require.NoError(t, store.Close())
 		return
 	}
@@ -44,8 +47,8 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 	tried := 0
 	for i, file := range files {
 		version, description, _ := strings.Cut(strings.TrimSuffix(filepath.Base(file), ".sql"), "_")
-		if !strings.Contains(description, "identity") {
-			continue
+		if version < "20261204000000" {
+			continue // older than protection, whose tables are the only ones since
 		}
 		tried++
 		for name, blocked := range map[string]struct {
@@ -89,7 +92,9 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 				output, err := cmd.CombinedOutput()
 				require.NoError(t, err, "%s", output)
 				require.Contains(t, string(output), "Failed to apply migration: "+filepath.Base(file), "the write has to fail")
-				assert.Contains(t, string(output), "runs without them")
+				if strings.Contains(description, "identity") {
+					assert.Contains(t, string(output), "runs without them")
+				}
 				if blocked.locked {
 					_, err = database.Exec("ROLLBACK")
 					require.NoError(t, err)
@@ -104,5 +109,5 @@ func TestAFailedIdentityMigrationNeverStopsAnUnboundInstallation(t *testing.T) {
 			})
 		}
 	}
-	assert.GreaterOrEqual(t, tried, 2)
+	assert.GreaterOrEqual(t, tried, 3)
 }

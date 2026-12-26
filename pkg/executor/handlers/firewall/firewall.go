@@ -3,9 +3,11 @@ package firewall
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/rs/zerolog/log"
 )
@@ -86,6 +88,9 @@ func (h *FirewallHandler) Execute(ctx context.Context, cmd string, args *common.
 
 	// Check for high-level firewall tools
 	result := h.detector.Detect(ctx)
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error(), err
+	}
 	if result.HighLevel != HighLevelNone {
 		return 1, fmt.Sprintf("Alpacon firewall management is disabled because %s is active. Please use %s to manage firewall rules.",
 			result.HighLevel, result.HighLevel), nil
@@ -247,6 +252,9 @@ func (h *FirewallHandler) handleBatchOperation(ctx context.Context, args *common
 
 	// Apply rules
 	applied, failed, applyErr := backend.BatchApply(ctx, chainName, rules)
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return 1, err.Error(), err // no rule was applied
+	}
 
 	result := BatchResult{
 		Success:      applyErr == nil,
@@ -395,9 +403,15 @@ func (h *FirewallHandler) handleUpdateOperation(ctx context.Context, args *commo
 		deleteID = ruleID
 	}
 
+	// Adding the new rule beside one that is still there would leave two copies
+	// after a retry, so a failed deletion ends the update.
 	if deleteID != "" {
 		if err := backend.DeleteRule(ctx, deleteID, chainName); err != nil {
 			log.Warn().Err(err).Str("ruleID", deleteID).Msg("Failed to delete old rule during update")
+			if _, absent := errors.AsType[*ruleNotFoundError](err); !absent {
+				err = fmt.Errorf("failed to delete rule '%s': %w", deleteID, err)
+				return 1, fmt.Sprintf("Failed to update rule '%s': %v", ruleID, err), err
+			}
 		}
 	}
 
@@ -454,8 +468,8 @@ func (h *FirewallHandler) handleFirewallReorderChains(ctx context.Context, args 
 
 	result, err := backend.ReorderChains(ctx, chainNames)
 	if err != nil {
-		// Attempt rollback on failure
-		if h.backup.HasBackup() {
+		// Attempt rollback on failure. Before the first change there is none to undo.
+		if agentlease.HasStarted(ctx) && h.backup.HasBackup() {
 			if rollbackErr := h.backup.Rollback(ctx); rollbackErr != nil {
 				log.Error().Err(rollbackErr).Msg("Failed to rollback after reorder failure")
 			}
@@ -498,8 +512,8 @@ func (h *FirewallHandler) handleFirewallReorderRules(ctx context.Context, args *
 	}
 
 	if err := backend.ReorderRules(ctx, chainName, rules); err != nil {
-		// Attempt rollback on failure
-		if h.backup.HasBackup() {
+		// Attempt rollback on failure. Before the first change there is none to undo.
+		if agentlease.HasStarted(ctx) && h.backup.HasBackup() {
 			if rollbackErr := h.backup.Rollback(ctx); rollbackErr != nil {
 				log.Error().Err(rollbackErr).Msg("Failed to rollback after reorder failure")
 			}

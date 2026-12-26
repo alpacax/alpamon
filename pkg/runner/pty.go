@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
@@ -61,6 +62,9 @@ type PtyClient struct {
 	cancelDone         <-chan struct{}
 	finishCancellation func() (bool, []int)
 	closeOnce          sync.Once
+	// openedBy is the grant of the connection that delivered openpty, nil when
+	// unprotected. The first connection and the shell belong to it.
+	openedBy *agentlease.Grant
 	// workSession fences this terminal's input while its Work Session is
 	// paused; nil for a session-less terminal.
 	workSession        *workSessionBinding
@@ -110,6 +114,9 @@ func NewPtyClient(data protocol.CommandData, apiSession *scheduler.Session, mana
 	}
 }
 
+// prepareTerminalGroup is a variable so that a test can act while it runs.
+var prepareTerminalGroup = commandgroup.Prepare
+
 // initializePtySession dials the Websh channel and starts the shell. ctx is the
 // session context: it bounds the channel's keepalive pings.
 func (pc *PtyClient) initializePtySession(ctx context.Context) error {
@@ -123,7 +130,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		HandshakeTimeout: handshakeTimeout,
 		TLSClientConfig:  websocketTLSConfig(),
 	}
-	grant, err := ChildGrant(ctx)
+	grant, err := ChildGrant(agentlease.WithGrant(ctx, pc.openedBy))
 	if err != nil {
 		return fmt.Errorf("failed to connect Websh server: %w", err)
 	}
@@ -163,7 +170,7 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 	finishStart := func() {}
 	if pc.manager.auth != nil {
 		var closeGroup func()
-		ctx, group, closeGroup = commandgroup.Prepare(ctx)
+		ctx, group, closeGroup = prepareTerminalGroup(ctx)
 		pc.closeSudoGroup = closeGroup
 		defer func() {
 			if pc.cmd == nil || pc.cmd.Process == nil {
@@ -180,6 +187,10 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 		commandgroup.Configure(ctx, pc.cmd)
 	}
 	pc.cmd, err = commandgroup.StartCommand(ctx, pc.cmd, func(cmd *exec.Cmd) error {
+		// Checked at each attempt, because preparing one may take time.
+		if !grant.Live() {
+			return errGrantEnded
+		}
 		var err error
 		pc.ptmx, err = startTerminal(cmd, initialSize)
 		return err
@@ -221,10 +232,11 @@ func (pc *PtyClient) initializePtySession(ctx context.Context) error {
 // Call before starting the background worker, while the command is registered.
 func (pc *PtyClient) TrackCommand(ctx context.Context, id string) {
 	pc.commandID = id
+	pc.openedBy = agentlease.FromContext(ctx)
 	pc.workSession = workSessionFromContext(ctx)
 	pc.releaseWorkSession = pc.workSession.registerTerminal(pc.sessionID, id)
 	registry, _ := ctx.Value(cancellationRegistryKey{}).(*commandCancellations)
-	if registry == nil || id == "" || len(id) > 128 {
+	if registry == nil || id == "" || len(id) > maxCommandID {
 		return
 	}
 	terminalCtx, state := registry.register(context.Background(), id)

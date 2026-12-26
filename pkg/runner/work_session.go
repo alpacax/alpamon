@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
@@ -151,6 +152,8 @@ type workSessionControl struct {
 	State           string                `json:"state"`
 	ExpiresAt       string                `json:"expires_at"`
 	Reason          string                `json:"reason"`
+	// HostGeneration was checked before. Only a protected installation has one.
+	HostGeneration string `json:"host_generation"`
 }
 
 // controlTargetState maps a transition message type to the state it sets.
@@ -465,6 +468,13 @@ type WorkSessionRegistry struct {
 	now           func() time.Time
 	// inventoryInterval is how often a paused session is reported again.
 	inventoryInterval time.Duration
+
+	// serverID, journal and receipts serve a protected installation, which
+	// answers a repeated control from receipts. They are nil otherwise.
+	serverID string
+	journal  DispatchJournal
+	receipts map[string]WorkSessionControlResult
+	unsaved  []savedReceipt // the first is being written
 }
 
 func newWorkSessionRegistry(
@@ -497,6 +507,7 @@ func NewWorkSessionRegistry(session *scheduler.Session, serverID string, cancelC
 			scheduler.Rqueue.Post(fmt.Sprintf(workSessionControlResultsURL, serverID), result, 10, time.Time{})
 		},
 	)
+	r.serverID = serverID
 	r.processes = newProcessControl(cancelCommand)
 	r.sessionAlive = ownedSessionAlive
 	r.sessionStatus = ownedSessionStatus
@@ -531,6 +542,9 @@ func readWorkSessionControlState(ctx context.Context, session *scheduler.Session
 	case workSessionActive, workSessionPaused, workSessionEnded:
 	default:
 		return WorkSessionSnapshot{}, fmt.Errorf("unknown work session state %q", snapshot.State)
+	}
+	if snapshot.EndProcesses == nil && agentlease.Agent.Protected() {
+		snapshot.EndProcesses = new(bool) // its processes end only when the server says so
 	}
 	return snapshot, nil
 }
@@ -1044,15 +1058,20 @@ func (r *WorkSessionRegistry) stopWork() {
 	r.stopped = true
 }
 
+// invalidate fences the session until the server's state is read again.
+func (s *trackedWorkSession) invalidate() {
+	s.known = false
+	s.startFence(true)
+	s.fenceSudo()
+	s.controlVersion++
+}
+
 func (r *WorkSessionRegistry) invalidateAll() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ids := make([]string, 0, len(r.sessions))
 	for id, s := range r.sessions {
-		s.known = false
-		s.startFence(true)
-		s.fenceSudo()
-		s.controlVersion++
+		s.invalidate()
 		ids = append(ids, id)
 	}
 	return ids
@@ -1109,6 +1128,20 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 		log.Warn().Msg("Invalid work session control message")
 		return nil
 	}
+	if msg.Type == workSessionStopProcesses {
+		msg.TransitionID = ""
+	}
+	// A protected agent keeps the IDs with the result, in memory and in the journal.
+	if agentlease.Agent.Protected() && max(len(msg.TransitionID), len(msg.ActionID)) > maxCommandID {
+		log.Warn().Str("type", msg.Type).Str("work_session_id", msg.WorkSessionID).Msg("Ignored a work session control with an oversized ID.")
+		return nil
+	}
+	r.mu.Lock()
+	posted, answered := r.answerRecordedLocked(msg)
+	r.mu.Unlock()
+	if answered {
+		return posted
+	}
 	if msg.Type == workSessionStopProcesses && r.queueUnknownStop(msg) {
 		return nil
 	}
@@ -1142,12 +1175,24 @@ func (r *WorkSessionRegistry) dispatchControl(raw json.RawMessage) <-chan struct
 	return r.queueControlEffectLocked(msg.WorkSessionID, s, func() {
 		awaitProcessStarts(starts)
 		awaitSudoAttempts(attempts)
+		if !done && target != workSessionEnded {
+			r.mu.Lock()
+			previous, same, _ := r.receiptLocked(msg)
+			r.mu.Unlock()
+			if same { // a copy that arrived while the first one was applied
+				r.postResult(previous)
+				return
+			}
+		}
 		result, post := r.finishTransition(msg, s, target, decided, ok, done, fenced, end)
 		if receipt != nil {
 			receipt.result, receipt.ready = result, post
 		}
 		if !post {
 			return
+		}
+		if !done {
+			r.record(msg, result)
 		}
 		r.postResult(result)
 		if result.TransitionID != "" && result.Error == "" && (result.State == workSessionPaused || result.State == workSessionActive) {
@@ -1181,7 +1226,6 @@ func (r *WorkSessionRegistry) dispatchStopLocked(msg workSessionControl) <-chan 
 	if msg.ActionID == "" {
 		return nil
 	}
-	msg.TransitionID = ""
 	result, done := r.decideStop(msg)
 	s := r.sessions[msg.WorkSessionID]
 	if s == nil {
@@ -1377,11 +1421,8 @@ func (r *WorkSessionRegistry) decideTransition(msg workSessionControl, s *tracke
 	case revision == s.revision && (s.conflicted || (s.known || s.hasState) && (s.state != target || s.transitionID != "" && s.transitionID != msg.TransitionID)):
 		// One revision with two payloads: apply neither, and read the server
 		// before starting anything more.
-		s.known = false
-		s.startFence(true)
-		s.fenceSudo()
+		s.invalidate()
 		s.conflicted = true
-		s.controlVersion++
 		result := r.newResult(msg, s.state, controlResultFailed)
 		result.Error = "conflict"
 		return result, true, true
@@ -1446,6 +1487,7 @@ func (r *WorkSessionRegistry) finishStop(msg workSessionControl, s *trackedWorkS
 	r.mu.Lock()
 	s.stopResults[msg.ActionID] = result
 	r.mu.Unlock()
+	r.record(msg, result)
 	r.postResult(result)
 	r.reportInventory(msg.WorkSessionID, true)
 }
