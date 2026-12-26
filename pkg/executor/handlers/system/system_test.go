@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,6 +137,11 @@ func (m *MockAPISession) posts() []mockPost {
 // instead of silently returning a fake success.
 func (m *MockAPISession) MultipartRequest(ctx context.Context, url string, body io.Reader, contentType string, contentLength int64) ([]byte, int, error) {
 	panic("MockAPISession.MultipartRequest: unexpected call (system handler should not invoke MultipartRequest)")
+}
+
+// PostWithContext, like MultipartRequest, only satisfies the interface.
+func (m *MockAPISession) PostWithContext(context.Context, string, any, time.Duration) ([]byte, int, http.Header, error) {
+	panic("MockAPISession.PostWithContext: unexpected call (system handler should not invoke PostWithContext)")
 }
 
 func (m *MockAPISession) Delete(url string, rawBody any, timeout time.Duration) ([]byte, int, error) {

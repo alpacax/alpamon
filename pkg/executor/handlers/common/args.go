@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -71,6 +72,7 @@ type CommandArgs struct {
 	AllowOverwrite bool
 	AllowUnzip     bool
 	UseBlob        bool
+	Multipart
 
 	// Verified file execution (shell type "file", ADR 0053).
 	// VerifiedFile is an open descriptor whose sha256 already matched the
@@ -145,6 +147,20 @@ type CommandArgs struct {
 	Interface string // UFW interface name
 }
 
+// MayUseParts reports whether the server allowed parts for any file cmd moves.
+func (a *CommandArgs) MayUseParts(cmd string) bool {
+	switch cmd {
+	case Upload.String():
+		return a.InParts
+	case Download.String():
+		if len(a.Files) == 0 {
+			return a.InParts
+		}
+		return slices.ContainsFunc(a.Files, func(f File) bool { return f.InParts })
+	}
+	return false
+}
+
 // UpgradeTarget pins an upgrade to one release. Only TargetVersion is
 // required; the handler derives every other field it needs when absent.
 type UpgradeTarget struct {
@@ -167,6 +183,21 @@ type File struct {
 	AllowOverwrite bool   `json:"allow_overwrite"`
 	AllowUnzip     bool   `json:"allow_unzip"`
 	URL            string `json:"url"`
+	Multipart
+}
+
+// Multipart holds the fields the server adds when a file may travel to or from
+// storage in parts. Without InParts the other fields mean nothing and the
+// transfer is a single request.
+type Multipart struct {
+	InParts bool `json:"multipart,omitempty"`
+	// MultipartThreshold is the size in bytes from which the agent sends a file
+	// in parts. Zero selects the agent's default.
+	MultipartThreshold int64 `json:"multipart_threshold,omitempty"`
+	// The stored object, when the agent receives a file that was sent in parts.
+	DeclaredSize int64  `json:"declared_size,omitempty"`
+	PartSize     int64  `json:"part_size,omitempty"`
+	PartsSHA256  string `json:"parts_sha256,omitempty"`
 }
 
 // FirewallRule represents a single firewall rule

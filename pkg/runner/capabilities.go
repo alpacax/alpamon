@@ -28,6 +28,9 @@ const capabilityFileExec = "file_exec"
 // capabilityInstallFile names the subcommand /usr/bin/alpamon install-file.
 const capabilityInstallFile = "install_file"
 
+// capabilityWebFTPMultipart says file transfers follow the fields of common.Multipart.
+const capabilityWebFTPMultipart = "webftp_multipart"
+
 // installFileAvailable is replaced in tests, which run without root.
 var installFileAvailable = fileinstall.Available
 
@@ -55,7 +58,7 @@ func agentCapabilities() []string {
 	if installFileAvailable() {
 		capabilities = append(capabilities, capabilityInstallFile)
 	}
-	capabilities = append(capabilities, capabilityWorkSessionControl)
+	capabilities = append(capabilities, capabilityWorkSessionControl, capabilityWebFTPMultipart)
 	if planStepConfigured() {
 		if store := localPlanStepStore(); store != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

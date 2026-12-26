@@ -89,7 +89,7 @@ func TestWorkersReportProgressOverTheInheritedPipe(t *testing.T) {
 	attr := &syscall.SysProcAttr{}
 	archiveWatchdog, stopArchive := newIdleWatchdog(ctx, fileIdleTimeout)
 	defer stopArchive()
-	_, err := createArchiveAs(archiveWatchdog, zipped, []string{src}, false, attr)
+	_, err := createArchiveAs(archiveWatchdog, zipped, []string{src}, false, attr, 0)
 	require.NoError(t, err)
 	assert.Positive(t, archiveWatchdog.Value(idleWatchdogKey{}).(*idleWatchdog).last.Load())
 

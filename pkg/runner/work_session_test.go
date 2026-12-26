@@ -447,8 +447,9 @@ func TestCommandRunnerFailsClosedWithoutARegistry(t *testing.T) {
 	assert.Empty(t, dispatcher.ctxs)
 }
 
-func TestCapabilitiesAdvertiseWorkSessionControl(t *testing.T) {
+func TestCapabilitiesAlwaysAdvertised(t *testing.T) {
 	assert.Contains(t, agentCapabilities(), "work_session_control_v1")
+	assert.Contains(t, agentCapabilities(), "webftp_multipart")
 }
 
 func TestControlStateReadUsesAgentAuthAndFailsClosedOnNotFound(t *testing.T) {
