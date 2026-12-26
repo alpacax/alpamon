@@ -8,7 +8,6 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/testutil/dbtest"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
-	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent/hourlycpuusage"
 	"github.com/google/uuid"
@@ -26,7 +25,7 @@ type DailyCPUUsageCheckSuite struct {
 }
 
 func (suite *DailyCPUUsageCheckSuite) SetupSuite() {
-	suite.client = db.InitTestDB(dbFileName)
+	suite.client = dbtest.Open(suite.T(), dbFileName)
 	suite.check = newCheck(suite.client)
 	suite.ctx = context.Background()
 }

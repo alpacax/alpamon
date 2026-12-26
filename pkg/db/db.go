@@ -12,7 +12,6 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/glebarez/go-sqlite"
-	"github.com/rs/zerolog/log"
 )
 
 const dbFileName = "alpamon.db"
@@ -26,19 +25,6 @@ func registerDriver() {
 	registerDriverOnce.Do(func() {
 		sql.Register("sqlite3", &sqlite.Driver{})
 	})
-}
-
-func InitDB() *ent.Client {
-	dbPath, err := Path()
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to resolve database path.")
-		return nil
-	}
-	client, err := Open(context.Background(), dbPath)
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to initialize database.")
-	}
-	return client
 }
 
 // Path resolves the installation's existing metrics database location.
@@ -78,35 +64,4 @@ func Open(ctx context.Context, dbPath string) (*ent.Client, error) {
 	}
 
 	return client, nil
-}
-
-func InitTestDB(path string) *ent.Client {
-	dbPath, _ := filepath.Abs(path)
-	dbFile, err := os.OpenFile(dbPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0750)
-	if err != nil {
-		log.Error().Err(err).Msgf("failed to open test db file: %v.", err)
-		_, _ = fmt.Fprintf(os.Stderr, "Failed to open test db file: %v\n", err)
-		os.Exit(1)
-	}
-	_ = dbFile.Close() // On Windows an open handle blocks TearDownSuite's os.Remove.
-
-	registerDriver()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	err = RunMigration(dbPath, ctx)
-	if err != nil {
-		log.Error().Err(err).Msgf("failed to migrate test db: %v.", err)
-		os.Exit(1)
-	}
-
-	dbManager := NewDBClientManager(dbPath)
-	client, err := dbManager.GetClient()
-	if err != nil {
-		log.Error().Err(err).Msgf("failed to get db client: %v.", err)
-		os.Exit(1)
-	}
-
-	return client
 }
