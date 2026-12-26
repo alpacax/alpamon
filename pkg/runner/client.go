@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -915,8 +914,8 @@ func (wc *WebsocketClient) handleCommand(command protocol.Command, data protocol
 // timeout (ShellTimeout) so handler-level timeouts fire before the safety net.
 // When PoolDefaultTimeout == 0, the safety net is explicitly disabled by config.
 //
-// A file transfer in parts gets none: its handler's limit grows with the file,
-// which an upload measures only once it runs.
+// A file transfer that may use parts gets none: its handler's limit grows with
+// the file, whose size is known only once an upload runs.
 func commandSafetyTimeout(command protocol.Command, data protocol.CommandData) time.Duration {
 	timeout := time.Duration(config.GlobalSettings.PoolDefaultTimeout) * time.Second
 	if timeout <= 0 || transfersInParts(command, data) {
@@ -930,13 +929,7 @@ func transfersInParts(command protocol.Command, data protocol.CommandData) bool 
 	if command.Shell != "internal" || len(fields) == 0 {
 		return false
 	}
-	switch fields[0] {
-	case common.Upload.String():
-		return data.InParts
-	case common.Download.String():
-		return data.InParts || slices.ContainsFunc(data.Files, func(f protocol.File) bool { return f.InParts })
-	}
-	return false
+	return data.ToArgs().MayUseParts(fields[0])
 }
 
 func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol.CommandData, plan *planStepAdmission) {

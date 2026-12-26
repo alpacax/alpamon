@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -144,6 +145,20 @@ type CommandArgs struct {
 	// UFW specific
 	Direction string // UFW direction: in, out
 	Interface string // UFW interface name
+}
+
+// MayUseParts reports whether the server allowed parts for any file cmd moves.
+func (a *CommandArgs) MayUseParts(cmd string) bool {
+	switch cmd {
+	case Upload.String():
+		return a.InParts
+	case Download.String():
+		if len(a.Files) == 0 {
+			return a.InParts
+		}
+		return slices.ContainsFunc(a.Files, func(f File) bool { return f.InParts })
+	}
+	return false
 }
 
 // UpgradeTarget pins an upgrade to one release. Only TargetVersion is

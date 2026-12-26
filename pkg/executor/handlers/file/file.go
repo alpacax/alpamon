@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -88,7 +90,7 @@ func (h *FileHandler) Execute(ctx context.Context, cmd string, args *common.Comm
 
 func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.CommandArgs) (int, string, error) {
 	var cancel context.CancelFunc
-	if mayUseParts(cmd, args) {
+	if args.MayUseParts(cmd) {
 		ctx, cancel = withTransferLimit(ctx, commandLimit(cmd, args))
 	} else {
 		ctx, cancel = common.WithHandlerTimeout(ctx, common.FileTimeout)
@@ -118,26 +120,26 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
 	}
 
-	return commandOutcome(ctx, mayUseParts(cmd, args), code, message, err)
+	return commandOutcome(ctx, code, message, err)
 }
 
 // commandOutcome replaces the result of a command that ran out of time.
-func commandOutcome(ctx context.Context, mayUseParts bool, code int, message string, err error) (int, string, error) {
-	if code == 0 && err == nil && mayUseParts {
-		// The file has arrived and the report says so; a limit that ran out
-		// since changes nothing.
+func commandOutcome(ctx context.Context, code int, message string, err error) (int, string, error) {
+	if err == nil && finished(ctx, code) {
+		return code, message, nil
+	}
+	var limit time.Duration
+	if cause := context.Cause(ctx); cause == errFileIdle {
+		limit = fileIdleTimeout
+	} else if ran, ok := errors.AsType[transferLimitError](cause); ok {
+		limit = ran.elapsed
+	} else if common.IsTimeout(ctx) {
+		limit = common.FileTimeout
+	} else {
 		return code, message, err
 	}
-	if context.Cause(ctx) == errFileIdle {
-		return common.TimeoutError(fileIdleTimeout)
-	}
-	if limit, ok := errors.AsType[transferLimitError](context.Cause(ctx)); ok && code != 0 {
-		return common.TimeoutError(limit.elapsed)
-	}
-	if common.IsTimeout(ctx) {
-		return common.TimeoutError(common.FileTimeout)
-	}
-	return code, message, err
+	code, banner, err := common.TimeoutError(limit)
+	return code, timeoutMessage(banner, message), err
 }
 
 // Validate checks if the arguments are valid for the command
@@ -681,7 +683,7 @@ func (h *FileHandler) requestContent(ctx context.Context, contentURL string, hea
 
 	parsedRequestURL, err := utils.ResolveServerURL(contentURL, parsedServerURL, parsedServerURL.Scheme)
 	if err != nil {
-		return nil, permanentError{fmt.Errorf("invalid file URL: %w", err)}
+		return nil, retry.Permanent(fmt.Errorf("invalid file URL: %w", err))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedRequestURL.String(), nil)
@@ -700,9 +702,7 @@ func (h *FileHandler) requestContent(ctx context.Context, contentURL string, hea
 		req.Header.Set("Authorization", fmt.Sprintf(`id="%s", key="%s"`,
 			config.GlobalSettings.ID, config.GlobalSettings.Key))
 	}
-	for name, values := range header {
-		req.Header[name] = values
-	}
+	maps.Copy(req.Header, header)
 
 	// lgtm[go/request-forgery]: Intentional - Admin-specified URL for file content
 	client := fileHTTPClient()
@@ -728,10 +728,12 @@ func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferTy
 		return
 	}
 
-	if cause := context.Cause(ctx); report == nil && cause == errFileIdle {
-		code, message = common.TimeoutExitCode, cause.Error()
-	} else if limit, ok := errors.AsType[transferLimitError](cause); ok && code != 0 {
-		message = limit.Error()
+	if cause := context.Cause(ctx); finished(ctx, code) {
+		// Keep what the transfer said.
+	} else if cause == errFileIdle {
+		code, message = common.TimeoutExitCode, timeoutMessage(cause.Error(), message)
+	} else if limit, ok := errors.AsType[transferLimitError](cause); ok {
+		message = timeoutMessage(limit.Error(), message)
 	}
 	statURL := fmt.Sprint(args.URL + "stat/")
 	isSuccess := code == 0

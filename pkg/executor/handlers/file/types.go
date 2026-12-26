@@ -13,9 +13,8 @@ type commandStat struct {
 	Message string       `json:"message"`
 	Type    transferType `json:"type"`
 
-	// Only a transfer in parts that succeeded sends the rest. The whole-file
-	// digest is what the agent read of a file it sent, and what it received of
-	// one it installed.
+	// Only a transfer in parts that succeeded sends the rest. The expected
+	// digest is of what the agent read, the observed one of what it received.
 	CommandID      string `json:"command_id,omitempty"`
 	Size           int64  `json:"size,omitempty"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`

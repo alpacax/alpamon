@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/testutil"
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -50,17 +51,6 @@ type partsServer struct {
 	stats  []map[string]any
 	object []byte
 	urls   int
-}
-
-func answerStatus(status int) *http.Response {
-	return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody}
-}
-
-func answerJSON(v any) *http.Response {
-	body, _ := json.Marshal(v)
-	resp := answerStatus(http.StatusOK)
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return resp
 }
 
 func (s *partsServer) count(call string) (n int) {
@@ -108,7 +98,7 @@ func (s *partsServer) respond(req *http.Request) (*http.Response, error) {
 		return answerStatus(http.StatusOK), nil
 	case route == "POST stat/":
 		var stat map[string]any
-		require.NoError(s.t, json.Unmarshal(body, &stat))
+		assert.NoError(s.t, json.Unmarshal(body, &stat)) // on the reporter's goroutine
 		s.stats = append(s.stats, stat)
 		return answerStatus(http.StatusOK), nil
 	case route == "POST multipart/":
@@ -173,9 +163,11 @@ func (s *partsServer) respond(req *http.Request) (*http.Response, error) {
 		count := s.count(call)
 		// An answer may block until its request ends, and a goroutine waiting
 		// for the lock would keep the bubble's clock from reaching that point.
-		s.mu.Unlock()
-		resp, err := s.answer(req, call, count)
-		s.mu.Lock()
+		resp, err := func() (*http.Response, error) {
+			s.mu.Unlock()
+			defer s.mu.Lock()
+			return s.answer(req, call, count)
+		}()
 		if resp != nil || err != nil {
 			return resp, err
 		}
@@ -196,22 +188,41 @@ func (s *partsServer) serve(offset int) *http.Response {
 	return resp
 }
 
-// dropped cuts a response's body after n bytes.
-func dropped(resp *http.Response, n int64) *http.Response {
-	resp.Body = io.NopCloser(io.MultiReader(io.LimitReader(resp.Body, n), readFunc(func([]byte) (int, error) {
-		return 0, errors.New("connection reset by peer")
-	})))
-	return resp
+// run executes one command against s inside a bubble.
+func (s *partsServer) run(ctx context.Context, cmd common.CommandType, args *common.CommandArgs) partsRun {
+	s.t.Helper()
+	return s.runOver(ctx, s, cmd, args)
 }
 
-type readFunc func([]byte) (int, error)
+func (s *partsServer) runOver(ctx context.Context, transport http.RoundTripper, cmd common.CommandType, args *common.CommandArgs) (got partsRun) {
+	s.t.Helper()
+	args.URL, args.CommandID = "/api/webftp/transfer/", "command-1"
+	s.withHandler(transport, func(h *FileHandler) {
+		start := time.Now()
+		got.code, got.message, got.err = h.Execute(ctx, cmd.String(), args)
+		got.elapsed = time.Since(start)
+	})
+	return got
+}
 
-func (f readFunc) Read(p []byte) (int, error) { return f(p) }
-
-// stalled blocks a request until its context ends, as a dead connection does.
-func stalled(req *http.Request) (*http.Response, error) {
-	<-req.Context().Done()
-	return nil, context.Cause(req.Context())
+// withHandler gives use a handler that speaks to transport, and returns once
+// everything it reported has arrived.
+func (s *partsServer) withHandler(transport http.RoundTripper, use func(*FileHandler)) {
+	s.t.Helper()
+	s.parts = map[int64][]byte{}
+	previous, queue := config.GlobalSettings, scheduler.Rqueue
+	defer func() { config.GlobalSettings, scheduler.Rqueue = previous, queue }()
+	config.GlobalSettings = config.Settings{HTTPThreads: 1, ServerURL: "https://alpacon.test", MaxDownloadBytes: previous.MaxDownloadBytes}
+	stubFileHTTPTransport(s.t, transport)
+	session := &scheduler.Session{BaseURL: "https://alpacon.test", Authorization: "agent-key", Client: &http.Client{Transport: transport}}
+	reporters := scheduler.StartReporters(session, agent.NewContextManager())
+	h := NewFileHandler(nil, session)
+	h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
+	use(h)
+	synctest.Wait()
+	require.NoError(s.t, reporters.Shutdown(time.Second))
+	s.mu.Lock() // the reporters may have been the last to write
+	defer s.mu.Unlock()
 }
 
 type partsRun struct {
@@ -221,33 +232,50 @@ type partsRun struct {
 	elapsed time.Duration
 }
 
-// run executes one command against s inside a bubble.
-func (s *partsServer) run(ctx context.Context, cmd common.CommandType, args *common.CommandArgs) partsRun {
-	s.t.Helper()
-	return s.runOver(ctx, s, cmd, args)
+type readFunc func([]byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
+// slowObject is an object of any size that arrives at a fixed speed.
+type slowObject struct {
+	rest  int64
+	speed int64
 }
 
-func (s *partsServer) runOver(ctx context.Context, transport http.RoundTripper, cmd common.CommandType, args *common.CommandArgs) partsRun {
-	s.t.Helper()
-	s.parts = map[int64][]byte{}
-	args.URL, args.CommandID = "/api/webftp/transfer/", "command-1"
-	previous, queue := config.GlobalSettings, scheduler.Rqueue
-	defer func() { config.GlobalSettings, scheduler.Rqueue = previous, queue }()
-	config.GlobalSettings = config.Settings{HTTPThreads: 1, ServerURL: "https://alpacon.test", MaxDownloadBytes: previous.MaxDownloadBytes}
-	stubFileHTTPTransport(s.t, transport)
-	session := &scheduler.Session{BaseURL: "https://alpacon.test", Authorization: "agent-key", Client: &http.Client{Transport: transport}}
-	reporters := scheduler.StartReporters(session, agent.NewContextManager())
-	h := NewFileHandler(nil, session)
-	h.demote = func(string, string, utils.DemoteOptions) (*utils.DemoteResult, error) { return nil, nil }
+func (o *slowObject) Read(p []byte) (int, error) {
+	if o.rest == 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), o.rest, o.speed)
+	time.Sleep(time.Duration(float64(n) / float64(o.speed) * float64(time.Second)))
+	clear(p[:n])
+	o.rest -= n
+	return int(n), nil
+}
 
-	start := time.Now()
-	code, message, err := h.Execute(ctx, cmd.String(), args)
-	elapsed := time.Since(start)
-	synctest.Wait()
-	require.NoError(s.t, reporters.Shutdown(time.Second))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return partsRun{code, message, err, elapsed}
+func answerStatus(status int) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody}
+}
+
+func answerJSON(v any) *http.Response {
+	body, _ := json.Marshal(v)
+	resp := answerStatus(http.StatusOK)
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return resp
+}
+
+// dropped cuts a response's body after n bytes.
+func dropped(resp *http.Response, n int64) *http.Response {
+	resp.Body = io.NopCloser(io.MultiReader(io.LimitReader(resp.Body, n), readFunc(func([]byte) (int, error) {
+		return 0, errors.New("connection reset by peer")
+	})))
+	return resp
+}
+
+// stalled blocks a request until its context ends, as a dead connection does.
+func stalled(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, context.Cause(req.Context())
 }
 
 func testContent(size int) []byte {
@@ -404,7 +432,9 @@ func TestFailedUploadIsAborted(t *testing.T) {
 	refuse := func(name string, status int) func(*http.Request, string, int) (*http.Response, error) {
 		return func(_ *http.Request, call string, _ int) (*http.Response, error) {
 			if call == name {
-				return answerStatus(status), nil
+				resp := answerStatus(status)
+				resp.Header.Set("Location", "https://elsewhere.test/")
+				return resp, nil
 			}
 			return nil, nil
 		}
@@ -426,6 +456,13 @@ func TestFailedUploadIsAborted(t *testing.T) {
 		{"storage refuses for good", refuse("put 2", 404), "status 404", map[string]int{"put 2": 1}},
 		{"retries run out", refuse("put 2", 403), "gave up after 6 attempts", map[string]int{"sign 2": 6, "put 2": 6, "put 3": 0}},
 		{"redirect", refuse("put 1", 307), "status 307", map[string]int{"put 1": 1}},
+		{"permanent redirect", refuse("put 1", 308), "status 308", map[string]int{"put 1": 1}},
+		{"URL for another part", func(_ *http.Request, call string, _ int) (*http.Response, error) {
+			if call == "sign 2" {
+				return answerJSON(map[string]any{"parts": []partTarget{{Number: 1, URL: "https://storage.test/object"}}}), nil
+			}
+			return nil, nil
+		}, "another part", map[string]int{"sign 2": 1, "put 2": 0}},
 		{"complete refused", refuse("complete", 409), "status 409", map[string]int{"complete": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -526,9 +563,15 @@ func TestLimitDoesNotUndoAFinishedTransfer(t *testing.T) {
 		{"idle without parts", errFileIdle, false, 0, 124},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(t.Context())
+			ctx := t.Context()
+			if tc.parts {
+				var stop context.CancelFunc
+				ctx, stop = withTransferLimit(ctx, time.Hour)
+				defer stop()
+			}
+			ctx, cancel := context.WithCancelCause(ctx)
 			cancel(tc.cause)
-			code, _, err := commandOutcome(ctx, tc.parts, tc.code, "", nil)
+			code, _, err := commandOutcome(ctx, tc.code, "", nil)
 			assert.Equal(t, tc.wantCode, code)
 			assert.Equal(t, tc.wantCode != 0, err != nil)
 		})
@@ -839,23 +882,6 @@ func TestDownloadOfSeveralFilesInParts(t *testing.T) {
 	})
 }
 
-// slowObject is an object of any size that arrives at a fixed speed.
-type slowObject struct {
-	rest  int64
-	speed int64
-}
-
-func (o *slowObject) Read(p []byte) (int, error) {
-	if o.rest == 0 {
-		return 0, io.EOF
-	}
-	n := min(int64(len(p)), o.rest)
-	time.Sleep(time.Duration(float64(n) / float64(o.speed) * float64(time.Second)))
-	clear(p[:n])
-	o.rest -= n
-	return int(n), nil
-}
-
 func TestDownloadRunsPastAnHourWhenItsSizeAllows(t *testing.T) {
 	// A hundred files share one limit, so none of them needs much free space.
 	const each = 200_000_000
@@ -891,11 +917,11 @@ func TestTransferLimits(t *testing.T) {
 		{"50 GB", common.Download, common.CommandArgs{Multipart: stored(fifty)}, 9537 * time.Second},
 		{"50 GB folder", common.Download, common.CommandArgs{Multipart: stored(fifty), AllowUnzip: true}, 13137 * time.Second},
 		{"several files", common.Download, common.CommandArgs{Files: []common.File{{Multipart: stored(fifty / 2)}, {AllowUnzip: true}, {Multipart: stored(fifty / 2)}}}, 9537 * time.Second},
-		{"nonsensical sizes", common.Download, common.CommandArgs{Files: []common.File{{Multipart: stored(1<<63 - 1)}, {Multipart: stored(1<<63 - 1)}, {Multipart: stored(-1)}}}, maxLimitedSize / slowestTransfer * time.Second},
+		{"nonsensical sizes", common.Download, common.CommandArgs{Files: []common.File{{Multipart: stored(1<<63 - 1)}, {Multipart: stored(1<<63 - 1)}, {Multipart: stored(-1)}}}, 214_748_365 * time.Second},
 		{"upload before its size is known", common.Upload, common.CommandArgs{Multipart: stored(fifty)}, time.Hour},
 	} {
 		got := commandLimit(tc.cmd.String(), &tc.args)
-		assert.InDelta(t, tc.want, got, float64(time.Second), tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
 	}
 	assert.Equal(t, 9537*time.Second, sizeLimit(fifty))
 }
@@ -975,4 +1001,157 @@ func TestPutPartWaitsUntilTheTransportLetsGo(t *testing.T) {
 		require.ErrorContains(t, putPart(t.Context(), partTarget{URL: "https://storage.test/object"}, testContent(10)), "status 503")
 		assert.Equal(t, 3*time.Second, time.Since(start))
 	})
+}
+
+// The report and the result of one command must agree on whether it succeeded.
+func TestReportAgreesWithTheResult(t *testing.T) {
+	for _, cause := range []error{errFileIdle, transferLimitError{time.Hour}} {
+		for _, code := range []int{0, 1} {
+			synctest.Test(t, func(t *testing.T) {
+				s := &partsServer{t: t}
+				s.withHandler(s, func(h *FileHandler) {
+					ctx, stop := withTransferLimit(t.Context(), time.Hour)
+					defer stop()
+					ctx, cancel := context.WithCancelCause(ctx)
+					cancel(cause)
+					// A file below the threshold has no parts to report.
+					h.statFileTransfer(ctx, code, download, "message", &common.CommandArgs{URL: "/api/webftp/transfer/"}, nil)
+					got, _, _ := commandOutcome(ctx, code, "message", nil)
+					assert.Equal(t, code == 0, got == 0)
+				})
+				require.Len(t, s.stats, 1)
+				assert.Equal(t, code == 0, s.stats[0]["success"])
+				assert.Equal(t, code == 0, s.stats[0]["message"] == "message")
+			})
+		}
+	}
+}
+
+func TestTimeoutKeepsTheDamageWarning(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errFileIdle)
+	code, message, err := commandOutcome(ctx, 1, transferio.DamageWarning+": signal: killed", nil)
+	assert.Equal(t, common.TimeoutExitCode, code)
+	assert.Equal(t, "Command timed out after 1m0s: the existing file may be damaged: signal: killed", message)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	_, message, _ = commandOutcome(ctx, 1, "write failed", nil)
+	assert.Equal(t, "Command timed out after 1m0s", message)
+}
+
+type failingSource struct {
+	io.Reader
+	err error
+}
+
+func (s failingSource) Close() error { return s.err }
+
+// A demoted read reports its failure only when it is closed, also when all the
+// bytes had arrived.
+func TestUploadReportsAFailedRead(t *testing.T) {
+	broken := errors.New("cat: input/output error")
+	for _, arrived := range []int{1500, 2500} {
+		synctest.Test(t, func(t *testing.T) {
+			s := &partsServer{t: t}
+			s.withHandler(s, func(h *FileHandler) {
+				src := failingSource{bytes.NewReader(testContent(arrived)), broken}
+				size := func() (int64, error) { return 2500, nil }
+				_, err := h.uploadInParts(t.Context(), &common.CommandArgs{URL: "/api/webftp/transfer/"}, src, 2500, size)
+				require.ErrorIs(t, err, broken)
+			})
+			assert.Zero(t, s.count("complete"))
+			assert.Equal(t, 1, s.count("abort"))
+		})
+	}
+}
+
+// Building an archive must not take from the time the upload gets.
+func TestUploadInPartsGetsItsOwnLimit(t *testing.T) {
+	args, _ := uploadArgs(t, testContent(2500))
+	synctest.Test(t, func(t *testing.T) {
+		s := &partsServer{t: t, answer: func(_ *http.Request, call string, _ int) (*http.Response, error) {
+			if call == "start" {
+				time.Sleep(15 * time.Second)
+			}
+			if call == "complete" {
+				return answerStatus(http.StatusAccepted), nil
+			}
+			return nil, nil
+		}}
+		got := s.run(t.Context(), common.Upload, args)
+		assert.Equal(t, "Command timed out after 1h0m15s", got.message)
+	})
+}
+
+// While the disk is what a download waits for, its connection is not stalled.
+func TestSlowDiskDoesNotDropTheConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		content := testContent(2500)
+		s := &partsServer{t: t, object: content}
+		opened := 0
+		d := &partsDownload{
+			ctx: t.Context(), digest: newPartsDigest(testPartSize),
+			object: common.Multipart{DeclaredSize: 2500, PartSize: testPartSize, PartsSHA256: referencePartsSHA256(content, testPartSize)},
+			open: func(ctx context.Context, _ string, _ http.Header) (*http.Response, error) {
+				opened++
+				resp := s.serve(0)
+				body := resp.Body
+				resp.Body = io.NopCloser(readFunc(func(p []byte) (int, error) {
+					if ctx.Err() != nil {
+						return 0, context.Cause(ctx)
+					}
+					return body.Read(p)
+				}))
+				return resp, nil
+			},
+		}
+		defer func() { _ = d.Close() }()
+		buffer := make([]byte, 1000)
+		for range 3 {
+			_, err := d.Read(buffer)
+			require.NoError(t, err)
+			time.Sleep(2 * requestStallTimeout)
+		}
+		_, err := d.Read(buffer)
+		assert.Equal(t, io.EOF, err)
+		assert.Equal(t, 1, opened)
+	})
+}
+
+func TestPartsPlanCheck(t *testing.T) {
+	const size = 5 << 40
+	for _, tc := range []struct {
+		name string
+		size int64
+		plan partsPlan
+		ok   bool
+	}{
+		{"largest part", maxPartSize, partsPlan{maxPartSize, 1}, true},
+		{"part too large", maxPartSize + 1, partsPlan{maxPartSize + 1, 1}, false},
+		{"most parts", maxPartCount * 10, partsPlan{10, maxPartCount}, true},
+		{"too many parts", maxPartCount*10 + 1, partsPlan{10, maxPartCount + 1}, false},
+		{"no part size", size, partsPlan{0, 1}, false},
+		{"one part too few", 2001, partsPlan{1000, 2}, false},
+	} {
+		assert.Equal(t, tc.ok, tc.plan.check(tc.size) == nil, tc.name)
+	}
+}
+
+func TestStorageURLCheck(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://storage.test/object?signature=secret": true,
+		"http://10.0.0.1:9000/object":                  true,
+		"/object?signature=secret":                     false,
+		"file:///etc/shadow?signature=secret":          false,
+		"https://user@storage.test/?signature=secret":  false,
+		"https://:443/?signature=secret":               false,
+		"https://storage.test/%zz?signature=secret":    false,
+	} {
+		err := checkStorageURL(raw)
+		if ok {
+			assert.NoError(t, err, raw)
+		} else {
+			require.Error(t, err, raw)
+			assert.NotContains(t, err.Error(), "secret")
+		}
+	}
 }

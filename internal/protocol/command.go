@@ -73,29 +73,31 @@ type CommandData struct {
 	AllowOverwrite          bool                  `json:"allow_overwrite,omitempty"`
 	AllowUnzip              bool                  `json:"allow_unzip,omitempty"`
 	UseBlob                 bool                  `json:"use_blob,omitempty"`
+	Keys                    []string              `json:"keys"`
+	ChainName               string                `json:"chain_name"`
+	Method                  string                `json:"method"`
+	Chain                   string                `json:"chain"`
+	Protocol                string                `json:"protocol"`
+	PortStart               int                   `json:"port_start"`
+	PortEnd                 int                   `json:"port_end"`
+	DPorts                  []int                 `json:"dports"`
+	ICMPType                string                `json:"icmp_type"`
+	Source                  string                `json:"source"`
+	Destination             string                `json:"destination"`
+	Target                  string                `json:"target"`
+	Description             string                `json:"description"`
+	Priority                int                   `json:"priority"`
+	RuleType                string                `json:"rule_type"`
+	Rules                   []map[string]any      `json:"rules"`
+	Operation               string                `json:"operation"`
+	RuleID                  string                `json:"rule_id"`
+	OldRuleID               string                `json:"old_rule_id"`
+	AssignmentID            string                `json:"assignment_id"`
+	ServerID                string                `json:"server_id"`
+	ChainNames              []string              `json:"chain_names"`
+
+	// Large file transfer
 	common.Multipart
-	Keys         []string         `json:"keys"`
-	ChainName    string           `json:"chain_name"`
-	Method       string           `json:"method"`
-	Chain        string           `json:"chain"`
-	Protocol     string           `json:"protocol"`
-	PortStart    int              `json:"port_start"`
-	PortEnd      int              `json:"port_end"`
-	DPorts       []int            `json:"dports"`
-	ICMPType     string           `json:"icmp_type"`
-	Source       string           `json:"source"`
-	Destination  string           `json:"destination"`
-	Target       string           `json:"target"`
-	Description  string           `json:"description"`
-	Priority     int              `json:"priority"`
-	RuleType     string           `json:"rule_type"`
-	Rules        []map[string]any `json:"rules"`
-	Operation    string           `json:"operation"`
-	RuleID       string           `json:"rule_id"`
-	OldRuleID    string           `json:"old_rule_id"`
-	AssignmentID string           `json:"assignment_id"`
-	ServerID     string           `json:"server_id"`
-	ChainNames   []string         `json:"chain_names"`
 
 	// Backend information
 	Backend string `json:"backend"`

@@ -9,29 +9,13 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/rs/zerolog/log"
 )
 
 var partsSHA256Pattern = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=-[1-9][0-9]{0,4}$`)
-
-// checkStoredParts checks the server's description of an object stored in parts.
-func checkStoredParts(args *common.CommandArgs) error {
-	object := args.Multipart
-	if args.Type != "url" {
-		return fmt.Errorf("a file stored in parts cannot have the type %q", args.Type)
-	}
-	if object.DeclaredSize <= 0 || object.PartSize <= 0 ||
-		!partsSHA256Pattern.MatchString(object.PartsSHA256) ||
-		!strings.HasSuffix(object.PartsSHA256, fmt.Sprintf("-%d", partCount(object.DeclaredSize, object.PartSize))) {
-		return errors.New("the server sent an unusable description of a file stored in parts")
-	}
-	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 && object.DeclaredSize > limit {
-		return fmt.Errorf("download too large: %d bytes (max %d)", object.DeclaredSize, limit)
-	}
-	return nil
-}
 
 // partsDownload reads an object that was uploaded in parts, and continues where
 // it stopped when the connection drops. It opens the first connection on the
@@ -152,7 +136,7 @@ func (d *partsDownload) connect() (err error) {
 // accept checks that resp carries exactly the bytes that are missing.
 func (d *partsDownload) accept(resp *http.Response, offset int64) error {
 	refused := func(format string, args ...any) error {
-		return permanentError{fmt.Errorf("read from storage: "+format, args...)}
+		return retry.Permanent(fmt.Errorf("read from storage: "+format, args...))
 	}
 	switch status := resp.StatusCode; {
 	case status == http.StatusBadRequest || status == http.StatusForbidden:
@@ -209,6 +193,23 @@ func (d *partsDownload) Close() error {
 	d.disconnect()
 	if d.err == nil {
 		d.err = errors.New("read of a closed download")
+	}
+	return nil
+}
+
+// checkStoredParts checks the server's description of an object stored in parts.
+func checkStoredParts(args *common.CommandArgs) error {
+	object := args.Multipart
+	if args.Type != "url" {
+		return fmt.Errorf("a file stored in parts cannot have the type %q", args.Type)
+	}
+	if object.DeclaredSize <= 0 || object.PartSize <= 0 ||
+		!partsSHA256Pattern.MatchString(object.PartsSHA256) ||
+		!strings.HasSuffix(object.PartsSHA256, fmt.Sprintf("-%d", partCount(object.DeclaredSize, object.PartSize))) {
+		return errors.New("the server sent an unusable description of a file stored in parts")
+	}
+	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 && object.DeclaredSize > limit {
+		return fmt.Errorf("download too large: %d bytes (max %d)", object.DeclaredSize, limit)
 	}
 	return nil
 }

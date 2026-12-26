@@ -3,6 +3,7 @@ package file
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 
 const (
 	// slowestTransfer is the average speed in bytes a second below which a
-	// transfer in parts runs out of time.
+	// transfer in parts that needs more than common.FileTimeout runs out of time.
 	slowestTransfer = 5 << 20
 	// extractionTime is what an uploaded folder gets to be unpacked in.
 	extractionTime = time.Hour
@@ -21,27 +22,27 @@ const (
 	maxLimitedSize = 1 << 50
 )
 
-// mayUseParts reports whether the server allowed parts for any file of a transfer.
-func mayUseParts(cmd string, args *common.CommandArgs) bool {
-	switch cmd {
-	case common.Upload.String():
-		return args.InParts
-	case common.Download.String():
-		if len(args.Files) == 0 {
-			return args.InParts
-		}
-		for _, file := range args.Files {
-			if file.InParts {
-				return true
-			}
-		}
-	}
-	return false
+// transferLimit is a deadline that can move.
+type transferLimit struct {
+	mu    sync.Mutex
+	start time.Time
+	end   time.Time
+	timer *time.Timer
+}
+
+type transferLimitKey struct{}
+
+// transferLimitError is the cause of a context whose transferLimit ran out.
+type transferLimitError struct{ elapsed time.Duration }
+
+func (e transferLimitError) Error() string {
+	_, banner, _ := common.TimeoutError(e.elapsed)
+	return banner
 }
 
 // commandLimit is how long a transfer that may use parts gets. An upload starts
-// with the fixed limit, which also covers building an archive, and gets its own
-// once the size is known.
+// with the fixed limit, which also covers building an archive, and gets a new
+// one once it is sent in parts.
 func commandLimit(cmd string, args *common.CommandArgs) time.Duration {
 	if cmd == common.Upload.String() {
 		return common.FileTimeout
@@ -69,34 +70,14 @@ func commandLimit(cmd string, args *common.CommandArgs) time.Duration {
 
 // sizeLimit is how long moving size bytes in parts may take.
 func sizeLimit(size int64) time.Duration {
-	seconds := (min(size, maxLimitedSize) + slowestTransfer - 1) / slowestTransfer
+	seconds := (size + slowestTransfer - 1) / slowestTransfer
 	return max(common.FileTimeout, time.Duration(seconds)*time.Second)
-}
-
-// transferLimit is a deadline that can move.
-type transferLimit struct {
-	mu    sync.Mutex
-	start time.Time
-	end   time.Time
-	timer *time.Timer
-}
-
-type transferLimitKey struct{}
-
-// transferLimitError is the cause of a context whose transferLimit ran out.
-type transferLimitError struct{ elapsed time.Duration }
-
-func (e transferLimitError) Error() string {
-	_, banner, _ := common.TimeoutError(e.elapsed)
-	return banner
 }
 
 func withTransferLimit(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	now := time.Now()
 	l := &transferLimit{start: now, end: now.Add(limit)}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.timer = time.AfterFunc(limit, func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -136,6 +117,22 @@ func archiveSpaceCheck(args *common.CommandArgs) int64 {
 		return 0
 	}
 	return partsThreshold(args)
+}
+
+// finished reports whether code is the final word on a command that may use
+// parts: its report already says the file arrived, so a limit that ran out
+// since changes nothing.
+func finished(ctx context.Context, code int) bool {
+	return code == 0 && ctx.Value(transferLimitKey{}) != nil
+}
+
+// timeoutMessage puts message after banner when it tells what became of the
+// file that was there before.
+func timeoutMessage(banner, message string) string {
+	if strings.Contains(message, transferio.DamageWarning) {
+		return banner + ": " + message
+	}
+	return banner
 }
 
 func newArchiveSpace(destPath string, from int64) (*utils.ArchiveSpace, error) {

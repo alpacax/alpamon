@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -28,7 +29,7 @@ var errSourceChanged = errors.New("the file changed while it was being uploaded"
 // src.Close(), whose error can be the only sign that a demoted read failed.
 // currentSize looks up the source's size again.
 //
-// Unless the server confirmed the whole file, every way out drops the parts.
+// Unless the server confirmed the whole file, every way out asks the server to drop the parts.
 func (h *FileHandler) uploadInParts(ctx context.Context, args *common.CommandArgs, src io.ReadCloser, size int64, currentSize func() (int64, error)) (report *partsReport, err error) {
 	closed := false
 	closeSource := func() error {
@@ -138,7 +139,7 @@ func putPart(ctx context.Context, target partTarget, part []byte) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.URL, nil)
 	if err != nil {
-		return permanentError{errors.New("the server sent an invalid storage URL")}
+		return retry.Permanent(errors.New("the server sent an invalid storage URL"))
 	}
 	req.Body = body()
 	// Lets the transport replace an idle connection the store has just closed.
@@ -154,7 +155,13 @@ func putPart(ctx context.Context, target partTarget, part []byte) error {
 	}
 
 	client := fileHTTPClient()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.CheckRedirect = func(next *http.Request, _ []*http.Request) error {
+		// The client has already asked for the body of a request it now drops.
+		if next.Body != nil {
+			_ = next.Body.Close()
+		}
+		return http.ErrUseLastResponse
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return utils.HostOnlyURLError(err)
@@ -166,16 +173,11 @@ func putPart(ctx context.Context, target partTarget, part []byte) error {
 		return nil
 	}
 
-	err = fmt.Errorf("storage answered with status %d", resp.StatusCode)
-	switch status := resp.StatusCode; {
-	case status == http.StatusBadRequest || status == http.StatusForbidden:
+	if status := resp.StatusCode; status == http.StatusBadRequest || status == http.StatusForbidden {
 		// Stores disagree on which of the two an expired URL gets.
-		return err
-	case retryableStatus(status):
-		return delayedError{err, retryAfter(resp.Header)}
-	default:
-		return permanentError{err}
+		return fmt.Errorf("storage answered with status %d", status)
 	}
+	return statusError("storage", resp.StatusCode, resp.Header)
 }
 
 // completeParts asks the server to join the parts and waits until it has. The

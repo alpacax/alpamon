@@ -7,10 +7,9 @@ import (
 	"time"
 )
 
-// requestStallTimeout ends one storage request that has stopped moving. It is
-// half the idle limit, so a connection that went quiet is replaced before the
-// idle limit ends the whole transfer.
-const requestStallTimeout = 30 * time.Second
+// requestStallTimeout ends one storage request that has stopped moving, early
+// enough to replace its connection before the idle limit ends the transfer.
+const requestStallTimeout = fileIdleTimeout / 2
 
 var errRequestStalled = errors.New("the connection to storage stopped moving")
 

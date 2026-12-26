@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
@@ -48,27 +49,6 @@ type partsAPI struct {
 	base    string
 }
 
-// partsPlan is how the server wants a file divided.
-type partsPlan struct {
-	PartSize  int64 `json:"part_size"`
-	PartCount int64 `json:"part_count"`
-}
-
-func (p partsPlan) check(size int64) error {
-	if p.PartSize <= 0 || p.PartSize > maxPartSize || p.PartCount > maxPartCount || p.PartCount != partCount(size, p.PartSize) {
-		return fmt.Errorf("the server sent an unusable plan for %d bytes: %d parts of %d bytes", size, p.PartCount, p.PartSize)
-	}
-	return nil
-}
-
-// partTarget is where one part goes. The URL is signed for that part's length
-// and SHA-256.
-type partTarget struct {
-	Number  int64             `json:"number"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
-}
-
 // start opens an upload in parts for a file of size bytes.
 func (a partsAPI) start(ctx context.Context, size int64) (partsPlan, error) {
 	var plan partsPlan
@@ -77,7 +57,7 @@ func (a partsAPI) start(ctx context.Context, size int64) (partsPlan, error) {
 		return plan, fmt.Errorf("start the upload: %w", err)
 	}
 	if err := plan.check(size); err != nil {
-		return plan, permanentError{err}
+		return plan, retry.Permanent(err)
 	}
 	return plan, nil
 }
@@ -97,11 +77,11 @@ func (a partsAPI) partTarget(ctx context.Context, number, size int64, sha256 []b
 		return partTarget{}, fmt.Errorf("get the part URL: %w", err)
 	}
 	if len(response.Parts) != 1 || response.Parts[0].Number != number {
-		return partTarget{}, permanentError{errors.New("get the part URL: the server answered for another part")}
+		return partTarget{}, retry.Permanent(errors.New("get the part URL: the server answered for another part"))
 	}
 	target := response.Parts[0]
 	if err := checkStorageURL(target.URL); err != nil {
-		return partTarget{}, permanentError{fmt.Errorf("get the part URL: %w", err)}
+		return partTarget{}, retry.Permanent(fmt.Errorf("get the part URL: %w", err))
 	}
 	return target, nil
 }
@@ -116,8 +96,8 @@ func (a partsAPI) complete(ctx context.Context) (done bool, wait time.Duration, 
 	return status != http.StatusAccepted, retryAfter(header), nil
 }
 
-// abort drops the parts sent so far. It is safe to repeat, and outlives the
-// transfer's own context because it usually runs when that has ended.
+// abort asks the server to drop the parts sent so far. It is safe to repeat,
+// and takes no context because the transfer's own may have ended.
 func (a partsAPI) abort() error {
 	var err error
 	for range partsAbortTries {
@@ -145,34 +125,59 @@ func (a partsAPI) downloadURL(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("renew the download URL: %w", err)
 	}
 	if err := checkStorageURL(response.URL); err != nil {
-		return "", permanentError{fmt.Errorf("renew the download URL: %w", err)}
+		return "", retry.Permanent(fmt.Errorf("renew the download URL: %w", err))
 	}
 	return response.URL, nil
 }
 
 func (a partsAPI) call(ctx context.Context, path string, request, response any) (int, http.Header, error) {
 	if a.session == nil {
-		return 0, nil, permanentError{errors.New("API session not available")}
+		return 0, nil, retry.Permanent(errors.New("API session not available"))
 	}
 	body, status, header, err := a.session.PostWithContext(ctx, a.base+path, request, partsAPITimeout)
 	if err != nil {
 		return status, header, utils.HostOnlyURLError(err)
 	}
 	if status/100 != 2 {
-		err := fmt.Errorf("the server answered with status %d", status)
-		if !retryableStatus(status) {
-			return status, header, permanentError{err}
-		}
-		return status, header, delayedError{err, retryAfter(header)}
+		return status, header, statusError("the server", status, header)
 	}
 	if response != nil {
 		// The body may hold signed URLs, which a decoding error could quote.
 		if json.Unmarshal(body, response) != nil {
-			return status, header, permanentError{errors.New("the server sent an unreadable answer")}
+			return status, header, retry.Permanent(errors.New("the server sent an unreadable answer"))
 		}
 	}
 	return status, header, nil
 }
+
+// partsPlan is how the server wants a file divided.
+type partsPlan struct {
+	PartSize  int64 `json:"part_size"`
+	PartCount int64 `json:"part_count"`
+}
+
+func (p partsPlan) check(size int64) error {
+	if p.PartSize <= 0 || p.PartSize > maxPartSize || p.PartCount > maxPartCount || p.PartCount != partCount(size, p.PartSize) {
+		return fmt.Errorf("the server sent an unusable plan for %d bytes: %d parts of %d bytes", size, p.PartCount, p.PartSize)
+	}
+	return nil
+}
+
+// partTarget is where one part goes. The URL is signed for that part's length
+// and SHA-256.
+type partTarget struct {
+	Number  int64             `json:"number"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+// delayedError carries how long the other side asked to wait.
+type delayedError struct {
+	error
+	after time.Duration
+}
+
+func (e delayedError) Unwrap() error { return e.error }
 
 // checkStorageURL accepts an absolute HTTP URL. Its error does not quote the
 // URL, which carries a signature.
@@ -184,18 +189,14 @@ func checkStorageURL(raw string) error {
 	return nil
 }
 
-// permanentError marks a failure that another try would only repeat.
-type permanentError struct{ error }
-
-func (e permanentError) Unwrap() error { return e.error }
-
-// delayedError carries how long the other side asked to wait.
-type delayedError struct {
-	error
-	after time.Duration
+// statusError is the failure of a request who refused with status.
+func statusError(who string, status int, header http.Header) error {
+	err := fmt.Errorf("%s answered with status %d", who, status)
+	if retryableStatus(status) {
+		return delayedError{err, retryAfter(header)}
+	}
+	return retry.Permanent(err)
 }
-
-func (e delayedError) Unwrap() error { return e.error }
 
 func retryableStatus(status int) bool {
 	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status/100 == 5
@@ -225,16 +226,14 @@ func waitToRetry(ctx context.Context, retries, failed int, err error) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	var permanent permanentError
-	if errors.As(err, &permanent) {
+	if _, ok := errors.AsType[*retry.PermanentError](err); ok {
 		return err
 	}
 	if failed > retries {
 		return fmt.Errorf("gave up after %d attempts: %w", failed, err)
 	}
 	delay := min(firstRetryDelay<<(failed-1), maxRetryDelay)
-	var delayed delayedError
-	if errors.As(err, &delayed) {
+	if delayed, ok := errors.AsType[delayedError](err); ok {
 		delay = max(delay, delayed.after)
 		if progress := transferProgress(ctx); progress != nil && delayed.after > 0 {
 			// The other side answered and asked for this wait, so it is not idle time.
