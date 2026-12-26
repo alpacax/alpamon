@@ -1,4 +1,4 @@
-// Package dbtest holds a commit-failing ent client for tests. It is apart from testutil so tests that
+// Package dbtest opens ent clients for tests. It is apart from testutil so tests that
 // only need testutil do not link ent and SQLite, and pkg/db tests can import testutil.
 package dbtest
 
@@ -11,7 +11,6 @@ import (
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/alpacax/alpamon/v2/internal/sqlitedsn"
-	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +22,7 @@ var ErrCommitFailed = errors.New("dbtest: injected commit failure")
 // and return ErrCommitFailed on Commit.
 func CommitFailingClient(t *testing.T, path string) *ent.Client {
 	t.Helper()
-	require.NoError(t, db.InitTestDB(path).Close()) // InitTestDB also registers the sqlite3 driver.
+	require.NoError(t, Open(t, path).Close()) // Open also registers the sqlite3 driver.
 	abs, err := filepath.Abs(path)
 	require.NoError(t, err)
 	drv, err := entsql.Open(dialect.SQLite, sqlitedsn.For(abs))
