@@ -70,78 +70,92 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 
 // writeSizedFileAs is writeFileAs for a src of a known size that ends without
 // an error only when its content is right. It checks the free space before it
-// reads src and leaves an existing file alone until src has ended well.
+// reads src and leaves an existing file alone until src has ended well, unless
+// no file can be created beside it. A size of zero makes neither promise.
 //
-// The content arrives in a file beside the destination. A new file is renamed
-// into place. An existing one is written over, so it keeps its access control
-// list.
+// Everything after the first open goes through handles: the agent is SYSTEM,
+// and someone else may be able to swap a directory on the way to a name.
 func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *syscall.SysProcAttr, allowOverwrite bool, size int64) error {
-	parent := filepath.Dir(path)
-	if err := os.MkdirAll(parent, 0755); err != nil {
+	if size == 0 {
+		return writeFileAs(ctx, path, src, sysProcAttr, allowOverwrite)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	replacing := false
-	var existing int64
-	if _, err := os.Lstat(path); err == nil {
-		if !allowOverwrite {
-			return os.ErrExist
-		}
-		replacing = true
-		// Prove the right to write the file before receiving anything.
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-		info, err := f.Stat()
-		if err = errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		existing = info.Size()
-	} else if !os.IsNotExist(err) {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return writeNewFile(ctx, path, src, size)
+	} else if err != nil {
 		return err
 	}
-
-	temporary := filepath.Join(parent, temporaryWriteName(filepath.Base(path)))
-	var staged *os.File
-	var err error
-	if replacing {
-		staged, err = createPrivate(temporary)
-	} else {
-		// The rename keeps the access control list a new file gets here.
-		staged, err = os.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+	if !allowOverwrite {
+		return os.ErrExist
 	}
-	if replacing && os.IsPermission(err) {
-		// Someone who may write the file but not create one next to it still
-		// gets it written in place, without the protection above.
-		if err := transferio.CheckSpace(parent, size-existing); err != nil {
+	return replaceFile(ctx, path, src, size)
+}
+
+// writeNewFile receives src in a file that nobody else can open and that
+// Windows deletes when its handle closes, also when the agent is killed. Only
+// complete content takes that mark off.
+func writeNewFile(ctx context.Context, path string, src io.Reader, size int64) error {
+	// Without a descriptor the file gets the access control list of its directory.
+	file, err := createExclusive(path, nil, windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	if err := setDeleteOnClose(file, true); err != nil {
+		return err
+	}
+	if err := transferio.CheckSpace(filepath.Dir(path), size); err != nil {
+		return err
+	}
+	if err := copyTransfer(ctx, file, src); err != nil {
+		return err
+	}
+	if err := transferio.SyncWithProgress(file.Sync, transferProgress(ctx)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := setDeleteOnClose(file, false); err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+// replaceFile receives src beside an existing file and then writes it over that
+// file, which so keeps its access control list and links.
+func replaceFile(ctx context.Context, path string, src io.Reader, size int64) error {
+	// Prove the right to write the file before receiving anything. It is not
+	// kept open, which would keep other programs from using it meanwhile.
+	target, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = target.Close() }()
+	before, err := target.Stat()
+	if err != nil {
+		return err
+	}
+	if !before.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	staged, err := createPrivate(filepath.Join(filepath.Dir(path), temporaryWriteName(filepath.Base(path))))
+	if os.IsPermission(err) {
+		if err := errors.Join(transferio.CheckReplaceSpace(target, size), target.Close()); err != nil {
 			return err
 		}
-		return writeFileAs(ctx, path, src, sysProcAttr, allowOverwrite)
+		return writeFileAs(ctx, path, src, nil, true)
 	}
 	if err != nil {
 		return err
 	}
-	// Without a rename these remove the file; after one they are no-ops.
-	defer func() { _ = os.Remove(temporary) }()
 	defer func() { _ = staged.Close() }()
-	needed := size
-	if replacing {
-		// The received copy is still there while the file is written over.
-		growth := max(0, size-existing)
-		target, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return err
-		}
-		if strings.EqualFold(filepath.VolumeName(target), filepath.VolumeName(path)) {
-			needed += growth
-		} else if err := transferio.CheckSpace(filepath.Dir(target), growth); err != nil {
-			return err
-		}
-	}
-	if err := transferio.CheckSpace(parent, needed); err != nil {
+	if err := errors.Join(transferio.CheckStagedReplaceSpace(target, staged, size), target.Close()); err != nil {
 		return err
 	}
 	if err := copyTransfer(ctx, staged, src); err != nil {
@@ -150,26 +164,7 @@ func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if replacing {
-		return replaceContent(ctx, path, staged)
-	}
-	if err := staged.Close(); err != nil {
-		return err
-	}
-	from, err := windows.UTF16PtrFromString(temporary)
-	if err != nil {
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	// Without MOVEFILE_REPLACE_EXISTING the rename fails when a file appeared
-	// at path in the meantime.
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		return &os.LinkError{Op: "rename", Old: temporary, New: path, Err: err}
-	}
-	return nil
+	return replaceContent(ctx, path, before, staged)
 }
 
 // createPrivate creates a file that only administrators, SYSTEM and its owner
@@ -182,23 +177,49 @@ func createPrivate(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	attributes := &windows.SecurityAttributes{SecurityDescriptor: descriptor}
-	attributes.Length = uint32(unsafe.Sizeof(*attributes))
-	name, err := windows.UTF16PtrFromString(path)
+	return createExclusive(path, descriptor, windows.FILE_FLAG_DELETE_ON_CLOSE)
+}
+
+func createExclusive(path string, descriptor *windows.SECURITY_DESCRIPTOR, flags uint32) (*os.File, error) {
+	extended := path
+	if len(path) >= 248 && filepath.VolumeName(path) != "" && !strings.HasPrefix(path, `\\`) {
+		// The os package does the same for the long names it opens.
+		extended = `\\?\` + filepath.Clean(path)
+	}
+	name, err := windows.UTF16PtrFromString(extended)
 	if err != nil {
 		return nil, err
 	}
+	var attributes *windows.SecurityAttributes
+	if descriptor != nil {
+		attributes = &windows.SecurityAttributes{SecurityDescriptor: descriptor}
+		attributes.Length = uint32(unsafe.Sizeof(*attributes))
+	}
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE, 0, attributes,
-		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL|flags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "create", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
 }
 
+// setDeleteOnClose marks an open file for deletion or takes the mark off again,
+// which FILE_FLAG_DELETE_ON_CLOSE does not allow.
+func setDeleteOnClose(file *os.File, remove bool) error {
+	var disposition byte // FILE_DISPOSITION_INFO
+	if remove {
+		disposition = 1
+	}
+	if err := windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo, &disposition, 1); err != nil {
+		return &os.PathError{Op: "set disposition", Path: file.Name(), Err: err}
+	}
+	return nil
+}
+
 // replaceContent runs to the end once started: from its first write on, the
-// old content is gone and stopping would leave neither file.
-func replaceContent(ctx context.Context, path string, staged *os.File) error {
+// old content is gone and stopping would leave neither file. before is the file
+// that path led to when its space was checked.
+func replaceContent(ctx context.Context, path string, before os.FileInfo, staged *os.File) error {
 	size, err := staged.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
@@ -215,8 +236,17 @@ func replaceContent(ctx context.Context, path string, staged *os.File) error {
 	if err != nil {
 		return err
 	}
-	if err := transferio.CheckSpace(filepath.Dir(path), size-info.Size()); err != nil {
+	if !os.SameFile(before, info) {
+		return fmt.Errorf("%s became another file during the download", path)
+	}
+	if err := transferio.CheckReplaceSpace(file, size); err != nil {
 		return err
+	}
+	if size > info.Size() {
+		// Takes the space the file grows by before anything is written over it.
+		if err := file.Truncate(size); err != nil {
+			return errors.Join(fmt.Errorf("reserve space for %s: %w", path, err), file.Truncate(info.Size()))
+		}
 	}
 	_, err = io.Copy(transferio.Writer(context.WithoutCancel(ctx), file, transferProgress(ctx)), staged)
 	if err == nil {
@@ -226,7 +256,7 @@ func replaceContent(ctx context.Context, path string, staged *os.File) error {
 		err = transferio.SyncWithProgress(file.Sync, transferProgress(ctx))
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
-		return fmt.Errorf("the existing file may be damaged: %w", err)
+		return fmt.Errorf(transferio.DamageWarning+": %w", err)
 	}
 	return nil
 }

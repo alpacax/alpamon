@@ -23,6 +23,10 @@ const (
 	newContent = "new"
 )
 
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 // existingFile returns a private file with a second link, and a check that both
 // names still lead to the same inode and hold want, with nothing left beside them.
 func existingFile(t *testing.T) (string, func(want string)) {
@@ -48,6 +52,20 @@ func existingFile(t *testing.T) (string, func(want string)) {
 		require.NoError(t, err)
 		assert.Len(t, entries, 2, "a temporary file was left behind")
 	}
+}
+
+// fileWithBlocks returns a synced file of 1 MiB and the bytes it takes on disk.
+func fileWithBlocks(t *testing.T) (*os.File, int64) {
+	t.Helper()
+	file, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	_, err = file.Write(bytes.Repeat([]byte("content "), 1<<17))
+	require.NoError(t, err)
+	require.NoError(t, file.Sync())
+	info, err := file.Stat()
+	require.NoError(t, err)
+	return file, info.Sys().(*syscall.Stat_t).Blocks * 512
 }
 
 func stubAvailableSpace(t *testing.T, free uint64) {
@@ -128,19 +146,19 @@ func TestReplacingNeedsRoomForBothCopies(t *testing.T) {
 	check(oldContent)
 }
 
-func TestReplaceSpaceCountsTheBlocksTheFileHas(t *testing.T) {
-	file, err := os.Create(filepath.Join(t.TempDir(), "file"))
-	require.NoError(t, err)
-	defer func() { _ = file.Close() }()
-	_, err = file.Write(make([]byte, 1<<20))
-	require.NoError(t, err)
-	require.NoError(t, file.Sync())
-	info, err := file.Stat()
-	require.NoError(t, err)
-	require.Positive(t, info.Sys().(*syscall.Stat_t).Blocks)
-
+func TestReplaceSpaceIsTheVolumesOwn(t *testing.T) {
+	file, _ := fileWithBlocks(t)
 	require.NoError(t, checkReplaceSpace(file, 1))
 	require.ErrorContains(t, checkReplaceSpace(file, 1<<62), "not enough free space")
+}
+
+func TestReservingKeepsTheFile(t *testing.T) {
+	path, check := existingFile(t)
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	defer func() { _ = file.Close() }()
+	require.NoError(t, reserveGrowth(file, 1<<20))
+	check(oldContent)
 }
 
 func TestSizedWriteFallsBackToWritingInPlace(t *testing.T) {
@@ -159,11 +177,10 @@ func TestSizedWriteRejectsWhatIsNotAFile(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "fifo")
 	require.NoError(t, syscall.Mkfifo(fifo, 0600))
-	for _, path := range []string{dir, fifo} {
-		require.Error(t, WriteFile(t.Context(), path, ".temporary", true, 3, strings.NewReader(newContent), nil, io.Discard))
-	}
+	require.Error(t, WriteFile(t.Context(), dir, ".temporary", true, 3, strings.NewReader(newContent), nil, io.Discard))
+	// With a reader the FIFO opens for writing.
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	require.ErrorContains(t, WriteFile(t.Context(), fifo, ".temporary", true, 3, strings.NewReader(newContent), nil, io.Discard), "not a regular file")
 }
-
-type readerFunc func([]byte) (int, error)
-
-func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

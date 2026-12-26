@@ -290,14 +290,16 @@ Operators should treat WebFTP on Windows as "SYSTEM-level filesystem
 access labeled with the operator's identity for audit", in the same way
 Websh is treated today.
 
-**Large WebFTP files.** A file that Alpacon sends in parts is first
-received beside its destination, under a name that starts with
-a dot and contains `.alpamon-`, and checked against its SHA-256. The
-volume therefore needs free space for the received copy, plus whatever
-an existing file grows by when it is replaced. The existing file keeps
-its access control list, and only administrators can open the received
-copy meanwhile. If the agent is killed while it receives a new file, that
-temporary file stays and can be deleted.
+**Large WebFTP files.** A file that Alpacon sends in parts is checked
+against its SHA-256 before it takes effect. A new file is received under
+its own name, and nobody else can open it until it is complete. An
+existing file is replaced only after the new content has arrived in full
+beside it, under a name that starts with a dot and contains `.alpamon-`;
+it keeps its access control list. The volume needs free space for the
+received copy, plus whatever the existing file grows by. On ReFS and Dev
+Drive volumes, and for compressed or sparse files, replacing a file needs
+free space for twice its new size. Windows deletes an unfinished file when
+the transfer fails or the agent is killed.
 
 ## Upgrade
 

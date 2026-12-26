@@ -213,8 +213,9 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 
 // writeSizedFileAs is writeFileAs for a src of a known size that ends without
 // an error only when its content is right. It checks the free space before it
-// reads src and leaves an existing file alone until src has ended well.
-// A size of zero makes neither promise.
+// reads src and leaves an existing file alone until src has ended well, unless
+// the requester cannot create a file beside it. A size of zero makes neither
+// promise.
 func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *syscall.SysProcAttr, allowOverwrite bool, size int64) error {
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("invalid argument: path must be absolute: %s", path)
@@ -254,11 +255,15 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	if size > 0 {
 		args = append(args, strconv.FormatInt(size, 10))
 	}
-	// The worker's own context ends with ctx until it starts to replace a file.
-	workerCtx, cancelWorker := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelWorker()
-	detach := context.AfterFunc(ctx, cancelWorker)
-	defer detach()
+	// Only a sized write can replace a file, and its worker's context ends with
+	// ctx until it starts to.
+	workerCtx, cancelWorker, detach := ctx, func() {}, func() bool { return true }
+	if size > 0 {
+		workerCtx, cancelWorker = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancelWorker()
+		detach = context.AfterFunc(ctx, cancelWorker)
+		defer detach()
+	}
 	cmd := fileHelperCommand(workerCtx, executable, args...)
 	cmd.SysProcAttr = attr
 	cmd.Env = []string{}
@@ -338,9 +343,13 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	if runErr == nil && prepared && copyErr == nil && (ctx.Err() == nil || replacing && committed) {
 		return nil
 	}
+	signaled := cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled()
+	if replacing && committed && signaled {
+		runErr = fmt.Errorf(transferio.DamageWarning+": %w", runErr)
+	}
 	// A normal exit runs worker cleanup. After a signal, also try removing
 	// the acknowledged temporary name under the requester's credentials.
-	if staged && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+	if staged && signaled {
 		if identity != "" {
 			recoverCopyAsRequester(ctx, executable, path, identity, attr)
 		}

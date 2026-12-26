@@ -71,6 +71,9 @@ func (w fileWrite) replace(path, temporary string, requested os.FileMode) error 
 	if err := checkReplaceSpace(file, written); err != nil {
 		return err
 	}
+	if err := reserveGrowth(file, written); err != nil {
+		return err
+	}
 	return w.replaceContent(file, staged, written)
 }
 
@@ -100,30 +103,9 @@ func (w fileWrite) replaceContent(file, staged *os.File, size int64) error {
 		}
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
-		return fmt.Errorf("the existing file may be damaged: %w", err)
+		return fmt.Errorf(DamageWarning+": %w", err)
 	}
 	return nil
-}
-
-// createUnlinked creates a file only its descriptor can reach, so nothing is
-// left behind however the process ends.
-func createUnlinked(parent, name string) (*os.File, error) {
-	dir, err := OpenDirectoryForLookup(parent, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: parent, Err: err}
-	}
-	defer func() { _ = unix.Close(dir) }()
-	path := filepath.Join(parent, name)
-	fd, err := unix.Openat(dir, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, &os.PathError{Op: "create", Path: path, Err: err}
-	}
-	file := os.NewFile(uintptr(fd), path)
-	if err := unlinkName(dir, name, path); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
 }
 
 // awaitCommit blocks until the parent confirms that src was complete.
@@ -138,46 +120,15 @@ func (w fileWrite) awaitCommit(want byte) error {
 	return nil
 }
 
-// checkStagedReplaceSpace fails unless size bytes fit in staged and, while they
-// are still there, in file as well.
-func checkStagedReplaceSpace(file, staged *os.File, size int64) error {
-	var from, to unix.Stat_t
-	if err := errors.Join(unix.Fstat(int(staged.Fd()), &from), unix.Fstat(int(file.Fd()), &to)); err != nil {
-		return err
-	}
-	needed := size
-	if from.Dev == to.Dev {
-		needed += max(0, size-int64(to.Blocks)*512)
-	} else if err := checkReplaceSpace(file, size); err != nil {
-		return err
-	}
-	return CheckSpace(filepath.Dir(staged.Name()), needed)
-}
-
-// checkReplaceSpace fails unless the file's volume can hold size bytes in it,
-// counting the blocks the file already has.
-func checkReplaceSpace(file *os.File, size int64) error {
-	info, err := file.Stat()
+func createUnlinkedIn(dir int, name, path string) (*os.File, error) {
+	fd, err := unix.Openat(dir, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return err
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
 	}
-	allocated := info.Sys().(*syscall.Stat_t).Blocks * 512
-	var volume unix.Statfs_t
-	if err := unix.Fstatfs(int(file.Fd()), &volume); err != nil {
-		return fmt.Errorf("check free space for %s: %w", file.Name(), err)
+	file := os.NewFile(uintptr(fd), path)
+	if err := unlinkName(dir, name, path); err != nil {
+		_ = file.Close()
+		return nil, err
 	}
-	return compareSpace(filepath.Dir(file.Name()), size-allocated, statfsAvailable(volume))
-}
-
-func statfsAvailable(volume unix.Statfs_t) uint64 {
-	return uint64(volume.Bavail) * uint64(volume.Bsize)
-}
-
-// AvailableSpace returns the bytes the caller can still write to dir's volume.
-func AvailableSpace(dir string) (uint64, error) {
-	var volume unix.Statfs_t
-	if err := unix.Statfs(dir, &volume); err != nil {
-		return 0, err
-	}
-	return statfsAvailable(volume), nil
+	return file, nil
 }

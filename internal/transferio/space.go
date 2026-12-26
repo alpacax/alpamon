@@ -2,6 +2,9 @@ package transferio
 
 import "fmt"
 
+// availableSpace is replaced in tests.
+var availableSpace = AvailableSpace
+
 // CheckSpace fails unless dir's volume has room for size bytes. A size of zero
 // or less always fits.
 func CheckSpace(dir string, size int64) error {
@@ -21,6 +24,3 @@ func compareSpace(dir string, size int64, free uint64) error {
 	}
 	return nil
 }
-
-// availableSpace is replaced in tests.
-var availableSpace = AvailableSpace

@@ -1,8 +1,10 @@
 package transferio
 
-import (
-	"time"
-)
+import "time"
+
+// DamageWarning opens the error of a write that failed after it had begun to
+// replace the content of an existing file.
+const DamageWarning = "the existing file may be damaged"
 
 const (
 	syncHeartbeat = 5 * time.Second

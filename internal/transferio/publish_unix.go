@@ -47,7 +47,7 @@ type fileWrite struct {
 
 // WriteFile writes in the caller's process when no credential change is needed.
 // A size above zero is the length of src, which then replaces an existing file
-// only once it is complete.
+// only once it is complete, unless the caller cannot create a file beside it.
 func WriteFile(ctx context.Context, path, temporary string, overwrite bool, size int64, src io.Reader, progress func(int), status io.Writer) error {
 	write := fileWrite{ctx: ctx, src: src, ready: io.Discard, status: status, progress: progress, size: size}
 	return write.destination(path, temporary, overwrite, 0644)
@@ -132,9 +132,9 @@ func (w fileWrite) overwrite(path string, requested os.FileMode) error {
 	return errors.Join(w.ctx.Err(), err, file.Close())
 }
 
-// openExisting opens the file an overwrite writes to. In a directory other
-// users can write to, root opens it without flags and checks it first, so the
-// caller truncates it.
+// openExisting opens the file an overwrite writes to. In a sticky directory
+// other users can write to, root ignores flags and checks the open file first,
+// so the caller truncates it.
 func openExisting(path string, flags int, requested os.FileMode) (_ *os.File, sharedRoot bool, err error) {
 	if os.Geteuid() == 0 {
 		parent, err := os.Stat(filepath.Dir(path))
