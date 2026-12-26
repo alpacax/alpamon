@@ -120,7 +120,7 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 				remoteEffective = outcome.killedAny()
 				survivors := outcome.survivors
 				if state != nil {
-					state.AddSurvivors(survivors)
+					state.RecordTermination(survivors, err)
 					if outcome.killedAny() {
 						state.Observe()
 					}
