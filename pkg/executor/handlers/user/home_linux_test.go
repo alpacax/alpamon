@@ -750,6 +750,18 @@ func TestSharedHomeLookupCanReleaseCaller(t *testing.T) {
 	require.ErrorContains(t, err, "previous shared-home lookup is still running")
 }
 
+func TestSharedHomeLookup_GivenLookupThatPanics_WhenChecked_ThenItFailsAndTheNextLookupRuns(t *testing.T) {
+	h, _ := newHomeTestHandler(t, "debian")
+	l := h.accountLocker.(*linuxAccountLocker)
+	home := filepath.Join(h.homeRoot, "alice")
+	l.readFile = func(string) ([]byte, error) { panic("broken") }
+
+	require.ErrorContains(t, l.checkSharedHome(t.Context(), "alice", home), "archive_refused: the shared-home lookup panicked")
+
+	l.readFile = func(string) ([]byte, error) { return nil, nil }
+	assert.NoError(t, l.checkSharedHome(t.Context(), "alice", home))
+}
+
 func TestCreateServiceAccountWithHomeEntries(t *testing.T) {
 	h, executor := newHomeTestHandler(t, "debian")
 	home := filepath.Join(h.homeRoot, "alice")

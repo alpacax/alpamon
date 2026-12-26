@@ -405,7 +405,7 @@ func (l *linuxAccountLocker) checkSharedHome(ctx context.Context, name, home str
 	}
 	result := make(chan error, 1)
 	safego.Go("shared home lookup", func() {
-		err := errors.New("the shared-home lookup panicked")
+		err := errors.New("archive_refused: the shared-home lookup panicked")
 		defer func() { <-sharedHomeLookup; result <- err }()
 		err = l.resolveSharedHome(ctx, name, home)
 	}, nil)
