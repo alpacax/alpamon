@@ -5,5 +5,3 @@ package utils
 func GetSudoReport() *SudoReport {
 	return nil
 }
-
-func invalidateSudoCache() {}

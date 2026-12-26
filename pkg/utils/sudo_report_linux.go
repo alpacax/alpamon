@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -12,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,51 +27,68 @@ var (
 	sudoBanner  = regexp.MustCompile(`^(Sudo version|(?i:sudo-rs)) (([0-9]{1,5})\.([0-9]{1,5})(?:\.[0-9]{1,5})?)(?:p[0-9]+)?(?:[-+~][a-zA-Z0-9.+~_-]+)?$`)
 )
 
+type sudoProbe struct {
+	done   chan struct{}
+	report SudoReport
+}
+
 type sudoCollector struct {
 	root    string
 	uid     uint32
 	timeout time.Duration
-	busy    sync.Mutex
 
-	invalidated atomic.Bool
-	path        string
-	binary      fileStamp
-	checked     time.Time
-	banner      string
+	mu       sync.Mutex
+	inflight *sudoProbe
 }
 
 func (c *sudoCollector) get() *SudoReport {
-	// A stalled filesystem must neither block commissioning nor accumulate workers.
-	unknown := SudoReport{Schema: 1, Kind: "unknown", Plugin: "unknown"}
-	if !c.busy.TryLock() {
-		return &unknown
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
-	result := make(chan SudoReport, 1)
-	finish := func(report SudoReport) {
-		c.busy.Unlock()
-		result <- report
+	unknown := SudoReport{Schema: 1, Kind: "unknown", Plugin: "unknown"}
+
+	// Share a running probe so a stalled filesystem cannot accumulate workers.
+	c.mu.Lock()
+	probe := c.inflight
+	if probe == nil {
+		probe = &sudoProbe{done: make(chan struct{})}
+		c.inflight = probe
+		finish := func(report SudoReport) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if ctx.Err() != nil {
+				report = unknown
+			}
+			probe.report = report
+			c.inflight = nil
+			close(probe.done)
+		}
+		safego.Go("sudo report", func() { finish(c.collect(ctx)) }, func() { finish(unknown) })
 	}
-	safego.Go("sudo report", func() { finish(c.collect(ctx)) }, func() { finish(unknown) })
+	c.mu.Unlock()
+
 	select {
-	case report := <-result:
+	case <-probe.done:
 		if ctx.Err() == nil {
+			report := probe.report
 			return &report
 		}
-		return &unknown
 	case <-ctx.Done():
-		return &unknown
 	}
+	result := unknown
+	return &result
 }
 
 func (c *sudoCollector) collect(ctx context.Context) SudoReport {
 	report := SudoReport{Schema: 1, Kind: "unknown", Plugin: "unknown"}
 	for _, dir := range filepath.SplitList(DefaultPath()) {
-		path, info, err := c.trustedFile(filepath.Join(dir, "sudo"), true)
-		if errors.Is(err, os.ErrNotExist) {
+		// An empty, group-writable /usr/local must not hide /usr/bin/sudo.
+		candidate := filepath.Join(dir, "sudo")
+		if _, err := os.Lstat(filepath.Join(c.root, candidate)); errors.Is(err, os.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return report
 		}
+		path, info, err := c.trustedFile(candidate)
 		if err != nil {
 			return report
 		}
@@ -81,7 +96,7 @@ func (c *sudoCollector) collect(ctx context.Context) SudoReport {
 			continue
 		}
 		// The first executable wins, even when its banner is unreadable.
-		banner, ok := c.version(ctx, path, info)
+		banner, ok := sudoVersion(ctx, path)
 		match := sudoBanner.FindStringSubmatch(banner)
 		if match == nil {
 			return report
@@ -109,9 +124,9 @@ func (c *sudoCollector) collect(ctx context.Context) SudoReport {
 	return SudoReport{Schema: 1, Kind: "none", Plugin: "inactive", Reason: "not_supported"}
 }
 
-// Check each parent before following a login alternative. Reject symlinked
-// configuration and modules, where a different target could change the answer.
-func (c *sudoCollector) trustedFile(path string, follow bool) (string, os.FileInfo, error) {
+// Walk links one component at a time so even a directory left by ".."
+// must pass the ownership and permission checks.
+func (c *sudoCollector) trustedFile(path string) (string, os.FileInfo, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return "", nil, os.ErrInvalid
 	}
@@ -138,7 +153,7 @@ func (c *sudoCollector) trustedFile(path string, follow bool) (string, os.FileIn
 			return "", nil, os.ErrPermission
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if !follow || links >= 40 {
+			if links >= 40 {
 				return "", nil, os.ErrInvalid
 			}
 			links++
@@ -169,39 +184,12 @@ func (c *sudoCollector) trustedFile(path string, follow bool) (string, os.FileIn
 	return "", nil, os.ErrInvalid
 }
 
-func (c *sudoCollector) version(ctx context.Context, path string, info os.FileInfo) (string, bool) {
-	stamp := stampOf(info)
-	if !c.invalidated.Swap(false) && c.path == path && c.binary == stamp && time.Since(c.checked) < 5*time.Minute {
-		return c.banner, true
-	}
-	c.path = ""
-	var output sudoOutput
-	cmd := exec.CommandContext(ctx, path, "-V")
-	cmd.Args[0] = "sudo"
-	cmd.Dir = "/"
-	cmd.Env = []string{"LC_ALL=C"}
-	cmd.Stdout = &output
-	cmd.WaitDelay = 100 * time.Millisecond
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return "", false
-	}
-	banner, _, _ := strings.Cut(string(output.data[:output.n]), "\n")
-	if len(banner) == len(output.data) {
-		return "", false
-	}
-	if err == nil && sudoBanner.MatchString(banner) {
-		c.path, c.binary, c.checked, c.banner = path, stamp, time.Now(), banner
-	}
-	return banner, err == nil
-}
-
 func (c *sudoCollector) plugin() (string, string) {
-	path, info, err := c.trustedFile("/etc/sudo.conf", false)
+	path, _, err := c.trustedFile("/etc/sudo.conf")
 	if errors.Is(err, os.ErrNotExist) {
 		return "inactive", "not_configured"
 	}
-	if err != nil || info.Size() > sudoConfigLimit {
+	if err != nil {
 		return "unknown", ""
 	}
 	f, err := os.Open(path)
@@ -210,14 +198,14 @@ func (c *sudoCollector) plugin() (string, string) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, sudoConfigLimit+1))
 	closeErr := f.Close()
-	if err != nil || closeErr != nil || len(data) > sudoConfigLimit || bytes.IndexByte(data, 0) >= 0 {
+	if err != nil || closeErr != nil || len(data) > sudoConfigLimit {
 		return "unknown", ""
 	}
 	module, reason := approvalPath(string(data))
 	if reason != "" {
 		return "inactive", reason
 	}
-	_, info, err = c.trustedFile(module, false)
+	_, info, err := c.trustedFile(module)
 	if errors.Is(err, os.ErrNotExist) {
 		return "inactive", "file_missing"
 	}
@@ -238,14 +226,28 @@ func (w *sudoOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// GetSudoReport refreshes the configuration and file checks on every report.
-// Only successful version probes of the same executable are cached.
+// GetSudoReport probes sudo on every report. Overlapping calls share the result.
 func GetSudoReport() *SudoReport {
 	return defaultSudo.get()
 }
 
-func invalidateSudoCache() {
-	defaultSudo.invalidated.Store(true)
+func sudoVersion(ctx context.Context, path string) (string, bool) {
+	var output sudoOutput
+	cmd := exec.CommandContext(ctx, path, "-V")
+	cmd.Args[0] = "sudo"
+	cmd.Dir = "/"
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.Stdout = &output
+	cmd.WaitDelay = 100 * time.Millisecond
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return "", false
+	}
+	banner, _, _ := strings.Cut(string(output.data[:output.n]), "\n")
+	if len(banner) == len(output.data) {
+		return "", false
+	}
+	return banner, err == nil
 }
 
 func approvalPath(config string) (string, string) {

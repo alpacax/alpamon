@@ -95,30 +95,51 @@ func TestSudoPluginFiles(t *testing.T) {
 	require.NoError(t, os.Mkdir(module, 0755))
 	assert.Equal(t, "unknown", c.get().Plugin)
 	require.NoError(t, os.Remove(module))
-	require.NoError(t, os.Symlink(conf, module))
+	sudoFile(t, c, modulePath, "", 0644)
 	assert.Equal(t, "unknown", c.get().Plugin)
-	require.NoError(t, os.Remove(module))
 	sudoFile(t, c, modulePath, "module", 0644)
 	require.NoError(t, os.Chmod(conf, 0666))
 	assert.Equal(t, "unknown", c.get().Plugin)
 	require.NoError(t, os.Remove(conf))
 	assert.Equal(t, "not_configured", c.get().Reason)
-	require.NoError(t, os.Symlink(module, conf))
-	assert.Equal(t, "unknown", c.get().Plugin)
+}
+
+func TestSudoPluginLinks(t *testing.T) {
+	for _, name := range []string{"/etc/sudo.conf", modulePath} {
+		t.Run(name, func(t *testing.T) {
+			c := sudoFixture(t)
+			original := filepath.Join(c.root, name)
+			dir := filepath.Join(c.root, "opt", "links")
+			require.NoError(t, os.MkdirAll(dir, 0755))
+			target := filepath.Join(c.root, "opt", "target")
+			require.NoError(t, os.Rename(original, target))
+			require.NoError(t, os.Symlink("../target", filepath.Join(dir, "current")))
+			require.NoError(t, os.Symlink("/opt/links/current", original))
+			assert.Equal(t, "active", c.get().Plugin)
+			require.NoError(t, os.Chmod(dir, 0775))
+			assert.Equal(t, "unknown", c.get().Plugin)
+			require.NoError(t, os.Chmod(dir, 0755))
+			require.NoError(t, os.Chmod(target, 0664))
+			assert.Equal(t, "unknown", c.get().Plugin)
+			require.NoError(t, os.Remove(target))
+			require.NoError(t, os.Symlink(name, target))
+			assert.Equal(t, "unknown", c.get().Plugin)
+		})
+	}
 }
 
 func TestSudoFileOwnership(t *testing.T) {
 	c := sudoFixture(t)
 	// Use a direct child so the only ownership check is on the file.
 	sudoFile(t, c, "/alpacon_approval.so", "module", 0644)
-	_, _, err := c.trustedFile("/alpacon_approval.so", false)
+	_, _, err := c.trustedFile("/alpacon_approval.so")
 	require.NoError(t, err)
 	c.uid++
-	_, _, err = c.trustedFile("/alpacon_approval.so", false)
+	_, _, err = c.trustedFile("/alpacon_approval.so")
 	assert.ErrorIs(t, err, os.ErrPermission)
 }
 
-func TestSudoSelectionAndCache(t *testing.T) {
+func TestSudoSelectionAndRefresh(t *testing.T) {
 	c := sudoFixture(t)
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("LC_ALL", "es_ES.UTF-8")
@@ -142,11 +163,6 @@ echo ran >> "$0.log"
 	assert.Equal(t, "sudo-rs", c.get().Kind)
 	data, err := os.ReadFile(target + ".log")
 	require.NoError(t, err)
-	assert.Equal(t, "ran\n", string(data))
-	c.invalidated.Store(true)
-	require.Equal(t, "sudo-rs", c.get().Kind)
-	data, err = os.ReadFile(target + ".log")
-	require.NoError(t, err)
 	assert.Equal(t, "ran\nran\n", string(data))
 	sudoFile(t, c, "/opt/sudo-rs", "#!/bin/sh\necho 'Sudo version 1.8.31'\n", 0755)
 	assert.Equal(t, "1.8.31", c.get().Version)
@@ -161,13 +177,63 @@ echo ran >> "$0.log"
 	assert.Equal(t, &SudoReport{Schema: 1, Kind: "none", Plugin: "inactive", Reason: "not_supported"}, c.get())
 }
 
+func TestSudoSearchPath(t *testing.T) {
+	c := sudoFixture(t)
+	local := filepath.Join(c.root, "usr/local")
+	require.NoError(t, os.MkdirAll(filepath.Join(local, "bin"), 0755))
+	require.NoError(t, os.Chmod(local, 0775))
+	assert.Equal(t, "sudo", c.get().Kind, "empty writable prefix")
+	first := sudoFile(t, c, "/usr/local/bin/sudo", "#!/bin/sh\necho 'sudo-rs 1.0'\n", 0755)
+	assert.Equal(t, "unknown", c.get().Kind, "unsafe candidate must stop the search")
+	require.NoError(t, os.Chmod(local, 0755))
+	require.NoError(t, os.Chmod(first, 0644))
+	assert.Equal(t, "sudo", c.get().Kind, "non-executable candidate")
+}
+
+func TestSudoOverlappingReports(t *testing.T) {
+	c := sudoFixture(t)
+	bin := sudoFile(t, c, "/usr/bin/sudo", `#!/bin/sh
+echo ran >> "$0.log"
+/bin/sleep 0.3
+echo 'Sudo version 1.9'
+`, 0755)
+	first := make(chan *SudoReport, 1)
+	go func() { first <- c.get() }()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(bin + ".log")
+		return err == nil
+	}, time.Second, time.Millisecond)
+	second := c.get()
+	got := <-first
+	require.Equal(t, "active", got.Plugin)
+	assert.Equal(t, got, second)
+	assert.NotSame(t, got, second)
+	data, err := os.ReadFile(bin + ".log")
+	require.NoError(t, err)
+	assert.Equal(t, "ran\n", string(data))
+}
+
+func TestSudoChildHoldsStdout(t *testing.T) {
+	c := sudoFixture(t)
+	sudoFile(t, c, "/usr/bin/sudo", "#!/bin/sh\necho 'Sudo version 1.9'\n/bin/sleep 2 &\n", 0755)
+	start := time.Now()
+	got := c.get()
+	assert.Less(t, time.Since(start), 1500*time.Millisecond)
+	assert.Equal(t, "unknown", got.Plugin)
+}
+
 func TestSudoProbeFailure(t *testing.T) {
 	c := sudoFixture(t)
 	sudoFile(t, c, "/usr/local/bin/sudo", "#!/bin/sh\necho 'Sudo version 1.9'\nexit 1\n", 0755)
 	assert.Equal(t, "unknown", c.get().Plugin)
 	sudoFile(t, c, "/usr/local/bin/sudo", "#!/bin/sh\necho 'Sudo version 1.9'\nexec /bin/sleep 30\n", 0755)
 	c.timeout = 100 * time.Millisecond
-	assert.Equal(t, &SudoReport{Schema: 1, Kind: "unknown", Plugin: "unknown"}, c.get())
+	start := time.Now()
+	got := c.get()
+	elapsed := time.Since(start)
+	assert.GreaterOrEqual(t, elapsed, c.timeout)
+	assert.Less(t, elapsed, time.Second)
+	assert.Equal(t, &SudoReport{Schema: 1, Kind: "unknown", Plugin: "unknown"}, got)
 }
 
 func sudoFixture(t *testing.T) *sudoCollector {

@@ -21,12 +21,12 @@ var (
 	pamCacheMutex sync.Mutex
 )
 
-// InvalidatePamCache refreshes the PAM and sudo versions on the next report
-// because an alpamon-pam upgrade can also install sudo. The sshd UsePAM
+// InvalidatePamCache clears the cached pam version so the next call to
+// GetPamVersion will re-query the system. Call this after upgrading alpamon-pam
+// to avoid reporting a stale version for up to pamCacheTTL. The sshd UsePAM
 // cache is deliberately independent (see GetSSHDUsePAM) and is not touched
 // here: a pam-package upgrade does not change sshd's configuration.
 func InvalidatePamCache() {
-	invalidateSudoCache()
 	pamCacheMutex.Lock()
 	defer pamCacheMutex.Unlock()
 	pamCache = ""
