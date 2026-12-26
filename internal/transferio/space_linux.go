@@ -73,6 +73,6 @@ func sharesBlocks(file *os.File) bool {
 	}
 }
 
-func preallocate(file *os.File, offset, length int64) error {
-	return unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_KEEP_SIZE, offset, length)
+func preallocate(file *os.File, from, to int64) error {
+	return unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_KEEP_SIZE, from, to-from)
 }

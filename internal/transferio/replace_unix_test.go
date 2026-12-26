@@ -68,11 +68,11 @@ func fileWithBlocks(t *testing.T) (*os.File, int64) {
 	return file, info.Sys().(*syscall.Stat_t).Blocks * 512
 }
 
-func stubAvailableSpace(t *testing.T, free uint64) {
+func stubWritableSpace(t *testing.T, free uint64) {
 	t.Helper()
-	original := availableSpace
-	t.Cleanup(func() { availableSpace = original })
-	availableSpace = func(string) (uint64, error) { return free, nil }
+	original := writableSpace
+	t.Cleanup(func() { writableSpace = original })
+	writableSpace = func(string) (uint64, error) { return free, nil }
 }
 
 func TestSizedWriteReplacesTheContentOfAnExistingFile(t *testing.T) {
@@ -118,7 +118,7 @@ func TestReplaceWorkerWaitsForTheCommitByte(t *testing.T) {
 }
 
 func TestSizedWriteChecksTheSpaceBeforeReading(t *testing.T) {
-	stubAvailableSpace(t, 99)
+	stubWritableSpace(t, 99)
 	unread := iotest.ErrReader(errors.New("the source was read"))
 
 	path, check := existingFile(t)
@@ -138,10 +138,10 @@ func TestReplacingNeedsRoomForBothCopies(t *testing.T) {
 	path, check := existingFile(t)
 	const size = 10 << 20
 	unread := iotest.ErrReader(errors.New("the source was read"))
-	stubAvailableSpace(t, size*3/2)
+	stubWritableSpace(t, size*3/2)
 	require.ErrorContains(t, WriteFile(t.Context(), path, ".temporary", true, size, unread, nil, io.Discard), "not enough free space")
 	check(oldContent)
-	stubAvailableSpace(t, size*2)
+	stubWritableSpace(t, size*2)
 	require.ErrorContains(t, WriteFile(t.Context(), path, ".temporary", true, size, unread, nil, io.Discard), "the source was read")
 	check(oldContent)
 }
@@ -149,16 +149,12 @@ func TestReplacingNeedsRoomForBothCopies(t *testing.T) {
 func TestReplaceSpaceIsTheVolumesOwn(t *testing.T) {
 	file, _ := fileWithBlocks(t)
 	require.NoError(t, checkReplaceSpace(file, 1))
-	require.ErrorContains(t, checkReplaceSpace(file, 1<<62), "not enough free space")
-}
-
-func TestReservingKeepsTheFile(t *testing.T) {
-	path, check := existingFile(t)
-	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	free, err := WritableSpace(filepath.Dir(file.Name()))
 	require.NoError(t, err)
-	defer func() { _ = file.Close() }()
-	require.NoError(t, reserveGrowth(file, 1<<20))
-	check(oldContent)
+	if free > 1<<62 {
+		t.Skip("this volume has no limit")
+	}
+	require.ErrorContains(t, checkReplaceSpace(file, 1<<62), "not enough free space")
 }
 
 func TestSizedWriteFallsBackToWritingInPlace(t *testing.T) {
@@ -171,6 +167,11 @@ func TestSizedWriteFallsBackToWritingInPlace(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
 	require.NoError(t, WriteFile(t.Context(), path, ".temporary", true, int64(len(newContent)), strings.NewReader(newContent), nil, io.Discard))
 	check(newContent)
+
+	broken := errors.New("source failed")
+	err := WriteFile(t.Context(), path, ".temporary", true, 100, iotest.ErrReader(broken), nil, io.Discard)
+	require.ErrorIs(t, err, broken)
+	require.ErrorContains(t, err, DamageWarning)
 }
 
 func TestSizedWriteRejectsWhatIsNotAFile(t *testing.T) {

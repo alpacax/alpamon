@@ -1,7 +1,11 @@
 package transferio
 
 import (
+	"errors"
+	"math"
 	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -45,12 +49,49 @@ func TestReplaceGrowthPerFilesystem(t *testing.T) {
 	assert.Equal(t, int64(size), got)
 }
 
-func TestFreeSpaceCountsFragments(t *testing.T) {
-	assert.Equal(t, uint64(8*512), statfsAvailable(unix.Statfs_t{Bavail: 8, Bsize: 1 << 20, Frsize: 512}))
-	assert.Equal(t, uint64(8*4096), statfsAvailable(unix.Statfs_t{Bavail: 8, Bsize: 4096}))
+func TestWritableSpaceReadsTheVolume(t *testing.T) {
+	assert.Equal(t, uint64(8*512), statfsWritable(unix.Statfs_t{Blocks: 9, Bavail: 8, Bsize: 1 << 20, Frsize: 512}))
+	assert.Equal(t, uint64(8*4096), statfsWritable(unix.Statfs_t{Blocks: 9, Bavail: 8, Bsize: 4096}))
+	assert.Zero(t, statfsWritable(unix.Statfs_t{Blocks: 9, Bsize: 4096}))
+	assert.Equal(t, uint64(math.MaxUint64), statfsWritable(unix.Statfs_t{Bsize: 4096}), "no limit")
 }
 
-func TestFailedReservationGivesEverythingBack(t *testing.T) {
+func TestReservationTakesTheSpace(t *testing.T) {
+	const size = 4 << 20
+	for name, sparse := range map[string]int64{"short file": 0, "sparse file of the same size": size, "longer sparse file": 2 * size} {
+		file, err := os.Create(filepath.Join(t.TempDir(), "file"))
+		require.NoError(t, err)
+		_, err = file.WriteString(oldContent)
+		require.NoError(t, err)
+		if sparse > 0 {
+			require.NoError(t, file.Truncate(sparse))
+		}
+		if err := preallocate(file, 0, 1); errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("this filesystem cannot reserve space")
+		}
+		before, err := file.Stat()
+		require.NoError(t, err)
+		require.NoError(t, reserveGrowth(file, size))
+		after, err := file.Stat()
+		require.NoError(t, err)
+		assert.Equal(t, before.Size(), after.Size(), name)
+		assert.GreaterOrEqual(t, after.Sys().(*syscall.Stat_t).Blocks*512, int64(size), name)
+		head := make([]byte, len(oldContent))
+		_, err = file.ReadAt(head, 0)
+		require.NoError(t, err)
+		assert.Equal(t, oldContent, string(head), name)
+
+		require.NoError(t, releaseReserved(file))
+		if sparse == 0 {
+			released, err := file.Stat()
+			require.NoError(t, err)
+			assert.Less(t, released.Sys().(*syscall.Stat_t).Blocks*512, int64(1<<20), name)
+		}
+		require.NoError(t, file.Close())
+	}
+}
+
+func TestFailedReservationKeepsTheFile(t *testing.T) {
 	var volume unix.Statfs_t
 	if err := unix.Statfs("/dev/shm", &volume); err != nil || uint32(volume.Type) != unix.TMPFS_MAGIC || volume.Blocks == 0 {
 		t.Skip("/dev/shm is not a tmpfs with a limit")

@@ -295,11 +295,13 @@ against its SHA-256 before it takes effect. A new file is received under
 its own name, and nobody else can open it until it is complete. An
 existing file is replaced only after the new content has arrived in full
 beside it, under a name that starts with a dot and contains `.alpamon-`;
-it keeps its access control list. The volume needs free space for the
+it keeps its access control list. If the agent may write the file but not
+create one beside it, the content goes straight into the file instead, and
+a failed transfer leaves it damaged. The volume needs free space for the
 received copy, plus whatever the existing file grows by. On ReFS and Dev
 Drive volumes, and for compressed or sparse files, replacing a file needs
-free space for twice its new size. Windows deletes an unfinished file when
-the transfer fails or the agent is killed.
+free space for twice its new size. Windows deletes an unfinished copy or
+new file when the transfer fails or the agent is killed.
 
 ## Upgrade
 

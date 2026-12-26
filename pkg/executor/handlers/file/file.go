@@ -366,7 +366,8 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 			return 1, fmt.Sprintf("%s already exists.", args.Path), nil
 		}
 		log.Error().Err(err).Msg("Failed to write file.")
-		if os.IsPermission(err) || errors.Is(err, syscall.EACCES) {
+		damaged := strings.Contains(err.Error(), transferio.DamageWarning)
+		if !damaged && (os.IsPermission(err) || errors.Is(err, syscall.EACCES)) {
 			return 1, "You do not have permission to write to the directory, or directory does not exist", nil
 		}
 		return 1, err.Error(), nil

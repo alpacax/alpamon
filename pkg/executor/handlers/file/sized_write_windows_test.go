@@ -13,6 +13,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
@@ -159,6 +160,63 @@ func TestSwappedDirectoryDoesNotRedirectTheTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Where the agent may not create a file beside the target it writes into the
+// target itself, and only into the one it opened.
+func TestWriteInPlaceStaysWithTheOpenFile(t *testing.T) {
+	broken := errors.New("digest mismatch")
+	for name, tail := range map[string]io.Reader{"complete": strings.NewReader(""), "failed": iotest.ErrReader(broken)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			junction, first, second := filepath.Join(dir, "junction"), filepath.Join(dir, "first"), filepath.Join(dir, "second")
+			for path, content := range map[string]string{first: "original", second: "someone else's"} {
+				require.NoError(t, os.Mkdir(path, 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(path, "file"), []byte(content), 0600))
+			}
+			run := func(args ...string) {
+				output, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+				require.NoError(t, err, string(output))
+			}
+			run("icacls", first, "/deny", "*S-1-1-0:(WD)")
+			require.Error(t, os.WriteFile(filepath.Join(first, "other"), nil, 0600), "the directory still takes new files")
+			run("cmd", "/c", "mklink", "/J", junction, first)
+
+			src := io.MultiReader(during("new", func() {
+				require.NoError(t, os.Remove(junction))
+				run("cmd", "/c", "mklink", "/J", junction, second)
+			}), tail)
+			err := writeSizedFileAs(t.Context(), filepath.Join(junction, "file"), src, nil, true, 3)
+			if name == "failed" {
+				require.ErrorIs(t, err, broken)
+				require.ErrorContains(t, err, transferio.DamageWarning)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, "new", contentOf(t, filepath.Join(first, "file")))
+			assert.Equal(t, "someone else's", contentOf(t, filepath.Join(second, "file")))
+		})
+	}
+}
+
+func TestMappedFileIsNotDamaged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	original := strings.Repeat("original", 1<<14)
+	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = file.Close() }()
+	mapping, err := windows.CreateFileMapping(windows.Handle(file.Fd()), nil, windows.PAGE_READONLY, 0, 0, nil)
+	require.NoError(t, err)
+	defer func() { _ = windows.CloseHandle(mapping) }()
+	view, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_READ, 0, 0, 0)
+	require.NoError(t, err)
+	defer func() { _ = windows.UnmapViewOfFile(view) }()
+
+	err = writeSizedFileAs(t.Context(), path, strings.NewReader("new"), nil, true, 3)
+	require.ErrorIs(t, err, windows.ERROR_USER_MAPPED_FILE)
+	assert.NotContains(t, err.Error(), transferio.DamageWarning)
+	assert.Equal(t, original, contentOf(t, path))
 }
 
 func TestReplacementStopsWhenTheTargetIsAnotherFile(t *testing.T) {

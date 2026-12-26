@@ -14,7 +14,16 @@ func rewritesInPlace(_ *os.File, volume unix.Statfs_t) bool {
 	return unix.ByteSliceToString(volume.Fstypename[:]) == "hfs"
 }
 
-func preallocate(file *os.File, _, length int64) error {
+// preallocate can only take space behind the end of the file.
+func preallocate(file *os.File, from, to int64) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	length := to - max(from, info.Size())
+	if length <= 0 {
+		return nil
+	}
 	return unix.FcntlFstore(file.Fd(), unix.F_PREALLOCATE, &unix.Fstore_t{
 		Flags: unix.F_ALLOCATEALL, Posmode: unix.F_PEOFPOSMODE, Length: length,
 	})

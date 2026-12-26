@@ -45,6 +45,9 @@ func AvailableSpace(dir string) (uint64, error) {
 	return free, err
 }
 
+// WritableSpace is AvailableSpace for a transfer in parts.
+func WritableSpace(dir string) (uint64, error) { return AvailableSpace(dir) }
+
 // CheckReplaceSpace fails unless size bytes can be written over the file. It
 // asks the file's own volume, which its path need not name.
 func CheckReplaceSpace(file *os.File, size int64) error {
@@ -52,7 +55,7 @@ func CheckReplaceSpace(file *os.File, size int64) error {
 	if err != nil {
 		return fmt.Errorf("check free space for %s: %w", file.Name(), err)
 	}
-	return checkVolumeSpace(file, growth)
+	return CheckFileSpace(file, growth)
 }
 
 // CheckStagedReplaceSpace fails unless size bytes fit in staged and, while they
@@ -76,7 +79,7 @@ func CheckStagedReplaceSpace(file, staged *os.File, size int64) error {
 		}
 		needed += growth
 	}
-	return checkVolumeSpace(staged, needed)
+	return CheckFileSpace(staged, needed)
 }
 
 // replaceGrowth returns how many bytes the file's volume must still have when
@@ -102,7 +105,9 @@ func replaceGrowth(file *os.File, size int64) (int64, error) {
 	return max(0, size-standard.AllocationSize), nil
 }
 
-func checkVolumeSpace(file *os.File, size int64) error {
+// CheckFileSpace fails unless the volume of an open file has room for size more
+// bytes.
+func CheckFileSpace(file *os.File, size int64) error {
 	var status windows.IO_STATUS_BLOCK
 	var volume volumeSize
 	result, _, _ := queryVolumeInformation.Call(file.Fd(), uintptr(unsafe.Pointer(&status)), uintptr(unsafe.Pointer(&volume)), unsafe.Sizeof(volume), fileFsFullSizeInformation)

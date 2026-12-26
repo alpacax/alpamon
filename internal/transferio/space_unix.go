@@ -5,6 +5,7 @@ package transferio
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -18,10 +19,24 @@ func AvailableSpace(dir string) (uint64, error) {
 	if err := unix.Statfs(dir, &volume); err != nil {
 		return 0, err
 	}
-	return statfsAvailable(volume), nil
+	return uint64(volume.Bavail) * uint64(volume.Bsize), nil
 }
 
-func statfsAvailable(volume unix.Statfs_t) uint64 {
+// WritableSpace is AvailableSpace for a transfer in parts. It counts in the
+// volume's own unit and takes a volume that reports no size for one without a
+// limit.
+func WritableSpace(dir string) (uint64, error) {
+	var volume unix.Statfs_t
+	if err := unix.Statfs(dir, &volume); err != nil {
+		return 0, err
+	}
+	return statfsWritable(volume), nil
+}
+
+func statfsWritable(volume unix.Statfs_t) uint64 {
+	if volume.Blocks == 0 {
+		return math.MaxUint64
+	}
 	return uint64(volume.Bavail) * blockSize(volume)
 }
 
@@ -50,7 +65,7 @@ func checkReplaceSpace(file *os.File, size int64) error {
 	if err != nil {
 		return err
 	}
-	return compareSpace(filepath.Dir(file.Name()), growth, statfsAvailable(volume))
+	return compareSpace(filepath.Dir(file.Name()), growth, statfsWritable(volume))
 }
 
 // checkStagedReplaceSpace fails unless size bytes fit in staged and, while they
@@ -77,16 +92,33 @@ func checkStagedReplaceSpace(file, staged *os.File, size int64) error {
 
 // reserveGrowth takes the space the file grows by before anything is written
 // over it, so that neither a quota nor another program can stop the write
-// halfway. A filesystem that cannot reserve space is left to checkReplaceSpace.
+// halfway. That includes the holes of a sparse file, which stay filled when the
+// space then runs out. Space that a filesystem takes to rewrite blocks, or
+// cannot reserve, is left to checkReplaceSpace.
 func reserveGrowth(file *os.File, size int64) error {
 	info, err := file.Stat()
-	if err != nil || size <= info.Size() {
+	if err != nil {
 		return err
 	}
-	err = preallocate(file, info.Size(), size-info.Size())
+	from := info.Size()
+	if info.Sys().(*syscall.Stat_t).Blocks*512 < from {
+		from = 0
+	}
+	if size <= from {
+		return nil
+	}
+	err = preallocate(file, from, size)
 	if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
-		// Gives back what was reserved before the space ran out.
-		return errors.Join(fmt.Errorf("reserve space for %s: %w", file.Name(), err), file.Truncate(info.Size()))
+		return errors.Join(fmt.Errorf("reserve space for %s: %w", file.Name(), err), releaseReserved(file))
 	}
 	return nil
+}
+
+// releaseReserved gives back the space reserved behind the end of the file.
+func releaseReserved(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	return file.Truncate(info.Size())
 }

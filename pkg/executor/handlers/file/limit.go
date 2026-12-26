@@ -139,7 +139,7 @@ func newArchiveSpace(destPath string, from int64) (*utils.ArchiveSpace, error) {
 	if from <= 0 {
 		return nil, nil
 	}
-	free, err := transferio.AvailableSpace(filepath.Dir(destPath))
+	free, err := transferio.WritableSpace(filepath.Dir(destPath))
 	if err != nil {
 		return nil, err
 	}

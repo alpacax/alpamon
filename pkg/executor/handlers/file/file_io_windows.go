@@ -109,7 +109,7 @@ func writeNewFile(ctx context.Context, path string, src io.Reader, size int64) e
 	if err := setDeleteOnClose(file, true); err != nil {
 		return err
 	}
-	if err := transferio.CheckSpace(filepath.Dir(path), size); err != nil {
+	if err := transferio.CheckFileSpace(file, size); err != nil {
 		return err
 	}
 	if err := copyTransfer(ctx, file, src); err != nil {
@@ -146,10 +146,10 @@ func replaceFile(ctx context.Context, path string, src io.Reader, size int64) er
 	}
 	staged, err := createPrivate(filepath.Join(filepath.Dir(path), temporaryWriteName(filepath.Base(path))))
 	if os.IsPermission(err) {
-		if err := errors.Join(transferio.CheckReplaceSpace(target, size), target.Close()); err != nil {
+		if err := transferio.CheckReplaceSpace(target, size); err != nil {
 			return err
 		}
-		return writeFileAs(ctx, path, src, nil, true)
+		return writeInPlace(ctx, target, src)
 	}
 	if err != nil {
 		return err
@@ -165,6 +165,22 @@ func replaceFile(ctx context.Context, path string, src io.Reader, size int64) er
 		return err
 	}
 	return replaceContent(ctx, path, before, staged)
+}
+
+// writeInPlace gives an open file the content of src as it arrives. The file
+// stays when src fails, because removing it would go by its name.
+func writeInPlace(ctx context.Context, file *os.File, src io.Reader) error {
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
+	err := copyTransfer(ctx, file, src)
+	if err == nil {
+		err = transferio.SyncWithProgress(file.Sync, transferProgress(ctx))
+	}
+	if err = errors.Join(err, ctx.Err(), file.Close()); err != nil {
+		return fmt.Errorf(transferio.DamageWarning+": %w", err)
+	}
+	return nil
 }
 
 // createPrivate creates a file that only administrators, SYSTEM and its owner
@@ -242,16 +258,12 @@ func replaceContent(ctx context.Context, path string, before os.FileInfo, staged
 	if err := transferio.CheckReplaceSpace(file, size); err != nil {
 		return err
 	}
-	if size > info.Size() {
-		// Takes the space the file grows by before anything is written over it.
-		if err := file.Truncate(size); err != nil {
-			return errors.Join(fmt.Errorf("reserve space for %s: %w", path, err), file.Truncate(info.Size()))
-		}
+	// Resize before anything is written over: growing takes the space, and
+	// Windows refuses to shrink a file that a program has mapped.
+	if err := file.Truncate(size); err != nil {
+		return errors.Join(fmt.Errorf("resize %s: %w", path, err), file.Truncate(info.Size()))
 	}
 	_, err = io.Copy(transferio.Writer(context.WithoutCancel(ctx), file, transferProgress(ctx)), staged)
-	if err == nil {
-		err = file.Truncate(size)
-	}
 	if err == nil {
 		err = transferio.SyncWithProgress(file.Sync, transferProgress(ctx))
 	}

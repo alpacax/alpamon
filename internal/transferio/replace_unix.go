@@ -46,7 +46,10 @@ func (w fileWrite) replace(path, temporary string, requested os.FileMode) error 
 		if err := file.Truncate(0); err != nil {
 			return err
 		}
-		return errors.Join(w.writeExisting(file), w.ctx.Err(), file.Close())
+		if err := errors.Join(w.writeExisting(file), w.ctx.Err(), file.Close()); err != nil {
+			return fmt.Errorf(DamageWarning+": %w", err)
+		}
+		return nil
 	}
 	if err != nil {
 		return err
@@ -101,6 +104,9 @@ func (w fileWrite) replaceContent(file, staged *os.File, size int64) error {
 		if err = SyncWithProgress(file.Sync, progress); operationUnsupported(err) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
 			err = nil
 		}
+	}
+	if err != nil {
+		_ = releaseReserved(file)
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
 		return fmt.Errorf(DamageWarning+": %w", err)
