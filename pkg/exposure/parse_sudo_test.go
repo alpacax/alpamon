@@ -64,6 +64,37 @@ func TestSudoSupportedGrammar(t *testing.T) {
 	}
 }
 
+func TestSudoTimestampDefaults(t *testing.T) {
+	const rules = "%alpacon ALL=(ALL) ALL\nalice ALL=(root) NOPASSWD: /usr/bin/id\n"
+	for _, line := range []string{
+		"Defaults timestamp_timeout=15",
+		"Defaults:alice timestamp_type=tty",
+		"Defaults:%ops timestamp_timeout=5",
+		"Defaults@web-1 timestamp_type=global",
+		"Defaults:%alpacon timestamp_timeout=0",
+	} {
+		t.Run(line, func(t *testing.T) {
+			got := sudoFor(t, line+"\n"+rules, "alice", "ops", "alpacon")
+			assert.True(t, got.Complete, "%v", got.Reasons)
+			assert.Empty(t, got.Reasons)
+			assert.Equal(t, []grant{
+				{Source: sudoersPath, Via: "group:alpacon", Runas: "ALL", Commands: "all", CommandPaths: []string{}},
+				{Source: sudoersPath, Via: "user:alice", Runas: "root", Commands: "limited", CommandPaths: []string{"/usr/bin/id"}, NoPasswd: true},
+			}, got.Grants)
+
+			other := sudoFor(t, line+"\n"+rules, "bob", "ops")
+			assert.True(t, other.Complete, "%v", other.Reasons)
+			assert.Empty(t, other.Grants)
+		})
+	}
+
+	const defaults = "Defaults:%alpacon timestamp_timeout=0\nDefaults:%alpacon !targetpw\n"
+	member := sudoFor(t, defaults+rules, "alice", "alpacon")
+	assert.False(t, member.Complete)
+	assert.Equal(t, []string{reasonSudoUnsupportedSyntax}, member.Reasons)
+	assert.True(t, sudoFor(t, defaults+rules, "bob").Complete)
+}
+
 func TestSudoIncompleteRules(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -88,6 +119,7 @@ func TestSudoIncompleteRules(t *testing.T) {
 		{"address host", "alice 10.0.0.1 = ALL\n", reasonSudoHostConditional, false},
 		{"Defaults for one user", "Defaults:alice !authenticate\n", reasonSudoUnsupportedSyntax, false},
 		{"global auth Defaults", "Defaults targetpw\n", reasonSudoUnsupportedSyntax, true},
+		{"mixed timestamp and authentication", "Defaults timestamp_timeout=5, !authenticate\n", reasonSudoUnsupportedSyntax, true},
 		{"command-bound Defaults", "Defaults!/bin/a rootpw\n", reasonSudoUnsupportedSyntax, true},
 		{"negated user", "!alice ALL = ALL\n", reasonSudoUnsupportedSyntax, true},
 		{"uid user", "#1001 ALL = ALL\n", reasonSudoUnsupportedSyntax, true},

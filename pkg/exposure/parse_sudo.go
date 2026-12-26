@@ -77,9 +77,8 @@ type grantTemplate struct {
 // whole story.
 var sudoAuthDefaults = map[string]bool{
 	"authenticate": true, "rootpw": true, "runaspw": true, "targetpw": true,
-	"timestamp_timeout": true, "timestamp_type": true, "runas_default": true,
-	"pam_service": true, "pam_login_service": true, "group_plugin": true,
-	"fqdn": true, "match_group_by_gid": true,
+	"runas_default": true, "pam_service": true, "pam_login_service": true,
+	"group_plugin": true, "fqdn": true, "match_group_by_gid": true,
 }
 
 var sudoTags = map[string]bool{
