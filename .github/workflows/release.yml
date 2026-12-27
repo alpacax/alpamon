@@ -124,7 +124,7 @@ jobs:
       # "Publish stable-alias checksums file" step.
       - name: Generate App token
         id: release-publisher-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.RELEASE_PUBLISHER_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_PUBLISHER_PRIVATE_KEY }}
@@ -533,7 +533,7 @@ jobs:
           persist-credentials: false
 
       - name: Assume package publisher role
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
           aws-region: us-east-1
@@ -639,7 +639,7 @@ jobs:
           aws s3api put-object --generate-cli-skeleton input | jq -e 'has("IfMatch") and has("IfNoneMatch")'
 
       - name: Assume package publisher role
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.PACKAGE_PUBLISHER_ROLE_ARN }}
           aws-region: us-east-1
