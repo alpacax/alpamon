@@ -219,7 +219,7 @@ func WriteConfAtomic(confPath string, content []byte, mode os.FileMode) error {
 
 // writeFileAtomic creates path with content via:
 //
-//	open(tmp) → write → fsync(tmp) → close → rename(tmp, path) → fsync(parent)
+//	remove(leftover tmp) → open(tmp) → write → fsync(tmp) → close → rename(tmp, path) → fsync(parent)
 //
 // Each step protects against a different failure mode: fsync(tmp) guards
 // against partial-content rename, fsync(parent) guards against a vanished
@@ -227,7 +227,11 @@ func WriteConfAtomic(confPath string, content []byte, mode os.FileMode) error {
 // this returns nil.
 func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
 	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	// A leftover tmp would keep its own mode, or lead the write through a symlink.
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove leftover tmp %s: %w", tmp, err)
+	}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 	if err != nil {
 		return fmt.Errorf("create tmp %s: %w", tmp, err)
 	}

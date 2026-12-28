@@ -112,6 +112,43 @@ func TestBackupConf_PreservesContentAndCleansUpOnNoError(t *testing.T) {
 	assert.Equal(t, content, string(got), "backup content mismatch")
 }
 
+func TestWriteConfAtomic_GivenLeftoverTmpFileOthersCanRead_WhenWritten_ThenItsModeIsNotReused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits for others")
+	}
+	conf := filepath.Join(t.TempDir(), "alpamon.conf")
+	require.NoError(t, os.WriteFile(conf+".new", []byte("leftover"), 0600))
+	require.NoError(t, os.Chmod(conf+".new", 0644))
+
+	require.NoError(t, WriteConfAtomic(conf, []byte("new content"), 0600))
+
+	info, err := os.Stat(conf)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	content, err := os.ReadFile(conf)
+	require.NoError(t, err)
+	assert.Equal(t, "new content", string(content))
+}
+
+func TestWriteConfAtomic_GivenLeftoverTmpSymlink_WhenWritten_ThenItsTargetStays(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symlink needs a privilege on Windows")
+	}
+	conf := filepath.Join(t.TempDir(), "alpamon.conf")
+	linked := filepath.Join(t.TempDir(), "linked")
+	require.NoError(t, os.WriteFile(linked, []byte("old"), 0600))
+	require.NoError(t, os.Symlink(linked, conf+".new"))
+
+	require.NoError(t, WriteConfAtomic(conf, []byte("new content"), 0600))
+
+	info, err := os.Lstat(conf)
+	require.NoError(t, err)
+	assert.True(t, info.Mode().IsRegular())
+	content, err := os.ReadFile(linked)
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(content))
+}
+
 func TestWriteConfAtomic_LeavesNoTmpFile(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "alpamon.conf")
