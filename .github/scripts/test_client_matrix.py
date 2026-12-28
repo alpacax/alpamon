@@ -165,6 +165,7 @@ class VerdictTest(unittest.TestCase):
     def test_client_refusals(self):
         for name, refusal in (
             ("debian-13", "Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key " + "A" * 40),
+            ("amazon-linux-2", "[Errno -1] repomd.xml signature could not be verified for alpamon"),
             ("rocky-8", "Error: repomd.xml GPG signature verification error: Bad GPG signature"),
             ("fedora-44", ">>> repomd.xml GPG signature verification error: Signing key not found"),
             ("opensuse-leap-15.6", "is signed with an unknown key 'B356A4B4AAAAC6DD'."),

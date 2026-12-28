@@ -58,7 +58,7 @@ class Target:
 
 
 GPGV_REFUSAL = r"NO_PUBKEY [0-9A-F]{16}"
-# DNF does not say which key is missing.
+# DNF and yum 3 do not say which key is missing.
 DNF_REFUSAL = r"repomd\.xml GPG signature verification error: .+"
 # Bump the digests by hand. The slowest target goes first, which shortens a parallel run.
 TARGETS = {
@@ -74,6 +74,9 @@ TARGETS = {
     "debian-13": Target(
         "debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c",
         "apt", r"sqv ", r"sqv.*Missing key [0-9A-F]{40}"),
+    "amazon-linux-2": Target(
+        "amazonlinux:2@sha256:bd5f27d2bb8c3d27812a04d138e17721ab2d1bc714472d00afbb3658ca3346ee",
+        "rpm", r"yum 3\.", r"repomd\.xml signature could not be verified"),
     "rocky-8": Target(
         "rockylinux/rockylinux:8@sha256:e8a49c5403b687db05d4d67333fa45808fbe74f36e683cec7abb1f7d0f2338c6",
         "rpm", r"dnf-3 4\.", DNF_REFUSAL),
