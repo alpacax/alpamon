@@ -3,11 +3,13 @@ package runner
 import (
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/tunnel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/xtaci/smux"
@@ -291,4 +293,78 @@ func TestRelayBidirectionalClosesBothConnsWhenACopyPanics(t *testing.T) {
 		_, err = bPeer.Read(make([]byte, 1))
 		assert.ErrorIs(t, err, io.EOF)
 	})
+}
+
+// heldFrameConn holds the first data frame it is given until release closes, then records its payload.
+type heldFrameConn struct {
+	net.Conn
+	entered, release chan struct{}
+	sent             chan string
+}
+
+func (c *heldFrameConn) WriteBuffers(v [][]byte) (int, error) {
+	if len(v[1]) > 0 {
+		close(c.entered)
+		<-c.release
+		c.sent <- string(v[1])
+	}
+	return len(v[0]) + len(v[1]), nil
+}
+
+func heldStream(t *testing.T) (*heldFrameConn, *smux.Session, *smux.Stream) {
+	t.Helper()
+	near, far := net.Pipe()
+	t.Cleanup(func() { _ = far.Close() })
+	conn := &heldFrameConn{Conn: near, entered: make(chan struct{}), release: make(chan struct{}), sent: make(chan string, 1)}
+	session, err := smux.Client(conn, config.GetSmuxConfig())
+	require.NoError(t, err)
+	stream, err := session.OpenStream()
+	require.NoError(t, err)
+	return conn, session, stream
+}
+
+// It pins why the relay copies into a stream with CopyRetained. When it fails after an smux upgrade,
+// the send loop no longer reads a write's bytes after Write returned, and CopyBuffered is enough.
+func TestSmuxStreamReadsAFailedWriteAfterItReturned(t *testing.T) {
+	conn, session, stream := heldStream(t)
+	payload := []byte("written")
+	failed := make(chan error, 1)
+	go func() {
+		_, err := stream.Write(payload)
+		failed <- err
+	}()
+	<-conn.entered
+
+	require.NoError(t, session.Close())
+	require.Error(t, <-failed)
+	copy(payload, "refills")
+	close(conn.release)
+
+	assert.Equal(t, "refills", <-conn.sent)
+}
+
+func TestRelayKeepsTheBytesOfAFailedStreamWrite(t *testing.T) {
+	for range 50 { // the pool may hand out any buffer it holds
+		conn, session, stream := heldStream(t)
+		local, peer := net.Pipe()
+		idle, idleWriter := io.Pipe() // keeps the other direction from ending the relay first
+		relayed := make(chan struct{})
+		go func() {
+			defer close(relayed)
+			relayBidirectional(stream, idle, local, struct{ io.Reader }{strings.NewReader("written")}, time.Minute)
+		}()
+		<-conn.entered
+
+		require.NoError(t, session.Close())
+		<-relayed
+		for range 8 {
+			_, err := tunnel.CopyBuffered(struct{ io.Writer }{io.Discard}, struct{ io.Reader }{strings.NewReader("refills")})
+			require.NoError(t, err)
+		}
+		close(conn.release)
+
+		require.Equal(t, "written", <-conn.sent, "a later copy reused the buffer")
+		_ = idleWriter.Close()
+		_ = peer.Close()
+	}
 }
