@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
 
@@ -28,6 +29,13 @@ const (
 	chunkBackpressurePoll = 10 * time.Millisecond
 	// chunkBackpressureMaxWait caps the throttle per chunk so sustained overload can't freeze a command.
 	chunkBackpressureMaxWait = 2 * time.Second
+
+	// resultReserve is the room past MaxQueueSize that only command results may take.
+	resultReserve = MaxQueueSize / 10
+	// resultMaxBytes is the output that queued results may hold in full; past it a result is shortened.
+	resultMaxBytes = 64 << 20
+	// shortResultBytes is how much output a shortened result keeps.
+	shortResultBytes = 1024
 )
 
 var errQueueFull = errors.New("queue is full")
@@ -73,7 +81,9 @@ type priorityQueue struct {
 	h        entryHeap
 	waiting  entryHeap
 	capacity int
-	bytes    int // sum of size over queued entries
+	bytes    int // sum of size over queued chunks
+
+	resultBytes int // sum of size over queued command results
 }
 
 func newPriorityQueue(capacity int) *priorityQueue {
@@ -85,16 +95,43 @@ func newPriorityQueue(capacity int) *priorityQueue {
 }
 
 func (pq *priorityQueue) Offer(entry PriorityEntry) error {
-	if pq.capacity > 0 && pq.Size() >= pq.capacity {
+	limit := pq.capacity
+	if entry.keep {
+		limit += resultReserve
+	}
+	if pq.capacity > 0 && pq.Size() >= limit {
 		return errQueueFull
 	}
-	pq.bytes += entry.size
+	pq.push(entry)
+	return nil
+}
+
+// push adds entry whatever the size of the queue.
+func (pq *priorityQueue) push(entry PriorityEntry) {
+	if entry.keep {
+		if pq.resultBytes+entry.size > resultMaxBytes {
+			entry = shortenResult(entry)
+		}
+		pq.resultBytes += entry.size
+	} else {
+		pq.bytes += entry.size
+	}
 	if entry.due.After(time.Now()) {
 		heap.Push(&pq.waiting, entry)
-		return nil
+		return
 	}
 	heap.Push(&pq.h, entry)
-	return nil
+}
+
+// shortenResult drops the middle of a result's output, so that its exit code still reaches the server.
+func shortenResult(entry PriorityEntry) PriorityEntry {
+	if entry.size <= 2*shortResultBytes { // small, or shortened before
+		return entry
+	}
+	response := *entry.data.(*protocol.CommandResponse)
+	response.Result = utils.TruncateMiddle(response.Result, shortResultBytes)
+	entry.data, entry.size = &response, len(response.Result)
+	return entry
 }
 
 // Next pops the best entry that is due at now. When none is, it reports how long until the soonest one is.
@@ -113,7 +150,11 @@ func (pq *priorityQueue) Next(now time.Time) (entry PriorityEntry, wait time.Dur
 
 func (pq *priorityQueue) take(x any) PriorityEntry {
 	entry := x.(PriorityEntry)
-	pq.bytes -= entry.size
+	if entry.keep {
+		pq.resultBytes -= entry.size
+	} else {
+		pq.bytes -= entry.size
+	}
 	return entry
 }
 
@@ -133,31 +174,19 @@ func newRequestQueue() {
 }
 
 func (rq *RequestQueue) request(method, url string, data any, priority int, due time.Time, headers Headers) {
-	rq.requestWithExpiry(method, url, data, 0, priority, due, time.Time{}, headers)
-}
-
-func (rq *RequestQueue) requestWithExpiry(method, url string, data any, size, priority int, due, expiry time.Time, headers Headers) {
-	// time.Time{}: 0001-01-01 00:00:00 +0000 UTC
-	if due.IsZero() {
-		due = time.Now()
-	}
-
 	var h *Headers
 	if len(headers) > 0 {
 		h = &headers
 	}
+	rq.enqueue(PriorityEntry{method: method, url: url, data: data, priority: priority, due: due, headers: h})
+}
 
-	entry := PriorityEntry{
-		priority: priority,
-		method:   method,
-		url:      url,
-		data:     data,
-		headers:  h,
-		due:      due,
-		expiry:   expiry,
-		retry:    RetryLimit,
-		size:     size,
+// enqueue adds a new entry with a full set of retries. A zero due means now.
+func (rq *RequestQueue) enqueue(entry PriorityEntry) {
+	if entry.due.IsZero() {
+		entry.due = time.Now()
 	}
+	entry.retry = RetryLimit
 
 	rq.cond.L.Lock()
 	err := rq.queue.Offer(entry)
@@ -173,9 +202,15 @@ func (rq *RequestQueue) requestWithExpiry(method, url string, data any, size, pr
 }
 
 // Requeue re-enqueues an entry under cond.L and signals waiting reporters.
+// A command result always returns to the queue, which grows by at most one entry per reporter.
 func (rq *RequestQueue) Requeue(entry PriorityEntry) error {
 	rq.cond.L.Lock()
-	err := rq.queue.Offer(entry)
+	var err error
+	if entry.keep {
+		rq.queue.push(entry)
+	} else {
+		err = rq.queue.Offer(entry)
+	}
 	if err == nil {
 		rq.cond.Signal()
 	}
@@ -185,6 +220,12 @@ func (rq *RequestQueue) Requeue(entry PriorityEntry) error {
 
 func (rq *RequestQueue) Post(url string, data any, priority int, due time.Time) {
 	rq.request(http.MethodPost, url, data, priority, due, nil)
+}
+
+// PostResult posts the final result of a command. Once queued, it stays for as long as the server
+// is failing (see serverFailing), because the server records a command without one as timed out.
+func (rq *RequestQueue) PostResult(url string, response *protocol.CommandResponse, priority int) {
+	rq.enqueue(PriorityEntry{method: http.MethodPost, url: url, data: response, size: len(response.Result), priority: priority, keep: true})
 }
 
 func (rq *RequestQueue) PostWithHeaders(url string, data any, priority int, due time.Time, headers Headers) {
@@ -207,7 +248,7 @@ func (rq *RequestQueue) postChunk(ctx context.Context, url string, data any, siz
 
 		if room {
 			// No ctx.Err() check: a timed-out command's final flush arrives past its deadline, and expiry bounds delivery instead.
-			rq.requestWithExpiry(http.MethodPost, url, data, size, priority, time.Time{}, expiry, nil)
+			rq.enqueue(PriorityEntry{method: http.MethodPost, url: url, data: data, size: size, priority: priority, expiry: expiry})
 			return
 		}
 		if errors.Is(ctx.Err(), context.Canceled) || time.Since(start) >= maxWait {

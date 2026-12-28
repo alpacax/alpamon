@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -21,6 +20,8 @@ const (
 	startUpEventURL = "/api/events/events/"
 	// maxRetryAfter caps a server's Retry-After so one bogus value cannot park a retry for days.
 	maxRetryAfter = 5 * time.Minute
+	// maxBackoffDoublings caps the exponential backoff at 64 seconds; a longer Retry-After still wins.
+	maxBackoffDoublings = 6
 )
 
 func NewReporter(index int, session *Session) *Reporter {
@@ -137,14 +138,18 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	if success {
 		return
 	}
-	if entry.retry > 0 && isRetryable(statusCode) {
+	kept := entry.keep && serverFailing(statusCode)
+	if kept || entry.retry > 0 && isRetryable(statusCode) {
 		now := time.Now()
-		backoff := time.Duration(math.Pow(2, float64(RetryLimit-entry.retry))) * time.Second
+		backoff := time.Second << min(entry.attempt, maxBackoffDoublings)
 		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 			backoff = max(backoff, utils.ParseRetryAfter(respHeader.Get("Retry-After"), now, maxRetryAfter))
 		}
 		entry.due = now.Add(backoff)
-		entry.retry--
+		entry.attempt++
+		if !kept {
+			entry.retry--
+		}
 		if err = Rqueue.Requeue(entry); err != nil {
 			log.Error().Err(err).Msgf("Dropping retry of %s %s", entry.method, entry.url)
 		}
@@ -160,6 +165,12 @@ func isRetryable(statusCode int) bool {
 		return false
 	}
 	return true
+}
+
+// serverFailing reports whether a failed request says nothing about the request itself:
+// no answer (0), a rate limit or a 5xx.
+func serverFailing(statusCode int) bool {
+	return statusCode == 0 || statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
 }
 
 func (r *Reporter) Run(ctx context.Context) {

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -273,4 +275,168 @@ func TestReporter_GivenOnlyBackingOffEntry_WhenItFallsDue_ThenTakenAtItsDueTime(
 		assert.Equal(t, "/chunk", entry.url)
 		assert.Equal(t, time.Minute, time.Since(start), "the reporter should wake when the entry falls due")
 	})
+}
+
+func useQueueOf(t *testing.T, capacity int) {
+	t.Helper()
+	newRequestQueue()
+	Rqueue.queue = newPriorityQueue(capacity)
+}
+
+func TestReporter_GivenFullQueue_WhenResultMeets5xx_ThenItIsDeliveredOnceTheServerRecovers(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	reporter, hits := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	useQueueOf(t, 1)
+	Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 1)
+	result := getOne(t)
+	const full = 1 + resultReserve
+	for range full { // other results take every slot during the request
+		Rqueue.PostResult("/other", &protocol.CommandResponse{}, 1)
+	}
+
+	reporter.query(t.Context(), result)
+
+	require.Equal(t, full+1, queueSize(), "the result must return to a full queue")
+	failing.Store(false)
+	retried := getOne(t)
+	for retried.url != "/fin" {
+		retried = getOne(t)
+	}
+	reporter.query(t.Context(), retried)
+	assert.EqualValues(t, 2, atomic.LoadInt32(hits), "one failure, then one delivery")
+}
+
+func TestReporter_GivenOutageLongerThanRetryLimit_WhenServerRecovers_ThenResultIsDeliveredOnce(t *testing.T) {
+	const failures = RetryLimit * 3
+	for _, status := range []int{http.StatusBadGateway, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var delivered, seen atomic.Int32
+			reporter, _ := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
+				if seen.Add(1) <= failures {
+					w.WriteHeader(status)
+					return
+				}
+				delivered.Add(1)
+			})
+			newRequestQueue()
+			Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10)
+
+			for range failures {
+				reporter.query(t.Context(), getOne(t))
+				require.Equal(t, 1, queueSize(), "a failing server must not drop the result")
+				wait := time.Until(Rqueue.queue.waiting.entries[0].due)
+				require.LessOrEqual(t, wait, time.Second<<maxBackoffDoublings, "the backoff must stay bounded")
+			}
+			reporter.query(t.Context(), getOne(t))
+
+			assert.EqualValues(t, 1, delivered.Load())
+			assert.Zero(t, queueSize(), "a delivered result must not be sent again")
+		})
+	}
+}
+
+func TestReporter_GivenUnreachableServer_WhenResultIsSent_ThenItKeepsItsRetries(t *testing.T) {
+	reporter, _ := newTestReporter(t, func(http.ResponseWriter, *http.Request) {})
+	reporter.session.BaseURL = "http://127.0.0.1:1"
+	newRequestQueue()
+	Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10)
+
+	reporter.query(t.Context(), getOne(t))
+
+	assert.Equal(t, RetryLimit, getOne(t).retry)
+}
+
+func TestReporter_GivenRequestThatKeepsFailing_WhenRetried_ThenItIsDroppedAtTheLimit(t *testing.T) {
+	tests := map[string]struct {
+		status int
+		post   func()
+		sends  int32
+	}{
+		"result refused with 400":    {http.StatusBadRequest, func() { Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10) }, 1},
+		"result forbidden":           {http.StatusForbidden, func() { Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10) }, RetryLimit + 1},
+		"other report meeting a 5xx": {http.StatusInternalServerError, func() { fill(1) }, RetryLimit + 1},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			reporter, hits := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tt.status) })
+			newRequestQueue()
+			tt.post()
+
+			for range RetryLimit * 2 {
+				if queueSize() > 0 {
+					reporter.query(t.Context(), getOne(t))
+				}
+			}
+
+			assert.Equal(t, tt.sends, atomic.LoadInt32(hits))
+			assert.Zero(t, queueSize())
+		})
+	}
+}
+
+func TestPostResult_GivenFullQueue_WhenPosted_ThenOnlyTheResultIsTaken(t *testing.T) {
+	useQueueOf(t, 1)
+	fill(2)
+	require.Equal(t, 1, queueSize(), "an ordinary report is dropped by a full queue")
+
+	Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 1)
+
+	require.Equal(t, 2, queueSize())
+	assert.Equal(t, "/fin", getOne(t).url)
+}
+
+func TestPostResult_GivenResultsAtTheByteLimit_WhenMoreArrive_ThenOnlyTheirOutputIsShortened(t *testing.T) {
+	newRequestQueue()
+	output := "start" + strings.Repeat("x", 1<<20-8) + "end"
+	const full = resultMaxBytes >> 20
+	for range full {
+		Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 1)
+	}
+	require.Equal(t, resultMaxBytes, Rqueue.queue.resultBytes)
+	posted := &protocol.CommandResponse{Result: output, ExitCode: 3, ElapsedTime: 2}
+
+	Rqueue.PostResult("/late", posted, 0)
+	Rqueue.PostResult("/small", &protocol.CommandResponse{Result: "ok"}, 0)
+
+	late := getOne(t)
+	require.Equal(t, "/late", late.url)
+	got := late.data.(*protocol.CommandResponse)
+	assert.Less(t, len(got.Result), 2*shortResultBytes)
+	assert.True(t, strings.HasPrefix(got.Result, "start"))
+	assert.True(t, strings.HasSuffix(got.Result, "end"))
+	assert.Equal(t, 3, got.ExitCode)
+	assert.Equal(t, output, posted.Result, "the caller's response must not change")
+	assert.Equal(t, "ok", getOne(t).data.(*protocol.CommandResponse).Result)
+	assert.Equal(t, output, getOne(t).data.(*protocol.CommandResponse).Result, "a result already queued stays whole")
+	assert.Zero(t, Rqueue.queue.Bytes(), "results must not take the room of live chunks")
+
+	for queueSize() > 0 {
+		getOne(t)
+	}
+	assert.Zero(t, Rqueue.queue.resultBytes)
+}
+
+func TestRequeue_GivenResultsAtTheByteLimit_WhenAResultReturns_ThenItIsShortenedOnce(t *testing.T) {
+	newRequestQueue()
+	output := strings.Repeat("x", 1<<20)
+	Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 0)
+	result := getOne(t)
+	for range resultMaxBytes >> 20 {
+		Rqueue.PostResult("/other", &protocol.CommandResponse{Result: output}, 1)
+	}
+
+	require.NoError(t, Rqueue.Requeue(result))
+	once := getOne(t)
+	require.NoError(t, Rqueue.Requeue(once))
+	twice := getOne(t)
+
+	require.Equal(t, "/fin", twice.url)
+	shortened := once.data.(*protocol.CommandResponse).Result
+	assert.Less(t, len(shortened), 2*shortResultBytes)
+	assert.Equal(t, shortened, twice.data.(*protocol.CommandResponse).Result, "a second return must not cut it again")
 }

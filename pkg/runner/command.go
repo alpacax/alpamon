@@ -136,7 +136,7 @@ func (cr *CommandRunner) Run(ctx context.Context) error {
 			payload.Cancelled, payload.Survivors = cancelled, survivors
 			// Best-effort hint only (retries and concurrent reporters can
 			// still race); server must reassemble via seq.
-			scheduler.Rqueue.Post(finURL, payload, 11, time.Time{})
+			scheduler.Rqueue.PostResult(finURL, payload, 11)
 			if cr.planStep != nil && planStepFinished {
 				cr.planStep.recordExit(cr.wsClient.ctxManager.Root(), exitCode)
 			}

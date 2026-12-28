@@ -30,7 +30,9 @@ type PriorityEntry struct {
 	due      time.Time
 	expiry   time.Time
 	retry    int
-	size     int // chunk content bytes, counted against chunkQueueMaxBytes
+	attempt  int  // failed sends so far, which set the backoff
+	keep     bool // a command result: a server that is failing uses up neither its retries nor its place
+	size     int  // bytes of chunk content or command output, counted against chunkQueueMaxBytes or resultMaxBytes
 }
 
 type RequestQueue struct {
