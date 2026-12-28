@@ -2,10 +2,12 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
 	"github.com/rs/zerolog/log"
@@ -16,6 +18,8 @@ const (
 	MaxRetryTimes = 1 * time.Minute
 	DefaultDelay  = 1 * time.Second
 )
+
+var errCheckPanicked = errors.New("the check panicked")
 
 type Scheduler struct {
 	tasks     sync.Map
@@ -199,7 +203,7 @@ func (s *Scheduler) executeTask(ctx context.Context, task *ScheduledTask) {
 		task.mu.Unlock()
 	}()
 
-	err := task.check.Execute(ctx)
+	err := runCheck(ctx, task.check)
 	if err != nil {
 		// Shutting down: the task is discarded either way, so neither the log
 		// nor the retry bookkeeping can reach anyone.
@@ -228,6 +232,13 @@ func (s *Scheduler) executeTask(ctx context.Context, task *ScheduledTask) {
 		task.retryStatus.attempt = 0
 		task.mu.Unlock()
 	}
+}
+
+// runCheck turns a panic in check into an error, so one check cannot end the agent.
+func runCheck(ctx context.Context, check base.CheckStrategy) (err error) {
+	err = errCheckPanicked
+	defer safego.Recover("metric check "+check.GetName(), nil)
+	return check.Execute(ctx)
 }
 
 // isRetryRequired reads guarded fields; call only with st.mu held.

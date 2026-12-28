@@ -1,6 +1,9 @@
 package runner
 
-import "golang.org/x/sys/unix"
+import (
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
+	"golang.org/x/sys/unix"
+)
 
 // Process states of kinfo_proc p_stat (sys/proc.h).
 const (
@@ -12,7 +15,7 @@ const (
 func processState(pid int) (procState, error) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {
-		return procRunning, err
+		return procRunning, commandcancel.LookupError(pid, err)
 	}
 	switch info.Proc.P_stat {
 	case darwinStopped:

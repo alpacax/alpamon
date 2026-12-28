@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -485,4 +486,27 @@ func TestFetchConfig_DecodesTheServersCheckList(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []collectConf{{Type: base.CPU, Interval: 60}, {Type: base.Mem, Interval: 30}}, conf)
+}
+
+type panickingTransporter struct{ calls atomic.Int32 }
+
+func (p *panickingTransporter) Send(base.MetricData) error {
+	p.calls.Add(1)
+	panic("broken transport")
+}
+
+func TestSuccessQueueWorker_GivenSendThatPanics_WhenMetricsArrive_ThenEachIsKeptForRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &panickingTransporter{}
+		c := &Collector{transporter: transport, buffer: base.NewCheckBuffer(2)}
+		queueMetrics(c.buffer.SuccessQueue, "metric", 2)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		go c.successQueueWorker(ctx)
+		synctest.Wait()
+
+		assert.EqualValues(t, 2, transport.calls.Load(), "the only worker must survive the first panic")
+		assert.Len(t, c.buffer.FailureQueue, 2, "a panic is a failed send, which is retried")
+	})
 }

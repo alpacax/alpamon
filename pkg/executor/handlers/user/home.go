@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -59,11 +60,11 @@ func (h *UserHandler) homeOwners(ctx context.Context, path, configuredRoot strin
 	}
 	root, scan := h.homeRoot, h.scanHomeOwners
 	result := make(chan homeScanResult, 1)
-	go func() {
-		r := scan(ctx, path, root, configuredRoot, includeTarget)
-		<-homeScanSlot
-		result <- r
-	}()
+	safego.Go("home ownership scan", func() {
+		r := homeScanResult{err: errors.New("the home ownership scan panicked")}
+		defer func() { <-homeScanSlot; result <- r }()
+		r = scan(ctx, path, root, configuredRoot, includeTarget)
+	}, nil)
 	select {
 	case r := <-result:
 		if ctx.Err() == nil {
