@@ -32,7 +32,7 @@ const (
 
 	// resultReserve is the room past MaxQueueSize that only command results may take.
 	resultReserve = MaxQueueSize / 10
-	// resultMaxBytes is the output that queued results may hold in full; past it a result is shortened.
+	// resultMaxBytes is the queued output past which a result that failed more than RetryLimit times is shortened.
 	resultMaxBytes = 64 << 20
 	// shortResultBytes is how much output a shortened result keeps.
 	shortResultBytes = 1024
@@ -109,7 +109,7 @@ func (pq *priorityQueue) Offer(entry PriorityEntry) error {
 // push adds entry whatever the size of the queue.
 func (pq *priorityQueue) push(entry PriorityEntry) {
 	if entry.keep {
-		if pq.resultBytes+entry.size > resultMaxBytes {
+		if entry.attempt > RetryLimit && pq.resultBytes+entry.size > resultMaxBytes {
 			entry = shortenResult(entry)
 		}
 		pq.resultBytes += entry.size

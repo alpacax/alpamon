@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -444,45 +445,52 @@ func TestPostResult_GivenFullQueue_WhenPosted_ThenOnlyTheResultIsTaken(t *testin
 	assert.Equal(t, "/fin", getOne(t).url)
 }
 
-func TestPostResult_GivenResultsAtTheByteLimit_WhenMoreArrive_ThenOnlyTheirOutputIsShortened(t *testing.T) {
+func TestReporter_GivenResultsPastTheByteLimit_WhenServerRecoversWithinTheRetryLimit_ThenAllArriveWhole(t *testing.T) {
+	const results = resultMaxBytes>>20 + 1
+	output := strings.Repeat("x", 1<<20)
+	var failing atomic.Bool
+	failing.Store(true)
+	whole := map[string]bool{} // requests run one at a time
+	reporter, _ := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var got protocol.CommandResponse
+		if json.NewDecoder(r.Body).Decode(&got) == nil && got.Result == output {
+			whole[r.URL.Path] = true
+		}
+	})
 	newRequestQueue()
-	output := "start" + strings.Repeat("x", 1<<20-8) + "end"
-	const full = resultMaxBytes >> 20
-	for range full {
-		Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 1)
+	for i := range results {
+		Rqueue.PostResult(fmt.Sprintf("/fin/%d", i), &protocol.CommandResponse{Result: output}, 1)
 	}
-	require.Equal(t, resultMaxBytes, Rqueue.queue.resultBytes)
-	posted := &protocol.CommandResponse{Result: output, ExitCode: 3, ElapsedTime: 2}
 
-	Rqueue.PostResult("/late", posted, 0)
-	Rqueue.PostResult("/small", &protocol.CommandResponse{Result: "ok"}, 0)
-
-	late := getOne(t)
-	require.Equal(t, "/late", late.url)
-	got := late.data.(*protocol.CommandResponse)
-	assert.Less(t, len(got.Result), 2*shortResultBytes)
-	assert.True(t, strings.HasPrefix(got.Result, "start"))
-	assert.True(t, strings.HasSuffix(got.Result, "end"))
-	assert.Equal(t, 3, got.ExitCode)
-	assert.Equal(t, output, posted.Result, "the caller's response must not change")
-	assert.Equal(t, "ok", getOne(t).data.(*protocol.CommandResponse).Result)
-	assert.Equal(t, output, getOne(t).data.(*protocol.CommandResponse).Result, "a result already queued stays whole")
-	assert.Zero(t, Rqueue.queue.Bytes(), "results must not take the room of live chunks")
-
-	for queueSize() > 0 {
-		getOne(t)
+	for range results {
+		result := getOne(t)
+		result.attempt = RetryLimit - 1 // the next failure is the last one another report would survive
+		result.priority = 2             // behind the results still to be sent
+		reporter.query(t.Context(), result)
 	}
-	assert.Zero(t, Rqueue.queue.resultBytes)
+	failing.Store(false)
+	for range results {
+		reporter.query(t.Context(), getOne(t))
+	}
+
+	assert.Len(t, whole, results)
 }
 
-func TestRequeue_GivenResultsAtTheByteLimit_WhenAResultReturns_ThenItIsShortenedOnce(t *testing.T) {
+func TestRequeue_GivenResultsAtTheByteLimit_WhenAResultPastTheRetryLimitReturns_ThenItsOutputIsShortenedOnce(t *testing.T) {
 	newRequestQueue()
-	output := strings.Repeat("x", 1<<20)
-	Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 0)
+	output := "start" + strings.Repeat("x", 1<<20-8) + "end"
+	posted := &protocol.CommandResponse{Result: output, ExitCode: 3, ElapsedTime: 2}
+	Rqueue.PostResult("/fin", posted, 0)
 	result := getOne(t)
+	result.attempt = RetryLimit + 1
 	for range resultMaxBytes >> 20 {
 		Rqueue.PostResult("/other", &protocol.CommandResponse{Result: output}, 1)
 	}
+	require.Equal(t, resultMaxBytes, Rqueue.queue.resultBytes)
 
 	require.NoError(t, Rqueue.Requeue(result))
 	once := getOne(t)
@@ -490,7 +498,17 @@ func TestRequeue_GivenResultsAtTheByteLimit_WhenAResultReturns_ThenItIsShortened
 	twice := getOne(t)
 
 	require.Equal(t, "/fin", twice.url)
-	shortened := once.data.(*protocol.CommandResponse).Result
-	assert.Less(t, len(shortened), 2*shortResultBytes)
-	assert.Equal(t, shortened, twice.data.(*protocol.CommandResponse).Result, "a second return must not cut it again")
+	got := once.data.(*protocol.CommandResponse)
+	assert.Less(t, len(got.Result), 2*shortResultBytes)
+	assert.True(t, strings.HasPrefix(got.Result, "start"))
+	assert.True(t, strings.HasSuffix(got.Result, "end"))
+	assert.Equal(t, 3, got.ExitCode)
+	assert.Equal(t, output, posted.Result, "the caller's response must not change")
+	assert.Equal(t, got.Result, twice.data.(*protocol.CommandResponse).Result, "a second return must not cut it again")
+	assert.Zero(t, Rqueue.queue.Bytes(), "results must not take the room of live chunks")
+
+	for queueSize() > 0 {
+		assert.Len(t, getOne(t).data.(*protocol.CommandResponse).Result, len(output), "a result already queued stays whole")
+	}
+	assert.Zero(t, Rqueue.queue.resultBytes)
 }
