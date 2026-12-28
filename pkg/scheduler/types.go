@@ -30,11 +30,9 @@ type PriorityEntry struct {
 	due      time.Time
 	expiry   time.Time
 	retry    int
-	attempt  int           // failed sends so far, which set the backoff
-	extra    time.Duration // how much longer than any other report a result has waited on Retry-After
-	keep     bool          // a command result: a server that is failing uses up neither its retries nor its place
-	outlived bool          // a command result past the retries, or the time for them, that any other report gets
-	size     int           // bytes of chunk content or command output, counted against chunkQueueMaxBytes or resultMaxBytes
+	attempt  int  // failed sends so far, which set the backoff
+	keep     bool // a command result: a server that is failing uses up neither its retries nor its place
+	size     int  // bytes of chunk content or command output, counted against chunkQueueMaxBytes or resultMaxBytes
 }
 
 type RequestQueue struct {
