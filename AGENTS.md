@@ -172,7 +172,11 @@ Commands from the Alpacon console flow through:
 - Release tool, never part of the agent binary. `export-key`, `clearsign` and `detach-sign` sign through AWS KMS (`kmssigner/`); `bundle` joins the current and next public keys without KMS
 - The KMS key comes from `PACKAGE_SIGNING_KEY_ID`, the role and region from the AWS SDK's own variables. Errors print the operation and the AWS error code only, because AWS messages carry ARNs and account IDs
 - An exported key's bytes depend on the RSA key, `--created`, `--user-id` and `--hash`. Never change `--created` for a published key: it changes the fingerprint. Record the value next to the definition of the key
-- There is no revocation certificate, and key files that hold one are refused. A key is revoked by shipping clients a key file without it
+- There is no revocation certificate, and key files that hold one are refused. Publishing a key file without a key stops new clients from trusting it. Existing clients keep the keys they have, so withdraw it from each of them:
+  - Updater: the keys are compiled in, so install an Alpamon release built with the new key bundle
+  - apt: replace the file that `signed-by` names
+  - dnf and yum: replace the `gpgkey` file and delete the repository's own keyring, `/var/cache/dnf/<repo>-*/pubring` (dnf 4), `/var/cache/libdnf5/<repo>-*/pubring` (dnf 5) or `/var/lib/yum/repos/<arch>/<release>/<repo>/gpgdir*` (yum 3). `clean metadata` keeps it
+  - zypper, and any host where the key was added with `rpm --import`: replace the `gpgkey` file and remove the key from the rpm database with `rpm -e gpg-pubkey-<version>-<release>`
 - Tests use a stub client and a local HTTP server; none calls AWS. The `gpgv`, `rpm` and yum 3 tests skip when the tool is missing, unless `PKGSIGN_REQUIRE_GPGV`, `PKGSIGN_REQUIRE_RPM` or `PKGSIGN_REQUIRE_YUM` is `1`. The `package-key-import` job runs the last two on the oldest supported rpm distros, which refuse keys that `gpgv` accepts
 
 **WebSocket transport (`pkg/wsclient/`)**
