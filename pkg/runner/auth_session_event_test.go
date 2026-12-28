@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -170,8 +171,6 @@ func TestLookupSessionAncestor_SudoUsePtyTopology(t *testing.T) {
 		Requests:  make(map[string]*SudoRequest),
 	})
 
-	// su's own keys both miss: sid is the monitor's new session, ppid is the
-	// monitor. This is what makes the event look non-Alpacon today.
 	am.mu.RLock()
 	_, direct := am.lookupSessionLocked(monitorPID, true, monitorPID)
 	am.mu.RUnlock()
@@ -188,10 +187,7 @@ func TestLookupSessionAncestor_SudoUsePtyTopology(t *testing.T) {
 	assert.Equal(t, "sess-1", session.SessionID)
 }
 
-// TestLookupSessionAncestor_UntrackedChainEmits verifies the walk does not
-// over-suppress: a genuine outside login whose ancestors are all untracked
-// still resolves to no session.
-func TestLookupSessionAncestor_UntrackedChainEmits(t *testing.T) {
+func TestLookupSessionAncestor_UntrackedChainFindsNoSession(t *testing.T) {
 	am := newTestAuthManager()
 	am.AddPIDSessionMapping(100, &SessionInfo{
 		SessionID: "sess-1",
@@ -204,7 +200,7 @@ func TestLookupSessionAncestor_UntrackedChainEmits(t *testing.T) {
 	_, found := am.lookupSessionAncestorLocked(chain)
 	am.mu.RUnlock()
 
-	assert.False(t, found, "an untracked ancestor chain must not suppress the event")
+	assert.False(t, found, "an untracked ancestor chain must not resolve to a session")
 }
 
 // TestResolveSessionEvent_TruncatesToServerLimits verifies each string is cut
@@ -538,4 +534,51 @@ func TestHandleSessionEvent_RepeatOfAnEventTheQueueDroppedIsStored(t *testing.T)
 	var ev NonAlpaconAccessEvent
 	require.NoError(t, json.Unmarshal(rows[1].Payload, &ev))
 	assert.Equal(t, "alice", ev.Username)
+}
+
+func TestResolveSessionEvent_GivenTrackedPID_WhenResolved_ThenOnlyAReusedPIDEmits(t *testing.T) {
+	pid := os.Getpid() // a live process, so its start time can be read
+	start, _ := sudoProcessStart(pid)
+	require.NotZero(t, start)
+	tests := map[string]struct {
+		registered uint64
+		emit       bool
+	}{
+		"same process":       {start, false},
+		"recycled pid":       {start + 1, true},
+		"start time unknown": {0, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+			am.AddPIDSessionMapping(pid, &SessionInfo{SessionID: "sess-1"})
+			am.pidToSessionMap[pid].leaderStart = tt.registered
+
+			_, emit := am.resolveSessionEvent(SessionEventRequest{PID: 712345, PPID: pid, Username: "alice", Service: "su"})
+
+			assert.Equal(t, tt.emit, emit)
+		})
+	}
+}
+
+func TestTrackedSession_GivenLivePID_WhenRegistered_ThenLeaderStartIsRecorded(t *testing.T) {
+	pid := os.Getpid()
+	start, _ := sudoProcessStart(pid)
+	require.NotZero(t, start)
+	for name, register := range map[string]func(*AuthManager){
+		"websh":   func(am *AuthManager) { am.AddPIDSessionMapping(pid, &SessionInfo{SessionID: "sess-1"}) },
+		"command": func(am *AuthManager) { am.AddPIDCommandMapping(pid, "cmd-1", "alice") },
+		"command in its own group": func(am *AuthManager) {
+			am.registerCommandOwner(pid, &SessionInfo{Kind: TrackerKindCommand, CommandID: "cmd-1", groupPath: "/alpamon-command-test"}, func() {})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+
+			register(am)
+
+			require.Contains(t, am.pidToSessionMap, pid)
+			assert.Equal(t, start, am.pidToSessionMap[pid].leaderStart)
+		})
+	}
 }

@@ -59,14 +59,17 @@ type SessionInfo struct {
 	groupPath    string
 	workSession  *workSessionBinding
 	processStart uint64
-	Kind         string
-	SessionID    string
-	CommandID    string
-	Username     string
-	PID          int
-	StartedAt    time.Time
-	PtyClient    *PtyClient
-	Requests     map[string]*SudoRequest
+	// leaderStart is the start time of PID when it was registered, 0 when unknown. Unlike
+	// processStart it is set for every entry and is not part of the sudo decision.
+	leaderStart uint64
+	Kind        string
+	SessionID   string
+	CommandID   string
+	Username    string
+	PID         int
+	StartedAt   time.Time
+	PtyClient   *PtyClient
+	Requests    map[string]*SudoRequest
 }
 
 // effectiveKind returns the Kind of an entry, defaulting to websh when
@@ -1889,15 +1892,7 @@ func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, comman
 		am.mu.Unlock()
 		finishStart()
 	})
-	register := func(pid int) {
-		am.mu.Lock()
-		owner.PID = pid
-		replaced := am.putSessionLocked(pid, owner)
-		am.mu.Unlock()
-		finishStart()
-		am.denyPendingRequests(replaced, "Session replaced")
-		am.enrichSudoOwner(pid, owner, sudoProcessStart)
-	}
+	register := func(pid int) { am.registerCommandOwner(pid, owner, finishStart) }
 	finish := func() {
 		am.mu.Lock()
 		delete(am.commandOwners, group)
@@ -1912,6 +1907,17 @@ func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, comman
 		closeGroup()
 	}
 	return ctx, register, finish
+}
+
+func (am *AuthManager) registerCommandOwner(pid int, owner *SessionInfo, finishStart func()) {
+	leaderStart, _ := sudoProcessStart(pid)
+	am.mu.Lock()
+	owner.leaderStart = leaderStart
+	replaced := am.putSessionLocked(pid, owner)
+	am.mu.Unlock()
+	finishStart()
+	am.denyPendingRequests(replaced, "Session replaced")
+	am.enrichSudoOwner(pid, owner, sudoProcessStart)
 }
 
 func (am *AuthManager) registerStartedCommand(pid int, commandID, username, group string) {
@@ -1929,7 +1935,10 @@ func (am *AuthManager) AddPIDSessionMapping(pid int, session *SessionInfo) {
 		return
 	}
 
+	leaderStart, _ := sudoProcessStart(pid)
+
 	am.mu.Lock()
+	session.leaderStart = leaderStart
 	// Filled in under the lock: re-registering the entry already installed for
 	// this pid writes fields a concurrent lookup is reading.
 	if session.Kind == "" {
@@ -2030,14 +2039,16 @@ func (am *AuthManager) addPIDCommandMapping(pid int, commandID, username, group 
 	if pid <= 0 || commandID == "" {
 		return nil
 	}
+	leaderStart, _ := sudoProcessStart(pid)
 	info := &SessionInfo{
-		groupPath: group,
-		Kind:      TrackerKindCommand,
-		CommandID: commandID,
-		Username:  username,
-		PID:       pid,
-		StartedAt: time.Now(),
-		Requests:  make(map[string]*SudoRequest),
+		groupPath:   group,
+		leaderStart: leaderStart,
+		Kind:        TrackerKindCommand,
+		CommandID:   commandID,
+		Username:    username,
+		PID:         pid,
+		StartedAt:   time.Now(),
+		Requests:    make(map[string]*SudoRequest),
 	}
 	am.mu.Lock()
 	replaced := am.putSessionLocked(pid, info)

@@ -114,7 +114,7 @@ func ancestorPIDs(pid int, parentOf func(int) (int, bool)) []int {
 	return chain
 }
 
-// lookupSessionAncestorLocked resolves a session event to a tracked Alpacon
+// lookupSessionAncestorLocked resolves a sudo request to a tracked Alpacon
 // session by walking the caller's ancestors. It exists because the direct
 // (sid, ppid) pair is not always enough: sudo with use_pty on — the default on
 // current Debian/Ubuntu — forks a monitor that calls setsid() and runs the
@@ -132,6 +132,33 @@ func (am *AuthManager) lookupSessionAncestorLocked(chain []int) (*SessionInfo, b
 	return nil, false
 }
 
+// liveSession returns the first tracked session in pids whose pid was not reused; an unknown start
+// time counts as not reused. It reads process state, so call it without am.mu.
+func (am *AuthManager) liveSession(pids []int) *SessionInfo {
+	for _, pid := range pids {
+		am.mu.RLock()
+		session := am.pidToSessionMap[pid]
+		var registered uint64
+		if session != nil {
+			registered = session.leaderStart
+		}
+		am.mu.RUnlock()
+		if session == nil {
+			continue
+		}
+		if registered == 0 {
+			return session
+		}
+		// An exited leader still counts: its number stays taken while its session has members.
+		if current, _ := sudoProcessStart(pid); current != 0 && current != registered {
+			log.Info().Int("pid", pid).Msg("Ignored a tracked session whose pid belongs to another process now")
+			continue
+		}
+		return session
+	}
+	return nil
+}
+
 // truncateRunes cuts s to at most limit UTF-8 codepoints and reports whether
 // anything was dropped. Cutting on a codepoint boundary keeps the result valid
 // UTF-8 instead of emitting a replacement character mid-sequence.
@@ -147,11 +174,11 @@ func truncateRunes(s string, limit int) (string, bool) {
 }
 
 // resolveSessionEvent decides whether req represents a non-Alpacon
-// session. It reuses the sudo-approval lookup: the caller's session id
+// session. It matches on the sudo-approval keys: the caller's session id
 // (shared by every process in a Websh or Command session) or its direct
-// parent pid resolving to a tracker entry means the session originated
-// from Alpacon — e.g. su executed inside a Websh terminal — and must be
-// suppressed. When neither key matches, the caller's ancestor chain is
+// parent pid resolving to a tracker entry whose pid is not known to be
+// reused means the session originated from Alpacon — e.g. su executed inside
+// a Websh terminal — and must be suppressed. When neither key matches, the caller's ancestor chain is
 // walked as well, which is what catches `sudo su -` under sudo's use_pty.
 // The second return value reports whether to emit.
 //
@@ -161,23 +188,17 @@ func truncateRunes(s string, limit int) (string, bool) {
 // ancestor chain. That is the safe direction (a false alarm, never a
 // missed detection) and it is the documented limit of Phase 1 detection.
 func (am *AuthManager) resolveSessionEvent(req SessionEventRequest) (NonAlpaconAccessEvent, bool) {
-	sid, sidOK := sessionID(req.PID)
-	am.mu.RLock()
-	session, exists := am.lookupSessionLocked(sid, sidOK, req.PPID)
-	am.mu.RUnlock()
-
-	if !exists {
-		// Only now walk the ancestor chain: it reads /proc, so it stays off the
-		// path a direct hit already answers, and it must run outside am.mu
-		// because no I/O may happen under that lock — the PAM producer is
-		// blocked on our ack for the duration.
-		chain := ancestorPIDs(req.PID, parentPID)
-		am.mu.RLock()
-		session, exists = am.lookupSessionAncestorLocked(chain)
-		am.mu.RUnlock()
+	direct := []int{req.PPID}
+	if sid, ok := sessionID(req.PID); ok && sid != req.PPID {
+		direct = []int{sid, req.PPID}
+	}
+	session := am.liveSession(direct)
+	if session == nil {
+		// Walked only on a direct miss: it reads the parent of every ancestor.
+		session = am.liveSession(ancestorPIDs(req.PID, parentPID))
 	}
 
-	if exists {
+	if session != nil {
 		log.Debug().
 			Str("kind", session.effectiveKind()).
 			Str("session_id", session.SessionID).
@@ -257,10 +278,8 @@ func (am *AuthManager) handleSessionEvent(data []byte, unixConn net.Conn) {
 
 	evidence := decodeSessionLoginEvidence(req.Service, data)
 
-	// Resolve (and its suppression Debug log) runs before the flag check on
-	// purpose: it keeps the "why was this suppressed" trace available even
-	// while detect_local_access is off, at the cost of one Getsid syscall and
-	// a map lookup per session. Storing the event stays gated below.
+	// Runs even while detect_local_access is off, so the "why was this suppressed" log stays available.
+	// It costs a few process reads per session; storing the event stays gated below.
 	event, emit := am.resolveSessionEvent(req)
 	event.sessionLoginEvidence = evidence
 
