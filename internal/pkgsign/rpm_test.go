@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,8 +23,13 @@ const (
 
 func TestArmoredKeys_ImportWithRPM(t *testing.T) {
 	rpm := lookTool(t, "rpm", requireRPMEnv)
-	out, err := exec.Command(rpm, "--dbpath", t.TempDir(), "--import", writeBundle(t)).CombinedOutput()
-	assert.NoError(t, err, string(out))
+	db := t.TempDir()
+	out, err := exec.Command(rpm, "--dbpath", db, "--import", writeBundle(t)).CombinedOutput()
+	require.NoError(t, err, string(out))
+	// rpm 4.11 exits with 0 even when it imports only some of the keys.
+	list, err := exec.Command(rpm, "--dbpath", db, "-q", "gpg-pubkey", "--qf", "%{VERSION}\n").Output()
+	require.NoError(t, err)
+	assert.Len(t, strings.Fields(string(list)), 2, "%s", list)
 }
 
 // yum 3 runs this parser when it imports the gpgkey of a repository.

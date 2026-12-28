@@ -135,6 +135,9 @@ func ParseKeyFile(data []byte) (*KeyFile, error) {
 			if err := checkHash(id.SelfSignature.Hash); err != nil {
 				return nil, fmt.Errorf("self-signature: %w", err)
 			}
+			if id.SelfSignature.KeyLifetimeSecs != nil || id.SelfSignature.SigLifetimeSecs != nil {
+				return nil, errors.New("key file holds a key that expires")
+			}
 		}
 		// By modulus: one RSA key under two creation times has two fingerprints.
 		if seen[pub.N.String()] {

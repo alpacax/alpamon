@@ -141,6 +141,9 @@ func TestCommands_EndToEnd(t *testing.T) {
 	export(t, dir, "next", nextID)
 	assert.Equal(t, read(t, path("current.asc")), read(t, path("again.asc")))
 	assert.Equal(t, read(t, path("current.gpg")), read(t, path("again.gpg")))
+	want, err := pkgsigntest.Export(t, pkgsigntest.Current(t)).Armored()
+	require.NoError(t, err)
+	assert.Equal(t, string(want), string(read(t, path("current.asc"))), "every option must reach the key")
 
 	t.Setenv(kmssigner.KeyIDEnv, "") // bundle needs no KMS access
 	out, err := run(t, "bundle", "--current", path("current.asc"), "--next", path("next.gpg"),

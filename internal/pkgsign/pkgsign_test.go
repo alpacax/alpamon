@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -180,12 +181,14 @@ func TestBundle(t *testing.T) {
 
 func TestParseKeyFile_Refuses(t *testing.T) {
 	good := pkgsigntest.Export(t, pkgsigntest.Current(t))
-	var secret, small, otherHash bytes.Buffer
+	var secret, small, otherHash, keyExpires, sigExpires bytes.Buffer
 	require.NoError(t, localEntity(t, pkgsigntest.Next(t), nil).SerializePrivate(&secret, nil))
 	smallKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	require.NoError(t, localEntity(t, smallKey, nil).Serialize(&small))
 	require.NoError(t, localEntity(t, pkgsigntest.Next(t), &packet.Config{DefaultHash: crypto.SHA384}).Serialize(&otherHash))
+	require.NoError(t, localEntity(t, pkgsigntest.Next(t), &packet.Config{KeyLifetimeSecs: math.MaxUint32}).Serialize(&keyExpires))
+	require.NoError(t, localEntity(t, pkgsigntest.Next(t), &packet.Config{SigLifetimeSecs: math.MaxUint32}).Serialize(&sigExpires))
 	ed, err := openpgp.NewEntity("ed", "", "ed@example.invalid", &packet.Config{Algorithm: packet.PubKeyAlgoEdDSA})
 	require.NoError(t, err)
 	ed.Subkeys = nil
@@ -204,17 +207,19 @@ func TestParseKeyFile_Refuses(t *testing.T) {
 		data []byte
 		want string
 	}{
-		"empty":                  {nil, "holds no public key"},
-		"text":                   {[]byte("not a key"), "read public keys"},
-		"EdDSA key":              {notRSA.Bytes(), "not an RSA v4 key"},
-		"small RSA key":          {small.Bytes(), "not 4096 bits"},
-		"SHA-384 self-signature": {otherHash.Bytes(), "unsupported signature hash"},
-		"private key":            {secret.Bytes(), "holds data besides"},
-		"private after public":   {append(binary(t, good), secret.Bytes()...), "holds data besides"},
-		"broken self-signature":  {brokenSelf, "read public keys"},
-		"trailing text":          {append(armoredKeys(t, good), "extra"...), "not a sequence of armored public key blocks"},
-		"two keys in one block":  {oneBlock.Bytes(), "more than one key"},
-		"truncated":              {binary(t, good)[:200], "read public keys"},
+		"empty":                   {nil, "holds no public key"},
+		"text":                    {[]byte("not a key"), "read public keys"},
+		"EdDSA key":               {notRSA.Bytes(), "not an RSA v4 key"},
+		"small RSA key":           {small.Bytes(), "not 4096 bits"},
+		"expiring key":            {keyExpires.Bytes(), "a key that expires"},
+		"expiring self-signature": {sigExpires.Bytes(), "a key that expires"},
+		"SHA-384 self-signature":  {otherHash.Bytes(), "unsupported signature hash"},
+		"private key":             {secret.Bytes(), "holds data besides"},
+		"private after public":    {append(binary(t, good), secret.Bytes()...), "holds data besides"},
+		"broken self-signature":   {brokenSelf, "read public keys"},
+		"trailing text":           {append(armoredKeys(t, good), "extra"...), "not a sequence of armored public key blocks"},
+		"two keys in one block":   {oneBlock.Bytes(), "more than one key"},
+		"truncated":               {binary(t, good)[:200], "read public keys"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := pkgsign.ParseKeyFile(tc.data)
