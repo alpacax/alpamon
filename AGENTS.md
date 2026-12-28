@@ -171,8 +171,9 @@ Commands from the Alpacon console flow through:
 **Package signer (`tools/pkgsign/`)**
 - Release tool, never part of the agent binary. `export-key`, `clearsign` and `detach-sign` sign through AWS KMS (`kmssigner/`); `bundle` joins the current and next public keys without KMS
 - The KMS key comes from `PACKAGE_SIGNING_KEY_ID`, the role and region from the AWS SDK's own variables. Errors print the operation and the AWS error code only, because AWS messages carry ARNs and account IDs
-- An exported key's bytes depend on the RSA key, `--created`, `--user-id` and `--hash`. Never change `--created` for a published key: it changes the fingerprint
-- Tests use a stub client and a local HTTP server; none calls AWS. The `gpgv` tests skip when it is missing, unless `PKGSIGN_REQUIRE_GPGV=1`
+- An exported key's bytes depend on the RSA key, `--created`, `--user-id` and `--hash`. Never change `--created` for a published key: it changes the fingerprint. Record the value next to the definition of the key
+- There is no revocation certificate, and key files that hold one are refused. A key is revoked by shipping clients a key file without it
+- Tests use a stub client and a local HTTP server; none calls AWS. The `gpgv`, `rpm` and yum 3 tests skip when the tool is missing, unless `PKGSIGN_REQUIRE_GPGV`, `PKGSIGN_REQUIRE_RPM` or `PKGSIGN_REQUIRE_YUM` is `1`. The `package-key-import` job runs the last two on the oldest supported rpm distros, which refuse keys that `gpgv` accepts
 
 **WebSocket transport (`pkg/wsclient/`)**
 - Leaf package for modules outside this repo: dial with the `Authorization: id="...", key="..."` header, jittered reconnect backoff, read timeout, reconnect
