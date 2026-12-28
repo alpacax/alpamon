@@ -142,7 +142,8 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	if kept || entry.retry > 0 && isRetryable(statusCode) {
 		now := time.Now()
 		backoff := time.Second << min(entry.attempt, maxBackoffDoublings)
-		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+		// Live output expires, so only a result waits out the Retry-After of every 5xx.
+		if kept || statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
 			backoff = max(backoff, utils.ParseRetryAfter(respHeader.Get("Retry-After"), now, maxRetryAfter))
 		}
 		entry.due = now.Add(backoff)

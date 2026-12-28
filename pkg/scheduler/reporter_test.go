@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -326,13 +327,18 @@ func TestReporter_GivenOutageLongerThanRetryLimit_WhenServerRecovers_ThenResultI
 			newRequestQueue()
 			Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10)
 
+			result, want := getOne(t), time.Second
 			for range failures {
-				reporter.query(t.Context(), getOne(t))
+				before := time.Now()
+				reporter.query(t.Context(), result)
+				after := time.Now()
 				require.Equal(t, 1, queueSize(), "a failing server must not drop the result")
-				wait := time.Until(Rqueue.queue.waiting.entries[0].due)
-				require.LessOrEqual(t, wait, time.Second<<maxBackoffDoublings, "the backoff must stay bounded")
+				result = getOne(t)
+				require.False(t, result.due.Before(before.Add(want)), "the backoff must double: %v", result.due.Sub(before))
+				require.False(t, result.due.After(after.Add(want)), "the backoff must stop at 64 seconds: %v", result.due.Sub(after))
+				want = min(2*want, 64*time.Second)
 			}
-			reporter.query(t.Context(), getOne(t))
+			reporter.query(t.Context(), result)
 
 			assert.EqualValues(t, 1, delivered.Load())
 			assert.Zero(t, queueSize(), "a delivered result must not be sent again")
@@ -340,14 +346,62 @@ func TestReporter_GivenOutageLongerThanRetryLimit_WhenServerRecovers_ThenResultI
 	}
 }
 
+// Any 5xx may carry Retry-After, not only a 503. Live output would expire waiting for it.
+func TestReporter_Given5xxWithRetryAfter_WhenRequeued_ThenOnlyAResultWaitsForIt(t *testing.T) {
+	tests := map[string]struct {
+		status     int
+		retryAfter string
+		keep       bool
+		attempt    int
+		want       time.Duration
+	}{
+		"result, 500":                       {http.StatusInternalServerError, "120", true, 0, 2 * time.Minute},
+		"result, 502 at the cap":            {http.StatusBadGateway, "300", true, 0, maxRetryAfter},
+		"result, 504 past the cap":          {http.StatusGatewayTimeout, "86400", true, 0, maxRetryAfter},
+		"result, malformed value":           {http.StatusBadGateway, "soon", true, 0, time.Second},
+		"result, shorter than the backoff":  {http.StatusBadGateway, "1", true, 2, 4 * time.Second},
+		"live output keeps its own backoff": {http.StatusBadGateway, "300", false, 0, time.Second},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			reporter, _ := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", tt.retryAfter)
+				w.WriteHeader(tt.status)
+			})
+			newRequestQueue()
+			entry := PriorityEntry{
+				method: http.MethodPost, url: "/report", data: &protocol.CommandResponse{},
+				retry: RetryLimit, keep: tt.keep, attempt: tt.attempt,
+			}
+			before := time.Now()
+
+			reporter.query(t.Context(), entry)
+
+			after := time.Now()
+			due := getOne(t).due
+			assert.False(t, due.Before(before.Add(tt.want)), "retried too early: %v", due.Sub(before))
+			assert.False(t, due.After(after.Add(tt.want)), "retried too late: %v", due.Sub(after))
+		})
+	}
+}
+
+type unreachable struct{ dials int }
+
+func (u *unreachable) RoundTrip(*http.Request) (*http.Response, error) {
+	u.dials++
+	return nil, syscall.ECONNREFUSED
+}
+
 func TestReporter_GivenUnreachableServer_WhenResultIsSent_ThenItKeepsItsRetries(t *testing.T) {
 	reporter, _ := newTestReporter(t, func(http.ResponseWriter, *http.Request) {})
-	reporter.session.BaseURL = "http://127.0.0.1:1"
+	transport := &unreachable{}
+	reporter.session.Client = &http.Client{Transport: transport}
 	newRequestQueue()
 	Rqueue.PostResult("/fin", &protocol.CommandResponse{}, 10)
 
 	reporter.query(t.Context(), getOne(t))
 
+	require.Equal(t, 1, transport.dials, "the request must reach the transport")
 	assert.Equal(t, RetryLimit, getOne(t).retry)
 }
 
