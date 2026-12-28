@@ -19,6 +19,7 @@ type recentCommand struct {
 	id        string
 	cancelled bool
 	effective bool
+	survivors bool // a cancelled run left processes that may still run
 	expires   time.Time
 }
 
@@ -46,12 +47,13 @@ func (c *commandCancellations) remember(id string, cancelled bool, now time.Time
 	if c.recent == nil {
 		c.recent = make(map[string]*list.Element)
 	}
-	effective := false
+	entry := recentCommand{id: id}
 	if e := c.recent[id]; e != nil {
-		effective = e.Value.(recentCommand).effective
+		entry = e.Value.(recentCommand)
 		c.order.Remove(e)
 	}
-	c.recent[id] = c.order.PushBack(recentCommand{id: id, cancelled: cancelled, effective: effective, expires: now.Add(cancelledCommandTTL)})
+	entry.cancelled, entry.expires = cancelled, now.Add(cancelledCommandTTL)
+	c.recent[id] = c.order.PushBack(entry)
 	c.prune(now)
 }
 
@@ -80,6 +82,15 @@ func (c *commandCancellations) wasCancelled(id string) bool {
 	c.prune(time.Now())
 	e := c.recent[id]
 	return e != nil && e.Value.(recentCommand).cancelled
+}
+
+// mayStillRun reports whether a delivery of id is active or left survivors when
+// it was cancelled. A duplicate would report none, so it must not report then.
+func (c *commandCancellations) mayStillRun(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.recent[id]
+	return len(c.active[id]) > 0 || e != nil && e.Value.(recentCommand).survivors
 }
 
 func (c *commandCancellations) cancel(id string) {
@@ -113,24 +124,26 @@ func (c *commandCancellations) unregister(id string, state *commandcancel.State,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cancelled, survivors := state.Finish()
-	if cancelled {
+	effective := state.Effective()
+	if effective {
 		if e := c.recent[id]; e != nil {
 			entry := e.Value.(recentCommand)
 			entry.effective = true
+			entry.survivors = entry.survivors || len(survivors) > 0
 			e.Value = entry
 		}
 	}
 	delete(c.active[id], state)
 	if len(c.active[id]) == 0 {
 		delete(c.active, id)
-		if finished && !cancelled {
+		if finished && !effective {
 			if e := c.recent[id]; e != nil && !e.Value.(recentCommand).effective {
 				delete(c.recent, id)
 				c.order.Remove(e)
 			}
 		}
 	}
-	if finished && id != "" && len(id) <= 128 && !cancelled {
+	if finished && id != "" && len(id) <= 128 && !effective {
 		if c.finished == nil {
 			c.finished = make(map[string]*list.Element)
 		}

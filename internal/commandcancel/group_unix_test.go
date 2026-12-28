@@ -68,6 +68,26 @@ func TestTerminationPollsEvery50Milliseconds(t *testing.T) {
 	})
 }
 
+func TestTerminationListsAgainAfterAFailedList(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		killed := false
+		var afterKill int
+		survivors, err := terminate(func(sig syscall.Signal) error { killed = sig == syscall.SIGKILL; return nil }, func() ([]int, error) {
+			if !killed {
+				return []int{42}, nil
+			}
+			afterKill++
+			if afterKill == 1 {
+				return nil, syscall.EMFILE
+			}
+			return nil, nil
+		}, time.Second)
+		require.NoError(t, err)
+		assert.Empty(t, survivors)
+		assert.Equal(t, 2, afterKill)
+	})
+}
+
 func TestSignalSessionGroupsSignalsOnlyHeldIdentities(t *testing.T) {
 	for _, id := range []int{-1, 0, 1} {
 		groups, err := SignalSessionGroups(id, syscall.SIGCONT)

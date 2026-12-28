@@ -608,7 +608,7 @@ func (pc *PtyClient) closeSession() {
 		if pc.cmd.SysProcAttr != nil && pc.cmd.SysProcAttr.Setsid {
 			if remote {
 				survivors, signalled, err := commandcancel.TerminateSession(pc.cmd.Process.Pid, commandcancel.GracePeriod)
-				pc.cancelState.AddSurvivors(survivors)
+				pc.cancelState.RecordTermination(survivors, err)
 				if signalled {
 					pc.cancelState.Observe()
 				}
