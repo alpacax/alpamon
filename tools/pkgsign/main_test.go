@@ -250,6 +250,16 @@ func TestCommands_RefuseToOverwriteInputs(t *testing.T) {
 	}
 }
 
+// A release script that runs pkgsign with an empty variable must fail.
+func TestCommands_RefuseNoSubcommand(t *testing.T) {
+	_, err := run(t)
+	assert.ErrorContains(t, err, "a subcommand is required")
+	_, err = run(t, "")
+	assert.ErrorContains(t, err, "unknown command")
+	_, err = run(t, "sign")
+	assert.ErrorContains(t, err, "unknown command")
+}
+
 func TestCommands_RefuseBadValues(t *testing.T) {
 	_, err := run(t, "clearsign", "--hash", "md5", "--keys", "k", "--in", "i", "--out", "o")
 	assert.ErrorContains(t, err, "--hash must be")

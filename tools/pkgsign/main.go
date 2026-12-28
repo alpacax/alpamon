@@ -78,8 +78,12 @@ func main() {
 
 func newCommand() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "pkgsign",
-		Short:         "Sign package metadata with a KMS-held key",
+		Use:   "pkgsign",
+		Short: "Sign package metadata with a KMS-held key",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			return errors.New("a subcommand is required, see --help")
+		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

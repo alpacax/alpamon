@@ -18,6 +18,8 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 )
 
+const keyBits = 4096
+
 // userIDRe is the "Name <email>" form. OpenPGP implementations refuse the
 // parentheses and angle brackets inside either part.
 var userIDRe = regexp.MustCompile(`^[^()<>\x00-\x1f\x7f]*[^()<>\x00-\x20\x7f] <[^()<>\x00-\x20\x7f]+>$`)
@@ -79,7 +81,12 @@ func ExportKey(signer crypto.Signer, opts KeyOptions) (*KeyFile, error) {
 		FlagCertify:       true,
 		FlagSign:          true,
 	}
-	err := self.SignUserId(uid.Id, &priv.PublicKey, priv, signConfig(opts.Hash, created))
+	config := signConfig(opts.Hash, created)
+	// yum 3 (Amazon Linux 2) and rpm 4.14 (openSUSE Leap 15.4) refuse a key that
+	// marks these two as critical.
+	config.InsecureGenerateNonCriticalSignatureCreationTime = true
+	config.InsecureGenerateNonCriticalKeyFlags = true
+	err := self.SignUserId(uid.Id, &priv.PublicKey, priv, config)
 	if err := checked.result(err); err != nil {
 		return nil, fmt.Errorf("sign user ID: %w", err)
 	}
@@ -118,8 +125,16 @@ func ParseKeyFile(data []byte) (*KeyFile, error) {
 		if !ok || e.PrimaryKey.Version != 4 {
 			return nil, errors.New("key file holds a key that is not an RSA v4 key")
 		}
+		if pub.N.BitLen() != keyBits {
+			return nil, fmt.Errorf("key file holds an RSA key that is not %d bits", keyBits)
+		}
 		if !exportedShape(e) {
 			return nil, errors.New("key file holds a key with more than a primary key, one user ID and one self-signature")
+		}
+		for _, id := range e.Identities {
+			if err := checkHash(id.SelfSignature.Hash); err != nil {
+				return nil, fmt.Errorf("self-signature: %w", err)
+			}
 		}
 		// By modulus: one RSA key under two creation times has two fingerprints.
 		if seen[pub.N.String()] {

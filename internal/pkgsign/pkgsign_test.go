@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"io"
 	"strings"
@@ -90,6 +91,35 @@ func TestExportKey_Contents(t *testing.T) {
 		assert.True(t, self.CreationTime.Equal(pkgsigntest.Created), "the current time would change the bytes on every run")
 		assert.Nil(t, self.KeyLifetimeSecs, "the key must not expire")
 		assert.Empty(t, self.Notations)
+		for _, p := range criticalSubpackets(t, k) {
+			t.Errorf("subpacket type %d is critical, and an old yum or rpm refuses the key", p)
+		}
+	}
+}
+
+// criticalSubpackets returns the types of the subpackets that the
+// self-signature of k's first key marks as critical.
+func criticalSubpackets(t *testing.T, k *pkgsign.KeyFile) []byte {
+	t.Helper()
+	r := packet.NewOpaqueReader(bytes.NewReader(binary(t, k)))
+	for {
+		p, err := r.Next()
+		require.NoError(t, err)
+		if p.Tag != 2 { // signature
+			continue
+		}
+		// Version, type, two algorithms, then the length of the hashed area.
+		area := p.Contents[6 : 6+int(p.Contents[4])<<8+int(p.Contents[5])]
+		subpackets, err := packet.OpaqueSubpackets(area)
+		require.NoError(t, err)
+		require.NotEmpty(t, subpackets)
+		var critical []byte
+		for _, s := range subpackets {
+			if s.SubType&0x80 != 0 {
+				critical = append(critical, s.SubType&0x7f)
+			}
+		}
+		return critical
 	}
 }
 
@@ -150,11 +180,12 @@ func TestBundle(t *testing.T) {
 
 func TestParseKeyFile_Refuses(t *testing.T) {
 	good := pkgsigntest.Export(t, pkgsigntest.Current(t))
-	private, err := openpgp.NewEntity("private", "", "p@example.invalid", &packet.Config{Algorithm: packet.PubKeyAlgoRSA, RSABits: 2048})
+	var secret, small, otherHash bytes.Buffer
+	require.NoError(t, localEntity(t, pkgsigntest.Next(t), nil).SerializePrivate(&secret, nil))
+	smallKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	private.Subkeys = nil // or the key would be refused for its subkey
-	var secret bytes.Buffer
-	require.NoError(t, private.SerializePrivate(&secret, nil))
+	require.NoError(t, localEntity(t, smallKey, nil).Serialize(&small))
+	require.NoError(t, localEntity(t, pkgsigntest.Next(t), &packet.Config{DefaultHash: crypto.SHA384}).Serialize(&otherHash))
 	ed, err := openpgp.NewEntity("ed", "", "ed@example.invalid", &packet.Config{Algorithm: packet.PubKeyAlgoEdDSA})
 	require.NoError(t, err)
 	ed.Subkeys = nil
@@ -173,15 +204,17 @@ func TestParseKeyFile_Refuses(t *testing.T) {
 		data []byte
 		want string
 	}{
-		"empty":                 {nil, "holds no public key"},
-		"text":                  {[]byte("not a key"), "read public keys"},
-		"EdDSA key":             {notRSA.Bytes(), "not an RSA v4 key"},
-		"private key":           {secret.Bytes(), "holds data besides"},
-		"private after public":  {append(binary(t, good), secret.Bytes()...), "holds data besides"},
-		"broken self-signature": {brokenSelf, "read public keys"},
-		"trailing text":         {append(armoredKeys(t, good), "extra"...), "not a sequence of armored public key blocks"},
-		"two keys in one block": {oneBlock.Bytes(), "more than one key"},
-		"truncated":             {binary(t, good)[:200], "read public keys"},
+		"empty":                  {nil, "holds no public key"},
+		"text":                   {[]byte("not a key"), "read public keys"},
+		"EdDSA key":              {notRSA.Bytes(), "not an RSA v4 key"},
+		"small RSA key":          {small.Bytes(), "not 4096 bits"},
+		"SHA-384 self-signature": {otherHash.Bytes(), "unsupported signature hash"},
+		"private key":            {secret.Bytes(), "holds data besides"},
+		"private after public":   {append(binary(t, good), secret.Bytes()...), "holds data besides"},
+		"broken self-signature":  {brokenSelf, "read public keys"},
+		"trailing text":          {append(armoredKeys(t, good), "extra"...), "not a sequence of armored public key blocks"},
+		"two keys in one block":  {oneBlock.Bytes(), "more than one key"},
+		"truncated":              {binary(t, good)[:200], "read public keys"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := pkgsign.ParseKeyFile(tc.data)
@@ -190,17 +223,22 @@ func TestParseKeyFile_Refuses(t *testing.T) {
 	}
 }
 
+// localEntity makes a key with go-crypto alone, so it can hold what ExportKey
+// never writes.
+func localEntity(t *testing.T, key crypto.Signer, config *packet.Config) *openpgp.Entity {
+	t.Helper()
+	priv := packet.NewRSAPrivateKey(pkgsigntest.Created, key.(*rsa.PrivateKey))
+	e := &openpgp.Entity{PrimaryKey: &priv.PublicKey, PrivateKey: priv, Identities: map[string]*openpgp.Identity{}}
+	require.NoError(t, e.AddUserId("extra", "", "extra@example.invalid", config))
+	return e
+}
+
 // A subkey is the dangerous case: a software key bound to the KMS key would be
 // trusted by clients while only the primary fingerprints are shown.
 func TestParseKeyFile_RefusesExtraPackets(t *testing.T) {
 	config := &packet.Config{Algorithm: packet.PubKeyAlgoRSA, RSABits: 2048}
-	newKey := func() *openpgp.Entity {
-		e, err := openpgp.NewEntity("extra", "", "extra@example.invalid", config)
-		require.NoError(t, err)
-		e.Subkeys = nil // NewEntity adds an encryption subkey
-		return e
-	}
-	certifier := newKey()
+	newKey := func() *openpgp.Entity { return localEntity(t, pkgsigntest.Current(t), config) }
+	certifier := localEntity(t, pkgsigntest.Next(t), config)
 	for name, add := range map[string]func(*openpgp.Entity) error{
 		"signing subkey":    func(e *openpgp.Entity) error { return e.AddSigningSubkey(config) },
 		"encryption subkey": func(e *openpgp.Entity) error { return e.AddEncryptionSubkey(config) },
