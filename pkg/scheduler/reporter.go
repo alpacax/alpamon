@@ -23,6 +23,8 @@ const (
 	maxRetryAfter = 5 * time.Minute
 	// maxBackoffDoublings caps the exponential backoff at 64 seconds; a longer Retry-After still wins.
 	maxBackoffDoublings = 6
+	// allRetries is how long the backoffs of RetryLimit retries take together.
+	allRetries = (1<<RetryLimit - 1) * time.Second
 	// panicPause is how long a reporter waits after a panic before it takes the next entry.
 	panicPause = time.Second
 )
@@ -145,12 +147,18 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	if kept || entry.retry > 0 && isRetryable(statusCode) {
 		now := time.Now()
 		backoff := time.Second << min(entry.attempt, maxBackoffDoublings)
-		// Live output expires, so only a result waits out the Retry-After of every 5xx.
-		if kept || statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
-			backoff = max(backoff, utils.ParseRetryAfter(respHeader.Get("Retry-After"), now, maxRetryAfter))
-		}
-		entry.due = now.Add(backoff)
+		wait := max(backoff, utils.ParseRetryAfter(respHeader.Get("Retry-After"), now, maxRetryAfter))
 		entry.attempt++
+		entry.outlived = entry.attempt > RetryLimit || entry.extra >= allRetries
+		// Live output expires, so only a result waits out the Retry-After of every 5xx.
+		if statusCode != http.StatusTooManyRequests && statusCode != http.StatusServiceUnavailable {
+			if kept {
+				entry.extra += wait - backoff
+			} else {
+				wait = backoff
+			}
+		}
+		entry.due = now.Add(wait)
 		if !kept {
 			entry.retry--
 		}
