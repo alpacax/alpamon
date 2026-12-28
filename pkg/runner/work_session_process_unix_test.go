@@ -431,6 +431,39 @@ func TestStopAndResumeReportUnsupportedWhereSignalsCannotBeHeld(t *testing.T) {
 	assert.Empty(t, liveMembers(t, owned.Process.Pid))
 }
 
+func TestProcessStateReportsAnExitedProcessAsGone(t *testing.T) {
+	cmd := exec.Command("true")
+	require.NoError(t, cmd.Run())
+
+	_, err := processState(cmd.Process.Pid)
+
+	require.Error(t, err)
+	assert.True(t, processGone(err), "an exited process is gone, not unreadable: %v", err)
+}
+
+func TestEndConfirmsWhenTheLeaderExitsWhileItsStateIsRead(t *testing.T) {
+	leader := startSession(t, "sleep", "60")
+	sid := leader.Process.Pid
+	session := OwnedSession{Kind: ownedKindCommand, CommandID: "cmd-1", SID: sid, StartedAt: processStartedAt(sid)}
+	t.Cleanup(func() { unpinSession(session) })
+	control := newProcessControl(nil).(*groupProcessControl)
+	exited := false
+	control.readState = func(pid int) (procState, error) {
+		if !exited {
+			exited = true
+			require.NoError(t, leader.Process.Kill())
+			require.Eventually(t, func() bool { return syscall.Kill(sid, 0) == syscall.ESRCH }, 5*time.Second, time.Millisecond, "the leader is reaped")
+		}
+		return processState(pid)
+	}
+
+	effect, err := control.End(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+
+	assert.True(t, exited, "End read the leader's state")
+	assert.Equal(t, controlResultConfirmed, processResult(err), "End failed: %v", err)
+	assert.Empty(t, effect.Survivors)
+}
+
 func TestEndWithoutPidfdSignalsOnlyTheGroupOfAHeldLeader(t *testing.T) {
 	if commandcancel.PinnedSignalsHeld() {
 		t.Skip("this host signals each process through a pidfd")
