@@ -165,7 +165,7 @@ Commands from the Alpacon console flow through:
 - `protocol/`: Command and message protocol definitions
 - `fileinstall/`: The `alpamon install-file` subcommand, which replaces one file with the content of another after checking its SHA-256. `cmd/alpamon/main.go` runs it before any agent setup, so keep it free of configuration, logging and network
 - `pool/`: Worker pool for concurrent task execution
-- `safego/`: `Go` and `Recover` log a goroutine's panic and run a cleanup instead of ending the agent, and `Describe` names a panic value without printing data it may carry. A `pkg/runner` goroutine that runs agent code starts with `safego.Go`, or defers `safego.Recover` as its function's first defer; one that only waits on the standard library (`cmd.Wait`, `wg.Wait`, a channel `select`) needs neither
+- `safego/`: `Go` and `Recover` log a goroutine's panic and run a cleanup instead of ending the agent, and `Describe` names a panic value without printing data it may carry. A `pkg/runner` goroutine that runs agent code starts with `safego.Go`, or defers `safego.Recover` as its function's first defer; one that only waits on the standard library (`cmd.Wait`, `wg.Wait`, a channel `select`) needs neither. Elsewhere, long-lived workers (pool, reporters, metric checks and sends, plugin config updates) guard each unit of work with `safego.Recover`, so one failure costs that unit and not the worker
 
 **WebSocket transport (`pkg/wsclient/`)**
 - Leaf package for modules outside this repo: dial with the `Authorization: id="...", key="..."` header, jittered reconnect backoff, read timeout, reconnect
