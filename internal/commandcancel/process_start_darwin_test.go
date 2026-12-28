@@ -1,8 +1,7 @@
-//go:build !linux && !windows
-
 package commandcancel
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -21,7 +20,7 @@ func reapedPID(t *testing.T) int {
 }
 
 func TestStartTimeReportsAProcessThatExitsAfterTheExistenceCheckAsGone(t *testing.T) {
-	// The handle NewProcess returned for a process that has since been reaped.
+	// Stands in for a handle NewProcess returned just before the process was reaped.
 	opened := &process.Process{Pid: int32(reapedPID(t))}
 
 	_, err := createTime(opened)
@@ -38,7 +37,7 @@ func TestLookupErrorNeedsAConfirmedExit(t *testing.T) {
 		err  error
 		want error
 	}{
-		{"exited process", exited, syscall.EIO, syscall.ESRCH},
+		{"exited process", exited, syscall.EIO, errors.Join(syscall.EIO, syscall.ESRCH)},
 		{"live process that cannot be read", os.Getpid(), syscall.EIO, syscall.EIO},
 		{"another failure for an exited process", exited, syscall.EACCES, syscall.EACCES},
 	} {

@@ -442,17 +442,25 @@ func TestProcessStateReportsAnExitedProcessAsGone(t *testing.T) {
 }
 
 func TestEndConfirmsWhenTheLeaderExitsWhileItsStateIsRead(t *testing.T) {
-	leader := startSession(t, "sleep", "60")
+	leader := exec.Command("sleep", "60")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	require.NoError(t, leader.Start())
+	exited := false
+	t.Cleanup(func() {
+		if !exited {
+			_ = leader.Process.Kill()
+			_ = leader.Wait()
+		}
+	})
 	sid := leader.Process.Pid
 	session := OwnedSession{Kind: ownedKindCommand, CommandID: "cmd-1", SID: sid, StartedAt: processStartedAt(sid)}
 	t.Cleanup(func() { unpinSession(session) })
 	control := newProcessControl(nil).(*groupProcessControl)
-	exited := false
 	control.readState = func(pid int) (procState, error) {
 		if !exited {
 			exited = true
-			require.NoError(t, leader.Process.Kill())
-			require.Eventually(t, func() bool { return syscall.Kill(sid, 0) == syscall.ESRCH }, 5*time.Second, time.Millisecond, "the leader is reaped")
+			_ = leader.Process.Kill()
+			_ = leader.Wait()
 		}
 		return processState(pid)
 	}

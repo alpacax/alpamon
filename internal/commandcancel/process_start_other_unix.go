@@ -27,14 +27,14 @@ func createTime(p *process.Process) (int64, error) {
 	return started, nil
 }
 
-// LookupError turns the EIO a process table lookup reports for a missing pid
-// into ESRCH if getsid confirms the exit. Any other failure is returned as is.
+// LookupError adds ESRCH to the EIO a process table lookup reports for a missing
+// pid if getsid confirms the exit. Any other failure is returned as is.
 func LookupError(pid int, err error) error {
 	if !errors.Is(err, syscall.EIO) {
 		return err
 	}
 	if _, sidErr := unix.Getsid(pid); errors.Is(sidErr, syscall.ESRCH) {
-		return syscall.ESRCH
+		return errors.Join(err, syscall.ESRCH)
 	}
 	return err
 }
