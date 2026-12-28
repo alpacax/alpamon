@@ -309,6 +309,25 @@ func TestEndTerminatesVerifiedMembersOfAPartialScan(t *testing.T) {
 	assert.Equal(t, controlResultFailed, processResult(err))
 }
 
+func TestEndStaysUnconfirmedWhileARecordedProcessCannotBeRead(t *testing.T) {
+	session := OwnedSession{SID: 900037, StartedAt: 100, CommandID: "finished"}
+	sessionPins.mu.Lock()
+	sessionPins.m[keyOf(session)] = &sessionPin{members: map[int]int64{session.SID: session.StartedAt}}
+	sessionPins.mu.Unlock()
+	t.Cleanup(func() { unpinSession(session) })
+	control := newProcessControl(nil).(*groupProcessControl)
+	control.table = sessionProcessTable{
+		members: func(int) ([]int, error) { return nil, nil },
+		started: func(int) (int64, error) { return 0, syscall.EIO },
+		sid:     func(pid int) (int, error) { return pid, nil },
+	}
+
+	_, err := control.End(wsID, OwnedWork{Sessions: []OwnedSession{session}})
+
+	assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+	assert.Equal(t, controlResultFailed, processResult(err))
+}
+
 func TestStopSuspendsVerifiedMembersOfAPartialScan(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		session := OwnedSession{SID: 900023, StartedAt: 100, CommandID: "command"}
