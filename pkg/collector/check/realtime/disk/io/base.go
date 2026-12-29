@@ -10,8 +10,9 @@ func NewCheck(args *base.CheckArgs) base.CheckStrategy {
 	switch args.Type {
 	case base.DiskIOCollector:
 		check = &CollectCheck{
-			BaseCheck:  base.NewBaseCheck(args),
-			lastMetric: make(map[string]disk.IOCountersStat),
+			BaseCheck:    base.NewBaseCheck(args),
+			lastMetric:   make(map[string]disk.IOCountersStat),
+			readCounters: disk.IOCounters,
 		}
 	case base.DiskIO:
 		check = &SendCheck{

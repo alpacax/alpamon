@@ -140,11 +140,11 @@ func TestCalculateRates(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			lastNet := net.IOCountersStat{
 				BytesRecv: tt.lastIn, BytesSent: tt.lastOut,
-				PacketsRecv: tt.lastIn, PacketsSent: tt.lastOut,
+				PacketsRecv: 10 * tt.lastIn, PacketsSent: 10 * tt.lastOut,
 			}
 			currentNet := net.IOCountersStat{
 				BytesRecv: tt.in, BytesSent: tt.out,
-				PacketsRecv: tt.in, PacketsSent: tt.out,
+				PacketsRecv: 10 * tt.in, PacketsSent: 10 * tt.out,
 			}
 
 			inputBps, outputBps := CalculateNetworkBps(currentNet, lastNet, interval)
@@ -152,8 +152,8 @@ func TestCalculateRates(t *testing.T) {
 			assert.Equal(t, tt.wantOut*8, outputBps, "output bits per second")
 
 			inputPps, outputPps := CalculateNetworkPps(currentNet, lastNet, interval)
-			assert.Equal(t, tt.wantIn, inputPps, "input packets per second")
-			assert.Equal(t, tt.wantOut, outputPps, "output packets per second")
+			assert.Equal(t, tt.wantIn*10, inputPps, "input packets per second")
+			assert.Equal(t, tt.wantOut*10, outputPps, "output packets per second")
 
 			readBps, writeBps := CalculateDiskIOBps(
 				disk.IOCountersStat{ReadBytes: tt.in, WriteBytes: tt.out},

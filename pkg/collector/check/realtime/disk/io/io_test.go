@@ -2,6 +2,7 @@ package diskio
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"os"
 	"testing"
@@ -128,12 +129,12 @@ func TestParseDiskIOReportsEachDiskOnce(t *testing.T) {
 	}{
 		{
 			name:  "scsi disk with partitions",
-			rates: map[string]uint64{"sda": 1000, "sda1": 700, "sda2": 300},
+			rates: map[string]uint64{"sda": 1000, "sda1": 600, "sda2": 300},
 			want:  map[string]float64{"sda": 1000},
 		},
 		{
 			name:  "nvme disk with partitions",
-			rates: map[string]uint64{"nvme0n1": 1000, "nvme0n1p1": 700, "nvme0n1p2": 300},
+			rates: map[string]uint64{"nvme0n1": 1000, "nvme0n1p1": 600, "nvme0n1p2": 300},
 			want:  map[string]float64{"nvme0n1": 1000},
 		},
 		{
@@ -181,6 +182,22 @@ func TestParseDiskIODropsTheSampleOfAMissingDevice(t *testing.T) {
 	check.parseDiskIO(map[string]disk.IOCountersStat{"sdb": {ReadBytes: 1000}})
 
 	data := check.parseDiskIO(map[string]disk.IOCountersStat{"sda": {ReadBytes: 34000}})
+	require.Len(t, data, 1)
+	assert.Zero(t, *data[0].ReadBps)
+}
+
+// A failed collection leaves a gap, so the next sample has nothing to compare with.
+func TestCollectDiskIODropsTheLastSampleOnFailure(t *testing.T) {
+	check := newDiskIOCollector()
+	check.parseDiskIO(map[string]disk.IOCountersStat{"sda": {ReadBytes: 1000}})
+
+	readErr := errors.New("read failed")
+	check.readCounters = func(...string) (map[string]disk.IOCountersStat, error) {
+		return nil, readErr
+	}
+	require.ErrorIs(t, check.Execute(t.Context()), readErr)
+
+	data := check.parseDiskIO(map[string]disk.IOCountersStat{"sda": {ReadBytes: 3000}})
 	require.Len(t, data, 1)
 	assert.Zero(t, *data[0].ReadBps)
 }

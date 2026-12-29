@@ -12,7 +12,8 @@ import (
 
 type CollectCheck struct {
 	base.BaseCheck
-	lastMetric map[string]disk.IOCountersStat
+	lastMetric   map[string]disk.IOCountersStat
+	readCounters func(names ...string) (map[string]disk.IOCountersStat, error)
 }
 
 func (c *CollectCheck) Execute(ctx context.Context) error {
@@ -31,6 +32,7 @@ func (c *CollectCheck) Execute(ctx context.Context) error {
 func (c *CollectCheck) collectAndSaveDiskIO(ctx context.Context) error {
 	ioCounters, err := c.collectDiskIO()
 	if err != nil {
+		c.lastMetric = nil // the next sample would span the missed interval
 		return err
 	}
 
@@ -89,7 +91,7 @@ func (c *CollectCheck) parseDiskIO(ioCounters map[string]disk.IOCountersStat) []
 }
 
 func (c *CollectCheck) collectDiskIO() (map[string]disk.IOCountersStat, error) {
-	ioCounters, err := disk.IOCounters()
+	ioCounters, err := c.readCounters()
 	if err != nil {
 		return nil, err
 	}
