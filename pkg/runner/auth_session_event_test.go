@@ -561,28 +561,6 @@ func TestResolveSessionEvent_GivenTrackedPID_WhenResolved_ThenOnlyAReusedPIDEmit
 	}
 }
 
-func TestTrackedSession_GivenLivePID_WhenRegistered_ThenLeaderStartIsRecorded(t *testing.T) {
-	pid := os.Getpid()
-	start, _ := sudoProcessStart(pid)
-	require.NotZero(t, start)
-	for name, register := range map[string]func(*AuthManager){
-		"websh":   func(am *AuthManager) { am.AddPIDSessionMapping(pid, &SessionInfo{SessionID: "sess-1"}) },
-		"command": func(am *AuthManager) { am.AddPIDCommandMapping(pid, "cmd-1", "alice") },
-		"command in its own group": func(am *AuthManager) {
-			am.registerCommandOwner(pid, &SessionInfo{Kind: TrackerKindCommand, CommandID: "cmd-1", groupPath: "/alpamon-command-test"}, func() {})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			am := newTestAuthManager()
-
-			register(am)
-
-			require.Contains(t, am.pidToSessionMap, pid)
-			assert.Equal(t, start, am.pidToSessionMap[pid].leaderStart)
-		})
-	}
-}
-
 func TestTrackedSession_GivenReusedParent_WhenItExitsBeforeTheAncestorWalk_ThenItsEntryStaysRejected(t *testing.T) {
 	const parent, grandparent = 100, 200
 	live := &SessionInfo{SessionID: "live", leaderStart: 7}
@@ -597,9 +575,7 @@ func TestTrackedSession_GivenReusedParent_WhenItExitsBeforeTheAncestorWalk_ThenI
 		t.Run(name, func(t *testing.T) {
 			am := newTestAuthManager()
 			am.pidToSessionMap[parent] = &SessionInfo{SessionID: "stale", leaderStart: 1}
-			if tt.grandparent != nil {
-				am.pidToSessionMap[grandparent] = tt.grandparent
-			}
+			am.pidToSessionMap[grandparent] = tt.grandparent
 			starts := map[int]uint64{parent: 2, grandparent: 7}
 			startOf := func(pid int) (uint64, bool) { return starts[pid], starts[pid] == 0 }
 			ancestors := func() []int {

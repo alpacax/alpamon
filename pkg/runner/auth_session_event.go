@@ -191,8 +191,9 @@ func truncateRunes(s string, limit int) (string, bool) {
 // (shared by every process in a Websh or Command session) or its direct
 // parent pid resolving to a tracker entry whose pid is not known to be
 // reused means the session originated from Alpacon — e.g. su executed inside
-// a Websh terminal — and must be suppressed. When neither key matches, the caller's ancestor chain is
-// walked as well, which is what catches `sudo su -` under sudo's use_pty.
+// a Websh terminal — and must be suppressed. When neither key matches, the
+// caller's ancestor chain is walked as well, which is what catches `sudo su -`
+// under sudo's use_pty.
 // The second return value reports whether to emit.
 //
 // A process that deliberately detaches from its Alpacon parent still

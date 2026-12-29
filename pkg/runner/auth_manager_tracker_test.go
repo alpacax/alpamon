@@ -601,3 +601,25 @@ func TestSudoFindsReleaseOwnerPublishedDuringGroupWait(t *testing.T) {
 		assert.Same(t, owner, <-result)
 	})
 }
+
+func TestPIDMapping_GivenLivePID_WhenRegistered_ThenLeaderStartIsRecorded(t *testing.T) {
+	pid := os.Getpid()
+	start, _ := sudoProcessStart(pid)
+	require.NotZero(t, start)
+	for name, register := range map[string]func(*AuthManager){
+		"websh":   func(am *AuthManager) { am.AddPIDSessionMapping(pid, &SessionInfo{SessionID: "sess-1"}) },
+		"command": func(am *AuthManager) { am.AddPIDCommandMapping(pid, "cmd-1", "alice") },
+		"command in its own group": func(am *AuthManager) {
+			am.registerCommandOwner(pid, &SessionInfo{Kind: TrackerKindCommand, CommandID: "cmd-1", groupPath: "/alpamon-command-test"}, func() {})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+
+			register(am)
+
+			require.Contains(t, am.pidToSessionMap, pid)
+			assert.Equal(t, start, am.pidToSessionMap[pid].leaderStart)
+		})
+	}
+}
