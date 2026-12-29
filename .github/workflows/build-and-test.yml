@@ -243,6 +243,44 @@ jobs:
           go mod edit -require=github.com/alpacax/alpamon/v2@v2.0.0 -replace=github.com/alpacax/alpamon/v2="$GITHUB_WORKSPACE"
           go mod tidy
 
+  # Old rpm and yum versions parse keys with code of their own and refuse some
+  # that gpgv accepts. These images cannot run the Go toolchain steps of the
+  # matrix below, so they get a static test binary.
+  package-key-import:
+    name: Import the package key (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: amazonlinux-2
+            image: amazonlinux:2@sha256:bd5f27d2bb8c3d27812a04d138e17721ab2d1bc714472d00afbb3658ca3346ee
+            require-yum: "1"
+          - name: opensuse-leap-15.4
+            image: opensuse/leap:15.4@sha256:6b5d2aaf5dd15233269c9dc0de9a9e1c9585e46cdf9aaaaaeac1acb3091a3a74
+            require-yum: "0"
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # The same reason as leaf-guard: do not claim the shared cache key.
+          cache: false
+
+      - name: Import the key with the distro's rpm and yum
+        env:
+          IMAGE: ${{ matrix.image }}
+          PKGSIGN_REQUIRE_RPM: "1"
+          PKGSIGN_REQUIRE_YUM: ${{ matrix.require-yum }}
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/pkgsign.test" ./internal/pkgsign
+          docker run --rm --network none -e PKGSIGN_REQUIRE_RPM -e PKGSIGN_REQUIRE_YUM \
+            -v "$RUNNER_TEMP/pkgsign.test:/pkgsign.test:ro" "$IMAGE" \
+            /pkgsign.test -test.v -test.run '^TestArmoredKeys_'
+
   # The suite below runs without the race detector on every platform, so the
   # state these packages share between goroutines goes unchecked there.
   # pkg/wsclient hands one connection to a read loop, to callers writing from
@@ -385,14 +423,14 @@ jobs:
         if: matrix.pkg_manager == 'apt-get'
         run: |
           apt-get update -o Acquire::Retries=3
-          apt-get install -y -o Acquire::Retries=3 --no-install-recommends git curl gcc libc6-dev ca-certificates
+          apt-get install -y -o Acquire::Retries=3 --no-install-recommends git curl gcc libc6-dev ca-certificates gpgv
 
       - name: Install dependencies (yum)
         if: matrix.pkg_manager == 'yum'
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            yum install -y git curl gcc glibc-devel tar && exit 0
+            yum install -y git curl gcc glibc-devel tar /usr/bin/gpgv && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             yum clean metadata || true
             sleep $((attempt * 15))
@@ -403,7 +441,7 @@ jobs:
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            dnf install -y --allowerasing git curl gcc glibc-devel tar && exit 0
+            dnf install -y --allowerasing git curl gcc glibc-devel tar /usr/bin/gpgv && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             dnf clean metadata || true
             sleep $((attempt * 15))
@@ -415,7 +453,7 @@ jobs:
         run: |
           # Mirrors can serve a repomd that names files they have not synced yet (404); retry on fresh metadata.
           for attempt in 1 2 3; do
-            zypper --non-interactive install git curl gcc glibc-devel tar gzip && exit 0
+            zypper --non-interactive install git curl gcc glibc-devel tar gzip gpg2 && exit 0
             [ "$attempt" -lt 3 ] || exit 1
             zypper --non-interactive clean --metadata || true
             sleep $((attempt * 15))
@@ -434,7 +472,10 @@ jobs:
         run: go build -v .
         working-directory: ./cmd/alpamon
 
+      # gpgv 2.2 and 2.4 differ in the armor they accept, so no distro may skip it.
       - name: Run Tests
+        env:
+          PKGSIGN_REQUIRE_GPGV: "1"
         run: go test -v ./... -p 1
 
       - name: Test exposure with the distro OpenSSH server
@@ -588,6 +629,7 @@ jobs:
       - release-scripts
       - leaf-guard
       - importable-guard
+      - package-key-import
       - race
       - build-and-test-linux
       - build-and-test-windows

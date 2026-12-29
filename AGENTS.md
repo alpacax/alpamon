@@ -171,8 +171,20 @@ Commands from the Alpacon console flow through:
 - `agentlease/`: The grant of the current backhaul connection. Every request or socket that carries the server credentials takes its headers from `agentlease.Agent` and ends with that grant. Never hand the lease to a process that runs as another user, by argument, environment, stdin or file. Deadlines are `agentlease.Instant`, which also runs while the machine is suspended. Unprotected agents get an empty one
 - `protocol/`: Command and message protocol definitions
 - `fileinstall/`: The `alpamon install-file` subcommand, which replaces one file with the content of another after checking its SHA-256. `cmd/alpamon/main.go` runs it before any agent setup, so keep it free of configuration, logging and network
+- `pkgsign/`: OpenPGP public keys and signatures built around a `crypto.Signer`, for package repository metadata and release checksums. It must not import the AWS SDK, because the tests of `pkg/updater` import it. `pkgsigntest/` holds the local RSA signer, which only tests may use
 - `pool/`: Worker pool for concurrent task execution
 - `safego/`: `Go` and `Recover` log a goroutine's panic and run a cleanup instead of ending the agent, and `Describe` names a panic value without printing data it may carry. A `pkg/runner` goroutine that runs agent code starts with `safego.Go`, or defers `safego.Recover` as its function's first defer; one that only waits on the standard library (`cmd.Wait`, `wg.Wait`, a channel `select`) needs neither. Elsewhere, long-lived workers (pool, reporters, metric checks and sends, plugin config updates) guard each unit of work with `safego.Recover`, so one failure costs that unit and not the worker
+
+**Package signer (`tools/pkgsign/`)**
+- Release tool, never part of the agent binary. `export-key`, `clearsign` and `detach-sign` sign through AWS KMS (`kmssigner/`); `bundle` joins the current and next public keys without KMS
+- The KMS key comes from `PACKAGE_SIGNING_KEY_ID`, the role and region from the AWS SDK's own variables. Errors print the operation and the AWS error code only, because AWS messages carry ARNs and account IDs
+- An exported key's bytes depend on the RSA key, `--created`, `--user-id` and `--hash`. Never change `--created` for a published key: it changes the fingerprint. Record the value next to the definition of the key
+- There is no revocation certificate, and key files that hold one are refused. Publishing a key file without a key stops new clients from trusting it. Existing clients keep the keys they have, so withdraw it from each of them:
+  - Updater: the keys are compiled in, so install an Alpamon release built with the new key bundle
+  - apt: replace the file that `signed-by` names
+  - dnf and yum: replace the `gpgkey` file and delete the repository's own keyring, `/var/cache/dnf/<repo>-*/pubring` (dnf 4), `/var/cache/libdnf5/<repo>-*/pubring` (dnf 5) or `/var/lib/yum/repos/<arch>/<release>/<repo>/gpgdir*` (yum 3). `clean metadata` keeps it
+  - zypper, and any host where the key was added with `rpm --import`: replace the `gpgkey` file and remove the key from the rpm database with `rpm -e gpg-pubkey-<version>-<release>`
+- Tests use a stub client and a local HTTP server; none calls AWS. The `gpgv`, `rpm` and yum 3 tests skip when the tool is missing, unless `PKGSIGN_REQUIRE_GPGV`, `PKGSIGN_REQUIRE_RPM` or `PKGSIGN_REQUIRE_YUM` is `1`. The `package-key-import` job runs the last two on the oldest supported rpm distros, which refuse keys that `gpgv` accepts
 
 **WebSocket transport (`pkg/wsclient/`)**
 - Leaf package for modules outside this repo: dial with the `Authorization: id="...", key="..."` header, jittered reconnect backoff, read timeout, reconnect
