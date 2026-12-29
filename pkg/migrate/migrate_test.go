@@ -1,12 +1,14 @@
 package migrate
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -112,7 +114,7 @@ func TestBackupConf_PreservesContentAndCleansUpOnNoError(t *testing.T) {
 	assert.Equal(t, content, string(got), "backup content mismatch")
 }
 
-func TestWriteConfAtomic_GivenLeftoverTmpFileOthersCanRead_WhenWritten_ThenItsModeIsNotReused(t *testing.T) {
+func TestWriteConfAtomic_GivenFileAtTheOldTmpName_WhenWritten_ThenItIsNotReused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no permission bits for others")
 	}
@@ -130,23 +132,47 @@ func TestWriteConfAtomic_GivenLeftoverTmpFileOthersCanRead_WhenWritten_ThenItsMo
 	assert.Equal(t, "new content", string(content))
 }
 
-func TestWriteConfAtomic_GivenLeftoverTmpSymlink_WhenWritten_ThenItsTargetStays(t *testing.T) {
+func TestWriteConfAtomic_GivenSymlinkToASibling_WhenWritten_ThenItsTargetStays(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating a symlink needs a privilege on Windows")
 	}
 	conf := filepath.Join(t.TempDir(), "alpamon.conf")
-	linked := filepath.Join(t.TempDir(), "linked")
-	require.NoError(t, os.WriteFile(linked, []byte("old"), 0600))
-	require.NoError(t, os.Symlink(linked, conf+".new"))
+	require.NoError(t, os.WriteFile(conf+".new", []byte("old"), 0600))
+	require.NoError(t, os.Symlink(conf+".new", conf))
 
 	require.NoError(t, WriteConfAtomic(conf, []byte("new content"), 0600))
 
 	info, err := os.Lstat(conf)
 	require.NoError(t, err)
 	assert.True(t, info.Mode().IsRegular())
-	content, err := os.ReadFile(linked)
+	content, err := os.ReadFile(conf + ".new")
 	require.NoError(t, err)
 	assert.Equal(t, "old", string(content))
+}
+
+func TestWriteConfAtomic_GivenConcurrentWriters_WhenWritten_ThenEachSucceedsAndOneWholeConfigStays(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can refuse a rename while another one replaces the same file")
+	}
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "alpamon.conf")
+	const writers = 16
+	errs := make([]error, writers)
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			errs[i] = WriteConfAtomic(conf, bytes.Repeat([]byte{byte('a' + i)}, 4096), 0600)
+		})
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	content, err := os.ReadFile(conf)
+	require.NoError(t, err)
+	require.Len(t, content, 4096)
+	assert.Equal(t, bytes.Repeat(content[:1], 4096), content)
 }
 
 func TestWriteConfAtomic_LeavesNoTmpFile(t *testing.T) {
@@ -158,7 +184,9 @@ func TestWriteConfAtomic_LeavesNoTmpFile(t *testing.T) {
 	got, err := os.ReadFile(conf)
 	require.NoError(t, err, "read conf")
 	assert.Equal(t, "new content", string(got))
-	testutil.AssertGone(t, conf+".new", "expected .new to be cleaned up")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "only the config may stay")
 }
 
 func TestRestoreBackup_RestoresContent(t *testing.T) {
