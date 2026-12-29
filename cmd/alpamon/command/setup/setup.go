@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/alpacax/alpamon/v2/pkg/migrate"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -89,12 +91,12 @@ var SetupCmd = &cobra.Command{
 func writeConfig() error {
 	tmplData, err := os.ReadFile(templateFilePath)
 	if err != nil {
-		return fmt.Errorf("failed to read template config (%s): %v", templateFilePath, err)
+		return fmt.Errorf("failed to read template config (%s): %w", templateFilePath, err)
 	}
 
 	tmpl, err := template.New(fmt.Sprintf("%s.conf", name)).Parse(string(tmplData))
 	if err != nil {
-		return fmt.Errorf("failed to parse template: %v", err)
+		return fmt.Errorf("failed to parse template: %w", err)
 	}
 
 	configData := ConfigData{
@@ -114,21 +116,19 @@ func writeConfig() error {
 
 	err = os.MkdirAll(filepath.Dir(configTarget), 0755)
 	if err != nil {
-		return fmt.Errorf("failed to create config directory: %v", err)
+		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 	if err := utils.SecureConfigDir(); err != nil {
-		return fmt.Errorf("failed to secure config directory: %v", err)
+		return fmt.Errorf("failed to secure config directory: %w", err)
 	}
 
-	targetFile, err := os.Create(configTarget)
-	if err != nil {
-		return fmt.Errorf("failed to create target config file: %v", err)
+	var content bytes.Buffer
+	if err := tmpl.Execute(&content, configData); err != nil {
+		return fmt.Errorf("failed to execute template: %w", err)
 	}
-	defer func() { _ = targetFile.Close() }()
-
-	err = tmpl.Execute(targetFile, configData)
-	if err != nil {
-		return fmt.Errorf("failed to execute template into target file: %v", err)
+	// The file holds the agent's key, so only its owner may read it.
+	if err := migrate.WriteConfAtomic(configTarget, content.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("failed to write target config file: %w", err)
 	}
 
 	return nil

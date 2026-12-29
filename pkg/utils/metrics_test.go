@@ -2,7 +2,10 @@ package utils
 
 import (
 	"testing"
+	"time"
 
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/net"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -114,6 +117,50 @@ func TestParseDiskName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.disk, ParseDiskName(tt.device), "ParseDiskName(%q)", tt.device)
+		})
+	}
+}
+
+func TestCalculateRates(t *testing.T) {
+	tests := []struct {
+		name            string
+		lastIn, lastOut uint64
+		in, out         uint64
+		wantIn, wantOut float64
+	}{
+		{"both advance", 1000, 2000, 3000, 6000, 1000, 2000},
+		{"unchanged", 1000, 2000, 1000, 2000, 0, 0},
+		{"both reset", 5000, 6000, 100, 200, 0, 0},
+		{"only the first resets", 5000, 2000, 100, 6000, 0, 2000},
+		{"only the second resets", 1000, 6000, 3000, 200, 1000, 0},
+	}
+
+	const interval = 2 * time.Second
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lastNet := net.IOCountersStat{
+				BytesRecv: tt.lastIn, BytesSent: tt.lastOut,
+				PacketsRecv: 10 * tt.lastIn, PacketsSent: 10 * tt.lastOut,
+			}
+			currentNet := net.IOCountersStat{
+				BytesRecv: tt.in, BytesSent: tt.out,
+				PacketsRecv: 10 * tt.in, PacketsSent: 10 * tt.out,
+			}
+
+			inputBps, outputBps := CalculateNetworkBps(currentNet, lastNet, interval)
+			assert.Equal(t, tt.wantIn*8, inputBps, "input bits per second")
+			assert.Equal(t, tt.wantOut*8, outputBps, "output bits per second")
+
+			inputPps, outputPps := CalculateNetworkPps(currentNet, lastNet, interval)
+			assert.Equal(t, tt.wantIn*10, inputPps, "input packets per second")
+			assert.Equal(t, tt.wantOut*10, outputPps, "output packets per second")
+
+			readBps, writeBps := CalculateDiskIOBps(
+				disk.IOCountersStat{ReadBytes: tt.in, WriteBytes: tt.out},
+				disk.IOCountersStat{ReadBytes: tt.lastIn, WriteBytes: tt.lastOut},
+				interval)
+			assert.Equal(t, tt.wantIn, readBps, "read bytes per second")
+			assert.Equal(t, tt.wantOut, writeBps, "write bytes per second")
 		})
 	}
 }

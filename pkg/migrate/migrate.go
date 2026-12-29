@@ -219,17 +219,23 @@ func WriteConfAtomic(confPath string, content []byte, mode os.FileMode) error {
 
 // writeFileAtomic creates path with content via:
 //
-//	open(tmp) → write → fsync(tmp) → close → rename(tmp, path) → fsync(parent)
+//	create(unique tmp) → chmod(tmp) → write → fsync(tmp) → close → rename(tmp, path) → fsync(parent)
 //
 // Each step protects against a different failure mode: fsync(tmp) guards
 // against partial-content rename, fsync(parent) guards against a vanished
 // directory entry. Callers may rely on the file being durable as soon as
 // this returns nil.
 func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	// A fixed name would let a second writer, or a leftover file, take the place of this one.
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new-*")
 	if err != nil {
-		return fmt.Errorf("create tmp %s: %w", tmp, err)
+		return fmt.Errorf("create tmp for %s: %w", path, err)
+	}
+	tmp := f.Name()
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod tmp: %w", err)
 	}
 	if _, err := f.Write(content); err != nil {
 		_ = f.Close()
