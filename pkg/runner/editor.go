@@ -401,10 +401,18 @@ func (m *CodeServerManager) startFirstWorking() (codeServer, error) {
 	}
 
 	var firstErr error
+	ran := make(map[string]bool) // by file, since another path to one that ran only repeats the failure
 	for cs, err := range m.codeServers(prefix, isRoot) {
 		retry := true // after an install that failed there may be another one
 		if err == nil {
-			if retry, err = m.run(cs, userDataDir); err == nil {
+			file, linkErr := filepath.EvalSymlinks(cs.path)
+			if linkErr != nil {
+				file = cs.path
+			}
+			if ran[file] {
+				continue
+			}
+			if ran[file], retry, err = m.run(cs, userDataDir); err == nil {
 				return cs, nil
 			}
 			log.Warn().Err(err).Str("path", cs.path).Msg("code-server did not start.")
@@ -426,54 +434,43 @@ func (m *CodeServerManager) startFirstWorking() (codeServer, error) {
 // It yields the error of a failed install in place of that release.
 func (m *CodeServerManager) codeServers(prefix string, isRoot bool) iter.Seq2[codeServer, error] {
 	return func(yield func(codeServer, error) bool) {
-		seen := make(map[string]bool)
-		// Each is looked up when its turn comes, so a slow directory on PATH cannot hold up a better one.
-		try := func(cs codeServer) (next bool) {
-			target, err := filepath.EvalSymlinks(cs.path)
-			if err != nil || seen[target] {
-				return true
-			}
-			seen[target] = true
-			return yield(cs, nil)
-		}
-
 		pinned := pinnedCodeServer(prefix)
-		var running *editorInstall // of another session, which this one does not wait for yet
-		defer func() {
-			if running != nil {
-				running.leave()
-			}
-		}()
+		triedEarlier := false
 		if checkInstalledRelease(pinned.release, isRoot) == nil {
-			if !try(pinned) {
+			if !yield(pinned, nil) {
 				return
 			}
 		} else if needsPinnedRelease(prefix, isRoot) {
-			hasFallback := !isEmpty(otherCodeServers(prefix, isRoot))
 			install, shared := joinEditorInstall(m.ctx, prefix, isRoot)
-			if shared && hasFallback {
-				running = install
-			} else if err := m.waitForInstall(install); err == nil {
-				if !try(pinned) {
-					return
+			if shared { // an earlier release can start without waiting for another session
+				triedEarlier = true
+				for cs := range earlierCodeServers(prefix, isRoot) {
+					if !yield(cs, nil) {
+						install.leave()
+						return
+					}
 				}
-			} else {
-				if !yield(codeServer{}, err) || !hasFallback || m.ctx.Err() != nil {
-					return
-				}
-				log.Warn().Err(err).Msg("Pinned code-server release is unavailable, running another code-server on this host.")
 			}
-		}
-		for cs := range otherCodeServers(prefix, isRoot) {
-			if !try(cs) {
+			err := m.waitForInstall(install)
+			if err != nil {
+				log.Warn().Err(err).Msg("Pinned code-server release is unavailable.")
+				pinned = codeServer{}
+			}
+			if !yield(pinned, err) || m.ctx.Err() != nil {
 				return
 			}
 		}
-		if running != nil {
-			install := running
-			running = nil
-			if m.waitForInstall(install) == nil {
-				try(pinned)
+		if !triedEarlier {
+			for cs := range earlierCodeServers(prefix, isRoot) {
+				if !yield(cs, nil) {
+					return
+				}
+			}
+		}
+		// Looked up last, so a directory on PATH that does not answer cannot hold up a better one.
+		for path := range hostCodeServers(runtime.GOOS, isRoot) {
+			if !yield(codeServer{path: path}, nil) {
+				return
 			}
 		}
 	}
@@ -484,20 +481,20 @@ func (m *CodeServerManager) waitForInstall(install *editorInstall) error {
 	return install.wait(m.ctx)
 }
 
-// run starts cs and returns once the status is ready. retry reports that nothing of cs is left running,
-// so another one can be started in its place.
-func (m *CodeServerManager) run(cs codeServer, userDataDir string) (retry bool, err error) {
+// run starts cs and returns once the status is ready. ran reports that its process started, and retry that
+// nothing of it is left running, so another one can be started in its place.
+func (m *CodeServerManager) run(cs codeServer, userDataDir string) (ran, retry bool, err error) {
 	if !m.setStatus(CodeServerStatusStarting) {
-		return false, errCodeServerStopped
+		return false, false, errCodeServerStopped
 	}
 	if cs.release != "" {
 		if err := checkEditorRuns(m.ctx, cs.release); err != nil {
-			return m.ctx.Err() == nil, err
+			return false, m.ctx.Err() == nil, err
 		}
 	}
 	proc, err := m.launch(cs.path, userDataDir)
 	if err != nil {
-		return !errors.Is(err, errCodeServerStopped), err
+		return false, !errors.Is(err, errCodeServerStopped), err
 	}
 	watched := make(chan struct{})
 	safego.Go("code-server exit watcher", func() {
@@ -518,10 +515,10 @@ func (m *CodeServerManager) run(cs codeServer, userDataDir string) (retry bool, 
 		err = m.markReady(proc.done)
 	}
 	if err == nil {
-		return false, nil
+		return true, false, nil
 	}
 	if errors.Is(err, errCodeServerStopped) {
-		return false, err // Stop took the process with it
+		return true, false, err // Stop took the process with it
 	}
 	err = fmt.Errorf("code-server failed to start: %w", err)
 
@@ -531,11 +528,11 @@ func (m *CodeServerManager) run(cs codeServer, userDataDir string) (retry bool, 
 	defer timer.Stop()
 	select {
 	case <-watched: // the session directory is gone, so the next attempt can create it again
-		return m.ctx.Err() == nil, err
+		return true, m.ctx.Err() == nil, err
 	case <-m.ctx.Done():
 	case <-timer.C:
 	}
-	return false, err
+	return true, false, err
 }
 
 // markReady publishes the ready status unless Stop got there first or the process is already gone.
@@ -845,18 +842,12 @@ func needsPinnedRelease(prefix string, isRoot bool) bool {
 	return len(managedEditorReleases(prefix, isRoot)) > 0 || isEmpty(hostCodeServers(runtime.GOOS, isRoot))
 }
 
-// otherCodeServers yields the code-servers to fall back to: usable releases Alpamon installed, newest first,
-// and then the host's own.
-func otherCodeServers(prefix string, isRoot bool) iter.Seq[codeServer] {
+// earlierCodeServers yields the usable releases Alpamon installed besides the pinned one, newest first.
+func earlierCodeServers(prefix string, isRoot bool) iter.Seq[codeServer] {
 	return func(yield func(codeServer) bool) {
 		for _, name := range managedEditorReleases(prefix, isRoot) { // a set-aside one never passes the check
 			release := filepath.Join(prefix, name)
 			if release != pinnedEditorRelease(prefix) && checkInstalledRelease(release, isRoot) == nil && !yield(codeServer{releaseCodeServer(release), release}) {
-				return
-			}
-		}
-		for path := range hostCodeServers(runtime.GOOS, isRoot) {
-			if !yield(codeServer{path: path}) {
 				return
 			}
 		}
@@ -966,7 +957,6 @@ func checkEditorRuns(ctx context.Context, release string) error {
 // editorInstall is one install of the pinned release. Every session that needs it shares it, and the last
 // one to leave cancels it.
 type editorInstall struct {
-	result  codeServer
 	cancel  context.CancelFunc
 	waiting int // guarded by editorInstallMu
 	done    chan struct{}
@@ -986,7 +976,7 @@ func joinEditorInstall(ctx context.Context, prefix string, isRoot bool) (install
 		return previous, true
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx)) // it may outlive the session that starts it
-	install = &editorInstall{result: pinnedCodeServer(prefix), cancel: cancel, waiting: 1, done: make(chan struct{})}
+	install = &editorInstall{cancel: cancel, waiting: 1, done: make(chan struct{})}
 	currentEditorInstall = install
 	safego.Go("code-server install", func() {
 		if previous != nil {

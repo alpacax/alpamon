@@ -388,9 +388,6 @@ func TestCodeServersAreTriedPinnedThenEarlierThenHost(t *testing.T) {
 	require.NoError(t, os.Symlink(moved, filepath.Join(prefix, "v4.99.0")))
 	require.NoError(t, os.Mkdir(filepath.Join(prefix, "v4.149.0"), 0755)) // incomplete
 	pinned := releaseCodeServer(pinnedEditorRelease(prefix))
-	link := filepath.Join(t.TempDir(), "code-server")
-	require.NoError(t, os.Symlink(pinned, link))
-	codeServerPaths = []string{link} // the same file as the pinned one, so not another candidate
 	earlier := []string{filepath.Join(prefix, "v4.146.0", "bin", "code-server"), filepath.Join(prefix, "v4.99.0", "bin", "code-server"), host}
 
 	paths, errs := triedCodeServers(t.Context(), prefix)
@@ -406,6 +403,39 @@ func TestCodeServersAreTriedPinnedThenEarlierThenHost(t *testing.T) {
 	assert.Equal(t, earlier, paths)
 	require.Len(t, errs, 1)
 	assert.ErrorContains(t, errs[0], "code-server installation failed")
+}
+
+func TestInstallComesBeforeTheLookupOfHostCodeServers(t *testing.T) {
+	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
+		t.Skip("a root macOS host only runs code-server from its own install")
+	}
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another session installs: %t", shared), func(t *testing.T) {
+			prefix := usePinnedEditorFixture(t, "")
+			require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+			earlier := releaseCodeServer(writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n"))
+			want := []string{"", earlier} // the failed install has no path
+			if shared {
+				want = []string{earlier, ""}
+				install := runEditorInstall(t)
+				timer := time.AfterFunc(100*time.Millisecond, func() { install.finish(errors.New("download failed")) })
+				defer timer.Stop()
+			}
+			later := filepath.Join(t.TempDir(), "code-server")
+			require.NoError(t, os.WriteFile(later, nil, 0755))
+			m := &CodeServerManager{ctx: t.Context()}
+			var paths []string
+
+			for cs, err := range m.codeServers(prefix, false) {
+				if err != nil {
+					t.Setenv("PATH", filepath.Dir(later)) // seen only by a lookup after the install
+				}
+				paths = append(paths, cs.path)
+			}
+
+			assert.Equal(t, append(want, later), paths)
+		})
+	}
 }
 
 func TestHostCodeServersAreLookedUpOnlyWhenTheirTurnComes(t *testing.T) {
@@ -446,10 +476,10 @@ func TestHostWithOnlyItsOwnCodeServerKeepsIt(t *testing.T) {
 }
 
 // runEditorInstall stands in for an install that another session has started. The test finishes it.
-func runEditorInstall(t *testing.T, prefix string) *editorInstall {
+func runEditorInstall(t *testing.T) *editorInstall {
 	t.Helper()
 	_, cancel := context.WithCancel(t.Context())
-	install := &editorInstall{result: pinnedCodeServer(prefix), cancel: cancel, waiting: 1, done: make(chan struct{})}
+	install := &editorInstall{cancel: cancel, waiting: 1, done: make(chan struct{})}
 	currentEditorInstall = install
 	t.Cleanup(func() {
 		cancel()
@@ -495,7 +525,7 @@ func TestHostWithABrokenAlpamonReleaseStillGetsThePinnedOne(t *testing.T) {
 func TestSessionsShareTheResultOfOneInstall(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
 	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
-	installing := runEditorInstall(t, prefix)
+	installing := runEditorInstall(t)
 	ctx, stop := context.WithCancel(t.Context())
 	stoppedErr, waitingErr := make(chan error, 1), make(chan error, 2)
 	try := func(ctx context.Context, result chan<- error) {
@@ -527,7 +557,7 @@ func TestSessionsShareTheResultOfOneInstall(t *testing.T) {
 func TestLastSessionToLeaveCancelsTheInstall(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
 	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
-	installing := runEditorInstall(t, prefix)
+	installing := runEditorInstall(t)
 	canceled := false
 	installing.cancel = func() { canceled = true }
 	joined, running := joinEditorInstall(t.Context(), prefix, false)
@@ -692,7 +722,7 @@ func TestEditorUsesTheInstallOfAnotherSessionWhenTheFallbackFails(t *testing.T) 
 	tried := filepath.Join(t.TempDir(), "tried")
 	earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
 	require.NoError(t, os.WriteFile(releaseCodeServer(earlier), []byte("#!/bin/sh\n: > '"+tried+"'\nexit 1\n"), 0755))
-	installing := runEditorInstall(t, prefix)
+	installing := runEditorInstall(t)
 	started := make(chan error, 1)
 	go func() { started <- m.doStart() }()
 	require.Eventually(t, func() bool {
@@ -716,7 +746,7 @@ func TestEditorThatStartsAFallbackLeavesTheInstallOfAnotherSession(t *testing.T)
 	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
 	earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
 	require.NoError(t, os.WriteFile(releaseCodeServer(earlier), []byte(script), 0755))
-	installing := runEditorInstall(t, prefix)
+	installing := runEditorInstall(t)
 
 	require.NoError(t, m.doStart())
 
@@ -734,6 +764,33 @@ func TestEditorStartReportsWhyThePreferredCodeServerCannotRun(t *testing.T) {
 
 	assert.ErrorContains(t, err, "cannot run on this host")
 	assert.ErrorContains(t, err, "GLIBC_2.28 not found")
+}
+
+func TestEditorRunsEachCodeServerFileOnce(t *testing.T) {
+	for _, starts := range []bool{true, false} {
+		t.Run(fmt.Sprintf("process starts: %t", starts), func(t *testing.T) {
+			m, _ := newEditorTestManager(t)
+			runs := filepath.Join(t.TempDir(), "runs")
+			prefix := usePinnedEditorFixture(t, "#!/bin/sh\necho run >> '"+runs+"'\nexit 1\n")
+			link := filepath.Join(t.TempDir(), "code-server")
+			require.NoError(t, os.Symlink(releaseCodeServer(pinnedEditorRelease(prefix)), link))
+			codeServerPaths = []string{link}
+			prepare, attempts := m.prepareSocketDir, 0
+			m.prepareSocketDir = func(m *CodeServerManager) error {
+				if attempts++; attempts == 1 && !starts {
+					return errors.New("not started")
+				}
+				return prepare(m)
+			}
+
+			assert.Error(t, m.doStart())
+
+			assert.Equal(t, map[bool]int{true: 1, false: 2}[starts], attempts)
+			data, err := os.ReadFile(runs)
+			require.NoError(t, err)
+			assert.Equal(t, "run\n", string(data))
+		})
+	}
 }
 
 func TestEditorStartReportsAFailedInstallWhenTheFallbackFailsToo(t *testing.T) {
