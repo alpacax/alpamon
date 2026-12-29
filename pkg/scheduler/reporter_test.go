@@ -274,3 +274,15 @@ func TestReporter_GivenOnlyBackingOffEntry_WhenItFallsDue_ThenTakenAtItsDueTime(
 		assert.Equal(t, time.Minute, time.Since(start), "the reporter should wake when the entry falls due")
 	})
 }
+
+func TestReporter_GivenReportThatPanics_WhenProcessed_ThenTheReporterGoesOnAfterAPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reporter := NewReporter(0, &Session{})
+		broken := PriorityEntry{method: http.MethodPost, url: "/x", data: ReportBody(func(context.Context, string) any { panic("broken") })}
+		start := time.Now()
+
+		require.NotPanics(t, func() { reporter.processEntry(t.Context(), broken) })
+
+		assert.Equal(t, panicPause, time.Since(start), "a reporter that always panics must not spin")
+	})
+}

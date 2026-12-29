@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -21,6 +22,8 @@ const (
 	startUpEventURL = "/api/events/events/"
 	// maxRetryAfter caps a server's Retry-After so one bogus value cannot park a retry for days.
 	maxRetryAfter = 5 * time.Minute
+	// panicPause is how long a reporter waits after a panic before it takes the next entry.
+	panicPause = time.Second
 )
 
 func NewReporter(index int, session *Session) *Reporter {
@@ -221,6 +224,14 @@ func broadcastQueue() {
 
 // processEntry handles the business logic for a queue entry
 func (r *Reporter) processEntry(ctx context.Context, entry PriorityEntry) {
+	defer safego.Recover(r.name, func() {
+		// The panic's log record is itself reported, so a reporter that always panics would spin.
+		select {
+		case <-ctx.Done():
+		case <-time.After(panicPause):
+		}
+	})
+
 	// Without a grant the request fails for sure, so wait instead of using up retries.
 	if _, err := agentlease.Agent.Wait(ctx); err != nil {
 		return

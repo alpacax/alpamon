@@ -46,7 +46,8 @@ var (
 	scsiDiskPattern          = regexp.MustCompile(`^([a-z]+)(\d+)?$`)
 	mmcDiskPattern           = regexp.MustCompile(`^(mmcblk\d+)(p\d+)?$`)
 	lvmDiskPattern           = regexp.MustCompile(`^(dm-\d+)$`)
-	macDiskPattern           = regexp.MustCompile(`^(disk\d+)(s\d+)?$`)
+	macDiskPattern           = regexp.MustCompile(`^(disk\d+)(s\d+)*$`)
+	numberedDiskPattern      = regexp.MustCompile(`^([a-z]+\d+)p\d+$`)
 )
 
 func CalculateNetworkBps(current net.IOCountersStat, last net.IOCountersStat, interval time.Duration) (inputBps float64, outputBps float64) {
@@ -118,8 +119,17 @@ func IsVirtualDisk(name string) bool {
 	return virtaulDiskPattern.MatchString(name)
 }
 
+// ParseDiskName returns the disk name for a partition's device, by the rules of GetDiskBaseName.
+// A device that is not directly under /dev yields only its leading letters, if it has any.
 func ParseDiskName(device string) string {
-	device = strings.TrimPrefix(device, "/dev/")
+	name, inDev := strings.CutPrefix(device, "/dev/")
+	if inDev && !strings.Contains(name, "/") {
+		if m := numberedDiskPattern.FindStringSubmatch(name); m != nil {
+			name = m[1] // md0p1 is on md0, which GetDiskBaseName alone does not see
+		}
+		return GetDiskBaseName(name)
+	}
+	device = name
 
 	re := regexp.MustCompile(`^[a-zA-Z]+`)
 	if match := re.FindString(device); match != "" {

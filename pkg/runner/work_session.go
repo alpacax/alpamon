@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -458,6 +459,7 @@ type WorkSessionRegistry struct {
 	postResult    func(result WorkSessionControlResult)
 	postInventory func(inventory WorkSessionProcessInventory)
 	processes     WorkSessionProcessController
+	processStart  func(pid int) (int64, error)
 	// sessionAlive reports whether an owned process session still has a
 	// live member.
 	sessionAlive  func(OwnedSession) bool
@@ -472,10 +474,11 @@ func newWorkSessionRegistry(
 	postResult func(result WorkSessionControlResult),
 ) *WorkSessionRegistry {
 	return &WorkSessionRegistry{
-		sessions:   map[string]*trackedWorkSession{},
-		readState:  readState,
-		postResult: postResult,
-		processes:  noProcessControl{},
+		sessions:     map[string]*trackedWorkSession{},
+		readState:    readState,
+		postResult:   postResult,
+		processes:    noProcessControl{},
+		processStart: processStartTime,
 		sessionAlive: func(OwnedSession) bool {
 			return false
 		},
@@ -1495,14 +1498,20 @@ func (r *WorkSessionRegistry) trackProcessAt(ws protocol.WorkSession, kind, comm
 	if pid <= 1 {
 		return
 	}
-	started, err := processStartTime(pid)
-	session := OwnedSession{revision: ws.Revision, Kind: kind, CommandID: commandID, SID: pid, StartedAt: started, missing: processGone(err)}
+	started, err := r.processStart(pid)
+	session := OwnedSession{revision: ws.Revision, Kind: kind, CommandID: commandID, SID: pid, StartedAt: started, missing: missingAtRegistration(err)}
 	if !session.missing {
 		pinSession(session)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.session(ws.ID).processes[pid] = session
+}
+
+// missingAtRegistration excludes an exit seen only through a failed read (EIO):
+// the leader may have left children, so End must still check the session.
+func missingAtRegistration(err error) bool {
+	return processGone(err) && !errors.Is(err, syscall.EIO)
 }
 
 // adoptProcesses takes in what the finished command or terminal commandID
