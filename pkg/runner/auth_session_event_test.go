@@ -582,3 +582,34 @@ func TestTrackedSession_GivenLivePID_WhenRegistered_ThenLeaderStartIsRecorded(t 
 		})
 	}
 }
+
+func TestTrackedSession_GivenReusedParent_WhenItExitsBeforeTheAncestorWalk_ThenItsEntryStaysRejected(t *testing.T) {
+	const parent, grandparent = 100, 200
+	live := &SessionInfo{SessionID: "live", leaderStart: 7}
+	tests := map[string]struct {
+		grandparent *SessionInfo
+		want        *SessionInfo
+	}{
+		"no other tracked ancestor": {nil, nil},
+		"tracked grandparent":       {live, live},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+			am.pidToSessionMap[parent] = &SessionInfo{SessionID: "stale", leaderStart: 1}
+			if tt.grandparent != nil {
+				am.pidToSessionMap[grandparent] = tt.grandparent
+			}
+			starts := map[int]uint64{parent: 2, grandparent: 7}
+			startOf := func(pid int) (uint64, bool) { return starts[pid], starts[pid] == 0 }
+			ancestors := func() []int {
+				delete(starts, parent) // the parent exits once its own parent has been read
+				return []int{parent, grandparent}
+			}
+
+			got := am.trackedSession([]int{parent}, ancestors, startOf)
+
+			assert.Same(t, tt.want, got)
+		})
+	}
+}
