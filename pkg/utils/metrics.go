@@ -138,9 +138,11 @@ var evalSymlinks = filepath.EvalSymlinks // swapped by tests for a fixed set of 
 // A device that is not directly under /dev yields only its leading letters, if it has any.
 func ParseDiskName(device string) string {
 	if strings.HasPrefix(device, "/dev/md/") { // a link to the array's numbered device
-		if target, err := evalSymlinks(device); err == nil {
-			device = target
+		target, err := evalSymlinks(device)
+		if err != nil {
+			return strings.TrimPrefix(device, "/dev/") // names no disk, so not a wrong one
 		}
+		device = target
 	}
 	name, inDev := strings.CutPrefix(device, "/dev/")
 	if inDev && !strings.Contains(name, "/") {

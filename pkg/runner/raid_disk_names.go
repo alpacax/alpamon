@@ -10,6 +10,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
+	"github.com/google/go-cmp/cmp"
 	"github.com/rs/zerolog/log"
 )
 
@@ -21,118 +22,82 @@ var (
 	numberedRAIDPattern = regexp.MustCompile(`^md(\d+)$`)
 )
 
-func isDiskSyncKey(key string) bool { return key == "disks" || key == "partitions" }
-
-// moveLegacyRAIDDisks moves stored rows off the disk names earlier versions gave to
-// software RAID, and returns the categories to sync now. When a step fails, disks and
-// partitions wait for the next sync, which starts over from the rows stored then.
-func moveLegacyRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []string) []string {
-	if !slices.ContainsFunc(required, isDiskSyncKey) {
+// syncRAIDDisks syncs disks and partitions itself when the server still stores a disk
+// name from an earlier version, or does not store an array yet, and returns the
+// categories left to sync. When a step fails, both wait for the next sync, which starts
+// over from the rows stored then.
+func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []string) []string {
+	isDiskKey := func(key string) bool { return key == "disks" || key == "partitions" }
+	if !slices.ContainsFunc(required, isDiskKey) {
 		return required
 	}
-	disks, err := snapshotRows[Disk](snap, "disks")
-	if err != nil {
-		return required
-	}
-	partitions, err := snapshotRows[Partition](snap, "partitions")
-	if err != nil {
-		return required
-	}
-	if err := renameLegacyRAIDDisks(session, disks, partitions); err != nil {
-		log.Warn().Err(err).Msg("Failed to update software RAID disk names, leaving disks and partitions for the next sync.")
-		return slices.DeleteFunc(slices.Clone(required), isDiskSyncKey)
-	}
-	return required
-}
-
-// renameLegacyRAIDDisks prepares the stored rows for the ordinary sync, which deletes a
-// disk whose name is gone, and the server deletes the partitions linked to it. Each
-// request waits for the one before it, because a partition can only be linked to a disk
-// that is already stored, and queued requests may be delivered in any order.
-func renameLegacyRAIDDisks(session *scheduler.Session, disks []Disk, partitions []Partition) error {
-	var arrays []Disk
-	for _, d := range disks {
-		if raidDiskPattern.MatchString(d.Name) {
-			arrays = append(arrays, d)
+	disks, ok := snap.data["disks"].([]Disk)
+	if !ok {
+		collected, err := syncerMap["disks"].Collect()
+		if disks, ok = collected.([]Disk); err != nil || !ok {
+			return required
 		}
 	}
-	if len(arrays) == 0 {
-		return nil
-	}
 
+	handled, err := syncRAIDRows(session, disks)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to sync software RAID disks, leaving disks and partitions for the next sync.")
+	} else if !handled {
+		return required
+	}
+	return slices.DeleteFunc(slices.Clone(required), isDiskKey)
+}
+
+// syncRAIDRows sends one request at a time, because queued requests may be delivered in
+// any order. A partition can only be linked to a disk that is already stored, and
+// deleting a disk deletes the partitions still linked to it. So new names come first,
+// then the partitions, then the deletion of old names.
+func syncRAIDRows(session *scheduler.Session, disks []Disk) (handled bool, err error) {
+	if !slices.ContainsFunc(disks, func(d Disk) bool { return raidDiskPattern.MatchString(d.Name) }) {
+		return false, nil
+	}
 	diskDef, partitionDef := commitDefs["disks"], commitDefs["partitions"]
 	storedDisks, err := fetchRows[Disk](session, diskDef)
 	if err != nil {
-		return err
+		return false, err
 	}
-	stored := make(map[string]bool)
-	legacyID, legacyRows := "", 0
-	for _, d := range storedDisks {
-		stored[d.Name] = true
-		if !isLegacyRAIDDisk(d.Name) {
-			continue
-		}
-		legacyRows++
-		if d.Name == legacyRAIDName {
-			legacyID = d.ID
-		}
+	if !needsOrderedSync(disks, storedDisks) {
+		return false, nil
 	}
-	if legacyRows == 0 {
-		return nil
+	partitions, err := readPartitions()
+	if err != nil {
+		return false, err
 	}
 
-	first := firstNumberedArray(arrays)
-	rename := legacyID != "" && first != nil && !stored[first.Name]
-
-	var added []any
-	for _, d := range arrays {
-		if !stored[d.Name] && (!rename || d.Name != first.Name) {
-			added = append(added, d.GetData())
-		}
-	}
-	if len(added) > 0 {
-		if err := writeRows(session, http.MethodPost, diskDef.URL, added, ""); err != nil {
-			return err
-		}
-	}
-	if rename {
-		hash := ""
-		if legacyRows == 1 { // otherwise the ordinary sync still has rows to delete, and records it then
-			hash = computeFingerprint(disks)
-		}
-		if err := writeRows(session, http.MethodPatch, diskDef.URL+legacyID+"/", first.GetData(), hash); err != nil {
-			return err
-		}
+	diskWrites, diskDeletes := diffRows(diskDef, disks, storedDisks, renamedRAIDDisk(disks, storedDisks))
+	diskHash := computeFingerprint(disks)
+	if err := sendRows(session, diskWrites, diskHash, len(diskDeletes) == 0); err != nil {
+		return false, err
 	}
 
-	return relinkLegacyRAIDPartitions(session, partitionDef, partitions)
+	storedPartitions, err := fetchRows[Partition](session, partitionDef)
+	if err != nil {
+		return false, err
+	}
+	writes, deletes := diffRows(partitionDef, partitions, storedPartitions, nil)
+	if err := sendRows(session, append(writes, deletes...), computeFingerprint(partitions), true); err != nil {
+		return false, err
+	}
+
+	return true, sendRows(session, diskDeletes, diskHash, true)
 }
 
-// relinkLegacyRAIDPartitions links partitions to their array while the legacy disk they
-// are linked to is still stored, so that deleting the disk does not delete them.
-func relinkLegacyRAIDPartitions(session *scheduler.Session, def commitDef, partitions []Partition) error {
-	storedPartitions, err := fetchRows[Partition](session, def)
-	if err != nil {
-		return err
+func needsOrderedSync(disks, storedDisks []Disk) bool {
+	if slices.ContainsFunc(storedDisks, func(d Disk) bool { return isLegacyRAIDDisk(d.Name) }) {
+		return true
 	}
-	current := make(map[string]Partition, len(partitions))
-	for _, p := range partitions {
-		current[p.Name] = p
-	}
-	storedPartitions = slices.DeleteFunc(storedPartitions, func(p Partition) bool {
-		_, exists := current[p.Name]
-		return !exists || !isLegacyRAIDDisk(p.DiskName)
+	return slices.ContainsFunc(disks, func(d Disk) bool {
+		return raidDiskPattern.MatchString(d.Name) && !hasDisk(storedDisks, d.Name)
 	})
-	for i, p := range storedPartitions {
-		hash := ""
-		if i == len(storedPartitions)-1 {
-			hash = computeFingerprint(partitions)
-		}
-		if err := writeRows(session, http.MethodPatch, def.URL+p.ID+"/", current[p.Name].GetData(), hash); err != nil {
-			return err
-		}
-	}
-	return nil
+}
+
+func hasDisk(disks []Disk, name string) bool {
+	return slices.ContainsFunc(disks, func(d Disk) bool { return d.Name == name })
 }
 
 // isLegacyRAIDDisk reports whether a stored disk is the shared "md" row or the row of an
@@ -142,39 +107,87 @@ func isLegacyRAIDDisk(name string) bool {
 	return name == legacyRAIDName || base != name && raidDiskPattern.MatchString(base)
 }
 
-// firstNumberedArray returns the array with the lowest number. An md_d array never had the
-// legacy name, so it does not take over that row.
-func firstNumberedArray(arrays []Disk) *Disk {
-	var first *Disk
-	lowest := 0
-	for i := range arrays {
-		m := numberedRAIDPattern.FindStringSubmatch(arrays[i].Name)
+// renamedRAIDDisk maps the ID of the stored "md" row to the array that takes it over, the
+// one with the lowest number. An md_d array never had the name "md". The result is empty
+// when that array already has a row of its own.
+func renamedRAIDDisk(disks, storedDisks []Disk) map[string]string {
+	first, lowest := "", 0
+	for _, d := range disks {
+		m := numberedRAIDPattern.FindStringSubmatch(d.Name)
 		if m == nil {
 			continue
 		}
 		number, err := strconv.Atoi(m[1])
-		if err == nil && (first == nil || number < lowest) {
-			first, lowest = &arrays[i], number
+		if err == nil && (first == "" || number < lowest) {
+			first, lowest = d.Name, number
 		}
 	}
-	return first
+	i := slices.IndexFunc(storedDisks, func(d Disk) bool { return d.Name == legacyRAIDName })
+	if first == "" || i < 0 || hasDisk(storedDisks, first) {
+		return nil
+	}
+	return map[string]string{storedDisks[i].ID: first}
 }
 
-// snapshotRows returns the rows collected for this sync, or collects them when the sync
-// was asked for other categories only.
-func snapshotRows[T any](snap syncSnapshot, key string) ([]T, error) {
-	data, ok := snap.data[key]
-	if !ok {
-		var err error
-		if data, err = syncerMap[key].Collect(); err != nil {
-			return nil, err
+type rowWrite struct {
+	method, url string
+	data        any
+}
+
+// diffRows returns the requests that store current, and apart from them those that delete
+// the other rows. renamed maps a stored row's ID to the key it changes to.
+func diffRows[T ComparableData](def commitDef, current, stored []T, renamed map[string]string) (writes, deletes []rowWrite) {
+	known := make(map[any]T, len(current))
+	for _, row := range current {
+		known[row.GetKey()] = row
+	}
+	found := make(map[any]bool, len(stored))
+	for _, row := range stored {
+		key := row.GetKey()
+		if name, ok := renamed[row.GetID()]; ok {
+			key = name
+		}
+		url := def.URL + row.GetID() + "/"
+		match, ok := known[key]
+		if !ok {
+			deletes = append(deletes, rowWrite{http.MethodDelete, url, nil})
+			continue
+		}
+		found[key] = true
+		if !cmp.Equal(match.GetComparableData(), row.GetComparableData()) {
+			writes = append(writes, rowWrite{http.MethodPatch, url, match.GetData()})
 		}
 	}
-	rows, ok := data.([]T)
-	if !ok {
-		return nil, fmt.Errorf("unexpected data type for %s", key)
+
+	var added []any
+	for _, row := range current {
+		if !found[row.GetKey()] {
+			added = append(added, row.GetData())
+		}
 	}
-	return rows, nil
+	if len(added) > 0 {
+		writes = append(writes, rowWrite{http.MethodPost, def.URL, added})
+	}
+	return writes, deletes
+}
+
+// sendRows sends the writes in order and stops at the first failure. The hash tells the
+// server that the category is complete, so only its last write carries it.
+func sendRows(session *scheduler.Session, writes []rowWrite, hash string, completes bool) error {
+	for i, w := range writes {
+		var headers scheduler.Headers
+		if completes && i == len(writes)-1 {
+			headers = syncHashHeader(hash)
+		}
+		_, status, _, err := session.RequestWithHeaders(w.method, w.url, w.data, scheduler.DefaultRequestTimeout, headers)
+		if err != nil {
+			return err
+		}
+		if !utils.IsSuccessStatusCode(status) {
+			return fmt.Errorf("%s %s returned HTTP %d", w.method, w.url, status)
+		}
+	}
+	return nil
 }
 
 func fetchRows[T any](session *scheduler.Session, def commitDef) ([]T, error) {
@@ -194,15 +207,4 @@ func fetchRows[T any](session *scheduler.Session, def commitDef) ([]T, error) {
 		return nil, fmt.Errorf("GET %s: %w", url, err)
 	}
 	return rows, nil
-}
-
-func writeRows(session *scheduler.Session, method, url string, data any, hash string) error {
-	_, status, _, err := session.RequestWithHeaders(method, url, data, scheduler.DefaultRequestTimeout, syncHashHeader(hash))
-	if err != nil {
-		return err
-	}
-	if !utils.IsSuccessStatusCode(status) {
-		return fmt.Errorf("%s %s returned HTTP %d", method, url, status)
-	}
-	return nil
 }

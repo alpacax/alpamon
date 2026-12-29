@@ -292,7 +292,7 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	// Step 2 & 3: check hashes with server and sync changed categories.
 	if !snap.empty() {
-		for _, key := range moveLegacyRAIDDisks(session, snap, syncRequiredKeys(session, snap)) {
+		for _, key := range syncRAIDDisks(session, snap, syncRequiredKeys(session, snap)) {
 			if key == "time" && skipTime {
 				continue
 			}
@@ -904,10 +904,19 @@ func getDisks() ([]Disk, error) {
 }
 
 func getPartitions() ([]Partition, error) {
+	partitions, err := readPartitions()
+	if err != nil {
+		return []Partition{}, nil
+	}
+	return partitions, nil
+}
+
+// readPartitions is getPartitions for callers that must tell a failed read from an empty host.
+func readPartitions() ([]Partition, error) {
 	seen := make(map[string]Partition)
 	partitions, err := listPartitions(true)
 	if err != nil {
-		return []Partition{}, nil
+		return nil, err
 	}
 
 	for _, partition := range partitions {

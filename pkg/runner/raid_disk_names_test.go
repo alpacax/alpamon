@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -184,22 +186,27 @@ func (f *fakeDiskServer) state() []string {
 	return rows
 }
 
-func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, partitions []Partition) *scheduler.Session {
+func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, devices []string) *scheduler.Session {
 	t.Helper()
 	fake.hashes = map[string]string{}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 
 	diskSyncer := syncerMap["disks"].(*multiRowSyncer[Disk])
-	partitionSyncer := syncerMap["partitions"].(*multiRowSyncer[Partition])
-	collectDisks, collectPartitions := diskSyncer.collect, partitionSyncer.collect
+	collectDisks, readMounts := diskSyncer.collect, listPartitions
 	threads := config.GlobalSettings.HTTPThreads
 	t.Cleanup(func() {
-		diskSyncer.collect, partitionSyncer.collect = collectDisks, collectPartitions
+		diskSyncer.collect, listPartitions = collectDisks, readMounts
 		config.GlobalSettings.HTTPThreads = threads
 	})
 	diskSyncer.collect = func() ([]Disk, error) { return disks, nil }
-	partitionSyncer.collect = func() ([]Partition, error) { return partitions, nil }
+	listPartitions = func(bool) ([]disk.PartitionStat, error) {
+		var mounts []disk.PartitionStat
+		for _, device := range devices {
+			mounts = append(mounts, disk.PartitionStat{Device: device, Mountpoint: "/mnt/" + device, Fstype: "ext4"})
+		}
+		return mounts, nil
+	}
 	config.GlobalSettings.HTTPThreads = 4 // the default, so queued writes can overtake each other
 
 	session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
@@ -210,23 +217,22 @@ func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, partitions 
 
 func diskRow(id, name string) Disk { return Disk{ID: id, Name: name} }
 
-func partitionRow(id, device, diskName string) Partition {
-	return Partition{ID: id, Name: device, DiskName: diskName, Fstype: "ext4", MountPoints: []string{"/mnt/" + device}}
-}
-
 func storedOn(id, device, diskID string) storedPartition {
-	return storedPartition{partitionRow(id, device, ""), diskID}
+	return storedPartition{
+		Partition{ID: id, Name: device, Fstype: "ext4", MountPoints: []string{"/mnt/" + device}}, diskID,
+	}
 }
 
-func TestSyncMovesLegacyRAIDNames(t *testing.T) {
-	keys := []string{"disks", "partitions"}
+func TestSyncRAIDDisks(t *testing.T) {
+	both, disksOnly := []string{"disks", "partitions"}, []string{"disks"}
 	tests := []struct {
-		name       string
-		remote     []Disk
-		remoteOn   []storedPartition
-		disks      []Disk
-		partitions []Partition
-		want       []string
+		name     string
+		keys     []string // categories of the first sync, both when empty
+		remote   []Disk
+		remoteOn []storedPartition
+		disks    []Disk
+		devices  []string
+		want     []string
 	}{
 		{
 			name:   "two arrays, one partitioned",
@@ -235,8 +241,8 @@ func TestSyncMovesLegacyRAIDNames(t *testing.T) {
 				storedOn("p1", "/dev/md0p1", "d1"), storedOn("p2", "/dev/md1", "d1"), storedOn("p3", "/dev/sda1", "d3"),
 			},
 			disks: []Disk{diskRow("", "md0"), diskRow("", "md1"), diskRow("", "sda")},
-			partitions: []Partition{
-				partitionRow("", "/dev/md0p1", "md0"), partitionRow("", "/dev/md1", "md1"), partitionRow("", "/dev/sda1", "sda"),
+			devices: []string{
+				"/dev/md0p1", "/dev/md1", "/dev/sda1",
 			},
 			want: []string{
 				"d1 md0", "d3 sda", "new-1 md1",
@@ -244,28 +250,62 @@ func TestSyncMovesLegacyRAIDNames(t *testing.T) {
 			},
 		},
 		{
-			name:       "the lowest number, not the first by text",
-			remote:     []Disk{diskRow("d1", "md")},
-			remoteOn:   []storedPartition{storedOn("p1", "/dev/md2", "d1"), storedOn("p2", "/dev/md10", "d1")},
-			disks:      []Disk{diskRow("", "md10"), diskRow("", "md2")},
-			partitions: []Partition{partitionRow("", "/dev/md10", "md10"), partitionRow("", "/dev/md2", "md2")},
-			want:       []string{"d1 md2", "new-1 md10", "p1 /dev/md2 on md2", "p2 /dev/md10 on md10"},
+			name:     "the lowest number, not the first by text",
+			remote:   []Disk{diskRow("d1", "md")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md2", "d1"), storedOn("p2", "/dev/md10", "d1")},
+			disks:    []Disk{diskRow("", "md10"), diskRow("", "md2")},
+			devices:  []string{"/dev/md10", "/dev/md2"},
+			want:     []string{"d1 md2", "new-1 md10", "p1 /dev/md2 on md2", "p2 /dev/md10 on md10"},
 		},
 		{
-			name:       "a partition linked to a partition's own disk row",
-			remote:     []Disk{diskRow("d1", "md_d0"), diskRow("d2", "md_d0p1")},
-			remoteOn:   []storedPartition{storedOn("p1", "/dev/md_d0p1", "d2")},
-			disks:      []Disk{diskRow("", "md_d0")},
-			partitions: []Partition{partitionRow("", "/dev/md_d0p1", "md_d0")},
-			want:       []string{"d1 md_d0", "p1 /dev/md_d0p1 on md_d0"},
+			name:     "a partition linked to a partition's own disk row",
+			remote:   []Disk{diskRow("d1", "md_d0"), diskRow("d2", "md_d0p1")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md_d0p1", "d2")},
+			disks:    []Disk{diskRow("", "md_d0")},
+			devices:  []string{"/dev/md_d0p1"},
+			want:     []string{"d1 md_d0", "p1 /dev/md_d0p1 on md_d0"},
 		},
 		{
-			name:       "the new name is already stored",
-			remote:     []Disk{diskRow("d1", "md"), diskRow("d2", "md0")},
-			remoteOn:   []storedPartition{storedOn("p1", "/dev/md0", "d1")},
-			disks:      []Disk{diskRow("", "md0")},
-			partitions: []Partition{partitionRow("", "/dev/md0", "md0")},
-			want:       []string{"d2 md0", "p1 /dev/md0 on md0"},
+			name:     "the new name is already stored",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "md0")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+			disks:    []Disk{diskRow("", "md0")},
+			devices:  []string{"/dev/md0"},
+			want:     []string{"d2 md0", "p1 /dev/md0 on md0"},
+		},
+		{
+			name:     "a link that cannot be resolved while the old name is deleted",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "md0")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md/gone", "d1")},
+			disks:    []Disk{diskRow("", "md0")},
+			devices:  []string{"/dev/md/gone"},
+			want:     []string{"d2 md0", "p1 /dev/md/gone on no disk"},
+		},
+		{
+			name:     "disks only, two arrays on the old name",
+			keys:     disksOnly,
+			remote:   []Disk{diskRow("d1", "md")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md0", "d1"), storedOn("p2", "/dev/md1", "d1")},
+			disks:    []Disk{diskRow("", "md0"), diskRow("", "md1")},
+			devices:  []string{"/dev/md0", "/dev/md1"},
+			want:     []string{"d1 md0", "new-1 md1", "p1 /dev/md0 on md0", "p2 /dev/md1 on md1"},
+		},
+		{
+			name:     "disks only, a partition that is not stored yet",
+			keys:     disksOnly,
+			remote:   []Disk{diskRow("d1", "md_d0"), diskRow("d2", "md_d0p1")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md_d0p1", "d2")},
+			disks:    []Disk{diskRow("", "md_d0")},
+			devices:  []string{"/dev/md_d0p1", "/dev/md_d0p2"},
+			want:     []string{"d1 md_d0", "new-1 /dev/md_d0p2 on md_d0", "p1 /dev/md_d0p1 on md_d0"},
+		},
+		{
+			name:     "a new array without old names",
+			remote:   []Disk{diskRow("d1", "md0")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+			disks:    []Disk{diskRow("", "md0"), diskRow("", "md1")},
+			devices:  []string{"/dev/md0", "/dev/md1"},
+			want:     []string{"d1 md0", "new-1 md1", "new-2 /dev/md1 on md1", "p1 /dev/md0 on md0"},
 		},
 	}
 
@@ -286,20 +326,41 @@ func TestSyncMovesLegacyRAIDNames(t *testing.T) {
 					disks: slices.Clone(tt.remote), partitions: slices.Clone(tt.remoteOn),
 					failWrite: run.failWrite, loseReply: run.loseReply, slow: run.slow,
 				}
-				session := startDiskSync(t, fake, tt.disks, tt.partitions)
+				session := startDiskSync(t, fake, tt.disks, tt.devices)
 
+				if tt.keys != nil {
+					SyncSystemInfo(session, tt.keys)
+					if run.failWrite == 0 {
+						assert.Equal(t, tt.want, fake.state(), "the first sync leaves nothing for a later one")
+					}
+				}
 				require.Eventually(t, func() bool {
-					SyncSystemInfo(session, keys)
+					SyncSystemInfo(session, both)
 					return slices.Equal(tt.want, fake.state())
 				}, 5*time.Second, 100*time.Millisecond, "want %v", tt.want)
 
 				fake.mu.Lock()
 				fake.hashes = map[string]string{} // the server asks for every category again
 				fake.mu.Unlock()
-				SyncSystemInfo(session, keys)
+				SyncSystemInfo(session, both)
 				assert.Never(t, func() bool { return !slices.Equal(tt.want, fake.state()) },
-					60*time.Millisecond, 10*time.Millisecond, "a later sync changed the rows")
+					200*time.Millisecond, 10*time.Millisecond, "a later sync changed the rows")
 			})
 		}
 	}
+}
+
+// Without the mounted partitions the sync cannot tell which rows to keep.
+func TestSyncRAIDDisksWaitsForThePartitionList(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md_d0"), diskRow("d2", "md_d0p1")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md_d0p1", "d2")},
+	}
+	session := startDiskSync(t, fake, []Disk{diskRow("", "md_d0")}, nil)
+	listPartitions = func(bool) ([]disk.PartitionStat, error) { return nil, errors.New("mounts unreadable") }
+
+	SyncSystemInfo(session, []string{"disks"})
+	want := []string{"d1 md_d0", "d2 md_d0p1", "p1 /dev/md_d0p1 on md_d0p1"}
+	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) },
+		200*time.Millisecond, 10*time.Millisecond, "a row was changed or deleted")
 }

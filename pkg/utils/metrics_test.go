@@ -132,7 +132,7 @@ func TestParseDiskName(t *testing.T) {
 		{"mac system snapshot", "/dev/disk3s1s1", "disk3"},
 		{"device mapper", "/dev/dm-0", "dm-0"},
 		{"unresolved device mapper", "/dev/mapper/vg-root", "mapper"},
-		{"named md raid", "/dev/md/data", "md"},
+		{"named md raid", "/dev/md/data", "md/data"},
 		{"windows drive", "C:", "C"},
 		{"network share", "nas:/export", "nas"},
 		{"network share by address", "192.168.1.5:/export", "192.168.1.5:/export"},
@@ -159,7 +159,7 @@ func TestParseDiskNameResolvesNamedRAID(t *testing.T) {
 
 	assert.Equal(t, "md127", ParseDiskName("/dev/md/data"))
 	assert.Equal(t, "md127", ParseDiskName("/dev/md/data1"))
-	assert.Equal(t, "md", ParseDiskName("/dev/md/gone"), "an unresolved link keeps the old name")
+	assert.Equal(t, "md/gone", ParseDiskName("/dev/md/gone"), "an unresolved link names no disk")
 }
 
 func TestCalculateRates(t *testing.T) {
