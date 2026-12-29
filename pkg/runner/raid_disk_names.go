@@ -39,60 +39,69 @@ func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []str
 		return required
 	}
 
-	handled, err := syncRAIDRows(session, snap)
+	left, err := syncRAIDRows(session, snap, required)
 	raidSyncPending = err != nil
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to sync software RAID disks, leaving disks and partitions for the next sync.")
-	} else if !handled {
-		return required
+		return without(required, "disks", "partitions")
 	}
-	return slices.DeleteFunc(slices.Clone(required), isDiskKey)
+	return left
+}
+
+func without(keys []string, drop ...string) []string {
+	return slices.DeleteFunc(slices.Clone(keys), func(key string) bool { return slices.Contains(drop, key) })
 }
 
 // syncRAIDRows sends one request at a time, because queued requests may be delivered in
 // any order. A partition can only be linked to a disk that is already stored, and
 // deleting a disk deletes the partitions still linked to it. So new names come first,
-// then the partitions, then the deletion of old names.
-func syncRAIDRows(session *scheduler.Session, snap syncSnapshot) (handled bool, err error) {
+// then the partitions, then the deletion of old names. It returns the categories left for
+// the ordinary sync.
+func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []string) (left []string, err error) {
 	// Decide by the list that the ordinary sync would delete by.
 	disks, ok := snap.data["disks"].([]Disk)
 	if !ok {
-		if disks, err = collectDisks(); err != nil {
-			if raidSyncPending {
-				return false, err
-			}
-			return false, nil // partitions do not depend on it
-		}
+		disks, err = collectDisks()
 	}
-	if !slices.ContainsFunc(disks, func(d Disk) bool { return raidDiskPattern.MatchString(d.Name) }) {
-		return false, nil
+	hasRAID := raidSyncPending || hasRAIDPartition(snap) ||
+		slices.ContainsFunc(disks, func(d Disk) bool { return raidDiskPattern.MatchString(d.Name) })
+	// Without an array, only deleting a stored disk can go wrong, and partitions do not wait.
+	if !hasRAID && (err != nil || !slices.Contains(required, "disks")) {
+		return required, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	diskDef, partitionDef := commitDefs["disks"], commitDefs["partitions"]
 	storedDisks, err := fetchRows[Disk](session, diskDef)
+	if err != nil && !hasRAID {
+		log.Warn().Err(err).Msg("Failed to read the stored disks, leaving them for the next sync.")
+		return without(required, "disks"), nil
+	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if !raidSyncPending && !needsOrderedSync(disks, storedDisks) {
-		return false, nil
+		return required, nil
 	}
 	partitions, err := readPartitions()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	// Read again after the partitions, so that the disk of a partition mounted meanwhile is included.
 	if disks, err = collectDisks(); err != nil {
-		return false, err
+		return nil, err
 	}
 
 	diskWrites, diskDeletes := diffRows(diskDef, disks, storedDisks, renamedRAIDDisk(disks, storedDisks))
 	diskHash := computeFingerprint(disks)
 	if err := sendRows(session, diskWrites, diskHash, len(diskDeletes) == 0); err != nil {
-		return false, err
+		return nil, err
 	}
 
 	storedPartitions, err := fetchRows[Partition](session, partitionDef)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	writes, deletes := diffRows(partitionDef, partitions, storedPartitions, nil)
 	writes = append(writes, deletes...)
@@ -102,10 +111,17 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot) (handled bool, 
 		writes = []rowWrite{{http.MethodPatch, partitionDef.URL + row.GetID() + "/", row.GetData()}}
 	}
 	if err := sendRows(session, writes, computeFingerprint(partitions), true); err != nil {
-		return false, err
+		return nil, err
 	}
 
-	return true, sendRows(session, diskDeletes, diskHash, true)
+	return without(required, "disks", "partitions"), sendRows(session, diskDeletes, diskHash, true)
+}
+
+// hasRAIDPartition reports whether a collected partition is on an array, whose new name
+// may not be stored yet.
+func hasRAIDPartition(snap syncSnapshot) bool {
+	partitions, _ := snap.data["partitions"].([]Partition)
+	return slices.ContainsFunc(partitions, func(p Partition) bool { return raidDiskPattern.MatchString(p.DiskName) })
 }
 
 func collectDisks() ([]Disk, error) {

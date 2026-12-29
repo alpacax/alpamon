@@ -39,6 +39,8 @@ type fakeDiskServer struct {
 	failWrite  int    // number of the write to fail, 0 for none
 	loseReply  bool   // apply the failed write before answering with an error
 	slow       string // category whose writes the other one overtakes unless it waits
+	diskReads  int
+	failReads  bool // answer every read of the disks with an error
 }
 
 func (f *fakeDiskServer) id() string {
@@ -85,6 +87,13 @@ func (f *fakeDiskServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.Method == http.MethodGet {
+		if key == "disks" {
+			f.diskReads++
+			if f.failReads {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
 		f.list(w, key)
 		return
 	}
@@ -198,6 +207,7 @@ func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, devices []s
 	t.Cleanup(func() {
 		diskSyncer.collect, listPartitions = collectDisks, readMounts
 		config.GlobalSettings.HTTPThreads = threads
+		raidSyncPending = false
 	})
 	diskSyncer.collect = func() ([]Disk, error) { return disks, nil }
 	listPartitions = func(bool) ([]disk.PartitionStat, error) {
@@ -427,9 +437,10 @@ func TestSyncRAIDDisksChecksTheListTheSyncUses(t *testing.T) {
 	}
 
 	SyncSystemInfo(session, []string{"disks"})
-	want := []string{"d1 md0", "p1 /dev/md0 on md0"}
-	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) },
-		200*time.Millisecond, 10*time.Millisecond, "a stored array was deleted by an outdated list")
+	assert.Equal(t, []string{"d1 md0", "p1 /dev/md0 on md0"}, fake.state())
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	assert.Contains(t, fake.hashes, "partitions", "the ordinary sync ran, and it deletes by the outdated list")
 }
 
 // A host whose disks cannot be read still reports its partitions, as before.
@@ -441,4 +452,66 @@ func TestSyncReportsPartitionsWithoutADiskList(t *testing.T) {
 	SyncSystemInfo(session, []string{"partitions"})
 	require.Eventually(t, func() bool { return slices.Equal([]string{"new-1 /dev/sda1 on no disk"}, fake.state()) },
 		5*time.Second, 10*time.Millisecond, "the partition was not reported")
+}
+
+// An array can start between the first disk list and the sync that deletes by it.
+func TestSyncRAIDDisksKeepsAnArrayThatJustStarted(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md"), diskRow("d2", "sda")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+	}
+	session := startDiskSync(t, fake, nil, []string{"/dev/md0"})
+	reads := 0
+	syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) {
+		reads++
+		if reads == 1 {
+			return []Disk{diskRow("", "sda")}, nil
+		}
+		return []Disk{diskRow("", "md0"), diskRow("", "sda")}, nil
+	}
+
+	SyncSystemInfo(session, []string{"disks"})
+	want := []string{"d1 md0", "d2 sda", "p1 /dev/md0 on md0"}
+	assert.Equal(t, want, fake.state())
+	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+// The new name may not be stored yet, and naming an unknown disk removes the link.
+func TestSyncKeepsRAIDLinksWithoutADiskList(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+	}
+	session := startDiskSync(t, fake, nil, []string{"/dev/md0"})
+	syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) { return nil, errors.New("disks unreadable") }
+
+	SyncSystemInfo(session, []string{"partitions"})
+	want := []string{"d1 md", "p1 /dev/md0 on md"}
+	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+// Without RAID, partitions do not wait for the stored disks.
+func TestSyncWithoutRAIDKeepsPartitionsIndependent(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		keys      []string
+		diskReads int
+	}{
+		{"partitions only", []string{"partitions"}, 0},
+		{"both", []string{"disks", "partitions"}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeDiskServer{disks: []Disk{diskRow("d1", "sda")}, failReads: true}
+			session := startDiskSync(t, fake, []Disk{diskRow("", "sda")}, []string{"/dev/sda1"})
+
+			SyncSystemInfo(session, tt.keys)
+			assert.False(t, raidSyncPending, "the next sync would be an ordered one")
+			require.Eventually(t, func() bool {
+				return slices.Equal([]string{"d1 sda", "new-1 /dev/sda1 on sda"}, fake.state())
+			}, 5*time.Second, 10*time.Millisecond, "the partition was not reported")
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			assert.Equal(t, tt.diskReads, fake.diskReads)
+		})
+	}
 }
