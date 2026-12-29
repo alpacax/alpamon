@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func startCodeServerProcess(ctx context.Context, m *CodeServerManager, userDataDir string) (*exec.Cmd, error) {
+func startCodeServerProcess(ctx context.Context, m *CodeServerManager, codeServerPath, userDataDir string) (*exec.Cmd, error) {
 	return nil, fmt.Errorf("code-server is not supported on Windows")
 }
 

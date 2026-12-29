@@ -310,11 +310,38 @@ func TestManagedEditorReleasePermissions(t *testing.T) {
 	assert.ErrorIs(t, checkEditorRelease(release), os.ErrNotExist)
 }
 
+func writeRunnableRelease(t *testing.T, prefix, name, node string) string {
+	t.Helper()
+	release := filepath.Join(prefix, name)
+	writeEditorRuntimeFixture(t, release)
+	require.NoError(t, os.WriteFile(filepath.Join(release, "lib", "node"), []byte(node), 0755))
+	return release
+}
+
+// useHostCodeServer leaves one code-server on PATH and hides any other this machine has.
+func useHostCodeServer(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	path := filepath.Join(bin, "code-server")
+	require.NoError(t, os.WriteFile(path, nil, 0755))
+	hideHostCodeServers(t)
+	t.Setenv("PATH", bin)
+	return path
+}
+
+func hideHostCodeServers(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	saved := codeServerPaths
+	codeServerPaths = nil
+	t.Cleanup(func() { codeServerPaths = saved })
+}
+
 func usePinnedEditorFixture(t *testing.T, script string) string {
 	t.Helper()
 	prefix := t.TempDir()
-	release := filepath.Join(prefix, "v"+editorReleaseVersion)
-	writeEditorRuntimeFixture(t, release)
+	release := writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\n")
 	require.NoError(t, os.WriteFile(filepath.Join(release, "bin", "code-server"), []byte(script), 0755))
 	location, tar, pids := editorInstallLocation, tarBinaries, editorProcessIDs
 	editorInstallLocation = func() (string, bool, error) { return prefix, false, nil }
@@ -324,22 +351,122 @@ func usePinnedEditorFixture(t *testing.T, script string) string {
 	return prefix
 }
 
-func TestLookupCodeServerPathIgnoresPATHAndUserBin(t *testing.T) {
-	home, bin, prefix := t.TempDir(), t.TempDir(), t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("PATH", bin)
-	for _, dir := range []string{bin, filepath.Join(home, ".local", "bin"), filepath.Join(prefix, "bin")} {
-		require.NoError(t, os.MkdirAll(dir, 0755))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "code-server"), nil, 0755))
+func TestPrepareCodeServerPrefersPinnedRelease(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	useHostCodeServer(t)
+
+	path, err := prepareCodeServer(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(prefix, "v"+editorReleaseVersion, "bin", "code-server"), path)
+}
+
+func TestPrepareCodeServerFallsBackToNewestRunnableReleaseWhenInstallFails(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	useHostCodeServer(t)
+	require.NoError(t, os.RemoveAll(filepath.Join(prefix, "v"+editorReleaseVersion)))
+	for name, node := range map[string]string{
+		"v4.99.0":           "#!/bin/sh\n",
+		"v4.146.0":          "#!/bin/sh\n",
+		"v4.147.0":          "#!/bin/sh\nexit 1\n",
+		"removing-v4.148.0": "#!/bin/sh\n",
+	} {
+		writeRunnableRelease(t, prefix, name, node)
 	}
+	require.NoError(t, os.Mkdir(filepath.Join(prefix, "v4.149.0"), 0755))
 
-	path, err := lookupCodeServerPath(prefix, false)
+	path, err := prepareCodeServer(t.Context())
 
-	assert.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(prefix, "v4.146.0", "bin", "code-server"), path)
+	assert.DirExists(t, filepath.Join(prefix, "v4.99.0"))
+}
+
+func TestPrepareCodeServerFallsBackToHostWhenPinnedReleaseCannotRun(t *testing.T) {
+	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
+		t.Skip("a root macOS host only runs code-server from its own install")
+	}
+	prefix := usePinnedEditorFixture(t, "")
+	host := useHostCodeServer(t)
+	writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\nexit 1\n")
+	unusable := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\nexit 1\n")
+
+	path, err := prepareCodeServer(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, host, path)
+	assert.DirExists(t, unusable, "cleanup must wait until the pinned release runs")
+}
+
+func TestPrepareCodeServerReportsPinnedReleaseErrorWithoutFallback(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	hideHostCodeServers(t)
+	writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\necho GLIBC_2.28 not found >&2\nexit 1\n")
+
+	path, err := prepareCodeServer(t.Context())
+
+	assert.ErrorContains(t, err, "cannot run on this host")
+	assert.ErrorContains(t, err, "GLIBC_2.28 not found")
 	assert.Empty(t, path)
 }
 
-func TestEnsureCodeServerInstalledRemovesOnlyStaleVersionDirectories(t *testing.T) {
+func TestPrepareCodeServerDoesNotFallBackAfterCancel(t *testing.T) {
+	usePinnedEditorFixture(t, "")
+	useHostCodeServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	path, err := prepareCodeServer(ctx)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, path)
+}
+
+func TestLookupHostCodeServerDarwinRootIgnoresPATH(t *testing.T) {
+	if _, err := os.Stat(rootCodeServerPrefix); err == nil {
+		t.Skip("this host has the root macOS install")
+	}
+	useHostCodeServer(t)
+
+	path, err := lookupHostCodeServer("darwin", true)
+
+	assert.ErrorContains(t, err, "code-server not found")
+	assert.Empty(t, path)
+}
+
+func TestLookupHostCodeServerSearchesPATHThenHomeThenSystem(t *testing.T) {
+	onPath := useHostCodeServer(t)
+	home := os.Getenv("HOME")
+	inHome := filepath.Join(home, ".local", "bin", "code-server")
+	require.NoError(t, os.MkdirAll(filepath.Dir(inHome), 0755))
+	require.NoError(t, os.WriteFile(inHome, nil, 0755))
+	system := filepath.Join(t.TempDir(), "code-server")
+	require.NoError(t, os.WriteFile(system, nil, 0755))
+	codeServerPaths = []string{system}
+
+	for _, want := range []string{onPath, inHome, system} {
+		path, err := lookupHostCodeServer("linux", false)
+		require.NoError(t, err)
+		assert.Equal(t, want, path)
+		require.NoError(t, os.Chmod(path, 0644)) // no longer executable, so the next lookup passes over it
+	}
+	_, err := lookupHostCodeServer("linux", false)
+	assert.ErrorContains(t, err, "code-server not found")
+}
+
+func TestLookupHostCodeServerRootSkipsHome(t *testing.T) {
+	hideHostCodeServers(t)
+	inHome := filepath.Join(os.Getenv("HOME"), ".local", "bin", "code-server")
+	require.NoError(t, os.MkdirAll(filepath.Dir(inHome), 0755))
+	require.NoError(t, os.WriteFile(inHome, nil, 0755))
+
+	path, err := lookupHostCodeServer("linux", true)
+
+	assert.ErrorContains(t, err, "code-server not found")
+	assert.Empty(t, path)
+}
+
+func TestPrepareCodeServerRemovesOnlyStaleVersionDirectories(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
 	stale := filepath.Join(prefix, "v4.146.0")
 	target := t.TempDir()
@@ -355,7 +482,7 @@ func TestEnsureCodeServerInstalledRemovesOnlyStaleVersionDirectories(t *testing.
 	versionFile := filepath.Join(prefix, "v4.144.0")
 	require.NoError(t, os.WriteFile(versionFile, nil, 0644))
 
-	err := ensureCodeServerInstalled(t.Context())
+	_, err := prepareCodeServer(t.Context())
 
 	require.NoError(t, err)
 	for _, removed := range []string{stale, filepath.Join(prefix, editorReleaseRemovingPrefix+"v4.146.0"), interrupted} {
@@ -407,7 +534,7 @@ func startEditorReleaseProcess(t *testing.T, release string) (pid int32, stop fu
 	}
 }
 
-func TestEnsureCodeServerInstalledKeepsRunningReleaseUntilProcessExits(t *testing.T) {
+func TestPrepareCodeServerKeepsRunningReleaseUntilProcessExits(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
 	link := filepath.Join(t.TempDir(), "prefix")
 	require.NoError(t, os.Symlink(prefix, link))
@@ -419,16 +546,18 @@ func TestEnsureCodeServerInstalledKeepsRunningReleaseUntilProcessExits(t *testin
 	pids := []int32{pid}
 	editorProcessIDs = func() ([]int32, error) { return pids, nil }
 
-	require.NoError(t, ensureCodeServerInstalled(t.Context()))
+	_, err := prepareCodeServer(t.Context())
 
+	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(running, "lib", "node"))
-	_, err := os.Lstat(other)
+	_, err = os.Lstat(other)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 	stop()
 	pids = nil
 
-	require.NoError(t, ensureCodeServerInstalled(t.Context()))
+	_, err = prepareCodeServer(t.Context())
 
+	require.NoError(t, err)
 	_, err = os.Lstat(running)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -503,7 +632,7 @@ func TestCodeServerKeepsInheritedUmask(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	output := filepath.Join(home, "umask")
-	usePinnedEditorFixture(t, "#!/bin/sh\numask > umask\n")
+	prefix := usePinnedEditorFixture(t, "#!/bin/sh\numask > umask\n")
 
 	want, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", "umask").Output()
 	require.NoError(t, err)
@@ -514,7 +643,7 @@ func TestCodeServerKeepsInheritedUmask(t *testing.T) {
 	require.NoError(t, prepareEditorSocketDir(m))
 	t.Cleanup(func() { _ = m.socketRoot.Close() })
 
-	cmd, err := startCodeServerProcess(t.Context(), m, userDataDir)
+	cmd, err := startCodeServerProcess(t.Context(), m, releaseCodeServer(pinnedEditorRelease(prefix)), userDataDir)
 	require.NoError(t, err)
 	require.NoError(t, cmd.Wait())
 	got, err := os.ReadFile(output)

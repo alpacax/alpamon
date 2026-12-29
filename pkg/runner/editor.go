@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/mod/semver"
 )
 
 // CodeServerConfig holds all code-server configuration in one place.
@@ -68,6 +71,8 @@ const (
 	codeServerReadyPollInterval = time.Second
 	codeServerReadyDialTimeout  = time.Second
 	codeServerStopGrace         = 10 * time.Second
+	editorConnectTimeout        = 10 * time.Second // a firewall that drops packets must not hold up the fallback
+	editorRunCheckTimeout       = 10 * time.Second
 )
 
 // Layout of the user-data-dir that the platform-specific setupUserDataFiles
@@ -229,6 +234,13 @@ func (c *CodeServerConfig) ToEnv(homeDir string, includeXDG bool, username strin
 // outside /usr/local, whose subdirs Homebrew hands to an admin account on Intel Macs.
 const rootCodeServerPrefix = "/opt/alpamon/code-server"
 
+// Common installation paths for code-server
+var codeServerPaths = []string{
+	"/usr/bin/code-server",
+	"/usr/local/bin/code-server",
+	"/opt/homebrew/bin/code-server", // macOS Homebrew
+}
+
 // CodeServerStatus represents the current state of code-server.
 type CodeServerStatus string
 
@@ -353,7 +365,8 @@ func (m *CodeServerManager) doStart() error {
 	}
 
 	// Install if missing (long operation—m.mu is not held)
-	if err := ensureCodeServerInstalled(m.ctx); err != nil {
+	codeServerPath, err := prepareCodeServer(m.ctx)
+	if err != nil {
 		return err
 	}
 
@@ -370,7 +383,7 @@ func (m *CodeServerManager) doStart() error {
 		return fmt.Errorf("failed to setup user data dir: %w", err)
 	}
 
-	proc, err := m.launch(userDataDir)
+	proc, err := m.launch(codeServerPath, userDataDir)
 	if err != nil {
 		return err
 	}
@@ -418,7 +431,7 @@ var (
 
 // launch prepares the socket directory and starts code-server under m.mu, so
 // Stop cannot slip in between; the deferred unlock keeps a panic from leaving m.mu held.
-func (m *CodeServerManager) launch(userDataDir string) (*codeServerProcess, error) {
+func (m *CodeServerManager) launch(codeServerPath, userDataDir string) (*codeServerProcess, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.status == CodeServerStatusStopped || m.ctx.Err() != nil {
@@ -431,7 +444,7 @@ func (m *CodeServerManager) launch(userDataDir string) (*codeServerProcess, erro
 	if err := prepare(m); err != nil {
 		return nil, fmt.Errorf("failed to prepare editor socket: %w", err)
 	}
-	cmd, err := startCodeServerProcess(m.ctx, m, userDataDir)
+	cmd, err := startCodeServerProcess(m.ctx, m, codeServerPath, userDataDir)
 	if err != nil {
 		m.removeSocketDir()
 		return nil, err
@@ -671,52 +684,133 @@ func primaryGroupName(username string) (string, error) {
 }
 
 func isCodeServerInstalled() bool {
-	_, err := getCodeServerPath()
-	return err == nil
-}
-
-func getCodeServerPath() (string, error) {
 	prefix, isRoot, err := editorInstallLocation()
-	if err != nil {
-		return "", err
-	}
-	return lookupCodeServerPath(prefix, isRoot)
+	return err == nil && checkInstalledRelease(pinnedEditorRelease(prefix), isRoot) == nil
 }
 
-func lookupCodeServerPath(prefix string, isRoot bool) (string, error) {
-	release := filepath.Join(prefix, "v"+editorReleaseVersion)
-	check := checkEditorRuntime
+func pinnedEditorRelease(prefix string) string {
+	return filepath.Join(prefix, "v"+editorReleaseVersion)
+}
+
+func releaseCodeServer(release string) string {
+	return filepath.Join(release, "bin", "code-server")
+}
+
+func checkInstalledRelease(release string, isRoot bool) error {
 	if isRoot {
-		check = checkEditorRelease
+		return checkEditorRelease(release)
 	}
-	if err := check(release); err != nil {
-		return "", err
+	return checkEditorRuntime(release)
+}
+
+// checkEditorRuns starts the release's own Node.js, which fails on a host whose glibc is too old for it.
+func checkEditorRuns(ctx context.Context, release string) error {
+	ctx, cancel := context.WithTimeout(ctx, editorRunCheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(release, "lib", "node"), "--version")
+	cmd.Env = []string{}
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("code-server release cannot run on this host: %w: %s", err, bytes.TrimSpace(out))
 	}
-	return filepath.Join(release, "bin", "code-server"), nil
+	return nil
 }
 
 // codeServerInstallMu serializes installs and cleanup across editor sessions, which share one install dir.
 var codeServerInstallMu sync.Mutex
 
-func ensureCodeServerInstalled(ctx context.Context) error {
+// prepareCodeServer returns the code-server to run: the pinned release, installed when missing, or
+// another one on this host when the pinned release cannot be installed or run.
+func prepareCodeServer(ctx context.Context) (string, error) {
 	codeServerInstallMu.Lock()
 	defer codeServerInstallMu.Unlock()
 
 	prefix, isRoot, err := editorInstallLocation()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := lookupCodeServerPath(prefix, isRoot); err != nil {
+	pinnedErr := preparePinnedRelease(ctx, prefix, isRoot)
+	if pinnedErr == nil {
+		if err := removeStaleEditorReleases(prefix, isRoot); err != nil {
+			log.Warn().Err(err).Msg("Could not clean up old code-server releases.")
+		}
+		return releaseCodeServer(pinnedEditorRelease(prefix)), nil
+	}
+	if ctx.Err() != nil {
+		return "", pinnedErr
+	}
+	path, err := lookupFallbackCodeServer(ctx, prefix, isRoot)
+	if err != nil {
+		return "", pinnedErr
+	}
+	log.Warn().Err(pinnedErr).Str("path", path).Msg("Pinned code-server release is unavailable, running another code-server on this host.")
+	return path, nil
+}
+
+func preparePinnedRelease(ctx context.Context, prefix string, isRoot bool) error {
+	release := pinnedEditorRelease(prefix)
+	if err := checkInstalledRelease(release, isRoot); err != nil {
 		log.Info().Msg("Pinned code-server release missing or invalid, installing...")
 		if err := installCodeServer(ctx, prefix, isRoot); err != nil {
 			return fmt.Errorf("code-server installation failed: %w", err)
 		}
 		log.Info().Msg("code-server installed successfully.")
 	}
-	if err := removeStaleEditorReleases(prefix, isRoot); err != nil {
-		log.Warn().Err(err).Msg("Could not clean up old code-server releases.")
+	return checkEditorRuns(ctx, release)
+}
+
+// lookupFallbackCodeServer prefers the newest other release Alpamon installed over a code-server installed separately.
+func lookupFallbackCodeServer(ctx context.Context, prefix string, isRoot bool) (string, error) {
+	names, err := otherEditorReleases(prefix)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Warn().Err(err).Msg("Could not list installed code-server releases.")
 	}
-	return nil
+	slices.SortFunc(names, func(a, b string) int { return semver.Compare(b, a) })
+	for _, name := range names {
+		release := filepath.Join(prefix, name)
+		if !strings.HasPrefix(name, editorReleaseRemovingPrefix) && checkInstalledRelease(release, isRoot) == nil && checkEditorRuns(ctx, release) == nil {
+			return releaseCodeServer(release), nil
+		}
+	}
+	return lookupHostCodeServer(runtime.GOOS, isRoot)
+}
+
+// lookupHostCodeServer limits a root macOS host to its own install, since a binary on PATH or under
+// Homebrew may be one another account can change.
+func lookupHostCodeServer(goos string, isRoot bool) (string, error) {
+	if goos == "darwin" && isRoot {
+		path := releaseCodeServer(rootCodeServerPrefix)
+		if !isExecutableFile(path) {
+			return "", fmt.Errorf("code-server not found")
+		}
+		return path, nil
+	}
+
+	if path, err := exec.LookPath("code-server"); err == nil {
+		return path, nil
+	}
+
+	if !isRoot {
+		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+			path := filepath.Join(home, ".local", "bin", "code-server")
+			if isExecutableFile(path) {
+				return path, nil
+			}
+		}
+	}
+
+	for _, path := range codeServerPaths {
+		if isExecutableFile(path) {
+			return path, nil
+		}
+	}
+
+	return "", fmt.Errorf("code-server not found")
+}
+
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
 
 const editorReleaseRemovingPrefix = "removing-" // a release moved here can no longer be launched
@@ -730,15 +824,9 @@ func removeStaleEditorReleases(prefix string, isRoot bool) error {
 	if err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(prefix)
+	stale, err := otherEditorReleases(prefix)
 	if err != nil {
 		return err
-	}
-	var stale []string
-	for _, entry := range entries {
-		if entry.IsDir() && entry.Name() != "v"+editorReleaseVersion && editorReleaseDirName.MatchString(entry.Name()) {
-			stale = append(stale, entry.Name())
-		}
 	}
 	if len(stale) == 0 {
 		return nil
@@ -780,6 +868,21 @@ func removeStaleEditorReleases(prefix string, isRoot bool) error {
 		cleanupErr = errors.Join(cleanupErr, os.RemoveAll(moved))
 	}
 	return cleanupErr
+}
+
+// otherEditorReleases names the release directories under prefix except the pinned one, those being removed included.
+func otherEditorReleases(prefix string) ([]string, error) {
+	entries, err := os.ReadDir(prefix)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Name() != "v"+editorReleaseVersion && editorReleaseDirName.MatchString(entry.Name()) {
+			names = append(names, entry.Name())
+		}
+	}
+	return names, nil
 }
 
 // editorReleasesInUse returns the names of the directories under prefix that a process runs from.
@@ -861,7 +964,7 @@ func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) er
 	defer func() { _ = os.Remove(archive.Name()) }()
 	defer func() { _ = archive.Close() }()
 	asset := "code-server-" + editorReleaseVersion + "-" + platform + ".tar.gz"
-	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, http.DefaultTransport); err != nil {
+	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, editorDownloadTransport()); err != nil {
 		return err
 	}
 	if err := prepareEditorReleaseParent(prefix); err != nil {
@@ -893,7 +996,7 @@ func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) er
 	if err != nil {
 		return err
 	}
-	return publishEditorRelease(stage, filepath.Join(prefix, "v"+editorReleaseVersion), isRoot)
+	return publishEditorRelease(stage, pinnedEditorRelease(prefix), isRoot)
 }
 
 func publishEditorRelease(stage, release string, isRoot bool) error {
@@ -935,6 +1038,15 @@ func checkEditorRuntime(dir string) error {
 		}
 	}
 	return nil
+}
+
+func editorDownloadTransport() http.RoundTripper {
+	transport, ok := utils.WithoutKeepAlives(http.DefaultTransport).(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	transport.DialContext = (&net.Dialer{Timeout: editorConnectTimeout}).DialContext
+	return transport
 }
 
 func downloadEditorArchive(ctx context.Context, location, digest string, dst io.Writer, transport http.RoundTripper) error {

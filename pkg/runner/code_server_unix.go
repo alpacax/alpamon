@@ -27,10 +27,11 @@ var editorOpenRootAt = (*os.Root).OpenRoot
 
 // startCodeServerProcess starts code-server in its own process group as m.procAttr's user,
 // or as Alpamon's own user when it is nil.
-func startCodeServerProcess(ctx context.Context, m *CodeServerManager, userDataDir string) (*exec.Cmd, error) {
-	codeServerPath, err := getCodeServerPath()
-	if err != nil {
-		return nil, err
+func startCodeServerProcess(ctx context.Context, m *CodeServerManager, codeServerPath, userDataDir string) (*exec.Cmd, error) {
+	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
+		if err := verifyOwnedPath(codeServerPath, 0); err != nil {
+			return nil, fmt.Errorf("refusing to start code-server: %w", err)
+		}
 	}
 
 	args := getCodeServerArgs(m.socketPath, userDataDir)

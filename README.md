@@ -15,7 +15,7 @@ Installed on each managed server, Alpamon establishes an outbound-only connectio
 
 **System requirements**: 128MB RAM, 150MB free disk, outbound HTTPS to your Alpacon workspace.
 
-On Linux and macOS, the web editor runs only the code-server release that Alpamon pins and ignores any other code-server on the host. Automatic setup requires outbound HTTPS to `github.com` and `release-assets.githubusercontent.com` to download it. On Linux, that release needs glibc 2.28 or later, so the web editor does not start on Ubuntu 18.04 or Amazon Linux 2.
+On Linux and macOS, the web editor runs the code-server release that Alpamon pins. Automatic setup requires outbound HTTPS to `github.com` and `release-assets.githubusercontent.com` to download it, and on Linux the release needs glibc 2.28 or later. On a host where the release cannot be downloaded or cannot run, such as Ubuntu 18.04 or Amazon Linux 2, the editor uses an earlier release that Alpamon installed or a code-server already on the host, and does not start if there is neither. An agent that runs as root on macOS uses only the releases under `/opt/alpamon/code-server`.
 
 ## Installation
 
