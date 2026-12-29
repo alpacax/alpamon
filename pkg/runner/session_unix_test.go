@@ -72,6 +72,7 @@ func TestResolveSessionEvent_GivenReusedSessionLeader_WhenAnotherKeyIsTracked_Th
 			_, emit := am.resolveSessionEvent(SessionEventRequest{PID: child, PPID: parent, Username: "alice", Service: "su"})
 
 			assert.False(t, emit)
+			assert.True(t, am.pidToSessionMap[child].leaderReused, "the stale entry must not be what suppressed the event")
 		})
 	}
 }

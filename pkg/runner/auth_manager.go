@@ -62,14 +62,17 @@ type SessionInfo struct {
 	// leaderStart is the start time of PID when it was registered, 0 when unknown. Unlike
 	// processStart it is set for every entry and is not part of the sudo decision.
 	leaderStart uint64
-	Kind        string
-	SessionID   string
-	CommandID   string
-	Username    string
-	PID         int
-	StartedAt   time.Time
-	PtyClient   *PtyClient
-	Requests    map[string]*SudoRequest
+	// leaderReused is set once another process is seen under PID, until PID is registered again.
+	// Only session events read it; sudo routing does not.
+	leaderReused bool
+	Kind         string
+	SessionID    string
+	CommandID    string
+	Username     string
+	PID          int
+	StartedAt    time.Time
+	PtyClient    *PtyClient
+	Requests     map[string]*SudoRequest
 }
 
 // effectiveKind returns the Kind of an entry, defaulting to websh when
@@ -1998,7 +2001,7 @@ func (am *AuthManager) putSessionLocked(pid int, session *SessionInfo) []*SudoRe
 	if session.PID != pid {
 		session.PID = pid
 	}
-	session.leaderStart = 0
+	session.leaderStart, session.leaderReused = 0, false
 	am.pidToSessionMap[pid] = session
 
 	return replaced

@@ -133,8 +133,8 @@ func (am *AuthManager) lookupSessionAncestorLocked(chain []int) (*SessionInfo, b
 }
 
 // liveSession returns the first tracked session in pids whose pid was not reused; an unknown start
-// time counts as not reused. It adds the entries it rejects to reused and never returns one of them.
-func (am *AuthManager) liveSession(pids []int, reused map[*SessionInfo]bool, startOf func(int) (uint64, bool)) *SessionInfo {
+// time counts as not reused. An entry it rejects stays rejected until its pid is registered again.
+func (am *AuthManager) liveSession(pids []int, startOf func(int) (uint64, bool)) *SessionInfo {
 	for _, pid := range pids {
 		am.mu.RLock()
 		session := am.pidToSessionMap[pid]
@@ -143,33 +143,44 @@ func (am *AuthManager) liveSession(pids []int, reused map[*SessionInfo]bool, sta
 			registered = session.leaderStart
 		}
 		am.mu.RUnlock()
-		if session == nil || reused[session] {
+		if session == nil {
 			continue
 		}
 		if registered == 0 {
 			return session
 		}
 		// An exited leader still counts: its number stays taken while its session has members.
-		if current, _ := startOf(pid); current != 0 && current != registered {
-			log.Info().Int("pid", pid).Msg("Ignored a tracked session whose pid belongs to another process now")
-			reused[session] = true
-			continue
+		current, _ := startOf(pid)
+		if am.sameLeader(session, registered, current) {
+			return session
 		}
-		return session
+		log.Info().Int("pid", pid).Msg("Ignored a tracked session whose pid belongs to another process now")
 	}
 	return nil
+}
+
+// sameLeader compares the start times and marks session on a mismatch. An unknown current (0) passes
+// unless an event, even one running at the same time, has marked session.
+func (am *AuthManager) sameLeader(session *SessionInfo, registered, current uint64) bool {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if current == 0 || current == registered {
+		return !session.leaderReused
+	}
+	if session.leaderStart == registered { // not registered again since registered was read
+		session.leaderReused = true
+	}
+	return false
 }
 
 // trackedSession looks up the direct pids, then the ancestors. It reads process state, so call it
 // without am.mu.
 func (am *AuthManager) trackedSession(direct []int, ancestors func() []int, startOf func(int) (uint64, bool)) *SessionInfo {
-	// Kept across both lookups: a reused pid whose process exits in between would read as unknown.
-	reused := make(map[*SessionInfo]bool)
-	if session := am.liveSession(direct, reused, startOf); session != nil {
+	if session := am.liveSession(direct, startOf); session != nil {
 		return session
 	}
 	// Walked only on a direct miss: it reads the parent of every ancestor.
-	return am.liveSession(ancestors(), reused, startOf)
+	return am.liveSession(ancestors(), startOf)
 }
 
 // truncateRunes cuts s to at most limit UTF-8 codepoints and reports whether

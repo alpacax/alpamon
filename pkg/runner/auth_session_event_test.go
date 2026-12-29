@@ -589,3 +589,85 @@ func TestTrackedSession_GivenReusedParent_WhenItExitsBeforeTheAncestorWalk_ThenI
 		})
 	}
 }
+
+func TestTrackedSession_GivenExitedLeader_WhenAnEarlierEventReadItsStart_ThenOnlyAConfirmedReuseStaysRejected(t *testing.T) {
+	const leader = 100
+	tests := map[string]struct {
+		firstStart uint64
+		matches    bool
+	}{
+		"reuse confirmed by the first event": {2, false},
+		"start time never read":              {0, true},
+		"same process on the first event":    {1, true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+			session := &SessionInfo{SessionID: "sess-1", leaderStart: 1}
+			am.pidToSessionMap[leader] = session
+			noAncestors := func() []int { return nil }
+			first := am.trackedSession([]int{leader}, noAncestors, func(int) (uint64, bool) { return tt.firstStart, tt.firstStart == 0 })
+
+			second := am.trackedSession([]int{leader}, noAncestors, func(int) (uint64, bool) { return 0, true })
+
+			assert.Equal(t, tt.matches, first != nil)
+			assert.Equal(t, tt.matches, second != nil)
+			routed, _ := am.lookupSessionLocked(leader, true, leader)
+			assert.Same(t, session, routed, "sudo routing must not depend on the session event check")
+		})
+	}
+}
+
+func TestTrackedSession_GivenReusedPID_WhenItIsRegisteredAgain_ThenTheNewRegistrationMatches(t *testing.T) {
+	pid := os.Getpid()
+	for name, duringRead := range map[string]bool{"after the event": false, "while the event reads the start time": true} {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+			session := &SessionInfo{SessionID: "sess-1"}
+			am.AddPIDSessionMapping(pid, session)
+			require.NotZero(t, session.leaderStart)
+			session.leaderStart++
+			noAncestors := func() []int { return nil }
+			rejected := am.trackedSession([]int{pid}, noAncestors, func(pid int) (uint64, bool) {
+				start, absent := sudoProcessStart(pid)
+				if duringRead {
+					am.AddPIDSessionMapping(pid, session)
+				}
+				return start, absent
+			})
+			require.Nil(t, rejected)
+			if !duringRead {
+				am.AddPIDSessionMapping(pid, session)
+			}
+
+			got := am.trackedSession([]int{pid}, noAncestors, sudoProcessStart)
+
+			assert.Same(t, session, got)
+		})
+	}
+}
+
+func TestTrackedSession_GivenOverlappingEvents_WhenOneConfirmsTheReuse_ThenTheOtherRejectsTheEntryToo(t *testing.T) {
+	const leader = 100
+	noAncestors := func() []int { return nil }
+	for name, removed := range map[string]bool{"entry still tracked": false, "entry removed meanwhile": true} {
+		t.Run(name, func(t *testing.T) {
+			am := newTestAuthManager()
+			am.pidToSessionMap[leader] = &SessionInfo{SessionID: "stale", leaderStart: 1}
+			confirmReuse := func(int) (uint64, bool) {
+				if removed {
+					am.RemovePIDSessionMapping(leader)
+				}
+				return 2, false
+			}
+
+			// The other event runs to its end after this one has read the entry, then the leader exits.
+			got := am.trackedSession([]int{leader}, noAncestors, func(int) (uint64, bool) {
+				assert.Nil(t, am.trackedSession([]int{leader}, noAncestors, confirmReuse))
+				return 0, true
+			})
+
+			assert.Nil(t, got)
+		})
+	}
+}
