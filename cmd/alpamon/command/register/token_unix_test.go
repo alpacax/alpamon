@@ -4,6 +4,9 @@ package register
 
 import (
 	"io"
+	"os"
+	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
 	"syscall"
@@ -41,16 +44,37 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			if tc.name == "long line" && runtime.GOOS != "linux" {
 				t.Skip("Linux terminal line limit")
 			}
-			master, tty, err := pty.Open()
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, master.Close()) })
-			t.Cleanup(func() { assert.NoError(t, tty.Close()) })
+			ctrlC := tc.signal == syscall.SIGINT && tc.input != ""
+			var master, tty *os.File
+			if ctrlC && os.Getenv("TEST_REGISTER_CTTY") == "1" {
+				signal.Ignore(os.Interrupt)
+				defer signal.Reset(os.Interrupt)
+				master, tty = os.NewFile(3, "master"), os.Stdin
+			} else {
+				var err error
+				master, tty, err = pty.Open()
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, master.Close()) })
+				t.Cleanup(func() { assert.NoError(t, tty.Close()) })
+				// macOS revokes the controlling terminal when the session leader exits.
+				// Let the test own it until it checks the terminal after Ctrl-C.
+				if ctrlC {
+					run := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
+					owner := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+run)
+					owner.Env = append(os.Environ(), "TEST_REGISTER_CTTY=1")
+					owner.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+					owner.Stdin = tty
+					owner.ExtraFiles = []*os.File{master}
+					output, err := owner.CombinedOutput()
+					require.NoError(t, err, "%s", output)
+					return
+				}
+			}
 			fd := int(tty.Fd())
 			before, err := term.GetState(fd)
 			require.NoError(t, err)
 			cmd := registerCommand(t, server.URL, "--token-stdin")
 			cmd.Stdin = tty
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 			output, err := cmd.StdoutPipe()
 			require.NoError(t, err)
 			cmd.Stderr = cmd.Stdout
