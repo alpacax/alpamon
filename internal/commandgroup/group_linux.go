@@ -114,11 +114,46 @@ func Unsupported(cmd *exec.Cmd, err error) bool {
 
 // Path reads the unified hierarchy from the agent's cgroup namespace.
 func Path(pid int) string {
+	return unifiedPath(groupFile(pid))
+}
+
+func groupFile(pid int) string {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cgroup")
 	if err != nil {
 		return ""
 	}
-	return unifiedPath(string(data))
+	return string(data)
+}
+
+// SessionPath returns the group that decides whether a process belongs to a
+// service. The unified path wins unless it is missing, invalid or "/", as on
+// cgroup v1 hosts, where the name=systemd path is used. An invalid path is "".
+func SessionPath(pid int) string {
+	return sessionPath(groupFile(pid))
+}
+
+func sessionPath(data string) string {
+	unified := unifiedPath(data)
+	if unified != "" && unified != "/" {
+		return unified
+	}
+	systemd := ""
+	for line := range strings.SplitSeq(data, "\n") {
+		id, rest, _ := strings.Cut(line, ":")
+		controllers, path, _ := strings.Cut(rest, ":")
+		if !strings.Contains(","+controllers+",", ",name=systemd,") {
+			continue
+		}
+		hierarchy, err := strconv.ParseUint(id, 10, 32)
+		if err != nil || hierarchy == 0 || systemd != "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return ""
+		}
+		systemd = path
+	}
+	if systemd != "" {
+		return systemd
+	}
+	return unified
 }
 
 func unifiedPath(data string) string {

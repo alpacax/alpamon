@@ -304,7 +304,7 @@ func newAuthManager(session *scheduler.Session, root fs.FS) *AuthManager {
 func GetAuthManager(controlClient *ControlClient, session *scheduler.Session) *AuthManager {
 	authManagerOnce.Do(func() {
 		authManager = newAuthManager(session, os.DirFS("/"))
-		if group := commandgroup.Path(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
+		if group := commandgroup.SessionPath(os.Getpid()); utils.HasSystemd() && filepath.Base(group) == "alpamon.service" {
 			authManager.systemdGroup = group
 		}
 		if runtime.GOOS != "windows" {
@@ -1531,7 +1531,7 @@ func sudoIdentityFor(pid, parent int, binding sudoPeerBinding) sudoIdentity {
 		start:            sudoProcessStart,
 		sid:              sessionID,
 		parent:           parentPID,
-		group:            commandgroup.Path,
+		group:            commandgroup.SessionPath,
 		ownerPath:        commandgroup.Owner,
 		uid:              sudoProcessUID,
 		onlyAlpaconGrant: onlyAlpaconSudoGrant,
