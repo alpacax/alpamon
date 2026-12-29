@@ -329,7 +329,10 @@ func writeEditorRuntimeFixture(t *testing.T, dir string) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 		require.NoError(t, os.WriteFile(path, nil, 0755))
 	}
-	version := strings.TrimPrefix(filepath.Base(dir), "v")
+	version := editorReleaseVersion
+	if name := filepath.Base(dir); editorReleaseDirName.MatchString(editorReleaseTag(name)) {
+		version = strings.TrimPrefix(editorReleaseTag(name), "v")
+	}
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"version":"`+version+`"}`), 0644))
 }
 
@@ -338,9 +341,10 @@ func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {
 		t.Skip("code-server is unavailable on Windows")
 	}
 	parent := t.TempDir()
-	release := filepath.Join(parent, "release")
+	release := filepath.Join(parent, "v"+editorReleaseVersion)
 	stage := filepath.Join(parent, "stage")
 	writeEditorRuntimeFixture(t, release)
+	require.NoError(t, os.WriteFile(filepath.Join(release, editorReleaseMarker), nil, 0600))
 	writeEditorRuntimeFixture(t, stage)
 
 	for _, name := range []string{"lib/node", "package.json", "out/node/entry.js"} {
@@ -351,5 +355,5 @@ func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {
 	}
 	require.NoError(t, os.Remove(filepath.Join(release, "lib", "node")))
 	require.NoError(t, publishEditorRelease(stage, release, false))
-	require.NoError(t, checkEditorRuntime(release))
+	require.NoError(t, checkInstalledRelease(release, false))
 }

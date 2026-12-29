@@ -377,16 +377,14 @@ func TestStartFailureReportsItsError(t *testing.T) {
 }
 
 // TestStopOutranksAStartThatTurnsReady covers a Stop landing between
-// waitForReady returning and doStart publishing the ready state.
+// waitForReady returning and markReady publishing the ready state.
 func TestStopOutranksAStartThatTurnsReady(t *testing.T) {
 	m, _ := newManagerWithProcess(t)
 
 	require.NoError(t, m.Stop())
-	m.mu.Lock()
-	ready := m.setStatusLocked(CodeServerStatusReady)
-	m.mu.Unlock()
+	err := m.markReady(make(chan struct{}))
 
-	assert.False(t, ready)
+	assert.ErrorIs(t, err, errCodeServerStopped)
 	status, _ := m.Status()
 	assert.Equal(t, CodeServerStatusStopped, status, "a start must not report ready after Stop")
 }
