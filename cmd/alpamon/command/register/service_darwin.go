@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -107,4 +109,8 @@ func removeService() error {
 		return fmt.Errorf("remove launchd plist: %w", err)
 	}
 	return nil
+}
+
+func flushTokenInput(fd int) error {
+	return unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, unix.TCIFLUSH)
 }

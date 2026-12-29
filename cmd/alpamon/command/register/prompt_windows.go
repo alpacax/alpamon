@@ -1,27 +1,46 @@
 package register
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
 )
 
-func prepareTokenPrompt(io.Writer) (string, string) {
-	return "", ""
-}
-
-func disableTokenEcho(fd int) error {
+func startTokenPrompt(file *os.File, out io.Writer) (read func() (string, error), restore func() error, err error) {
+	fd := int(file.Fd())
+	handle := windows.Handle(fd)
 	var mode uint32
-	if err := windows.GetConsoleMode(windows.Handle(fd), &mode); err != nil {
-		return err
+	if windows.GetConsoleMode(handle, &mode) != nil {
+		return nil, nil, errors.New("cannot read terminal settings")
 	}
-	return windows.SetConsoleMode(windows.Handle(fd), mode&^windows.ENABLE_ECHO_INPUT)
-}
-
-func readTokenPassword(file *os.File) ([]byte, error) {
-	return term.ReadPassword(int(file.Fd()))
+	if windows.SetConsoleMode(handle, mode&^windows.ENABLE_ECHO_INPUT) != nil {
+		return nil, nil, errors.New("cannot hide registration token input")
+	}
+	read = func() (string, error) {
+		if _, err := fmt.Fprint(out, "Registration token: "); err != nil {
+			return "", errors.New("cannot display registration token prompt")
+		}
+		for {
+			data, err := term.ReadPassword(fd)
+			if err != nil {
+				return "", terminalReadError(err)
+			}
+			if strings.Trim(string(data), " \t\r\n") != "" {
+				return validateRegistrationToken(string(data))
+			}
+		}
+	}
+	restore = func() error {
+		err := windows.SetConsoleMode(handle, mode)
+		_, writeErr := fmt.Fprintln(out)
+		return errors.Join(err, writeErr)
+	}
+	return read, restore, nil
 }
 
 func flushTokenInput(fd int) error {

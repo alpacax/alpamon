@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 )
 
@@ -125,4 +127,8 @@ func backgroundAgentCommand(executable string) *exec.Cmd {
 	cmd := exec.Command(executable)
 	cmd.Env = utils.WithoutPluginEnvironment()
 	return cmd
+}
+
+func flushTokenInput(fd int) error {
+	return unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIFLUSH)
 }

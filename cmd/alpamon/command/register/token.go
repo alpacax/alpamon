@@ -14,21 +14,17 @@ import (
 )
 
 const maxTokenBytes = 4096
-const tokenInputLimit = maxTokenBytes + 8
 
 func readRegistrationToken(in io.Reader, out io.Writer) (string, error) {
 	if file, ok := in.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
-		data, err := promptRegistrationToken(file, out)
-		if err != nil {
-			return "", err
-		}
-		return validateRegistrationToken(data)
+		return promptRegistrationToken(file, out)
 	}
 
 	wait := time.AfterFunc(time.Second, func() {
 		_, _ = fmt.Fprintln(out, "Waiting for the registration token on standard input (one line, then end of input).")
 	})
 	defer wait.Stop()
+	const tokenInputLimit = maxTokenBytes + 8
 	data, err := io.ReadAll(io.LimitReader(in, tokenInputLimit+1))
 	if err != nil {
 		return "", errors.New("cannot read registration token from standard input")
@@ -36,11 +32,11 @@ func readRegistrationToken(in io.Reader, out io.Writer) (string, error) {
 	if len(data) > tokenInputLimit {
 		return "", fmt.Errorf("registration token input is too long (maximum token size %d bytes)", maxTokenBytes)
 	}
-	return validateRegistrationToken(data)
+	return validateRegistrationToken(string(data))
 }
 
-func validateRegistrationToken(data []byte) (string, error) {
-	token := strings.Trim(string(data), " \t\r\n")
+func validateRegistrationToken(data string) (string, error) {
+	token := strings.Trim(data, " \t\r\n")
 	switch {
 	case token == "":
 		return "", errors.New("registration token is empty")
@@ -58,15 +54,15 @@ func validateRegistrationToken(data []byte) (string, error) {
 	return token, nil
 }
 
-func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err error) {
+func promptRegistrationToken(file *os.File, out io.Writer) (token string, err error) {
 	fd := int(file.Fd())
-	state, err := term.GetState(fd)
-	if err != nil {
-		return nil, errors.New("cannot read terminal settings")
-	}
-	enablePaste, disablePaste := prepareTokenPrompt(out)
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	read, restore, err := startTokenPrompt(file, out)
+	if err != nil {
+		signal.Stop(interrupt)
+		return "", err
+	}
 	finished := make(chan struct{})
 	restored := make(chan error)
 	go func() {
@@ -75,23 +71,16 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 		case sig = <-interrupt:
 		case <-finished:
 		}
-		const flushInterval = 50 * time.Millisecond
 		var cleanupErr error
 		for range 4 {
-			time.Sleep(flushInterval)
+			time.Sleep(50 * time.Millisecond)
 			cleanupErr = errors.Join(cleanupErr, flushTokenInput(fd))
 		}
-		if disablePaste != "" {
-			_, writeErr := io.WriteString(out, disablePaste)
-			cleanupErr = errors.Join(cleanupErr, writeErr)
-		}
-		cleanupErr = errors.Join(cleanupErr, term.Restore(fd, state))
+		cleanupErr = errors.Join(cleanupErr, restore())
 		signal.Stop(interrupt)
-		if sig == nil {
-			select {
-			case sig = <-interrupt:
-			default:
-			}
+		select {
+		case sig = <-interrupt:
+		default:
 		}
 		if sig != nil {
 			os.Exit(128 + int(sig.(syscall.Signal)))
@@ -101,33 +90,16 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 	defer func() {
 		close(finished)
 		if <-restored != nil {
-			data, err = nil, errors.New("cannot clear input or restore terminal settings")
-		}
-		if _, writeErr := fmt.Fprintln(out); err == nil && writeErr != nil {
-			data, err = nil, errors.New("cannot finish registration token prompt")
+			token, err = "", errors.New("cannot clear input or restore terminal settings")
 		}
 	}()
 
-	if disableTokenEcho(fd) != nil {
-		return nil, errors.New("cannot hide registration token input")
-	}
-	if _, err := fmt.Fprint(out, enablePaste, "Registration token: "); err != nil {
-		return nil, errors.New("cannot display registration token prompt")
-	}
-	for {
-		data, err = readTokenPassword(file)
-		if err != nil || strings.Trim(string(data), " \t\r\n") != "" {
-			break
-		}
-	}
+	return read()
+}
+
+func terminalReadError(err error) error {
 	if errors.Is(err, io.EOF) {
-		return nil, errors.New("registration canceled")
+		return errors.New("registration canceled")
 	}
-	if errors.Is(err, syscall.EOVERFLOW) {
-		return nil, errors.New("registration token reaches the terminal line limit. Use a pipe or file")
-	}
-	if err != nil {
-		return nil, errors.New("cannot read registration token from terminal")
-	}
-	return data, nil
+	return errors.New("cannot read registration token from terminal")
 }
