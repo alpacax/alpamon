@@ -348,12 +348,7 @@ func TestStopLeavesTheManagerStopped(t *testing.T) {
 // TestStartFailureReportsItsError runs StartAsync against a code-server that
 // exits at once: doStart's own cleanup must not hide the error behind stopped.
 func TestStartFailureReportsItsError(t *testing.T) {
-	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
-		t.Skip("a root macOS host only runs code-server from its own install")
-	}
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "code-server"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
-	t.Setenv("PATH", bin)
+	usePinnedEditorFixture(t, "#!/bin/sh\nexit 1\n")
 	usr, err := user.Current()
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1098,39 +1093,8 @@ func TestEditorDarwinRootDemotesToPrimaryGroup(t *testing.T) {
 	assert.Equal(t, usr.Gid, gotGID)
 }
 
-func TestLookupCodeServerPath_DarwinRootIgnoresPATH(t *testing.T) {
-	if _, err := os.Stat(rootCodeServerPrefix); err == nil {
-		t.Skip("this host has the root macOS install")
-	}
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "code-server"), []byte("#!/bin/sh\n"), 0755))
-	t.Setenv("PATH", bin)
-
-	path, err := lookupCodeServerPath("darwin", true, func() (string, error) { return bin, nil })
-
-	assert.ErrorContains(t, err, "code-server not found")
-	assert.Empty(t, path)
-}
-
-func TestLookupCodeServerPath_OthersSearchPATH(t *testing.T) {
-	bin := t.TempDir()
-	want := filepath.Join(bin, "code-server")
-	require.NoError(t, os.WriteFile(want, []byte("#!/bin/sh\n"), 0755))
-	t.Setenv("PATH", bin)
-
-	path, err := lookupCodeServerPath("linux", true, func() (string, error) { return bin, nil })
-
-	require.NoError(t, err)
-	assert.Equal(t, want, path)
-}
-
 func TestStartThatPanicsReportsAnErrorAndFreesTheManager(t *testing.T) {
-	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
-		t.Skip("a root macOS host only runs code-server from its own install")
-	}
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "code-server"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
-	t.Setenv("PATH", bin)
+	usePinnedEditorFixture(t, "#!/bin/sh\nexit 1\n")
 	usr, err := user.Current()
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1163,12 +1127,7 @@ func TestStartThatPanicsReportsAnErrorAndFreesTheManager(t *testing.T) {
 }
 
 func TestStartThatPanicsAfterLaunchReapsCodeServerAndRemovesItsSocketDir(t *testing.T) {
-	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
-		t.Skip("a root macOS host only runs code-server from its own install")
-	}
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "code-server"), []byte("#!/bin/sh\nexec sleep 300\n"), 0o755))
-	t.Setenv("PATH", bin)
+	usePinnedEditorFixture(t, "#!/bin/sh\nexec /bin/sleep 300\n")
 	usr, err := user.Current()
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())

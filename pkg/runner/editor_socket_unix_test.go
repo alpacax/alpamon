@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -232,19 +232,17 @@ func TestEditorSocketSweepDoesNotFollowLinks(t *testing.T) {
 	assert.FileExists(t, marker)
 }
 
-func TestEditorStartsOnSocketAndReportsExit(t *testing.T) {
-	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
-		t.Skip("root code-server path ignores PATH on darwin")
-	}
+func TestEditorStartsOnSocketAndReportsExitEvenWhenCleanupFails(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	dir, err := os.MkdirTemp("/tmp", "es-")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(dir) }()
-	bin := filepath.Join(dir, "code-server")
 	script := "#!/bin/sh\nALPAMON_EDITOR_SOCKET_HELPER=1 exec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' -test.run=^TestEditorSocketProcessHelper$ -- \"$@\"\n"
-	require.NoError(t, os.WriteFile(bin, []byte(script), 0700))
-	t.Setenv("PATH", dir)
+	prefix := usePinnedEditorFixture(t, script)
+	stale := filepath.Join(prefix, "v4.146.0")
+	require.NoError(t, os.Mkdir(stale, 0755))
+	editorProcessIDs = func() ([]int32, error) { return nil, errors.New("process list unavailable") }
 	usr, err := user.LookupId(strconv.Itoa(os.Geteuid()))
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -257,6 +255,8 @@ func TestEditorStartsOnSocketAndReportsExit(t *testing.T) {
 		}}
 	defer func() { _ = m.Stop() }()
 	require.NoError(t, m.doStart())
+
+	assert.DirExists(t, stale)
 	status, lastError := m.Status()
 	assert.Equal(t, CodeServerStatusReady, status)
 	assert.Empty(t, lastError)

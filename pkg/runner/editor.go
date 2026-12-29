@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/shirou/gopsutil/v4/mem"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 // CodeServerConfig holds all code-server configuration in one place.
@@ -226,13 +228,6 @@ func (c *CodeServerConfig) ToEnv(homeDir string, includeXDG bool, username strin
 // rootCodeServerPrefix is where a root agent installs code-server, in a root-owned tree
 // outside /usr/local, whose subdirs Homebrew hands to an admin account on Intel Macs.
 const rootCodeServerPrefix = "/opt/alpamon/code-server"
-
-// Common installation paths for code-server
-var codeServerPaths = []string{
-	"/usr/bin/code-server",
-	"/usr/local/bin/code-server",
-	"/opt/homebrew/bin/code-server", // macOS Homebrew
-}
 
 // CodeServerStatus represents the current state of code-server.
 type CodeServerStatus string
@@ -681,87 +676,102 @@ func isCodeServerInstalled() bool {
 }
 
 func getCodeServerPath() (string, error) {
-	return lookupCodeServerPath(runtime.GOOS, os.Getuid() == 0, editorInstallPrefix)
+	prefix, isRoot, err := editorInstallLocation()
+	if err != nil {
+		return "", err
+	}
+	return lookupCodeServerPath(prefix, isRoot)
 }
 
-// lookupCodeServerPath limits a root macOS host to its own install, since a binary on PATH or under
-// Homebrew may be one another account can change.
-func lookupCodeServerPath(goos string, isRoot bool, installPrefix func() (string, error)) (string, error) {
-	if prefix, err := installPrefix(); err == nil {
-		release := filepath.Join(prefix, "v"+editorReleaseVersion)
-		candidate := filepath.Join(release, "bin", "code-server")
-		if _, err := os.Lstat(release); !errors.Is(err, os.ErrNotExist) {
-			if isRoot {
-				err = checkEditorRelease(release)
-			} else {
-				err = checkEditorRuntime(release)
-			}
-			if err == nil {
-				return candidate, nil
-			}
-			if isRoot {
-				return "", err
-			}
-		}
+func lookupCodeServerPath(prefix string, isRoot bool) (string, error) {
+	release := filepath.Join(prefix, "v"+editorReleaseVersion)
+	check := checkEditorRuntime
+	if isRoot {
+		check = checkEditorRelease
 	}
-	if goos == "darwin" && isRoot {
-		path := filepath.Join(rootCodeServerPrefix, "bin", "code-server")
-		if !isExecutableFile(path) {
-			return "", fmt.Errorf("code-server not found")
-		}
-		return path, nil
+	if err := check(release); err != nil {
+		return "", err
 	}
-
-	if path, err := exec.LookPath("code-server"); err == nil {
-		return path, nil
-	}
-
-	if !isRoot {
-		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-			path := filepath.Join(home, ".local", "bin", "code-server")
-			if isExecutableFile(path) {
-				return path, nil
-			}
-		}
-	}
-
-	for _, path := range codeServerPaths {
-		if isExecutableFile(path) {
-			return path, nil
-		}
-	}
-
-	return "", fmt.Errorf("code-server not found")
+	return filepath.Join(release, "bin", "code-server"), nil
 }
 
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
-}
-
-// codeServerInstallMu serializes installs across editor sessions, which share one install dir.
+// codeServerInstallMu serializes installs and cleanup across editor sessions, which share one install dir.
 var codeServerInstallMu sync.Mutex
 
 func ensureCodeServerInstalled(ctx context.Context) error {
 	codeServerInstallMu.Lock()
 	defer codeServerInstallMu.Unlock()
 
-	if isCodeServerInstalled() {
-		return nil
+	prefix, isRoot, err := editorInstallLocation()
+	if err != nil {
+		return err
 	}
-	log.Info().Msg("code-server not found, installing...")
-	if err := installCodeServer(ctx); err != nil {
-		return fmt.Errorf("code-server installation failed: %w", err)
+	if _, err := lookupCodeServerPath(prefix, isRoot); err != nil {
+		log.Info().Msg("Pinned code-server release missing or invalid, installing...")
+		if err := installCodeServer(ctx, prefix, isRoot); err != nil {
+			return fmt.Errorf("code-server installation failed: %w", err)
+		}
+		log.Info().Msg("code-server installed successfully.")
 	}
-
-	if !isCodeServerInstalled() {
-		return fmt.Errorf("code-server installation completed but binary not found")
+	if err := removeStaleEditorReleases(prefix, isRoot); err != nil {
+		log.Warn().Err(err).Msg("Could not clean up old code-server releases.")
 	}
-	log.Info().Msg("code-server installed successfully.")
 	return nil
 }
 
-const editorReleaseVersion = "4.146.0"
+var editorReleaseDirName = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+var editorProcessIDs = process.Pids
+
+// removeStaleEditorReleases deletes the other versions Alpamon installed, except one a process still runs from.
+func removeStaleEditorReleases(prefix string, isRoot bool) error {
+	prefix, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(prefix)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Name() != "v"+editorReleaseVersion && editorReleaseDirName.MatchString(entry.Name()) {
+			stale = append(stale, entry.Name())
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+
+	pids, err := editorProcessIDs()
+	if err != nil {
+		return fmt.Errorf("list processes: %w", err)
+	}
+	inUse := make(map[string]bool)
+	for _, pid := range pids {
+		proc := process.Process{Pid: pid}
+		exe, err := proc.Exe()
+		if isRoot && errors.Is(err, os.ErrPermission) { // root without CAP_SYS_PTRACE cannot see a demoted user's editor
+			return fmt.Errorf("read the executable of process %d: %w", pid, err)
+		}
+		if err != nil {
+			continue
+		}
+		if rel, ok := strings.CutPrefix(exe, prefix+string(filepath.Separator)); ok {
+			name, _, _ := strings.Cut(rel, string(filepath.Separator))
+			inUse[name] = true
+		}
+	}
+
+	var cleanupErr error
+	for _, name := range stale {
+		if !inUse[name] {
+			cleanupErr = errors.Join(cleanupErr, os.RemoveAll(filepath.Join(prefix, name)))
+		}
+	}
+	return cleanupErr
+}
+
+const editorReleaseVersion = "4.151.0"
 const editorReleaseMarker = ".alpamon-verified"
 
 var tarBinaries = []string{"/usr/bin/tar", "/bin/tar"}
@@ -776,24 +786,24 @@ func findEditorTar(candidates []string) (string, error) {
 }
 
 var editorReleaseDigests = map[string]string{
-	"linux-amd64": "cf7e82ca5fe1df664d43a43d900c3c9710f8f3403a5e8d0e18f6a12d10d7401b",
-	"linux-arm64": "3df88f7f1feecce3583ab0109c5f6bf14f90ae3a44939b4257ccd9850ef37a6e",
-	"macos-amd64": "57f4df733efc49651c7174eb32cf165c355e56aa96d307bfec5b482d33bfcbb3",
-	"macos-arm64": "aaf5fc548965bf9d9142951083877ac7391e13d1b4df3d2dbcfd739231250ea3",
+	"linux-amd64": "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a",
+	"linux-arm64": "c63a93feaf4f902ca3af7a0ce784777d0a0abbcfcf29376a722406696b75b4ef",
+	"macos-amd64": "91fd50e7cc3671f37975b97d4ae47fd91d8e5a4a65fcc4a8c6b15dfa6b8457f8",
+	"macos-arm64": "8c52d4e66586bd2ba4c5d29ebd013d9a6a6f0e66f4d7ce65f56c9d09aa78cdc5",
 }
 
-func editorInstallPrefix() (string, error) {
+var editorInstallLocation = func() (prefix string, isRoot bool, err error) {
 	if os.Geteuid() == 0 {
-		return rootCodeServerPrefix, nil
+		return rootCodeServerPrefix, true, nil
 	}
 	usr, err := user.Current()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return filepath.Join(usr.HomeDir, ".local", "lib", "alpamon", "code-server"), nil
+	return filepath.Join(usr.HomeDir, ".local", "lib", "alpamon", "code-server"), false, nil
 }
 
-func installCodeServer(parentCtx context.Context) error {
+func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) error {
 	ctx, cancel := context.WithTimeout(parentCtx, GetCodeServerConfig().InstallTimeout)
 	defer cancel()
 	platform := runtime.GOOS
@@ -806,10 +816,6 @@ func installCodeServer(parentCtx context.Context) error {
 		return fmt.Errorf("no pinned code-server release for %s", platform)
 	}
 	tar, err := findEditorTar(tarBinaries)
-	if err != nil {
-		return err
-	}
-	prefix, err := editorInstallPrefix()
 	if err != nil {
 		return err
 	}
@@ -844,7 +850,6 @@ func installCodeServer(parentCtx context.Context) error {
 		}
 		return checkEditorRuntime(stage)
 	}
-	isRoot := os.Geteuid() == 0
 	if isRoot {
 		err = installRootOwnedCodeServer(stage, 0, 0, install)
 	} else {

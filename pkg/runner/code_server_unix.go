@@ -32,11 +32,6 @@ func startCodeServerProcess(ctx context.Context, m *CodeServerManager, userDataD
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
-		if err := verifyOwnedPath(codeServerPath, 0); err != nil {
-			return nil, fmt.Errorf("refusing to start code-server: %w", err)
-		}
-	}
 
 	args := getCodeServerArgs(m.socketPath, userDataDir)
 	cmd := exec.CommandContext(ctx, codeServerPath, args...)

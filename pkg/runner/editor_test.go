@@ -129,26 +129,6 @@ func TestEditorEnvironmentAllowList(t *testing.T) {
 	}
 }
 
-func TestIsCodeServerInstalled(t *testing.T) {
-	// This test just verifies the function doesn't panic
-	// Result depends on whether code-server is installed on the system
-	result := isCodeServerInstalled()
-	assert.IsType(t, true, result, "Should return a boolean")
-}
-
-func TestGetCodeServerPath(t *testing.T) {
-	// This test verifies function behavior
-	// If code-server is installed, it should return a path
-	// If not, it should return an error
-	path, err := getCodeServerPath()
-	if isCodeServerInstalled() {
-		assert.NoError(t, err, "Should not error when code-server is installed")
-		assert.NotEmpty(t, path, "Path should not be empty when code-server is installed")
-	} else {
-		assert.Error(t, err, "Should error when code-server is not installed")
-	}
-}
-
 // TestValidateUserDataDirNameRejectsUnsafeNames covers the precondition the
 // O_NOFOLLOW helpers rely on: the name must be one usable path component. The
 // check is exercised directly rather than through the config singleton, which
