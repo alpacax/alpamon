@@ -59,6 +59,12 @@ type SessionInfo struct {
 	groupPath    string
 	workSession  *workSessionBinding
 	processStart uint64
+	// leaderStart is the start time of PID when it was registered, 0 when unknown. Unlike
+	// processStart it is set for every entry and is not part of the sudo decision.
+	leaderStart uint64
+	// leaderReused is set once another process is seen under PID, until PID is registered again.
+	// Only session events read it; sudo routing does not.
+	leaderReused bool
 	Kind         string
 	SessionID    string
 	CommandID    string
@@ -1889,15 +1895,7 @@ func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, comman
 		am.mu.Unlock()
 		finishStart()
 	})
-	register := func(pid int) {
-		am.mu.Lock()
-		owner.PID = pid
-		replaced := am.putSessionLocked(pid, owner)
-		am.mu.Unlock()
-		finishStart()
-		am.denyPendingRequests(replaced, "Session replaced")
-		am.enrichSudoOwner(pid, owner, sudoProcessStart)
-	}
+	register := func(pid int) { am.registerCommandOwner(pid, owner, finishStart) }
 	finish := func() {
 		am.mu.Lock()
 		delete(am.commandOwners, group)
@@ -1912,6 +1910,16 @@ func (am *AuthManager) prepareAdmittedCommandSession(ctx context.Context, comman
 		closeGroup()
 	}
 	return ctx, register, finish
+}
+
+func (am *AuthManager) registerCommandOwner(pid int, owner *SessionInfo, finishStart func()) {
+	am.mu.Lock()
+	replaced := am.putSessionLocked(pid, owner)
+	am.mu.Unlock()
+	finishStart()
+	am.recordLeaderStart(pid, owner)
+	am.denyPendingRequests(replaced, "Session replaced")
+	am.enrichSudoOwner(pid, owner, sudoProcessStart)
 }
 
 func (am *AuthManager) registerStartedCommand(pid int, commandID, username, group string) {
@@ -1950,8 +1958,20 @@ func (am *AuthManager) AddPIDSessionMapping(pid int, session *SessionInfo) {
 		Msg("PID mapping added")
 	am.mu.Unlock()
 
+	am.recordLeaderStart(pid, session)
 	am.denyPendingRequests(replaced, "Session replaced")
 	am.enrichSudoOwner(pid, session, sudoProcessStart)
+}
+
+// recordLeaderStart runs after the entry is published, so a sudo request does not miss the entry
+// while the start time is read. Until then the start time counts as unknown.
+func (am *AuthManager) recordLeaderStart(pid int, session *SessionInfo) {
+	start, _ := sudoProcessStart(pid)
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.pidToSessionMap[pid] == session {
+		session.leaderStart = start
+	}
 }
 
 func (am *AuthManager) enrichSudoOwner(pid int, owner *SessionInfo, read func(int) (uint64, bool)) {
@@ -1981,6 +2001,7 @@ func (am *AuthManager) putSessionLocked(pid int, session *SessionInfo) []*SudoRe
 	if session.PID != pid {
 		session.PID = pid
 	}
+	session.leaderStart, session.leaderReused = 0, false
 	am.pidToSessionMap[pid] = session
 
 	return replaced
@@ -2043,6 +2064,7 @@ func (am *AuthManager) addPIDCommandMapping(pid int, commandID, username, group 
 	replaced := am.putSessionLocked(pid, info)
 	am.mu.Unlock()
 
+	am.recordLeaderStart(pid, info)
 	am.denyPendingRequests(replaced, "Session replaced")
 	am.enrichSudoOwner(pid, info, sudoProcessStart)
 
