@@ -100,6 +100,9 @@ Requires an API token with servers:register scope.
 Use exactly one of --token-stdin and --token. With --token-stdin, paste the
 token at the hidden prompt and press Enter. This keeps the token out of the
 shell history. Scripts can pipe or redirect one line (up to 4096 bytes).
+Alpamon checks files through EOF. For pipes, it checks any additional input
+already available after the first line without waiting for the pipe to close.
+Only whitespace (up to 4096 bytes) may follow the first line.
 If sudo asks for a password, it reads from the terminal. Do not use sudo -S.
 
 Groups are automatically assigned from the token's allowed_groups configuration.

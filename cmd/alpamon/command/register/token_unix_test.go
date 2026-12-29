@@ -4,6 +4,7 @@ package register
 
 import (
 	"io"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,6 +25,8 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"enter", testRegistrationToken + "\r", "Server registered successfully", 0},
 		{"clear", "discard\x15" + testRegistrationToken + "\r", "Server registered successfully", 0},
 		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "Server registered successfully", 0},
+		{"paste", "\x1b[200~first\r", "one line", 0},
+		{"long paste", "\x1b[200~" + strings.Repeat("x", 4097) + "\n", "4096", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "invalid characters", 0},
 		{"interrupt", testRegistrationToken + "\x03", "registration canceled", 0},
 		{"ctrl-d", testRegistrationToken + "\x04\r", "registration canceled", 0},
@@ -52,11 +55,20 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			_, err = io.ReadFull(output, prompt)
 			require.NoError(t, err)
 			require.Equal(t, "Registration token: ", string(prompt))
+			split := tc.name == "paste" || tc.name == "long paste"
 			if tc.signal != 0 {
 				require.NoError(t, cmd.Process.Signal(tc.signal))
 			} else {
 				_, err = io.WriteString(master, tc.input)
 				require.NoError(t, err)
+				if split {
+					fd := output.(*os.File).Fd()
+					n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 100)
+					require.NoError(t, err)
+					assert.Zero(t, n)
+					_, err = io.WriteString(master, testRegistrationToken+"\x1b[201~")
+					require.NoError(t, err)
+				}
 			}
 			data, err := io.ReadAll(output)
 			require.NoError(t, err)
@@ -77,7 +89,7 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			ready, err := unix.Poll([]unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}, 0)
 			require.NoError(t, err)
 			assert.Zero(t, ready, "terminal echoed input")
-			if tc.name == "oversized paste" {
+			if tc.name == "oversized paste" || split {
 				_, err = io.WriteString(master, "\n")
 				require.NoError(t, err)
 				buf := make([]byte, 8)

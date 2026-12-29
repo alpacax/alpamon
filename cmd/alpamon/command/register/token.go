@@ -68,9 +68,10 @@ func readRegistrationToken(in io.Reader, out io.Writer) (token string, err error
 }
 
 func readTokenLine(in io.Reader, interactive bool) (string, error) {
-	// Allow two CRLFs and one byte beyond them to detect a second token.
 	reader := bufio.NewReaderSize(in, maxTokenBytes+5)
 	line := make([]byte, 0, maxTokenBytes)
+	var lineErr error
+	pasting := false
 	for {
 		b, err := reader.ReadByte()
 		if errors.Is(err, io.EOF) {
@@ -82,14 +83,27 @@ func readTokenLine(in io.Reader, interactive bool) (string, error) {
 		if err != nil {
 			return "", errors.New("cannot read registration token from standard input")
 		}
+		if interactive && b == '\x1b' {
+			if !pasting && consumeMarker(reader, "[200~") {
+				pasting = true
+				continue
+			}
+			if pasting && consumeMarker(reader, "[201~") {
+				if lineErr != nil {
+					return "", lineErr
+				}
+				pasting = false
+				continue
+			}
+		}
 		if interactive {
-			switch b {
-			case 3, 4, 26: // Ctrl-C, Ctrl-D, Ctrl-Z
+			switch {
+			case b == 3 || b == 4 || b == 26: // Ctrl-C, Ctrl-D, Ctrl-Z
 				return "", errors.New("registration canceled")
-			case 21: // Ctrl-U
+			case !pasting && b == 21: // Ctrl-U
 				line = line[:0]
 				continue
-			case '\b', 127:
+			case !pasting && (b == '\b' || b == 127):
 				if len(line) > 0 {
 					line = line[:len(line)-1]
 				}
@@ -97,25 +111,30 @@ func readTokenLine(in io.Reader, interactive bool) (string, error) {
 			}
 		}
 		if b == '\n' || b == '\r' {
-			break
+			if !pasting {
+				break
+			}
+			if lineErr == nil {
+				lineErr = errors.New("registration token must be one line")
+			}
+			continue
+		}
+		if lineErr != nil {
+			continue
 		}
 		if len(line) == maxTokenBytes {
-			// Keep the rest of a pasted line out of the shell.
-			for interactive && b != '\r' && b != '\n' && b != 3 && b != 4 && b != 26 {
-				b, err = reader.ReadByte()
-				if err != nil {
-					break
-				}
+			lineErr = fmt.Errorf("registration token exceeds %d bytes", maxTokenBytes)
+			if !interactive {
+				return "", lineErr
 			}
-			return "", fmt.Errorf("registration token exceeds %d bytes", maxTokenBytes)
+			continue
 		}
 		line = append(line, b)
 	}
-	token := string(line)
-	if interactive && strings.HasPrefix(token, "\x1b[200~") && strings.HasSuffix(token, "\x1b[201~") {
-		token = strings.TrimSuffix(strings.TrimPrefix(token, "\x1b[200~"), "\x1b[201~")
+	if lineErr != nil {
+		return "", lineErr
 	}
-	token = strings.Trim(token, " \t")
+	token := strings.Trim(string(line), " \t")
 	if token == "" {
 		return "", errors.New("registration token is empty")
 	}
@@ -125,10 +144,59 @@ func readTokenLine(in io.Reader, interactive bool) (string, error) {
 		}
 	}
 
-	// A pipe can stay open after sending the line.
-	rest, err := reader.Peek(reader.Buffered())
-	if err != nil || strings.Trim(string(rest), " \t\r\n") != "" {
-		return "", errors.New("registration token must be one line")
+	if err := checkTokenEnd(in, reader, interactive); err != nil {
+		return "", err
 	}
 	return token, nil
+}
+
+func consumeMarker(reader *bufio.Reader, marker string) bool {
+	for i := range len(marker) {
+		prefix, err := reader.Peek(i + 1)
+		if err != nil || prefix[i] != marker[i] {
+			return false
+		}
+	}
+	_, _ = reader.Discard(len(marker))
+	return true
+}
+
+func checkTokenEnd(in io.Reader, reader *bufio.Reader, interactive bool) error {
+	file, ok := in.(*os.File)
+	var regular, pipe bool
+	if ok && !interactive {
+		info, err := file.Stat()
+		if err != nil {
+			return errors.New("cannot inspect registration token input")
+		}
+		regular = info.Mode().IsRegular()
+		pipe = info.Mode()&os.ModeNamedPipe != 0
+	}
+	for n := 0; ; n++ {
+		if reader.Buffered() == 0 && !regular {
+			if !pipe {
+				return nil
+			}
+			ready, err := pipeInputReady(file)
+			if err != nil {
+				return errors.New("cannot inspect registration token input")
+			}
+			if !ready {
+				return nil
+			}
+		}
+		b, err := reader.ReadByte()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return errors.New("cannot read registration token from standard input")
+		}
+		if !strings.ContainsRune(" \t\r\n", rune(b)) {
+			return errors.New("registration token must be one line")
+		}
+		if n >= maxTokenBytes {
+			return fmt.Errorf("registration token has more than %d bytes of trailing whitespace", maxTokenBytes)
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package register
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -132,6 +133,9 @@ func TestRegisterInvalidTokenBeforeInstall(t *testing.T) {
 		{"empty", []string{"--token-stdin"}, "", "empty"},
 		{"blank", []string{"--token-stdin"}, " \r\n", "empty"},
 		{"two lines", []string{"--token-stdin"}, testRegistrationToken + "\nsecond\n", "one line"},
+		{"file", []string{"--token-stdin"}, testRegistrationToken + "\nsecond\n", "one line"},
+		{"padded file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes) + "second\n", "one line"},
+		{"large file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes+1), "trailing whitespace"},
 		{"UTF-8 BOM", []string{"--token-stdin"}, "\xef\xbb\xbf" + testRegistrationToken, "invalid characters (check the file encoding)"},
 		{"UTF-16", []string{"--token-stdin"}, "\xff\xfet\x00o\x00\r\x00\n\x00", "invalid characters"},
 		{"internal space", []string{"--token-stdin"}, "two words", "invalid characters"},
@@ -144,6 +148,14 @@ func TestRegisterInvalidTokenBeforeInstall(t *testing.T) {
 			path := cmd.Args[3]
 			require.NoError(t, os.WriteFile(path, []byte("previous"), 0o600))
 			cmd.Stdin = strings.NewReader(tc.input)
+			if strings.HasSuffix(tc.name, "file") {
+				input := filepath.Join(t.TempDir(), "input")
+				require.NoError(t, os.WriteFile(input, []byte(tc.input), 0o600))
+				f, err := os.Open(input)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, f.Close()) })
+				cmd.Stdin = f
+			}
 			output, err := cmd.CombinedOutput()
 			require.Error(t, err)
 			assert.Contains(t, string(output), tc.message)
@@ -154,6 +166,19 @@ func TestRegisterInvalidTokenBeforeInstall(t *testing.T) {
 			assert.Equal(t, "previous", string(data))
 		})
 	}
+}
+
+func TestRegistrationTokenPipe(t *testing.T) {
+	in, out, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, in.Close()) })
+	t.Cleanup(func() { assert.NoError(t, out.Close()) })
+	reader := bufio.NewReaderSize(in, 16)
+	_, err = io.WriteString(out, "first\n"+strings.Repeat(" ", 32)+"second\n")
+	require.NoError(t, err)
+	_, err = reader.ReadString('\n')
+	require.NoError(t, err)
+	assert.ErrorContains(t, checkTokenEnd(in, reader, false), "one line")
 }
 
 func TestRegisterFailureReason(t *testing.T) {
@@ -194,6 +219,9 @@ func TestRegistrationTokenWait(t *testing.T) {
 
 func TestRegistrationTokenLimit(t *testing.T) {
 	want := "!" + strings.Repeat("x", 4094) + "~"
+	token, err := readTokenLine(strings.NewReader("\x1b[200~"+want+"\x1b[201~\r"), true)
+	require.NoError(t, err)
+	assert.Equal(t, want, token)
 	for _, ending := range []string{"", "\n", "\r\n", "\n\n", "\r\n\r\n"} {
 		token, err := readRegistrationToken(strings.NewReader(want+ending), io.Discard)
 		require.NoError(t, err)
