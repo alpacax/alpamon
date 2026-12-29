@@ -47,30 +47,33 @@ func (c *CollectCheck) collectAndSaveDiskIO(ctx context.Context) error {
 	return nil
 }
 
+// parseDiskIO returns one result per disk, named as the disk list names it.
+// A disk's own counter already includes its partitions, so they are added up
+// only when the host reports no counter for the disk itself.
 func (c *CollectCheck) parseDiskIO(ioCounters map[string]disk.IOCountersStat) []base.CheckResult {
 	var data []base.CheckResult
-	seen := make(map[string]bool)
+	indexes := make(map[string]int)
 	for name, ioCounter := range ioCounters {
-		var readBps, writeBps float64
-
 		if utils.IsVirtualDisk(name) {
 			continue
 		}
 
 		baseName := utils.GetDiskBaseName(name)
-		if seen[baseName] && baseName != name {
+		if _, hasDisk := ioCounters[baseName]; hasDisk && baseName != name {
 			continue
 		}
-		seen[baseName] = true
 
+		var readBps, writeBps float64
 		if lastCounter, exist := c.lastMetric[name]; exist {
 			readBps, writeBps = utils.CalculateDiskIOBps(ioCounter, lastCounter, c.GetInterval())
-		} else {
-			readBps = 0
-			writeBps = 0
 		}
 
-		c.lastMetric[name] = ioCounter
+		if i, exist := indexes[baseName]; exist {
+			*data[i].ReadBps += readBps
+			*data[i].WriteBps += writeBps
+			continue
+		}
+		indexes[baseName] = len(data)
 		data = append(data, base.CheckResult{
 			Timestamp: time.Now(),
 			Device:    baseName,
@@ -78,6 +81,9 @@ func (c *CollectCheck) parseDiskIO(ioCounters map[string]disk.IOCountersStat) []
 			WriteBps:  &writeBps,
 		})
 	}
+
+	// Keep only this sample: a rate must never span more than one interval.
+	c.lastMetric = ioCounters
 
 	return data
 }

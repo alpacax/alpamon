@@ -11,7 +11,9 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/google/uuid"
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -108,4 +110,77 @@ func (suite *DiskIOCheckSuite) TestGetDiskIO() {
 
 func TestDiskIOCheckSuite(t *testing.T) {
 	suite.Run(t, new(DiskIOCheckSuite))
+}
+
+func newDiskIOCollector() *CollectCheck {
+	return NewCheck(&base.CheckArgs{
+		Type:     base.DiskIOCollector,
+		Interval: time.Second,
+	}).(*CollectCheck)
+}
+
+func TestParseDiskIOReportsEachDiskOnce(t *testing.T) {
+	// Bytes read per second by each counter, and the rate expected per device.
+	tests := []struct {
+		name  string
+		rates map[string]uint64
+		want  map[string]float64
+	}{
+		{
+			name:  "scsi disk with partitions",
+			rates: map[string]uint64{"sda": 1000, "sda1": 700, "sda2": 300},
+			want:  map[string]float64{"sda": 1000},
+		},
+		{
+			name:  "nvme disk with partitions",
+			rates: map[string]uint64{"nvme0n1": 1000, "nvme0n1p1": 700, "nvme0n1p2": 300},
+			want:  map[string]float64{"nvme0n1": 1000},
+		},
+		{
+			name:  "partitions without their disk",
+			rates: map[string]uint64{"xvda1": 700, "xvda2": 300},
+			want:  map[string]float64{"xvda": 1000},
+		},
+		{
+			name:  "several disks and a virtual one",
+			rates: map[string]uint64{"sda": 1000, "sda1": 1000, "sdb": 50, "dm-0": 20, "loop0": 5},
+			want:  map[string]float64{"sda": 1000, "sdb": 50, "dm-0": 20},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check := newDiskIOCollector()
+			// Map iteration order is random, so repeat to cover every order.
+			for tick := uint64(1); tick <= 50; tick++ {
+				counters := make(map[string]disk.IOCountersStat)
+				for name, rate := range tt.rates {
+					counters[name] = disk.IOCountersStat{ReadBytes: rate * tick, WriteBytes: 2 * rate * tick}
+				}
+
+				data := check.parseDiskIO(counters)
+				require.Len(t, data, len(tt.want), "tick %d", tick)
+				for _, result := range data {
+					want, ok := tt.want[result.Device]
+					require.True(t, ok, "unexpected device %q", result.Device)
+					if tick == 1 {
+						want = 0 // nothing to compare the first sample with
+					}
+					require.Equal(t, want, *result.ReadBps, "tick %d, %s read", tick, result.Device)
+					require.Equal(t, 2*want, *result.WriteBps, "tick %d, %s write", tick, result.Device)
+				}
+			}
+		})
+	}
+}
+
+// Bytes counted while a device was missing do not belong to one interval.
+func TestParseDiskIODropsTheSampleOfAMissingDevice(t *testing.T) {
+	check := newDiskIOCollector()
+	check.parseDiskIO(map[string]disk.IOCountersStat{"sda": {ReadBytes: 1000}})
+	check.parseDiskIO(map[string]disk.IOCountersStat{"sdb": {ReadBytes: 1000}})
+
+	data := check.parseDiskIO(map[string]disk.IOCountersStat{"sda": {ReadBytes: 34000}})
+	require.Len(t, data, 1)
+	assert.Zero(t, *data[0].ReadBps)
 }
