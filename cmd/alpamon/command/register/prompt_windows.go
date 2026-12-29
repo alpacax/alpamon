@@ -1,14 +1,15 @@
 package register
 
 import (
+	"io"
 	"os"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/term"
 )
 
-func ignoreTokenSuspend() func() {
-	return func() {}
+func prepareTokenPrompt(io.Writer) (string, string) {
+	return "", ""
 }
 
 func disableTokenEcho(fd int) error {

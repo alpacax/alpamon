@@ -3,7 +3,10 @@
 package register
 
 import (
+	"bufio"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,10 +30,12 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"enter", testRegistrationToken + "\r", "Server registered successfully", 0},
 		{"clear", "discard\x15" + testRegistrationToken + "\r", "Server registered successfully", 0},
 		{"backspace", "x\x7f" + testRegistrationToken + "\n", "Server registered successfully", 0},
-		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "invalid characters", 0},
+		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "Server registered successfully", 0},
+		{"slow paste", "\x1b[200~" + testRegistrationToken + "\n", "one line", 0},
+		{"interrupt paste", "\x1b[200~" + testRegistrationToken + "\n", "", syscall.SIGINT},
 		{"paste", testRegistrationToken + "\nsecond\nthird\n", "Server registered successfully", 0},
 		{"blank", "\n \t\n" + testRegistrationToken + "\n", "Server registered successfully", 0},
-		{"second write", testRegistrationToken + "\n", "Server registered successfully", 0},
+		{"second write", testRegistrationToken + "\n\n", "Server registered successfully", 0},
 		{"large input", testRegistrationToken + "\n" + strings.Repeat("x", 12000-len(testRegistrationToken)-2) + "\n", "Server registered successfully", 0},
 		{"invalid", "two words\nsecond\nthird\n", "invalid characters", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "invalid characters", 0},
@@ -45,7 +50,7 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"hangup", "", "", syscall.SIGHUP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			foreground := strings.ContainsAny(tc.input, "\x03\x1a")
+			foreground := strings.ContainsAny(tc.input, "\x03\x1a") || tc.name == "interrupt paste"
 			var master, tty *os.File
 			if foreground && os.Getenv("TEST_REGISTER_CTTY") == "1" {
 				master, tty = os.NewFile(3, "master"), os.Stdin
@@ -72,7 +77,15 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			fd := int(tty.Fd())
 			before, err := term.GetState(fd)
 			require.NoError(t, err)
-			cmd := registerCommand(t, server.URL, "--token-stdin")
+			url := server.URL
+			if tc.name == "slow paste" || tc.name == "interrupt paste" {
+				unexpected := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					t.Error("unexpected registration request")
+				}))
+				t.Cleanup(unexpected.Close)
+				url = unexpected.URL
+			}
+			cmd := registerCommand(t, url, "--token-stdin")
 			cmd.Stdin = tty
 			if foreground {
 				cmd.SysProcAttr = &syscall.SysProcAttr{Foreground: true, Ctty: fd}
@@ -80,25 +93,86 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			output, err := cmd.StdoutPipe()
 			require.NoError(t, err)
 			cmd.Stderr = cmd.Stdout
+			paste := strings.HasPrefix(tc.input, "\x1b[200~")
+			var promptReader io.Reader = output
+			wantPrompt := "Registration token: "
+			if paste {
+				cmd.Stderr = tty
+				promptReader = master
+				wantPrompt = "\x1b[?2004h" + wantPrompt
+			}
 			require.NoError(t, cmd.Start())
-			prompt := make([]byte, len("Registration token: "))
-			_, err = io.ReadFull(output, prompt)
+			reader := bufio.NewReader(promptReader)
+			prompt, err := reader.ReadString(':')
 			require.NoError(t, err)
-			require.Equal(t, "Registration token: ", string(prompt))
+			space, err := reader.ReadByte()
+			require.NoError(t, err)
+			require.Equal(t, wantPrompt, prompt+string(space))
 			if tc.input == "" {
 				require.NoError(t, cmd.Process.Signal(tc.signal))
+				if tc.name == "terminate" {
+					_, err = io.WriteString(master, "\n")
+					require.NoError(t, err)
+				}
 			} else {
 				_, err = io.WriteString(master, tc.input)
 				require.NoError(t, err)
 			}
-			if tc.name == "second write" || tc.name == "terminate" {
-				<-time.After(100 * time.Millisecond)
-				_, err = io.WriteString(master, "second\nthird\n")
+			switch tc.name {
+			case "second write", "terminate", "slow paste", "interrupt paste":
+				// Wait for the reader or the first discard to empty the queue.
+				require.Eventually(t, func() bool {
+					ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+					return err == nil && ready == 0
+				}, 5*time.Second, time.Millisecond)
+				next := "second\nthird\n"
+				switch tc.name {
+				case "slow paste":
+					for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+						timeout := int(time.Until(deadline).Milliseconds()) + 1
+						ready, err := unix.Poll([]unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}, max(0, timeout))
+						if err == unix.EINTR {
+							continue
+						}
+						require.NoError(t, err)
+						require.Zero(t, ready, "prompt ended before the paste was complete")
+					}
+					next = "second\x1b[201~\r"
+				case "interrupt paste":
+					next = "\x03"
+				}
+				_, err = io.WriteString(master, next)
 				require.NoError(t, err)
 			}
 			data, err := io.ReadAll(output)
 			require.NoError(t, err)
 			err = cmd.Wait()
+			screen := ""
+			fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
+			for {
+				ready, err := unix.Poll(fds, 0)
+				require.NoError(t, err)
+				if ready == 0 {
+					break
+				}
+				require.Equal(t, int16(unix.POLLIN), fds[0].Revents)
+				var buf [1024]byte
+				n, err := master.Read(buf[:])
+				require.NoError(t, err)
+				screen += string(buf[:n])
+			}
+			if paste {
+				assert.True(t, strings.HasPrefix(screen, "\x1b[?2004l"))
+				assert.NotContains(t, screen, "second")
+				data = append(data, screen...)
+			} else {
+				assert.NotContains(t, string(data), "\x1b[?2004")
+				// macOS can ring the terminal bell when the input queue fills.
+				if tc.name == "large input" {
+					screen = strings.Trim(screen, "\a")
+				}
+				require.Empty(t, screen, "terminal echoed input")
+			}
 			if tc.message == "Server registered successfully" {
 				assert.NoError(t, err)
 			} else {
@@ -112,21 +186,6 @@ func TestRegisterTokenPrompt(t *testing.T) {
 				assert.Contains(t, string(data), tc.message)
 			}
 			assert.NotContains(t, string(data), testRegistrationToken)
-			fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
-			for {
-				ready, err := unix.Poll(fds, 0)
-				require.NoError(t, err)
-				if ready == 0 {
-					break
-				}
-				// macOS can ring the terminal bell when the input queue fills.
-				require.Equal(t, "large input", tc.name, "terminal echoed input")
-				require.Equal(t, int16(unix.POLLIN), fds[0].Revents)
-				var buf [1024]byte
-				n, err := master.Read(buf[:])
-				require.NoError(t, err)
-				require.Empty(t, strings.Trim(string(buf[:n]), "\a"), "terminal echoed input")
-			}
 			if !foreground {
 				_, err = io.WriteString(master, "\n")
 				require.NoError(t, err)

@@ -14,6 +14,7 @@ import (
 )
 
 const maxTokenBytes = 4096
+const tokenInputLimit = maxTokenBytes + 8
 
 func readRegistrationToken(in io.Reader, out io.Writer) (string, error) {
 	if file, ok := in.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
@@ -28,12 +29,11 @@ func readRegistrationToken(in io.Reader, out io.Writer) (string, error) {
 		_, _ = fmt.Fprintln(out, "Waiting for the registration token on standard input (one line, then end of input).")
 	})
 	defer wait.Stop()
-	const inputLimit = maxTokenBytes + 8
-	data, err := io.ReadAll(io.LimitReader(in, inputLimit+1))
+	data, err := io.ReadAll(io.LimitReader(in, tokenInputLimit+1))
 	if err != nil {
 		return "", errors.New("cannot read registration token from standard input")
 	}
-	if len(data) > inputLimit {
+	if len(data) > tokenInputLimit {
 		return "", fmt.Errorf("registration token input is too long (maximum token size %d bytes)", maxTokenBytes)
 	}
 	return validateRegistrationToken(data)
@@ -64,7 +64,7 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 	if err != nil {
 		return nil, errors.New("cannot read terminal settings")
 	}
-	defer ignoreTokenSuspend()()
+	enablePaste, disablePaste := prepareTokenPrompt(out)
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	finished := make(chan struct{})
@@ -80,6 +80,10 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 		for range 4 {
 			time.Sleep(flushInterval)
 			cleanupErr = errors.Join(cleanupErr, flushTokenInput(fd))
+		}
+		if disablePaste != "" {
+			_, writeErr := io.WriteString(out, disablePaste)
+			cleanupErr = errors.Join(cleanupErr, writeErr)
 		}
 		cleanupErr = errors.Join(cleanupErr, term.Restore(fd, state))
 		signal.Stop(interrupt)
@@ -107,7 +111,7 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 	if disableTokenEcho(fd) != nil {
 		return nil, errors.New("cannot hide registration token input")
 	}
-	if _, err := fmt.Fprint(out, "Registration token: "); err != nil {
+	if _, err := fmt.Fprint(out, enablePaste, "Registration token: "); err != nil {
 		return nil, errors.New("cannot display registration token prompt")
 	}
 	for {
