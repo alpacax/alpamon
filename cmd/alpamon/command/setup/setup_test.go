@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// useConfigPaths points setup at a template with the given text in a temporary directory.
 func useConfigPaths(t *testing.T, template string) {
 	t.Helper()
 	target, source := configTarget, templateFilePath
