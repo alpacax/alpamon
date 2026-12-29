@@ -821,7 +821,7 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		if wc.cancellations.wasCancelled(msg.Command.ID) {
 			payload := protocol.NewCommandResponse(false, "Command cancelled before execution", 0, 1)
 			payload.Cancelled = true
-			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, msg.Command.ID), payload, 11, time.Time{})
+			scheduler.Rqueue.PostResult(fmt.Sprintf(eventCommandFinURL, msg.Command.ID), payload, 11)
 			return outcomeContinue
 		}
 
@@ -840,11 +840,7 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 			log.Error().Msg("Dispatcher not initialized")
 			// Send failure notification
 			payload := protocol.NewCommandResponse(false, "Internal error: dispatcher not initialized", 0, 1)
-			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, msg.Command.ID),
-				payload,
-				10,
-				time.Time{},
-			)
+			scheduler.Rqueue.PostResult(fmt.Sprintf(eventCommandFinURL, msg.Command.ID), payload, 10)
 		}
 	case protocol.MessageTypeQuit:
 		log.Debug().Str("reason", protocol.Preview(msg.Reason)).Msg("Quit requested.")
@@ -941,11 +937,7 @@ func (wc *WebsocketClient) submitCommand(command protocol.Command, data protocol
 			if !reportable {
 				return
 			}
-			scheduler.Rqueue.Post(fmt.Sprintf(eventCommandFinURL, command.ID),
-				payload,
-				10,
-				time.Time{},
-			)
+			scheduler.Rqueue.PostResult(fmt.Sprintf(eventCommandFinURL, command.ID), payload, 10)
 		}
 		if plan != nil {
 			if !wc.queuePlanStepRefusal(report) {
