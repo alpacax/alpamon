@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -23,6 +24,14 @@ import (
 
 func TestRegisterTokenPrompt(t *testing.T) {
 	const start, end = "\x1b[200~", "\x1b[201~"
+	largeInput := func(size int) string {
+		return testRegistrationToken + "\n" + strings.Repeat("x", size-len(testRegistrationToken)-2) + "\n"
+	}
+	unmarkedSize := 12000
+	if runtime.GOOS == "darwin" {
+		// After the first line the reader stops, so the rest must fit in the macOS PTY queue.
+		unmarkedSize = 900
+	}
 	server := registrationTestServer(t)
 	for _, tc := range []struct {
 		name, input, message string
@@ -46,7 +55,8 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"paste", testRegistrationToken + "\nsecond\nthird\n", "Server registered successfully", 0},
 		{"blank", "\n \t\n" + testRegistrationToken + "\n", "Server registered successfully", 0},
 		{"second write", testRegistrationToken + "\n\n", "Server registered successfully", 0},
-		{"large input", testRegistrationToken + "\n" + strings.Repeat("x", 12000-len(testRegistrationToken)-2) + "\n", "Server registered successfully", 0},
+		{"large input", largeInput(unmarkedSize), "Server registered successfully", 0},
+		{"large bracketed paste", start + largeInput(12000) + end + "\r", "too long", 0},
 		{"invalid", "two words\nsecond\nthird\n", "invalid characters", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "Server registered successfully", 0},
 		{"interrupt", testRegistrationToken + "\x03", "registration canceled", 0},
