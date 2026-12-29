@@ -251,6 +251,14 @@ func TestSyncRAIDDisks(t *testing.T) {
 			},
 		},
 		{
+			name:     "one array, so its partition needs no change",
+			remote:   []Disk{diskRow("d1", "md")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+			disks:    []Disk{diskRow("", "md0")},
+			devices:  []string{"/dev/md0"},
+			want:     []string{"d1 md0", "p1 /dev/md0 on md0"},
+		},
+		{
 			name:     "the lowest number, not the first by text",
 			remote:   []Disk{diskRow("d1", "md")},
 			remoteOn: []storedPartition{storedOn("p1", "/dev/md2", "d1"), storedOn("p2", "/dev/md10", "d1")},
@@ -277,10 +285,10 @@ func TestSyncRAIDDisks(t *testing.T) {
 		{
 			name:     "a link that cannot be resolved while the old name is deleted",
 			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "md0")},
-			remoteOn: []storedPartition{storedOn("p1", "/dev/md/gone", "d1")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md/alpamon-test-gone", "d1")},
 			disks:    []Disk{diskRow("", "md0")},
-			devices:  []string{"/dev/md/gone"},
-			want:     []string{"d2 md0", "p1 /dev/md/gone on no disk"},
+			devices:  []string{"/dev/md/alpamon-test-gone"},
+			want:     []string{"d2 md0", "p1 /dev/md/alpamon-test-gone on no disk"},
 		},
 		{
 			name:     "disks only, two arrays on the old name",
@@ -304,10 +312,10 @@ func TestSyncRAIDDisks(t *testing.T) {
 			name:     "disks only, an array that got a new number",
 			keys:     disksOnly,
 			remote:   []Disk{diskRow("d1", "md127"), diskRow("d2", "md0")},
-			remoteOn: []storedPartition{storedOn("p1", "/dev/md/gone", "d1")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md/alpamon-test-gone", "d1")},
 			disks:    []Disk{diskRow("", "md0")},
-			devices:  []string{"/dev/md/gone"},
-			want:     []string{"d2 md0", "p1 /dev/md/gone on no disk"},
+			devices:  []string{"/dev/md/alpamon-test-gone"},
+			want:     []string{"d2 md0", "p1 /dev/md/alpamon-test-gone on no disk"},
 		},
 		{
 			name:     "a new array without old names",
@@ -351,7 +359,11 @@ func TestSyncRAIDDisks(t *testing.T) {
 					return slices.Equal(tt.want, fake.state())
 				}, 5*time.Second, 100*time.Millisecond, "want %v", tt.want)
 
+				partitions, err := getPartitions()
+				require.NoError(t, err)
 				fake.mu.Lock()
+				assert.Equal(t, computeFingerprint(tt.disks), fake.hashes["disks"], "the server would keep asking for disks")
+				assert.Equal(t, computeFingerprint(partitions), fake.hashes["partitions"], "the server would keep asking for partitions")
 				fake.hashes = map[string]string{} // the server asks for every category again
 				fake.mu.Unlock()
 				SyncSystemInfo(session, both)
@@ -396,4 +408,37 @@ func TestSyncRAIDDisksReadsDisksAfterPartitions(t *testing.T) {
 
 	SyncSystemInfo(session, []string{"disks"})
 	assert.Equal(t, []string{"d1 md0", "new-1 sdb", "new-2 /dev/sdb1 on sdb", "p1 /dev/md0 on md0"}, fake.state())
+}
+
+// The ordinary sync deletes by the list collected first, so that list has to decide too.
+func TestSyncRAIDDisksChecksTheListTheSyncUses(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md0")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+	}
+	session := startDiskSync(t, fake, nil, []string{"/dev/md0"})
+	reads := 0
+	syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) {
+		reads++
+		if reads == 1 {
+			return []Disk{diskRow("", "md127")}, nil
+		}
+		return []Disk{diskRow("", "md0")}, nil
+	}
+
+	SyncSystemInfo(session, []string{"disks"})
+	want := []string{"d1 md0", "p1 /dev/md0 on md0"}
+	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) },
+		200*time.Millisecond, 10*time.Millisecond, "a stored array was deleted by an outdated list")
+}
+
+// A host whose disks cannot be read still reports its partitions, as before.
+func TestSyncReportsPartitionsWithoutADiskList(t *testing.T) {
+	fake := &fakeDiskServer{}
+	session := startDiskSync(t, fake, nil, []string{"/dev/sda1"})
+	syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) { return nil, errors.New("disks unreadable") }
+
+	SyncSystemInfo(session, []string{"partitions"})
+	require.Eventually(t, func() bool { return slices.Equal([]string{"new-1 /dev/sda1 on no disk"}, fake.state()) },
+		5*time.Second, 10*time.Millisecond, "the partition was not reported")
 }

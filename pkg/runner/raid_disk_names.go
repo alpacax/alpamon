@@ -39,7 +39,7 @@ func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []str
 		return required
 	}
 
-	handled, err := syncRAIDRows(session)
+	handled, err := syncRAIDRows(session, snap)
 	raidSyncPending = err != nil
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to sync software RAID disks, leaving disks and partitions for the next sync.")
@@ -53,10 +53,16 @@ func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []str
 // any order. A partition can only be linked to a disk that is already stored, and
 // deleting a disk deletes the partitions still linked to it. So new names come first,
 // then the partitions, then the deletion of old names.
-func syncRAIDRows(session *scheduler.Session) (handled bool, err error) {
-	disks, err := collectDisks()
-	if err != nil {
-		return false, err
+func syncRAIDRows(session *scheduler.Session, snap syncSnapshot) (handled bool, err error) {
+	// Decide by the list that the ordinary sync would delete by.
+	disks, ok := snap.data["disks"].([]Disk)
+	if !ok {
+		if disks, err = collectDisks(); err != nil {
+			if raidSyncPending {
+				return false, err
+			}
+			return false, nil // partitions do not depend on it
+		}
 	}
 	if !slices.ContainsFunc(disks, func(d Disk) bool { return raidDiskPattern.MatchString(d.Name) }) {
 		return false, nil
@@ -89,7 +95,13 @@ func syncRAIDRows(session *scheduler.Session) (handled bool, err error) {
 		return false, err
 	}
 	writes, deletes := diffRows(partitionDef, partitions, storedPartitions, nil)
-	if err := sendRows(session, append(writes, deletes...), computeFingerprint(partitions), true); err != nil {
+	writes = append(writes, deletes...)
+	if len(writes) == 0 && len(storedPartitions) > 0 {
+		// Renaming the disk was enough, but the server records a hash only with a write.
+		row := storedPartitions[0]
+		writes = []rowWrite{{http.MethodPatch, partitionDef.URL + row.GetID() + "/", row.GetData()}}
+	}
+	if err := sendRows(session, writes, computeFingerprint(partitions), true); err != nil {
 		return false, err
 	}
 
