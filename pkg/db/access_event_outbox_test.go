@@ -15,7 +15,8 @@ import (
 
 func newTestOutboxStore(t *testing.T, path string) *AccessEventOutboxStore {
 	t.Helper()
-	client := InitTestDB(path)
+	client, err := Open(t.Context(), path)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	return NewAccessEventOutboxStore(client)
 }
@@ -33,9 +34,10 @@ func TestAccessEventOutboxStore_MeetsTheStoreContract(t *testing.T) {
 func TestAccessEventOutboxStore_RowsOutliveTheClient(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "outbox.db")
 	at := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
-	first := InitTestDB(path)
+	first, err := Open(t.Context(), path)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = first.Close() }) // a failed require below must not leave the file open on Windows
-	_, _, err := NewAccessEventOutboxStore(first).Insert(context.Background(), []accessoutbox.Row{outboxRow("a", at)}, 10)
+	_, _, err = NewAccessEventOutboxStore(first).Insert(context.Background(), []accessoutbox.Row{outboxRow("a", at)}, 10)
 	require.NoError(t, err)
 	require.NoError(t, first.Close())
 

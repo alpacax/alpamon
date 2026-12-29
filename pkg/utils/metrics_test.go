@@ -91,3 +91,29 @@ func TestGetDiskBaseName(t *testing.T) {
 		})
 	}
 }
+
+// A partition links to its disk only when both reports use the same name.
+func TestParseDiskName(t *testing.T) {
+	tests := []struct {
+		name, device, disk string
+	}{
+		{"scsi", "/dev/sda1", "sda"},
+		{"nvme", "/dev/nvme0n1p1", "nvme0n1"},
+		{"whole nvme disk", "/dev/nvme0n1", "nvme0n1"},
+		{"mmc", "/dev/mmcblk0p1", "mmcblk0"},
+		{"md raid", "/dev/md0p1", "md"},
+		{"mac", "/dev/disk1s1", "disk1"},
+		{"mac system snapshot", "/dev/disk3s1s1", "disk3"},
+		{"device mapper", "/dev/dm-0", "dm-0"},
+		{"unresolved device mapper", "/dev/mapper/vg-root", "mapper"},
+		{"named md raid", "/dev/md/data", "md"},
+		{"windows drive", "C:", "C"},
+		{"network share", "nas:/export", "nas"},
+		{"network share by address", "192.168.1.5:/export", "192.168.1.5:/export"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.disk, ParseDiskName(tt.device), "ParseDiskName(%q)", tt.device)
+		})
+	}
+}

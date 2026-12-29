@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil/dbtest"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
-	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -26,7 +26,7 @@ type NetCheckSuite struct {
 }
 
 func (suite *NetCheckSuite) SetupSuite() {
-	suite.client = db.InitTestDB(dbFileName)
+	suite.client = dbtest.Open(suite.T(), dbFileName)
 	buffer := base.NewCheckBuffer(10)
 	collect_args := &base.CheckArgs{
 		Type:     base.NetCollector,

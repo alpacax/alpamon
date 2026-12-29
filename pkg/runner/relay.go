@@ -8,6 +8,7 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/tunnel"
+	"github.com/xtaci/smux"
 )
 
 // halfCloseTimeout caps the direction left open after the other ends cleanly. A reader gets the same
@@ -19,7 +20,11 @@ const halfCloseTimeout = 5 * time.Minute
 func relayBidirectional(a net.Conn, fromA io.Reader, b net.Conn, fromB io.Reader, bound time.Duration) (cut bool) {
 	errChan := make(chan error, 2)
 	pipe := func(dst net.Conn, src io.Reader) {
-		_, err := tunnel.CopyBuffered(dst, src)
+		copyTo := tunnel.CopyBuffered
+		if _, ok := dst.(*smux.Stream); ok {
+			copyTo = tunnel.CopyRetained // the session's send loop can still hold a failed write
+		}
+		_, err := copyTo(dst, src)
 		if err == nil {
 			closeWriteSide(dst) // smux holds a FIN up to its 30s close timeout, delaying the bound by as much
 		}

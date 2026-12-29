@@ -141,7 +141,7 @@ type Store struct {
 	unusable bool
 }
 
-// Open resolves and locks the same installation database path as db.InitDB.
+// Open resolves and locks the installation database at db.Path.
 func Open(ctx context.Context) (*Store, error) {
 	path, err := db.Path()
 	if err != nil {

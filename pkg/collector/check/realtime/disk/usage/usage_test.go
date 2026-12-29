@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/testutil/dbtest"
 	"github.com/alpacax/alpamon/v2/pkg/collector/check/base"
-	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/db/ent"
 	"github.com/google/uuid"
 	"github.com/shirou/gopsutil/v4/disk"
@@ -26,7 +26,7 @@ type DiskUsageCheckSuite struct {
 }
 
 func (suite *DiskUsageCheckSuite) SetupSuite() {
-	suite.client = db.InitTestDB(dbFileName)
+	suite.client = dbtest.Open(suite.T(), dbFileName)
 	buffer := base.NewCheckBuffer(10)
 	args := &base.CheckArgs{
 		Type:     base.DiskUsage,
