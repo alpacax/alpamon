@@ -71,7 +71,7 @@ const (
 	codeServerReadyPollInterval = time.Second
 	codeServerReadyDialTimeout  = time.Second
 	codeServerStopGrace         = 10 * time.Second
-	editorConnectTimeout        = 10 * time.Second // a firewall that drops packets must not hold up the fallback
+	editorResponseTimeout       = 10 * time.Second // a server that does not answer must not hold up the fallback
 	editorRunCheckTimeout       = 10 * time.Second
 )
 
@@ -1045,7 +1045,8 @@ func editorDownloadTransport() http.RoundTripper {
 	if !ok {
 		return http.DefaultTransport
 	}
-	transport.DialContext = (&net.Dialer{Timeout: editorConnectTimeout}).DialContext
+	transport.DialContext = (&net.Dialer{Timeout: editorResponseTimeout}).DialContext
+	transport.ResponseHeaderTimeout = editorResponseTimeout
 	return transport
 }
 

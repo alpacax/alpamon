@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -227,6 +230,24 @@ func TestDownloadEditorArchive(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 		}
 	}
+}
+
+func TestDownloadEditorArchiveStopsWaitingForHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport, ok := editorDownloadTransport().(*http.Transport)
+		require.True(t, ok)
+		client, server := net.Pipe()
+		defer func() { _ = server.Close() }()
+		go func() { _, _ = io.Copy(io.Discard, server) }() // accepts the request and never answers
+		transport.Proxy = nil
+		transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+		start := time.Now()
+
+		err := downloadEditorArchive(t.Context(), "https://github.com/code-server.tar.gz", "", io.Discard, transport)
+
+		assert.ErrorContains(t, err, "timeout awaiting response headers")
+		assert.Equal(t, editorResponseTimeout, time.Since(start))
+	})
 }
 
 func TestEditorSocketBasePaths(t *testing.T) {
