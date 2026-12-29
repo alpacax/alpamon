@@ -50,13 +50,24 @@ var (
 	numberedDiskPattern      = regexp.MustCompile(`^([a-z]+\d+)p\d+$`)
 )
 
+// counterDiff returns how much a counter grew since the last sample. A counter
+// below its last value was reset, and how much it counted before that is
+// unknown, so the sample counts as 0, like the first sample of a device.
+func counterDiff(current, last uint64) float64 {
+	if current < last {
+		return 0
+	}
+
+	return float64(current - last)
+}
+
 func CalculateNetworkBps(current net.IOCountersStat, last net.IOCountersStat, interval time.Duration) (inputBps float64, outputBps float64) {
 	if interval == 0 {
 		return 0, 0
 	}
 
-	inputBytesDiff := float64(current.BytesRecv - last.BytesRecv)
-	outputBytesDiff := float64(current.BytesSent - last.BytesSent)
+	inputBytesDiff := counterDiff(current.BytesRecv, last.BytesRecv)
+	outputBytesDiff := counterDiff(current.BytesSent, last.BytesSent)
 	seconds := interval.Seconds()
 
 	inputBps = (inputBytesDiff * 8) / seconds
@@ -70,8 +81,8 @@ func CalculateNetworkPps(current net.IOCountersStat, last net.IOCountersStat, in
 		return 0, 0
 	}
 
-	inputPktsDiff := float64(current.PacketsRecv - last.PacketsRecv)
-	outputPktsDiff := float64(current.PacketsSent - last.PacketsSent)
+	inputPktsDiff := counterDiff(current.PacketsRecv, last.PacketsRecv)
+	outputPktsDiff := counterDiff(current.PacketsSent, last.PacketsSent)
 	seconds := interval.Seconds()
 
 	inputPps = inputPktsDiff / seconds
@@ -85,8 +96,8 @@ func CalculateDiskIOBps(current disk.IOCountersStat, last disk.IOCountersStat, i
 		return 0, 0
 	}
 
-	readBytesDiff := float64(current.ReadBytes - last.ReadBytes)
-	writeBytesDiff := float64(current.WriteBytes - last.WriteBytes)
+	readBytesDiff := counterDiff(current.ReadBytes, last.ReadBytes)
+	writeBytesDiff := counterDiff(current.WriteBytes, last.WriteBytes)
 	seconds := interval.Seconds()
 
 	readBps = readBytesDiff / seconds
