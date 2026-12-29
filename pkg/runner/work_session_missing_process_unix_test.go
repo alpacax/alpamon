@@ -3,8 +3,11 @@
 package runner
 
 import (
+	"errors"
+	"syscall"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,4 +49,41 @@ func TestMissingProcessRecordRemainsNonOwning(t *testing.T) {
 		assert.False(t, cancelled)
 		assert.Zero(t, lookups)
 	}
+}
+
+func TestEndStaysUnconfirmedWhenTheLeaderExitedDuringRegistration(t *testing.T) {
+	exitedMidLookup := errors.Join(syscall.EIO, syscall.ESRCH)
+	for _, tc := range []struct {
+		name    string
+		members []int
+		want    string
+	}{
+		{"a child is left in the session", []int{980004}, controlResultFailed},
+		{"the session is empty", nil, controlResultConfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRegistry(&fakeControlServer{})
+			r.processStart = func(int) (int64, error) { return 0, exitedMidLookup }
+			r.trackProcess(wsID, ownedKindTerminal, "terminal", 980003)
+			r.mu.Lock()
+			owned := r.session(wsID).owned()
+			r.mu.Unlock()
+			require.Len(t, owned.Sessions, 1)
+			control := newProcessControl(nil).(*groupProcessControl)
+			control.table = sessionProcessTable{members: func(int) ([]int, error) { return tc.members, nil }}
+
+			_, err := control.End(wsID, owned)
+
+			assert.Equal(t, tc.want, processResult(err))
+			if tc.want == controlResultFailed {
+				assert.ErrorIs(t, err, commandcancel.ErrSessionUnverified)
+			}
+		})
+	}
+}
+
+func TestRegistrationRecordsAMissingProcessOnlyWhenNoReadFailed(t *testing.T) {
+	assert.True(t, missingAtRegistration(syscall.ESRCH))
+	assert.False(t, missingAtRegistration(syscall.EIO))
+	assert.False(t, missingAtRegistration(nil))
 }

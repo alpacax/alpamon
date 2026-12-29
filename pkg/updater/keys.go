@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -28,14 +29,17 @@ type Keyring struct {
 	entities openpgp.EntityList
 }
 
-// ParseKeyring reads one or more ASCII-armored public key blocks. An empty
+// ParseKeyring reads ASCII-armored public key blocks of one key each. An empty
 // input yields an empty keyring, which verification refuses.
 func ParseKeyring(armored []byte) (*Keyring, error) {
 	kr := &Keyring{}
 	trimmed := bytes.TrimSpace(armored)
-	r := bytes.NewReader(trimmed)
+	// armor.Decode reads ahead through a 100-byte buffer of its own unless it
+	// gets a bufio.Reader at least that large. Its own buffer would be dropped
+	// with the start of the next block in it.
+	r := bufio.NewReader(bytes.NewReader(trimmed))
 	blocks := 0
-	for r.Len() > 0 {
+	for {
 		block, err := armor.Decode(r)
 		if errors.Is(err, io.EOF) {
 			break
@@ -56,6 +60,11 @@ func ParseKeyring(armored []byte) (*Keyring, error) {
 	// A non-empty bundle with no armored block is corrupt, not empty.
 	if len(trimmed) > 0 && blocks == 0 {
 		return nil, errors.New("key bundle holds no armored public key block")
+	}
+	// The decoder skips a block it cannot read. A lost key would show only when
+	// a release is signed with it.
+	if n := bytes.Count(trimmed, []byte("-----BEGIN ")); n != len(kr.entities) {
+		return nil, fmt.Errorf("key bundle has %d armored blocks but %d keys", n, len(kr.entities))
 	}
 	return kr, nil
 }

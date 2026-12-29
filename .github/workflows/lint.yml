@@ -67,7 +67,8 @@ jobs:
       # Scoped to what ships to customer machines rather than `./...`. The
       # codegen tool under `tools/` links Atlas and HCL and is never part of
       # the binary, so an advisory there would hard-fail every PR in the repo
-      # over code no customer runs. Add a new top-level directory to this list
+      # over code no customer runs. `tools/pkgsign` is the exception: it signs
+      # what customers install. Add a new top-level directory to this list
       # when one appears.
       - name: Run govulncheck
-        run: govulncheck ./cmd/... ./pkg/... ./internal/...
+        run: govulncheck ./cmd/... ./pkg/... ./internal/... ./tools/pkgsign/...

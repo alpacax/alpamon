@@ -377,3 +377,29 @@ func TestScheduler_ZeroWorkersDoesNotPanicOnStop(t *testing.T) {
 		})
 	})
 }
+
+type panickingCheck struct{ *fakeCheck }
+
+func (c panickingCheck) Execute(ctx context.Context) error {
+	_ = c.fakeCheck.Execute(ctx)
+	panic("broken sensor")
+}
+
+func TestScheduler_GivenCheckThatPanics_WhenItRuns_ThenItIsRetriedAndOthersGoOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewScheduler()
+		broken, healthy := newFakeCheck("broken", time.Hour), newFakeCheck("healthy", time.Second)
+		close(broken.block)
+		close(healthy.block)
+		s.AddTask(panickingCheck{broken})
+		s.AddTask(healthy)
+		s.Start(t.Context(), 1)
+
+		time.Sleep(time.Hour + 10*time.Second)
+		synctest.Wait()
+
+		assert.Greater(t, broken.callCount(), 1, "a panic is a failed run, which is retried")
+		assert.Greater(t, healthy.callCount(), 1000, "the only worker must survive the panic")
+		require.True(t, s.Stop())
+	})
+}

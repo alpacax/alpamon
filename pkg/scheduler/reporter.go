@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -21,6 +21,10 @@ const (
 	startUpEventURL = "/api/events/events/"
 	// maxRetryAfter caps a server's Retry-After so one bogus value cannot park a retry for days.
 	maxRetryAfter = 5 * time.Minute
+	// maxBackoffDoublings caps the exponential backoff at 64 seconds; a longer Retry-After still wins.
+	maxBackoffDoublings = 6
+	// panicPause is how long a reporter waits after a panic before it takes the next entry.
+	panicPause = time.Second
 )
 
 func NewReporter(index int, session *Session) *Reporter {
@@ -137,14 +141,19 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	if success {
 		return
 	}
-	if entry.retry > 0 && isRetryable(statusCode) {
+	kept := entry.keep && serverFailing(statusCode)
+	if kept || entry.retry > 0 && isRetryable(statusCode) {
 		now := time.Now()
-		backoff := time.Duration(math.Pow(2, float64(RetryLimit-entry.retry))) * time.Second
-		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+		backoff := time.Second << min(entry.attempt, maxBackoffDoublings)
+		// Other 5xx count once any other report would be dropped; until then a wait could miss a short recovery.
+		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable || kept && entry.attempt >= RetryLimit {
 			backoff = max(backoff, utils.ParseRetryAfter(respHeader.Get("Retry-After"), now, maxRetryAfter))
 		}
 		entry.due = now.Add(backoff)
-		entry.retry--
+		entry.attempt++
+		if !kept {
+			entry.retry--
+		}
 		if err = Rqueue.Requeue(entry); err != nil {
 			log.Error().Err(err).Msgf("Dropping retry of %s %s", entry.method, entry.url)
 		}
@@ -160,6 +169,12 @@ func isRetryable(statusCode int) bool {
 		return false
 	}
 	return true
+}
+
+// serverFailing reports whether a failed request says nothing about the request itself:
+// no answer (0), a rate limit or a 5xx.
+func serverFailing(statusCode int) bool {
+	return statusCode == 0 || statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
 }
 
 func (r *Reporter) Run(ctx context.Context) {
@@ -221,6 +236,14 @@ func broadcastQueue() {
 
 // processEntry handles the business logic for a queue entry
 func (r *Reporter) processEntry(ctx context.Context, entry PriorityEntry) {
+	defer safego.Recover(r.name, func() {
+		// The panic's log record is itself reported, so a reporter that always panics would spin.
+		select {
+		case <-ctx.Done():
+		case <-time.After(panicPause):
+		}
+	})
+
 	// Without a grant the request fails for sure, so wait instead of using up retries.
 	if _, err := agentlease.Agent.Wait(ctx); err != nil {
 		return
