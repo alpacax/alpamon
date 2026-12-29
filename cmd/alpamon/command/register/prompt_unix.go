@@ -3,7 +3,6 @@
 package register
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -15,13 +14,23 @@ import (
 
 type tokenReader struct {
 	*os.File
-	count uint64
+	count   uint64
+	invalid bool
 }
 
 func (r *tokenReader) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, io.ErrShortBuffer
+	}
 	n, err := r.File.Read(b)
-	if bytes.IndexByte(b[:n], 3) >= 0 {
-		return 0, io.EOF
+	for i, c := range b[:n] {
+		if c == 0x03 || c == 0x04 {
+			return 0, io.EOF
+		}
+		if c >= 0x80 {
+			b[i] = '?'
+			r.invalid = true
+		}
 	}
 	// Count edits and paste markers before the terminal consumes them.
 	r.count += uint64(n)
@@ -71,6 +80,8 @@ func (r *tokenReader) readPassword(tty *term.Terminal) (string, error) {
 		switch {
 		case r.count > maxTokenBytes:
 			return "", errors.New("registration token input is too long. Use a pipe or file")
+		case r.invalid:
+			return "", errors.New("registration token contains invalid characters")
 		case multiple:
 			return "", errors.New("registration token must be one line")
 		case token != "":

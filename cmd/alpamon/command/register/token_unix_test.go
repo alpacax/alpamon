@@ -58,11 +58,16 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"large input", largeInput(unmarkedSize), "Server registered successfully", 0},
 		{"large bracketed paste", start + largeInput(12000) + end + "\r", "too long", 0},
 		{"invalid", "two words\nsecond\nthird\n", "invalid characters", 0},
+		{"encoding", testRegistrationToken[:7] + "\xff", "invalid characters", 0},
+		{"encoding and interrupt", testRegistrationToken + "\xff\r", "invalid characters", 0},
+		{"paste encoding", start + testRegistrationToken + "\n\xc3\xa9" + end + "\r", "invalid characters", 0},
+		{"paste sequence", start + "\x1b" + strings.Repeat("1", 300) + end + "\r", "cannot read registration token", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "Server registered successfully", 0},
 		{"interrupt", testRegistrationToken + "\x03", "registration canceled", 0},
 		{"interrupt and enter", "\x03" + testRegistrationToken + "\n", "registration canceled", 0},
 		{"ctrl-z", "\x1a" + testRegistrationToken + "\n", "Server registered successfully", 0},
 		{"ctrl-d", "\x04", "registration canceled", 0},
+		{"ctrl-d after text", testRegistrationToken[:7] + "\x04", "registration canceled", 0},
 		{"cancel", "\x04second\nthird\n", "registration canceled", 0},
 		{"long line", strings.Repeat("x", 4096) + "\n", "too long", 0},
 		{"interrupt signal", "", "", syscall.SIGINT},
@@ -148,7 +153,7 @@ func TestRegisterTokenPrompt(t *testing.T) {
 				require.NoError(t, err)
 			}
 			switch tc.name {
-			case "second write", "terminate", "slow paste", "slow long paste", "interrupt paste":
+			case "second write", "terminate", "slow paste", "slow long paste", "interrupt paste", "encoding", "encoding and interrupt":
 				// Wait for the reader or the first discard to empty the queue.
 				require.Eventually(t, func() bool {
 					ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
@@ -169,7 +174,9 @@ func TestRegisterTokenPrompt(t *testing.T) {
 						require.Zero(t, ready, "prompt ended before the paste was complete")
 					}
 					next = "second" + end + "\r"
-				case "interrupt paste":
+				case "encoding":
+					next = testRegistrationToken[7:] + "\r"
+				case "interrupt paste", "encoding and interrupt":
 					next = "\x03"
 				}
 				_, err = io.WriteString(master, next)
