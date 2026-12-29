@@ -719,7 +719,9 @@ func ensureCodeServerInstalled(ctx context.Context) error {
 	return nil
 }
 
-var editorReleaseDirName = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+const editorReleaseRemovingPrefix = "removing-" // a release moved here can no longer be launched
+
+var editorReleaseDirName = regexp.MustCompile(`^(` + editorReleaseRemovingPrefix + `)?v[0-9]+\.[0-9]+\.[0-9]+$`)
 var editorProcessIDs = process.Pids
 
 // removeStaleEditorReleases deletes the other versions Alpamon installed, except one a process still runs from.
@@ -742,16 +744,56 @@ func removeStaleEditorReleases(prefix string, isRoot bool) error {
 		return nil
 	}
 
+	inUse, err := editorReleasesInUse(prefix, isRoot)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	var removing []string
+	for _, name := range stale {
+		if inUse[name] {
+			continue
+		}
+		if strings.HasPrefix(name, editorReleaseRemovingPrefix) { // left by an interrupted cleanup
+			cleanupErr = errors.Join(cleanupErr, os.RemoveAll(filepath.Join(prefix, name)))
+			continue
+		}
+		if err := os.Rename(filepath.Join(prefix, name), filepath.Join(prefix, editorReleaseRemovingPrefix+name)); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+			continue
+		}
+		removing = append(removing, name)
+	}
+	if len(removing) == 0 {
+		return cleanupErr
+	}
+
+	// An editor may have started between the first look and the rename, so look again before deleting.
+	inUse, err = editorReleasesInUse(prefix, isRoot)
+	cleanupErr = errors.Join(cleanupErr, err)
+	for _, name := range removing {
+		moved := filepath.Join(prefix, editorReleaseRemovingPrefix+name)
+		if err != nil || inUse[editorReleaseRemovingPrefix+name] {
+			cleanupErr = errors.Join(cleanupErr, os.Rename(moved, filepath.Join(prefix, name)))
+			continue
+		}
+		cleanupErr = errors.Join(cleanupErr, os.RemoveAll(moved))
+	}
+	return cleanupErr
+}
+
+// editorReleasesInUse returns the names of the directories under prefix that a process runs from.
+func editorReleasesInUse(prefix string, isRoot bool) (map[string]bool, error) {
 	pids, err := editorProcessIDs()
 	if err != nil {
-		return fmt.Errorf("list processes: %w", err)
+		return nil, fmt.Errorf("list processes: %w", err)
 	}
 	inUse := make(map[string]bool)
 	for _, pid := range pids {
 		proc := process.Process{Pid: pid}
 		exe, err := proc.Exe()
 		if isRoot && errors.Is(err, os.ErrPermission) { // root without CAP_SYS_PTRACE cannot see a demoted user's editor
-			return fmt.Errorf("read the executable of process %d: %w", pid, err)
+			return nil, fmt.Errorf("read the executable of process %d: %w", pid, err)
 		}
 		if err != nil {
 			continue
@@ -761,14 +803,7 @@ func removeStaleEditorReleases(prefix string, isRoot bool) error {
 			inUse[name] = true
 		}
 	}
-
-	var cleanupErr error
-	for _, name := range stale {
-		if !inUse[name] {
-			cleanupErr = errors.Join(cleanupErr, os.RemoveAll(filepath.Join(prefix, name)))
-		}
-	}
-	return cleanupErr
+	return inUse, nil
 }
 
 const editorReleaseVersion = "4.151.0"
