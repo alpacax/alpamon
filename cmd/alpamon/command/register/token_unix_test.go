@@ -6,11 +6,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
@@ -30,25 +29,25 @@ func TestRegisterTokenPrompt(t *testing.T) {
 		{"backspace", "x\x7f" + testRegistrationToken + "\n", "Server registered successfully", 0},
 		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "invalid characters", 0},
 		{"paste", testRegistrationToken + "\nsecond\nthird\n", "Server registered successfully", 0},
-		{"blank", "\nsecond\nthird\n", "empty", 0},
+		{"blank", "\n \t\n" + testRegistrationToken + "\n", "Server registered successfully", 0},
+		{"second write", testRegistrationToken + "\n", "Server registered successfully", 0},
+		{"large input", testRegistrationToken + "\n" + strings.Repeat("x", 12000-len(testRegistrationToken)-2) + "\n", "Server registered successfully", 0},
+		{"invalid", "two words\nsecond\nthird\n", "invalid characters", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "invalid characters", 0},
 		{"interrupt", testRegistrationToken + "\x03", "", syscall.SIGINT},
+		{"interrupt and enter", "\x03" + testRegistrationToken + "\n", "", syscall.SIGINT},
+		{"ctrl-z", "\x1a" + testRegistrationToken + "\n", "Server registered successfully", 0},
 		{"ctrl-d", "\x04", "registration canceled", 0},
 		{"cancel", "\x04second\nthird\n", "registration canceled", 0},
-		{"long line", strings.Repeat("x", maxTokenBytes+1) + "\n", "terminal line limit", 0},
+		{"long line", strings.Repeat("x", terminalLineLimit-1) + "\n", "terminal line limit", 0},
 		{"interrupt signal", "", "", syscall.SIGINT},
 		{"terminate", "", "", syscall.SIGTERM},
 		{"hangup", "", "", syscall.SIGHUP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "long line" && runtime.GOOS != "linux" {
-				t.Skip("Linux terminal line limit")
-			}
-			ctrlC := tc.signal == syscall.SIGINT && tc.input != ""
+			foreground := strings.ContainsAny(tc.input, "\x03\x1a")
 			var master, tty *os.File
-			if ctrlC && os.Getenv("TEST_REGISTER_CTTY") == "1" {
-				signal.Ignore(os.Interrupt)
-				defer signal.Reset(os.Interrupt)
+			if foreground && os.Getenv("TEST_REGISTER_CTTY") == "1" {
 				master, tty = os.NewFile(3, "master"), os.Stdin
 			} else {
 				var err error
@@ -57,8 +56,8 @@ func TestRegisterTokenPrompt(t *testing.T) {
 				t.Cleanup(func() { assert.NoError(t, master.Close()) })
 				t.Cleanup(func() { assert.NoError(t, tty.Close()) })
 				// macOS revokes the controlling terminal when the session leader exits.
-				// Let the test own it until it checks the terminal after Ctrl-C.
-				if ctrlC {
+				// The test owns it while the command runs in the foreground.
+				if foreground {
 					run := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
 					owner := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+run)
 					owner.Env = append(os.Environ(), "TEST_REGISTER_CTTY=1")
@@ -75,6 +74,9 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			require.NoError(t, err)
 			cmd := registerCommand(t, server.URL, "--token-stdin")
 			cmd.Stdin = tty
+			if foreground {
+				cmd.SysProcAttr = &syscall.SysProcAttr{Foreground: true, Ctty: fd}
+			}
 			output, err := cmd.StdoutPipe()
 			require.NoError(t, err)
 			cmd.Stderr = cmd.Stdout
@@ -87,6 +89,11 @@ func TestRegisterTokenPrompt(t *testing.T) {
 				require.NoError(t, cmd.Process.Signal(tc.signal))
 			} else {
 				_, err = io.WriteString(master, tc.input)
+				require.NoError(t, err)
+			}
+			if tc.name == "second write" || tc.name == "terminate" {
+				<-time.After(100 * time.Millisecond)
+				_, err = io.WriteString(master, "second\nthird\n")
 				require.NoError(t, err)
 			}
 			data, err := io.ReadAll(output)
@@ -105,10 +112,22 @@ func TestRegisterTokenPrompt(t *testing.T) {
 				assert.Contains(t, string(data), tc.message)
 			}
 			assert.NotContains(t, string(data), testRegistrationToken)
-			ready, err := unix.Poll([]unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}, 0)
-			require.NoError(t, err)
-			assert.Zero(t, ready, "terminal echoed input")
-			if tc.name == "paste" || tc.name == "blank" || tc.name == "cancel" {
+			fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
+			for {
+				ready, err := unix.Poll(fds, 0)
+				require.NoError(t, err)
+				if ready == 0 {
+					break
+				}
+				// macOS can ring the terminal bell when the input queue fills.
+				require.Equal(t, "large input", tc.name, "terminal echoed input")
+				require.Equal(t, int16(unix.POLLIN), fds[0].Revents)
+				var buf [1024]byte
+				n, err := master.Read(buf[:])
+				require.NoError(t, err)
+				require.Empty(t, strings.Trim(string(buf[:n]), "\a"), "terminal echoed input")
+			}
+			if !foreground {
 				_, err = io.WriteString(master, "\n")
 				require.NoError(t, err)
 				buf := make([]byte, 8)

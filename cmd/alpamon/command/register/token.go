@@ -64,20 +64,35 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 	if err != nil {
 		return nil, errors.New("cannot read terminal settings")
 	}
+	defer ignoreTokenSuspend()()
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(interrupt)
 	finished := make(chan struct{})
 	restored := make(chan error)
 	go func() {
+		var sig os.Signal
 		select {
-		case sig := <-interrupt:
-			_ = term.Restore(fd, state)
-			_ = flushTokenInput(fd)
-			os.Exit(128 + int(sig.(syscall.Signal)))
+		case sig = <-interrupt:
 		case <-finished:
-			restored <- errors.Join(flushTokenInput(fd), term.Restore(fd, state))
 		}
+		const flushInterval = 50 * time.Millisecond
+		var cleanupErr error
+		for range 4 {
+			time.Sleep(flushInterval)
+			cleanupErr = errors.Join(cleanupErr, flushTokenInput(fd))
+		}
+		cleanupErr = errors.Join(cleanupErr, term.Restore(fd, state))
+		signal.Stop(interrupt)
+		if sig == nil {
+			select {
+			case sig = <-interrupt:
+			default:
+			}
+		}
+		if sig != nil {
+			os.Exit(128 + int(sig.(syscall.Signal)))
+		}
+		restored <- cleanupErr
 	}()
 	defer func() {
 		close(finished)
@@ -95,7 +110,12 @@ func promptRegistrationToken(file *os.File, out io.Writer) (data []byte, err err
 	if _, err := fmt.Fprint(out, "Registration token: "); err != nil {
 		return nil, errors.New("cannot display registration token prompt")
 	}
-	data, err = readTokenPassword(file)
+	for {
+		data, err = readTokenPassword(file)
+		if err != nil || strings.Trim(string(data), " \t\r\n") != "" {
+			break
+		}
+	}
 	if errors.Is(err, io.EOF) {
 		return nil, errors.New("registration canceled")
 	}

@@ -4,11 +4,16 @@ package register
 
 import (
 	"os"
-	"runtime"
+	"os/signal"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
+
+func ignoreTokenSuspend() func() {
+	signal.Ignore(unix.SIGTSTP)
+	return func() { signal.Reset(unix.SIGTSTP) }
+}
 
 func disableTokenEcho(fd int) error {
 	mode, err := unix.IoctlGetTermios(fd, getTermios)
@@ -28,8 +33,8 @@ func readTokenPassword(file *os.File) ([]byte, error) {
 		return nil, err
 	}
 	rest, err := term.ReadPassword(int(file.Fd()))
-	// Linux canonical input can truncate a line to 4095 bytes before Enter.
-	if runtime.GOOS == "linux" && len(rest)+1 >= 4095 {
+	// The canonical line limit includes the newline.
+	if len(first)+len(rest)+1 >= terminalLineLimit {
 		return nil, unix.EOVERFLOW
 	}
 	return append(first[:], rest...), err

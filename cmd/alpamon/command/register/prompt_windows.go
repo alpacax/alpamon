@@ -7,6 +7,10 @@ import (
 	"golang.org/x/term"
 )
 
+func ignoreTokenSuspend() func() {
+	return func() {}
+}
+
 func disableTokenEcho(fd int) error {
 	var mode uint32
 	if err := windows.GetConsoleMode(windows.Handle(fd), &mode); err != nil {
