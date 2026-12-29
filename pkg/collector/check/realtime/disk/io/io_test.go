@@ -143,6 +143,11 @@ func TestParseDiskIOReportsEachDiskOnce(t *testing.T) {
 			want:  map[string]float64{"xvda": 1000},
 		},
 		{
+			name:  "software raid arrays",
+			rates: map[string]uint64{"md0": 1000, "md0p1": 600, "md1": 300},
+			want:  map[string]float64{"md0": 1000, "md1": 300},
+		},
+		{
 			name:  "several disks and a virtual one",
 			rates: map[string]uint64{"sda": 1000, "sda1": 1000, "sdb": 50, "dm-0": 20, "loop0": 5},
 			want:  map[string]float64{"sda": 1000, "sdb": 50, "dm-0": 20},

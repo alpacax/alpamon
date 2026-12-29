@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -85,6 +86,22 @@ func TestGetDiskBaseName(t *testing.T) {
 		{"mmc disk", "mmcblk0", "mmcblk0"},
 		{"mmc partition", "mmcblk0p1", "mmcblk0"},
 		{"lvm", "dm-0", "dm-0"},
+		{"md raid", "md0", "md0"},
+		{"second md raid", "md1", "md1"},
+		{"md raid with a high number", "md127", "md127"},
+		{"md raid partition", "md0p1", "md0"},
+		{"md raid partition with high numbers", "md127p12", "md127"},
+		{"partitionable md raid", "md_d0", "md_d0"},
+		{"partitionable md raid partition", "md_d0p1", "md_d0"},
+		{"md raid with a kernel name", "md_home", "md_home"},
+		{"virtio disk", "vda", "vda"},
+		{"virtio partition", "vda1", "vda"},
+		{"xen disk", "xvda", "xvda"},
+		{"xen partition", "xvda1", "xvda"},
+		{"ide partition", "hda1", "hda"},
+		{"loop", "loop0", "loop"},
+		{"mac snapshot", "disk3s1s1", "disk3"},
+		{"two-digit nvme partition", "nvme10n1p12", "nvme10n1"},
 	}
 
 	for _, tt := range tests {
@@ -104,7 +121,13 @@ func TestParseDiskName(t *testing.T) {
 		{"nvme", "/dev/nvme0n1p1", "nvme0n1"},
 		{"whole nvme disk", "/dev/nvme0n1", "nvme0n1"},
 		{"mmc", "/dev/mmcblk0p1", "mmcblk0"},
-		{"md raid", "/dev/md0p1", "md"},
+		{"md raid", "/dev/md0", "md0"},
+		{"md raid partition", "/dev/md0p1", "md0"},
+		{"partitionable md raid", "/dev/md_d0", "md_d0"},
+		{"partitionable md raid partition", "/dev/md_d0p1", "md_d0"},
+		{"virtio", "/dev/vda1", "vda"},
+		{"xen", "/dev/xvda1", "xvda"},
+		{"loop partition", "/dev/loop0p1", "loop"},
 		{"mac", "/dev/disk1s1", "disk1"},
 		{"mac system snapshot", "/dev/disk3s1s1", "disk3"},
 		{"device mapper", "/dev/dm-0", "dm-0"},
@@ -119,6 +142,24 @@ func TestParseDiskName(t *testing.T) {
 			assert.Equal(t, tt.disk, ParseDiskName(tt.device), "ParseDiskName(%q)", tt.device)
 		})
 	}
+}
+
+// /dev/md/<name> is a link to the numbered device, the name the disk list uses.
+func TestParseDiskNameResolvesNamedRAID(t *testing.T) {
+	links := map[string]string{"/dev/md/data": "/dev/md127", "/dev/md/data1": "/dev/md127p1"}
+	original := evalSymlinks
+	t.Cleanup(func() { evalSymlinks = original })
+	evalSymlinks = func(path string) (string, error) {
+		target, ok := links[path]
+		if !ok {
+			return "", os.ErrNotExist
+		}
+		return target, nil
+	}
+
+	assert.Equal(t, "md127", ParseDiskName("/dev/md/data"))
+	assert.Equal(t, "md127", ParseDiskName("/dev/md/data1"))
+	assert.Equal(t, "md", ParseDiskName("/dev/md/gone"), "an unresolved link keeps the old name")
 }
 
 func TestCalculateRates(t *testing.T) {

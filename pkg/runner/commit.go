@@ -292,7 +292,7 @@ func SyncSystemInfo(session *scheduler.Session, keys []string) {
 
 	// Step 2 & 3: check hashes with server and sync changed categories.
 	if !snap.empty() {
-		for _, key := range syncRequiredKeys(session, snap) {
+		for _, key := range moveLegacyRAIDDisks(session, snap, syncRequiredKeys(session, snap)) {
 			if key == "time" && skipTime {
 				continue
 			}
