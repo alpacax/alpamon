@@ -22,24 +22,25 @@ var (
 	numberedRAIDPattern = regexp.MustCompile(`^md(\d+)$`)
 )
 
-// syncRAIDDisks syncs disks and partitions itself when the server still stores a disk
-// name from an earlier version, or does not store an array yet, and returns the
-// categories left to sync. When a step fails, both wait for the next sync, which starts
-// over from the rows stored then.
+// raidSyncPending is set while an ordered sync has not finished. The stored disks alone
+// may then look complete although a partition still has to move. Guarded by syncMutex.
+var raidSyncPending bool
+
+// syncRAIDDisks syncs disks and partitions itself when the stored arrays differ from the
+// current ones or still have a name from an earlier version, and returns the categories
+// left to sync. When a step fails, both wait for the next sync, which starts over from
+// the rows stored then.
 func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []string) []string {
 	isDiskKey := func(key string) bool { return key == "disks" || key == "partitions" }
-	if !slices.ContainsFunc(required, isDiskKey) {
+	_, disksRead := snap.data["disks"]
+	_, partitionsRead := snap.data["partitions"]
+	retry := raidSyncPending && (disksRead || partitionsRead)
+	if !retry && !slices.ContainsFunc(required, isDiskKey) {
 		return required
 	}
-	disks, ok := snap.data["disks"].([]Disk)
-	if !ok {
-		collected, err := syncerMap["disks"].Collect()
-		if disks, ok = collected.([]Disk); err != nil || !ok {
-			return required
-		}
-	}
 
-	handled, err := syncRAIDRows(session, disks)
+	handled, err := syncRAIDRows(session)
+	raidSyncPending = err != nil
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to sync software RAID disks, leaving disks and partitions for the next sync.")
 	} else if !handled {
@@ -52,7 +53,11 @@ func syncRAIDDisks(session *scheduler.Session, snap syncSnapshot, required []str
 // any order. A partition can only be linked to a disk that is already stored, and
 // deleting a disk deletes the partitions still linked to it. So new names come first,
 // then the partitions, then the deletion of old names.
-func syncRAIDRows(session *scheduler.Session, disks []Disk) (handled bool, err error) {
+func syncRAIDRows(session *scheduler.Session) (handled bool, err error) {
+	disks, err := collectDisks()
+	if err != nil {
+		return false, err
+	}
 	if !slices.ContainsFunc(disks, func(d Disk) bool { return raidDiskPattern.MatchString(d.Name) }) {
 		return false, nil
 	}
@@ -61,11 +66,15 @@ func syncRAIDRows(session *scheduler.Session, disks []Disk) (handled bool, err e
 	if err != nil {
 		return false, err
 	}
-	if !needsOrderedSync(disks, storedDisks) {
+	if !raidSyncPending && !needsOrderedSync(disks, storedDisks) {
 		return false, nil
 	}
 	partitions, err := readPartitions()
 	if err != nil {
+		return false, err
+	}
+	// Read again after the partitions, so that the disk of a partition mounted meanwhile is included.
+	if disks, err = collectDisks(); err != nil {
 		return false, err
 	}
 
@@ -87,8 +96,23 @@ func syncRAIDRows(session *scheduler.Session, disks []Disk) (handled bool, err e
 	return true, sendRows(session, diskDeletes, diskHash, true)
 }
 
+func collectDisks() ([]Disk, error) {
+	collected, err := syncerMap["disks"].Collect()
+	if err != nil {
+		return nil, err
+	}
+	disks, ok := collected.([]Disk)
+	if !ok {
+		return nil, fmt.Errorf("unexpected data type %T for disks", collected)
+	}
+	return disks, nil
+}
+
+// needsOrderedSync reports whether the ordinary sync would add an array or delete one.
 func needsOrderedSync(disks, storedDisks []Disk) bool {
-	if slices.ContainsFunc(storedDisks, func(d Disk) bool { return isLegacyRAIDDisk(d.Name) }) {
+	if slices.ContainsFunc(storedDisks, func(d Disk) bool {
+		return isLegacyRAIDDisk(d.Name) || raidDiskPattern.MatchString(d.Name) && !hasDisk(disks, d.Name)
+	}) {
 		return true
 	}
 	return slices.ContainsFunc(disks, func(d Disk) bool {

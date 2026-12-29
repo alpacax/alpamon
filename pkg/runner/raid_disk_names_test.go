@@ -207,6 +207,7 @@ func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, devices []s
 		}
 		return mounts, nil
 	}
+	raidSyncPending = false
 	config.GlobalSettings.HTTPThreads = 4 // the default, so queued writes can overtake each other
 
 	session := &scheduler.Session{BaseURL: srv.URL, Client: srv.Client()}
@@ -300,6 +301,15 @@ func TestSyncRAIDDisks(t *testing.T) {
 			want:     []string{"d1 md_d0", "new-1 /dev/md_d0p2 on md_d0", "p1 /dev/md_d0p1 on md_d0"},
 		},
 		{
+			name:     "disks only, an array that got a new number",
+			keys:     disksOnly,
+			remote:   []Disk{diskRow("d1", "md127"), diskRow("d2", "md0")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md/gone", "d1")},
+			disks:    []Disk{diskRow("", "md0")},
+			devices:  []string{"/dev/md/gone"},
+			want:     []string{"d2 md0", "p1 /dev/md/gone on no disk"},
+		},
+		{
 			name:     "a new array without old names",
 			remote:   []Disk{diskRow("d1", "md0")},
 			remoteOn: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
@@ -328,14 +338,16 @@ func TestSyncRAIDDisks(t *testing.T) {
 				}
 				session := startDiskSync(t, fake, tt.disks, tt.devices)
 
+				keys := both
 				if tt.keys != nil {
-					SyncSystemInfo(session, tt.keys)
-					if run.failWrite == 0 {
-						assert.Equal(t, tt.want, fake.state(), "the first sync leaves nothing for a later one")
-					}
+					keys = tt.keys
+				}
+				SyncSystemInfo(session, keys)
+				if run.failWrite == 0 && tt.keys != nil {
+					assert.Equal(t, tt.want, fake.state(), "the first sync leaves nothing for a later one")
 				}
 				require.Eventually(t, func() bool {
-					SyncSystemInfo(session, both)
+					SyncSystemInfo(session, keys)
 					return slices.Equal(tt.want, fake.state())
 				}, 5*time.Second, 100*time.Millisecond, "want %v", tt.want)
 
@@ -363,4 +375,25 @@ func TestSyncRAIDDisksWaitsForThePartitionList(t *testing.T) {
 	want := []string{"d1 md_d0", "d2 md_d0p1", "p1 /dev/md_d0p1 on md_d0p1"}
 	assert.Never(t, func() bool { return !slices.Equal(want, fake.state()) },
 		200*time.Millisecond, 10*time.Millisecond, "a row was changed or deleted")
+}
+
+// A disk that appears while the sync collects data must be stored with its partition.
+func TestSyncRAIDDisksReadsDisksAfterPartitions(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1")},
+	}
+	disks := []Disk{diskRow("", "md0")}
+	session := startDiskSync(t, fake, nil, nil)
+	syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) { return disks, nil }
+	listPartitions = func(bool) ([]disk.PartitionStat, error) {
+		disks = []Disk{diskRow("", "md0"), diskRow("", "sdb")}
+		return []disk.PartitionStat{
+			{Device: "/dev/md0", Mountpoint: "/mnt//dev/md0", Fstype: "ext4"},
+			{Device: "/dev/sdb1", Mountpoint: "/new", Fstype: "ext4"},
+		}, nil
+	}
+
+	SyncSystemInfo(session, []string{"disks"})
+	assert.Equal(t, []string{"d1 md0", "new-1 sdb", "new-2 /dev/sdb1 on sdb", "p1 /dev/md0 on md0"}, fake.state())
 }

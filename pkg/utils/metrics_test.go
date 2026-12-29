@@ -114,6 +114,10 @@ func TestGetDiskBaseName(t *testing.T) {
 
 // A partition links to its disk only when both reports use the same name.
 func TestParseDiskName(t *testing.T) {
+	original := evalSymlinks
+	t.Cleanup(func() { evalSymlinks = original })
+	evalSymlinks = func(string) (string, error) { return "", os.ErrNotExist } // whatever arrays this host has
+
 	tests := []struct {
 		name, device, disk string
 	}{
