@@ -4,7 +4,7 @@ package register
 
 import (
 	"io"
-	"os"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,20 +24,23 @@ func TestRegisterTokenPrompt(t *testing.T) {
 	}{
 		{"enter", testRegistrationToken + "\r", "Server registered successfully", 0},
 		{"clear", "discard\x15" + testRegistrationToken + "\r", "Server registered successfully", 0},
-		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "Server registered successfully", 0},
-		{"paste", "\x1b[200~first\r", "one line", 0},
-		{"long paste", "\x1b[200~" + strings.Repeat("x", 4097) + "\n", "4096", 0},
+		{"backspace", "x\x7f" + testRegistrationToken + "\n", "Server registered successfully", 0},
+		{"bracketed paste", "\x1b[200~" + testRegistrationToken + "\x1b[201~\r", "invalid characters", 0},
+		{"paste", testRegistrationToken + "\nsecond\nthird\n", "Server registered successfully", 0},
+		{"blank", "\nsecond\nthird\n", "empty", 0},
 		{"arrow key", testRegistrationToken + "\x1b[A\r", "invalid characters", 0},
-		{"interrupt", testRegistrationToken + "\x03", "registration canceled", 0},
-		{"ctrl-d", testRegistrationToken + "\x04\r", "registration canceled", 0},
-		{"ctrl-z", testRegistrationToken + "\x1a\r", "registration canceled", 0},
+		{"interrupt", testRegistrationToken + "\x03", "", syscall.SIGINT},
+		{"ctrl-d", "\x04", "registration canceled", 0},
+		{"cancel", "\x04second\nthird\n", "registration canceled", 0},
+		{"long line", strings.Repeat("x", maxTokenBytes+1) + "\n", "terminal line limit", 0},
 		{"interrupt signal", "", "", syscall.SIGINT},
 		{"terminate", "", "", syscall.SIGTERM},
 		{"hangup", "", "", syscall.SIGHUP},
-		{"oversized paste", strings.Repeat("x", 10000) + "\n", "4096", 0},
-		{"paste two lines", testRegistrationToken + "\nsecond\n", "one line", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "long line" && runtime.GOOS != "linux" {
+				t.Skip("Linux terminal line limit")
+			}
 			master, tty, err := pty.Open()
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, master.Close()) })
@@ -47,6 +50,7 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			require.NoError(t, err)
 			cmd := registerCommand(t, server.URL, "--token-stdin")
 			cmd.Stdin = tty
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 			output, err := cmd.StdoutPipe()
 			require.NoError(t, err)
 			cmd.Stderr = cmd.Stdout
@@ -55,20 +59,11 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			_, err = io.ReadFull(output, prompt)
 			require.NoError(t, err)
 			require.Equal(t, "Registration token: ", string(prompt))
-			split := tc.name == "paste" || tc.name == "long paste"
-			if tc.signal != 0 {
+			if tc.input == "" {
 				require.NoError(t, cmd.Process.Signal(tc.signal))
 			} else {
 				_, err = io.WriteString(master, tc.input)
 				require.NoError(t, err)
-				if split {
-					fd := output.(*os.File).Fd()
-					n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 100)
-					require.NoError(t, err)
-					assert.Zero(t, n)
-					_, err = io.WriteString(master, testRegistrationToken+"\x1b[201~")
-					require.NoError(t, err)
-				}
 			}
 			data, err := io.ReadAll(output)
 			require.NoError(t, err)
@@ -89,7 +84,7 @@ func TestRegisterTokenPrompt(t *testing.T) {
 			ready, err := unix.Poll([]unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}, 0)
 			require.NoError(t, err)
 			assert.Zero(t, ready, "terminal echoed input")
-			if tc.name == "oversized paste" || split {
+			if tc.name == "paste" || tc.name == "blank" || tc.name == "cancel" {
 				_, err = io.WriteString(master, "\n")
 				require.NoError(t, err)
 				buf := make([]byte, 8)

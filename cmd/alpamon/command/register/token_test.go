@@ -1,7 +1,6 @@
 package register
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -90,9 +89,9 @@ func TestRegisterToken(t *testing.T) {
 				in, out, err := os.Pipe()
 				require.NoError(t, err)
 				t.Cleanup(func() { assert.NoError(t, in.Close()) })
-				t.Cleanup(func() { assert.NoError(t, out.Close()) })
 				_, err = io.WriteString(out, testRegistrationToken+"\n")
 				require.NoError(t, err)
+				require.NoError(t, out.Close())
 				cmd.Stdin = in
 			case "file":
 				f, err := os.CreateTemp(t.TempDir(), "input")
@@ -134,8 +133,8 @@ func TestRegisterInvalidTokenBeforeInstall(t *testing.T) {
 		{"blank", []string{"--token-stdin"}, " \r\n", "empty"},
 		{"two lines", []string{"--token-stdin"}, testRegistrationToken + "\nsecond\n", "one line"},
 		{"file", []string{"--token-stdin"}, testRegistrationToken + "\nsecond\n", "one line"},
-		{"padded file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes) + "second\n", "one line"},
-		{"large file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes+1), "trailing whitespace"},
+		{"padded file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes) + "second\n", "4096"},
+		{"large file", []string{"--token-stdin"}, testRegistrationToken + "\n" + strings.Repeat(" ", maxTokenBytes+1), "4096"},
 		{"UTF-8 BOM", []string{"--token-stdin"}, "\xef\xbb\xbf" + testRegistrationToken, "invalid characters (check the file encoding)"},
 		{"UTF-16", []string{"--token-stdin"}, "\xff\xfet\x00o\x00\r\x00\n\x00", "invalid characters"},
 		{"internal space", []string{"--token-stdin"}, "two words", "invalid characters"},
@@ -168,19 +167,6 @@ func TestRegisterInvalidTokenBeforeInstall(t *testing.T) {
 	}
 }
 
-func TestRegistrationTokenPipe(t *testing.T) {
-	in, out, err := os.Pipe()
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, in.Close()) })
-	t.Cleanup(func() { assert.NoError(t, out.Close()) })
-	reader := bufio.NewReaderSize(in, 16)
-	_, err = io.WriteString(out, "first\n"+strings.Repeat(" ", 32)+"second\n")
-	require.NoError(t, err)
-	_, err = reader.ReadString('\n')
-	require.NoError(t, err)
-	assert.ErrorContains(t, checkTokenEnd(in, reader, false), "one line")
-}
-
 func TestRegisterFailureReason(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "scope required for "+testRegistrationToken+" ("+testRegistrationToken+")", http.StatusForbidden)
@@ -199,29 +185,40 @@ func TestRegisterFailureReason(t *testing.T) {
 }
 
 func TestRegistrationTokenWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		in, out := io.Pipe()
-		var message bytes.Buffer
-		go func() {
-			<-time.After(2 * time.Second)
-			_, err := io.WriteString(out, testRegistrationToken+"\n")
-			assert.NoError(t, err)
-			assert.NoError(t, out.Close())
-		}()
-		token, err := readRegistrationToken(in, &message)
-		require.NoError(t, err)
-		assert.Equal(t, testRegistrationToken, token)
-		synctest.Wait()
-		assert.Contains(t, message.String(), "Waiting for a registration token on standard input")
-		assert.NotContains(t, message.String(), token)
-	})
+	for _, extra := range []string{"", "second\n"} {
+		synctest.Test(t, func(t *testing.T) {
+			in, out := io.Pipe()
+			var message bytes.Buffer
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, err := io.WriteString(out, testRegistrationToken+"\n")
+				assert.NoError(t, err)
+				<-time.After(2 * time.Second)
+				if extra != "" {
+					_, err = io.WriteString(out, extra)
+					assert.NoError(t, err)
+				}
+				assert.NoError(t, out.Close())
+			}()
+			token, err := readRegistrationToken(in, &message)
+			assert.NoError(t, in.Close())
+			<-done
+			synctest.Wait()
+			if extra == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testRegistrationToken, token)
+			} else {
+				assert.ErrorContains(t, err, "one line")
+				assert.Empty(t, token)
+			}
+			assert.Equal(t, "Waiting for the registration token on standard input (one line, then end of input).\n", message.String())
+		})
+	}
 }
 
 func TestRegistrationTokenLimit(t *testing.T) {
 	want := "!" + strings.Repeat("x", 4094) + "~"
-	token, err := readTokenLine(strings.NewReader("\x1b[200~"+want+"\x1b[201~\r"), true)
-	require.NoError(t, err)
-	assert.Equal(t, want, token)
 	for _, ending := range []string{"", "\n", "\r\n", "\n\n", "\r\n\r\n"} {
 		token, err := readRegistrationToken(strings.NewReader(want+ending), io.Discard)
 		require.NoError(t, err)
