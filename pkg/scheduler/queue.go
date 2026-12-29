@@ -109,7 +109,7 @@ func (pq *priorityQueue) Offer(entry PriorityEntry) error {
 // push adds entry whatever the size of the queue.
 func (pq *priorityQueue) push(entry PriorityEntry) {
 	if entry.keep {
-		if entry.attempt > RetryLimit && pq.pastResultLimit(entry.size) {
+		if entry.attempt > RetryLimit && pq.resultBytes+entry.size > resultMaxBytes {
 			entry = shortenResult(entry)
 		}
 		pq.resultBytes += entry.size
@@ -121,11 +121,6 @@ func (pq *priorityQueue) push(entry PriorityEntry) {
 		return
 	}
 	heap.Push(&pq.h, entry)
-}
-
-// pastResultLimit reports whether a result of size more bytes would take the queued output past resultMaxBytes.
-func (pq *priorityQueue) pastResultLimit(size int) bool {
-	return pq.resultBytes+size > resultMaxBytes
 }
 
 // shortenResult drops the middle of a result's output, so that its exit code still reaches the server.
@@ -221,17 +216,6 @@ func (rq *RequestQueue) Requeue(entry PriorityEntry) error {
 	}
 	rq.cond.L.Unlock()
 	return err
-}
-
-// holdsResult reports whether a failed result may wait out a Retry-After that other reports ignore.
-// Past resultMaxBytes, one that still has its whole output must use up its first retries without delay.
-func (rq *RequestQueue) holdsResult(entry PriorityEntry) bool {
-	if entry.attempt >= RetryLimit { // Requeue shortens it when needed
-		return true
-	}
-	rq.cond.L.Lock()
-	defer rq.cond.L.Unlock()
-	return !rq.queue.pastResultLimit(entry.size)
 }
 
 func (rq *RequestQueue) Post(url string, data any, priority int, due time.Time) {

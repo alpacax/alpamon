@@ -349,7 +349,8 @@ func TestReporter_GivenOutageLongerThanRetryLimit_WhenServerRecovers_ThenResultI
 }
 
 // Any 5xx may carry Retry-After, not only a 503. Live output would expire waiting for it.
-func TestReporter_Given5xxWithRetryAfter_WhenRequeued_ThenOnlyAResultWaitsForIt(t *testing.T) {
+func TestReporter_GivenRetryAfter_WhenRequeued_ThenAResultWaitsForItOnEvery5xxOnlyPastTheRetryLimit(t *testing.T) {
+	const past = RetryLimit // the failure at which any other report is dropped
 	tests := map[string]struct {
 		status     int
 		retryAfter string
@@ -357,32 +358,35 @@ func TestReporter_Given5xxWithRetryAfter_WhenRequeued_ThenOnlyAResultWaitsForIt(
 		attempt    int
 		want       time.Duration
 	}{
-		"result, 500":                       {http.StatusInternalServerError, "120", true, 0, 2 * time.Minute},
-		"result, 502 at the cap":            {http.StatusBadGateway, "300", true, 0, maxRetryAfter},
-		"result, 504 past the cap":          {http.StatusGatewayTimeout, "86400", true, 0, maxRetryAfter},
-		"result, malformed value":           {http.StatusBadGateway, "soon", true, 0, time.Second},
-		"result, shorter than the backoff":  {http.StatusBadGateway, "1", true, 2, 4 * time.Second},
+		"result, first retry on 502":        {http.StatusBadGateway, "300", true, 0, time.Second},
+		"result, last retry on 502":         {http.StatusBadGateway, "300", true, past - 1, 16 * time.Second},
+		"result, first retry on 429":        {http.StatusTooManyRequests, "300", true, 0, maxRetryAfter},
+		"result, first retry on 503":        {http.StatusServiceUnavailable, "300", true, 0, maxRetryAfter},
+		"result, past the limit on 500":     {http.StatusInternalServerError, "120", true, past, 2 * time.Minute},
+		"result, past the limit on 502":     {http.StatusBadGateway, "300", true, past, maxRetryAfter},
+		"result, 504 past the cap":          {http.StatusGatewayTimeout, "86400", true, past, maxRetryAfter},
+		"result, malformed value":           {http.StatusBadGateway, "soon", true, past, 32 * time.Second},
+		"result, shorter than the backoff":  {http.StatusBadGateway, "1", true, past, 32 * time.Second},
 		"live output keeps its own backoff": {http.StatusBadGateway, "300", false, 0, time.Second},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			reporter, _ := newTestReporter(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Retry-After", tt.retryAfter)
-				w.WriteHeader(tt.status)
+			synctest.Test(t, func(t *testing.T) {
+				server := &answering{status: tt.status, retryAfter: tt.retryAfter}
+				reporter := NewReporter(0, &Session{Client: &http.Client{Transport: server}})
+
+				for _, queued := range []int{0, resultMaxBytes} {
+					newRequestQueue()
+					Rqueue.queue.resultBytes = queued
+
+					reporter.query(t.Context(), PriorityEntry{
+						method: http.MethodPost, url: "/report", data: &protocol.CommandResponse{Result: "x"}, size: 1,
+						retry: RetryLimit, keep: tt.keep, attempt: tt.attempt,
+					})
+
+					assert.Equal(t, tt.want, time.Until(getOne(t).due), "with %d bytes of results queued", queued)
+				}
 			})
-			newRequestQueue()
-			entry := PriorityEntry{
-				method: http.MethodPost, url: "/report", data: &protocol.CommandResponse{},
-				retry: RetryLimit, keep: tt.keep, attempt: tt.attempt,
-			}
-			before := time.Now()
-
-			reporter.query(t.Context(), entry)
-
-			after := time.Now()
-			due := getOne(t).due
-			assert.False(t, due.Before(before.Add(tt.want)), "retried too early: %v", due.Sub(before))
-			assert.False(t, due.After(after.Add(tt.want)), "retried too late: %v", due.Sub(after))
 		})
 	}
 }
@@ -516,7 +520,7 @@ func TestReporter_GivenLongRetryAfterOn502_WhenResultsKeepArriving_ThenOnlyResul
 		newRequestQueue()
 		output, most := strings.Repeat("x", size), 0
 
-		for range 7 * time.Minute / every { // one Retry-After, then its results fail again
+		for range 7 * time.Minute / every { // the retries and one Retry-After, then the results fail again
 			Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 10)
 			sendDue(t, reporter)
 			server.got = nil
@@ -524,67 +528,36 @@ func TestReporter_GivenLongRetryAfterOn502_WhenResultsKeepArriving_ThenOnlyResul
 			time.Sleep(every)
 		}
 
-		// Results that waited out one Retry-After use up their retries beside the new ones.
-		assert.LessOrEqual(t, most, resultMaxBytes+2*int(retries/every)*size)
+		assert.LessOrEqual(t, most, resultMaxBytes+int(retries/every)*size)
 	})
 }
 
-func TestReporter_GivenResultsPastTheByteLimit_WhenServerRecoversWithin31Seconds_ThenTheResultArrivesWholeByThen(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		server := &answering{status: http.StatusBadGateway, retryAfter: "300"}
-		reporter := NewReporter(0, &Session{Client: &http.Client{Transport: server}})
-		newRequestQueue()
-		output := strings.Repeat("x", 1<<20)
-		for range resultMaxBytes >> 20 { // others hold the limit for the whole test
-			require.NoError(t, Rqueue.Requeue(PriorityEntry{keep: true, size: 1 << 20, due: time.Now().Add(time.Hour)}))
-		}
-		Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 10)
-
-		for second := range 32 {
-			if second == 31 {
-				server.status = http.StatusOK
-			}
-			sendDue(t, reporter)
-			time.Sleep(time.Second)
-		}
-
-		require.Equal(t, RetryLimit+1, len(server.got), "sent at 0, 1, 3, 7, 15 and 31 seconds")
-		var last protocol.CommandResponse
-		require.NoError(t, json.Unmarshal(server.got[RetryLimit], &last))
-		assert.True(t, last.Result == output, "the output must be whole")
-		assert.Equal(t, resultMaxBytes>>20, queueSize(), "only the other results are left")
-	})
-}
-
-func TestReporter_GivenResultsAtTheByteLimit_WhenRequeued_ThenRetryAfterCountsOnlyWhereNoOutputIsHeldForIt(t *testing.T) {
-	tests := map[string]struct {
-		status  int
-		attempt int
-		over    int // bytes past the limit once the result is back
-		want    time.Duration
-	}{
-		"502, result just fits":   {http.StatusBadGateway, 0, 0, maxRetryAfter},
-		"502, one byte past":      {http.StatusBadGateway, 0, 1, time.Second},
-		"502, last retry":         {http.StatusBadGateway, RetryLimit - 1, 1, 16 * time.Second},
-		"502, past the retries":   {http.StatusBadGateway, RetryLimit, 1, maxRetryAfter},
-		"429 delays every report": {http.StatusTooManyRequests, 0, 1, maxRetryAfter},
-		"503 delays every report": {http.StatusServiceUnavailable, 0, 1, maxRetryAfter},
-	}
-	for name, tt := range tests {
+func TestReporter_GivenLongRetryAfterOn502_WhenServerRecoversWithin31Seconds_ThenTheResultArrivesWholeByThen(t *testing.T) {
+	for name, others := range map[string]int{"empty queue": 0, "queue at the byte limit": resultMaxBytes >> 20} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				reporter := NewReporter(0, &Session{Client: &http.Client{Transport: &answering{status: tt.status, retryAfter: "300"}}})
+				server := &answering{status: http.StatusBadGateway, retryAfter: "300"}
+				reporter := NewReporter(0, &Session{Client: &http.Client{Transport: server}})
 				newRequestQueue()
-				const size = 4096
-				Rqueue.queue.resultBytes = resultMaxBytes - size + tt.over
-				result := PriorityEntry{
-					method: http.MethodPost, url: "/fin", data: &protocol.CommandResponse{Result: strings.Repeat("x", size)},
-					retry: RetryLimit, keep: true, attempt: tt.attempt, size: size,
+				output := strings.Repeat("x", 1<<20)
+				for range others { // they wait for the whole test
+					require.NoError(t, Rqueue.Requeue(PriorityEntry{keep: true, size: 1 << 20, due: time.Now().Add(time.Hour)}))
+				}
+				Rqueue.PostResult("/fin", &protocol.CommandResponse{Result: output}, 10)
+
+				for second := range 32 {
+					if second == 31 {
+						server.status = http.StatusOK
+					}
+					sendDue(t, reporter)
+					time.Sleep(time.Second)
 				}
 
-				reporter.query(t.Context(), result)
-
-				assert.Equal(t, tt.want, time.Until(getOne(t).due))
+				require.Equal(t, RetryLimit+1, len(server.got), "sent at 0, 1, 3, 7, 15 and 31 seconds")
+				var last protocol.CommandResponse
+				require.NoError(t, json.Unmarshal(server.got[RetryLimit], &last))
+				assert.True(t, last.Result == output, "the output must be whole")
+				assert.Equal(t, others, queueSize(), "only the other results are left")
 			})
 		})
 	}
@@ -620,6 +593,7 @@ func TestRequeue_GivenResultsAtTheByteLimit_WhenAResultPastTheRetryLimitReturns_
 	require.Equal(t, "/fin", twice.url)
 	got := once.data.(*protocol.CommandResponse)
 	assert.Less(t, len(got.Result), 2*shortResultBytes)
+	assert.Equal(t, len(got.Result), once.size, "the queue must count what the result still holds")
 	assert.True(t, strings.HasPrefix(got.Result, "start"))
 	assert.True(t, strings.HasSuffix(got.Result, "end"))
 	assert.Equal(t, 3, got.ExitCode)
