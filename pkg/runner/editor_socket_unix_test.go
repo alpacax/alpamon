@@ -6,16 +6,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"io"
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -232,31 +229,13 @@ func TestEditorSocketSweepDoesNotFollowLinks(t *testing.T) {
 	assert.FileExists(t, marker)
 }
 
-func TestEditorStartsOnSocketAndReportsExitEvenWhenCleanupFails(t *testing.T) {
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	dir, err := os.MkdirTemp("/tmp", "es-")
-	require.NoError(t, err)
-	defer func() { _ = os.RemoveAll(dir) }()
-	script := "#!/bin/sh\nALPAMON_EDITOR_SOCKET_HELPER=1 exec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' -test.run=^TestEditorSocketProcessHelper$ -- \"$@\"\n"
+func TestEditorStartsOnSocketAndReportsExit(t *testing.T) {
+	m, script := newEditorTestManager(t)
 	prefix := usePinnedEditorFixture(t, script)
-	stale := filepath.Join(prefix, "v4.146.0")
-	require.NoError(t, os.Mkdir(stale, 0755))
-	editorProcessIDs = func() ([]int32, error) { return nil, errors.New("process list unavailable") }
-	usr, err := user.LookupId(strconv.Itoa(os.Geteuid()))
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	m := &CodeServerManager{ctx: ctx, cancel: cancel, username: usr.Username, homeDir: dir,
-		socketPath: filepath.Join(dir, "session", "cs.sock"), status: CodeServerStatusIdle,
-		stopGrace: time.Second, terminateFn: terminateProcess,
-		prepareSocketDir: func(m *CodeServerManager) error {
-			return prepareTestEditorSocketDir(m, os.Geteuid(), os.Getegid(), os.Lchown)
-		}}
-	defer func() { _ = m.Stop() }()
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
 	require.NoError(t, m.doStart())
 
-	assert.DirExists(t, stale)
+	assert.DirExists(t, stale, "only a root agent cleans up")
 	status, lastError := m.Status()
 	assert.Equal(t, CodeServerStatusReady, status)
 	assert.Empty(t, lastError)

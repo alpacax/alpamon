@@ -232,22 +232,53 @@ func TestDownloadEditorArchive(t *testing.T) {
 	}
 }
 
-func TestDownloadEditorArchiveStopsWaitingForHeaders(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		transport, ok := editorDownloadTransport().(*http.Transport)
-		require.True(t, ok)
-		client, server := net.Pipe()
-		defer func() { _ = server.Close() }()
-		go func() { _, _ = io.Copy(io.Discard, server) }() // accepts the request and never answers
-		transport.Proxy = nil
-		transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) { return client, nil }
-		start := time.Now()
+func TestDownloadEditorArchiveGivesUpOnlyWhenNothingArrives(t *testing.T) {
+	const step = editorDownloadStallTimeout - time.Second
+	headers := "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n"
+	for _, tc := range []struct {
+		name  string
+		dial  bool
+		parts []string // sent one step apart; the server then stays silent
+		took  time.Duration
+		want  string
+	}{
+		{name: "connection never opens", took: editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "no response", dial: true, took: editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "archive stops", dial: true, parts: []string{headers, "edi"}, took: 2*step + editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "archive is slow", dial: true, parts: []string{headers, "ed", "it", "or"}, took: 4 * step},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer func() { _ = server.Close() }()
+				go func() { _, _ = io.Copy(io.Discard, server) }()
+				go func() {
+					for _, part := range tc.parts {
+						time.Sleep(step)
+						_, _ = io.WriteString(server, part)
+					}
+				}()
+				transport := &http.Transport{DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					if !tc.dial {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return client, nil
+				}}
+				defer transport.CloseIdleConnections()
+				start := time.Now()
 
-		err := downloadEditorArchive(t.Context(), "https://github.com/code-server.tar.gz", "", io.Discard, transport)
+				err := downloadEditorArchive(t.Context(), "https://github.com/code-server.tar.gz", fmt.Sprintf("%x", sha256.Sum256([]byte("editor"))), io.Discard, transport)
 
-		assert.ErrorContains(t, err, "timeout awaiting response headers")
-		assert.Equal(t, editorResponseTimeout, time.Since(start))
-	})
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					assert.ErrorContains(t, err, tc.want)
+				}
+				assert.Equal(t, tc.took, time.Since(start))
+			})
+		})
+	}
 }
 
 func TestEditorSocketBasePaths(t *testing.T) {
@@ -298,6 +329,8 @@ func writeEditorRuntimeFixture(t *testing.T, dir string) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 		require.NoError(t, os.WriteFile(path, nil, 0755))
 	}
+	version := strings.TrimPrefix(filepath.Base(dir), "v")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"version":"`+version+`"}`), 0644))
 }
 
 func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {

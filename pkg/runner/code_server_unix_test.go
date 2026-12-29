@@ -5,16 +5,22 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -340,6 +346,7 @@ func hideHostCodeServers(t *testing.T) {
 
 func usePinnedEditorFixture(t *testing.T, script string) string {
 	t.Helper()
+	hideHostCodeServers(t)
 	prefix := t.TempDir()
 	release := writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\n")
 	require.NoError(t, os.WriteFile(filepath.Join(release, "bin", "code-server"), []byte(script), 0755))
@@ -351,75 +358,219 @@ func usePinnedEditorFixture(t *testing.T, script string) string {
 	return prefix
 }
 
-func TestPrepareCodeServerPrefersPinnedRelease(t *testing.T) {
-	prefix := usePinnedEditorFixture(t, "")
-	useHostCodeServer(t)
-
-	path, err := prepareCodeServer(t.Context())
-
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(prefix, "v"+editorReleaseVersion, "bin", "code-server"), path)
-}
-
-func TestPrepareCodeServerFallsBackToNewestRunnableReleaseWhenInstallFails(t *testing.T) {
-	prefix := usePinnedEditorFixture(t, "")
-	useHostCodeServer(t)
-	require.NoError(t, os.RemoveAll(filepath.Join(prefix, "v"+editorReleaseVersion)))
-	for name, node := range map[string]string{
-		"v4.99.0":           "#!/bin/sh\n",
-		"v4.146.0":          "#!/bin/sh\n",
-		"v4.147.0":          "#!/bin/sh\nexit 1\n",
-		"removing-v4.148.0": "#!/bin/sh\n",
-	} {
-		writeRunnableRelease(t, prefix, name, node)
+func codeServerFiles(found []codeServer) []string {
+	var files []string
+	for _, cs := range found {
+		files = append(files, cs.path)
 	}
-	require.NoError(t, os.Mkdir(filepath.Join(prefix, "v4.149.0"), 0755))
-
-	path, err := prepareCodeServer(t.Context())
-
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(prefix, "v4.146.0", "bin", "code-server"), path)
-	assert.DirExists(t, filepath.Join(prefix, "v4.99.0"))
+	return files
 }
 
-func TestPrepareCodeServerFallsBackToHostWhenPinnedReleaseCannotRun(t *testing.T) {
+func TestPrepareCodeServersTriesPinnedThenEarlierThenHost(t *testing.T) {
 	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
 		t.Skip("a root macOS host only runs code-server from its own install")
 	}
 	prefix := usePinnedEditorFixture(t, "")
 	host := useHostCodeServer(t)
-	writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\nexit 1\n")
-	unusable := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\nexit 1\n")
+	for _, name := range []string{"v4.99.0", "v4.146.0", "removing-v4.148.0"} {
+		writeRunnableRelease(t, prefix, name, "#!/bin/sh\n")
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(prefix, "v4.149.0"), 0755)) // incomplete
+	pinned := releaseCodeServer(pinnedEditorRelease(prefix))
+	earlier := []string{filepath.Join(prefix, "v4.146.0", "bin", "code-server"), filepath.Join(prefix, "v4.99.0", "bin", "code-server"), host}
 
-	path, err := prepareCodeServer(t.Context())
+	found, err := prepareCodeServers(t.Context())
 
 	require.NoError(t, err)
-	assert.Equal(t, host, path)
-	assert.DirExists(t, unusable, "cleanup must wait until the pinned release runs")
+	assert.Equal(t, append([]string{pinned}, earlier...), codeServerFiles(found))
+
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix))) // and it cannot be installed here
+
+	found, err = prepareCodeServers(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, earlier, codeServerFiles(found))
 }
 
-func TestPrepareCodeServerReportsPinnedReleaseErrorWithoutFallback(t *testing.T) {
+func TestHostWithOnlyItsOwnCodeServerKeepsIt(t *testing.T) {
+	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
+		t.Skip("a root macOS host only runs code-server from its own install")
+	}
 	prefix := usePinnedEditorFixture(t, "")
-	hideHostCodeServers(t)
-	writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\necho GLIBC_2.28 not found >&2\nexit 1\n")
+	host := useHostCodeServer(t)
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+	codeServerInstallMu.Lock() // an attempt to install would wait here
+	defer codeServerInstallMu.Unlock()
 
-	path, err := prepareCodeServer(t.Context())
+	found, err := prepareCodeServers(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{host}, codeServerFiles(found))
+	assert.True(t, isCodeServerInstalled())
+}
+
+func TestPrepareCodeServersDoesNotWaitForAnotherInstallWithAFallback(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+	earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
+	codeServerInstallMu.Lock()
+	defer codeServerInstallMu.Unlock()
+
+	found, err := prepareCodeServers(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{releaseCodeServer(earlier)}, codeServerFiles(found))
+	assert.False(t, isCodeServerInstalled())
+}
+
+func TestPrepareCodeServersReportsInstallErrorWithoutFallback(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+
+	found, err := prepareCodeServers(t.Context())
+
+	assert.ErrorContains(t, err, "code-server installation failed")
+	assert.Empty(t, found)
+}
+
+func TestCheckInstalledReleaseRejectsAnotherVersion(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	release := pinnedEditorRelease(prefix)
+	require.NoError(t, checkInstalledRelease(release, false))
+
+	require.NoError(t, os.WriteFile(filepath.Join(release, "package.json"), []byte(`{"version":"4.100.0"}`), 0644))
+
+	assert.ErrorContains(t, checkInstalledRelease(release, false), "holds code-server 4.100.0")
+	assert.False(t, isCodeServerInstalled())
+}
+
+// newEditorTestManager returns a manager and the script of a code-server that becomes ready for it.
+func newEditorTestManager(t *testing.T) (m *CodeServerManager, script string) {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	dir, err := os.MkdirTemp("/tmp", "es-") // a socket path has to be short
+	require.NoError(t, err)
+	usr, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	m = &CodeServerManager{ctx: ctx, cancel: cancel, username: usr.Username, homeDir: dir,
+		socketPath: filepath.Join(dir, "session", "cs.sock"), status: CodeServerStatusIdle,
+		stopGrace: time.Second, terminateFn: terminateProcess,
+		prepareSocketDir: func(m *CodeServerManager) error {
+			return prepareTestEditorSocketDir(m, os.Geteuid(), os.Getegid(), os.Lchown)
+		}}
+	t.Cleanup(func() {
+		_ = m.Stop()
+		cancel()
+		_ = os.RemoveAll(dir)
+	})
+	return m, "#!/bin/sh\nALPAMON_EDITOR_SOCKET_HELPER=1 exec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' -test.run=^TestEditorSocketProcessHelper$ -- \"$@\"\n"
+}
+
+func TestEditorStartsNextCodeServerWhenOneCannotRun(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, release string)
+	}{
+		{"code-server exits", func(t *testing.T, release string) {
+			require.NoError(t, os.WriteFile(releaseCodeServer(release), []byte("#!/bin/sh\nexit 1\n"), 0755))
+		}},
+		{"user cannot execute it", func(t *testing.T, release string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root can execute it")
+			}
+			require.NoError(t, os.Chmod(releaseCodeServer(release), 0601))
+		}},
+		{"Node.js does not start", func(t *testing.T, release string) {
+			require.NoError(t, os.WriteFile(filepath.Join(release, "lib", "node"), []byte("#!/bin/sh\nexit 1\n"), 0755))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, script := newEditorTestManager(t)
+			prefix := usePinnedEditorFixture(t, script)
+			tc.damage(t, pinnedEditorRelease(prefix))
+			earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
+			require.NoError(t, os.WriteFile(releaseCodeServer(earlier), []byte(script), 0755))
+
+			require.NoError(t, m.doStart())
+
+			status, _ := m.Status()
+			assert.Equal(t, CodeServerStatusReady, status)
+			assert.Equal(t, releaseCodeServer(earlier), m.proc.cmd.Path)
+		})
+	}
+}
+
+func TestEditorStartReportsWhyThePreferredCodeServerCannotRun(t *testing.T) {
+	m, _ := newEditorTestManager(t)
+	prefix := usePinnedEditorFixture(t, "")
+	require.NoError(t, os.WriteFile(filepath.Join(pinnedEditorRelease(prefix), "lib", "node"), []byte("#!/bin/sh\necho GLIBC_2.28 not found >&2\nexit 1\n"), 0755))
+	writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\nexit 1\n")
+
+	err := m.doStart()
 
 	assert.ErrorContains(t, err, "cannot run on this host")
 	assert.ErrorContains(t, err, "GLIBC_2.28 not found")
-	assert.Empty(t, path)
 }
 
-func TestPrepareCodeServerDoesNotFallBackAfterCancel(t *testing.T) {
-	usePinnedEditorFixture(t, "")
-	useHostCodeServer(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+func TestEditorStartDoesNotTryNextCodeServerAfterStop(t *testing.T) {
+	m, script := newEditorTestManager(t)
+	prefix := usePinnedEditorFixture(t, "#!/bin/sh\nexec /bin/sleep 300\n")
+	earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
+	require.NoError(t, os.WriteFile(releaseCodeServer(earlier), []byte(script), 0755))
+	var stop sync.Once
+	stopped := make(chan struct{})
+	m.dialReady = func() (net.Conn, error) {
+		stop.Do(func() { go func() { defer close(stopped); _ = m.Stop() }() })
+		return nil, errors.New("not ready")
+	}
 
-	path, err := prepareCodeServer(ctx)
+	err := m.doStart()
 
-	assert.ErrorIs(t, err, context.Canceled)
-	assert.Empty(t, path)
+	assert.Error(t, err)
+	<-stopped
+	status, _ := m.Status()
+	assert.Equal(t, CodeServerStatusStopped, status)
+	assert.Nil(t, m.proc)
+	assert.NoDirExists(t, filepath.Dir(m.socketPath))
+}
+
+func TestEditorCleansUpOnlyAfterRootStartedThePinnedRelease(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("needs a root-owned release")
+	}
+	for _, starts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned release starts: %t", starts), func(t *testing.T) {
+			m, script := newEditorTestManager(t)
+			usePinnedEditorFixture(t, "")
+			prefix, err := os.MkdirTemp("/opt", "alpamon-test-")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(prefix) })
+			require.NoError(t, os.Chmod(prefix, 0755))
+			editorInstallLocation = func() (string, bool, error) { return prefix, true, nil }
+			pinned := writeRunnableRelease(t, prefix, "v"+editorReleaseVersion, "#!/bin/sh\n")
+			earlier := writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
+			for _, release := range []string{pinned, earlier} {
+				markEditorRelease(t, release)
+				require.NoError(t, os.WriteFile(releaseCodeServer(release), []byte(script), 0755))
+			}
+			if !starts {
+				require.NoError(t, os.WriteFile(releaseCodeServer(pinned), []byte("#!/bin/sh\nexit 1\n"), 0755))
+			}
+
+			require.NoError(t, m.doStart())
+
+			if starts {
+				assert.Equal(t, releaseCodeServer(pinned), m.proc.cmd.Path)
+				_, err = os.Lstat(earlier)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			} else {
+				assert.Equal(t, releaseCodeServer(earlier), m.proc.cmd.Path)
+				assert.DirExists(t, earlier)
+			}
+		})
+	}
 }
 
 func TestLookupHostCodeServerDarwinRootIgnoresPATH(t *testing.T) {
@@ -466,37 +617,73 @@ func TestLookupHostCodeServerRootSkipsHome(t *testing.T) {
 	assert.Empty(t, path)
 }
 
-func TestPrepareCodeServerRemovesOnlyStaleVersionDirectories(t *testing.T) {
+// markEditorRelease leaves what a root agent leaves in a release it installed.
+func markEditorRelease(t *testing.T, release string) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(release, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(release, editorReleaseMarker), nil, 0600))
+	return release
+}
+
+func TestRemoveStaleEditorReleasesRemovesOnlyReleasesAlpamonInstalled(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
-	stale := filepath.Join(prefix, "v4.146.0")
-	target := t.TempDir()
-	link := filepath.Join(prefix, "v4.145.0")
-	kept := []string{"v" + editorReleaseVersion, "release-stage", "bin", "lib", "v4.146", "v4.146.0-extra"}
-	for _, name := range kept {
-		require.NoError(t, os.MkdirAll(filepath.Join(prefix, name), 0755))
+	removed := []string{"v4.146.0", editorReleaseRemovingPrefix + "v4.143.0"}
+	for _, name := range removed {
+		require.NoError(t, os.MkdirAll(filepath.Join(markEditorRelease(t, filepath.Join(prefix, name)), "lib"), 0755))
 	}
-	require.NoError(t, os.Mkdir(stale, 0755))
-	interrupted := filepath.Join(prefix, editorReleaseRemovingPrefix+"v4.143.0")
-	require.NoError(t, os.Mkdir(interrupted, 0755))
-	require.NoError(t, os.Symlink(target, link))
+	marked := []string{"v" + editorReleaseVersion, "release-stage", "v4.146", "v4.146.0-extra"}
+	for _, name := range marked {
+		markEditorRelease(t, filepath.Join(prefix, name))
+	}
+	unmarked := []string{"v4.142.0", editorReleaseRemovingPrefix + "v4.141.0"}
+	for _, name := range unmarked {
+		require.NoError(t, os.Mkdir(filepath.Join(prefix, name), 0755))
+	}
+	target := markEditorRelease(t, filepath.Join(t.TempDir(), "elsewhere"))
+	require.NoError(t, os.Symlink(target, filepath.Join(prefix, "v4.145.0")))
 	versionFile := filepath.Join(prefix, "v4.144.0")
 	require.NoError(t, os.WriteFile(versionFile, nil, 0644))
 
-	_, err := prepareCodeServer(t.Context())
+	require.NoError(t, removeStaleEditorReleases(prefix))
 
-	require.NoError(t, err)
-	for _, removed := range []string{stale, filepath.Join(prefix, editorReleaseRemovingPrefix+"v4.146.0"), interrupted} {
-		_, err = os.Lstat(removed)
+	for _, name := range append(removed, editorReleaseRemovingPrefix+"v4.146.0") {
+		_, err := os.Lstat(filepath.Join(prefix, name))
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	}
-	for _, name := range kept {
+	for _, name := range append(marked, unmarked...) {
 		assert.DirExists(t, filepath.Join(prefix, name))
 	}
-	got, err := os.Readlink(link)
-	require.NoError(t, err)
-	assert.Equal(t, target, got)
-	assert.DirExists(t, target)
+	assert.FileExists(t, filepath.Join(target, editorReleaseMarker))
 	assert.FileExists(t, versionFile)
+}
+
+func TestRemoveStaleEditorReleasesRefusesASymlinkedPrefix(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
+	link := filepath.Join(t.TempDir(), "prefix")
+	require.NoError(t, os.Symlink(prefix, link))
+
+	err := removeStaleEditorReleases(link)
+
+	assert.ErrorContains(t, err, "is not a directory")
+	assert.DirExists(t, stale)
+}
+
+func TestRemoveStaleEditorReleasesWaitsForEditorsThatAreStarting(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
+	editorStarts.RLock()
+
+	err := removeStaleEditorReleases(prefix)
+
+	editorStarts.RUnlock()
+	require.NoError(t, err)
+	assert.DirExists(t, stale)
+
+	require.NoError(t, removeStaleEditorReleases(prefix))
+
+	_, err = os.Lstat(stale)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 // startEditorReleaseProcess runs a copy of the test binary as release's lib/node until stop is called.
@@ -534,38 +721,31 @@ func startEditorReleaseProcess(t *testing.T, release string) (pid int32, stop fu
 	}
 }
 
-func TestPrepareCodeServerKeepsRunningReleaseUntilProcessExits(t *testing.T) {
+func TestRemoveStaleEditorReleasesKeepsRunningReleaseUntilProcessExits(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
-	link := filepath.Join(t.TempDir(), "prefix")
-	require.NoError(t, os.Symlink(prefix, link))
-	editorInstallLocation = func() (string, bool, error) { return link, false, nil }
-	running := filepath.Join(prefix, "v4.14.01")
-	other := filepath.Join(prefix, "v4.14.0")
-	require.NoError(t, os.Mkdir(other, 0755))
+	running := markEditorRelease(t, filepath.Join(prefix, "v4.14.01"))
+	other := markEditorRelease(t, filepath.Join(prefix, "v4.14.0"))
 	pid, stop := startEditorReleaseProcess(t, running)
 	pids := []int32{pid}
 	editorProcessIDs = func() ([]int32, error) { return pids, nil }
 
-	_, err := prepareCodeServer(t.Context())
+	require.NoError(t, removeStaleEditorReleases(prefix))
 
-	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(running, "lib", "node"))
-	_, err = os.Lstat(other)
+	_, err := os.Lstat(other)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 	stop()
 	pids = nil
 
-	_, err = prepareCodeServer(t.Context())
+	require.NoError(t, removeStaleEditorReleases(prefix))
 
-	require.NoError(t, err)
 	_, err = os.Lstat(running)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestRemoveStaleEditorReleasesKeepsReleaseStartedAfterFirstLook(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
-	stale := filepath.Join(prefix, "v4.146.0")
-	require.NoError(t, os.Mkdir(stale, 0755))
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
 	var pids []int32
 	editorProcessIDs = func() ([]int32, error) {
 		seen := pids
@@ -576,7 +756,7 @@ func TestRemoveStaleEditorReleasesKeepsReleaseStartedAfterFirstLook(t *testing.T
 		return seen, nil
 	}
 
-	err := removeStaleEditorReleases(prefix, false)
+	err := removeStaleEditorReleases(prefix)
 
 	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(stale, "lib", "node"))
@@ -586,8 +766,7 @@ func TestRemoveStaleEditorReleasesKeepsReleaseStartedAfterFirstLook(t *testing.T
 
 func TestRemoveStaleEditorReleasesRestoresReleaseWhenSecondLookFails(t *testing.T) {
 	prefix := usePinnedEditorFixture(t, "")
-	stale := filepath.Join(prefix, "v4.146.0")
-	require.NoError(t, os.Mkdir(stale, 0755))
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
 	unavailable := errors.New("process list unavailable")
 	looks := 0
 	editorProcessIDs = func() ([]int32, error) {
@@ -597,22 +776,21 @@ func TestRemoveStaleEditorReleasesRestoresReleaseWhenSecondLookFails(t *testing.
 		return nil, nil
 	}
 
-	err := removeStaleEditorReleases(prefix, false)
+	err := removeStaleEditorReleases(prefix)
 
 	assert.ErrorIs(t, err, unavailable)
 	assert.DirExists(t, stale)
 }
 
-func TestRemoveStaleEditorReleasesKeepsAllWhenRootCannotInspectAProcess(t *testing.T) {
-	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
-		t.Skip("needs a Linux process this account cannot inspect")
+func TestRemoveStaleEditorReleasesKeepsAllWhenAProcessCannotBeInspected(t *testing.T) {
+	if _, err := (&process.Process{Pid: 1}).Exe(); !errors.Is(err, os.ErrPermission) {
+		t.Skip("needs a process this account cannot inspect")
 	}
 	prefix := usePinnedEditorFixture(t, "")
-	stale := filepath.Join(prefix, "v4.146.0")
-	require.NoError(t, os.Mkdir(stale, 0755))
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
 	editorProcessIDs = func() ([]int32, error) { return []int32{1}, nil }
 
-	err := removeStaleEditorReleases(prefix, true)
+	err := removeStaleEditorReleases(prefix)
 
 	assert.ErrorIs(t, err, os.ErrPermission)
 	assert.DirExists(t, stale)
