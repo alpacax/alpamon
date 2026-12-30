@@ -30,6 +30,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/process"
 	"golang.org/x/mod/semver"
@@ -68,12 +69,19 @@ type CodeServerConfig struct {
 // Minimum free memory required to start code-server.
 const minFreeMemoryForEditor uint64 = 512 * 1024 * 1024 // 512MB
 
+// Minimum free disk space required to install code-server.
+const (
+	editorArchiveSpace uint64 = 256 << 20
+	editorInstallSpace uint64 = 900 << 20 // the release, and the archive that may be on the same file system
+)
+
 const (
 	codeServerReadyPollInterval = time.Second
 	codeServerReadyDialTimeout  = time.Second
 	codeServerStopGrace         = 10 * time.Second
 	editorDownloadStallTimeout  = 15 * time.Second // a stalled download must not hold up the fallback
 	editorRunCheckTimeout       = 10 * time.Second
+	editorInstallPause          = 10 * time.Minute // after a failed install, while an earlier release works
 )
 
 // Layout of the user-data-dir that the platform-specific setupUserDataFiles
@@ -325,7 +333,7 @@ func (m *CodeServerManager) StartAsync() {
 	}
 
 	// Set initial status based on installation state
-	if isCodeServerInstalled() {
+	if isCodeServerInstalled() || editorInstallPaused() {
 		m.status = CodeServerStatusStarting
 	} else {
 		m.status = CodeServerStatusInstalling
@@ -370,7 +378,11 @@ func (m *CodeServerManager) doStart() error {
 		_ = m.stopProcess() // not Stop: the status has to carry this error
 		return err
 	}
-	log.Info().Msgf("code-server started successfully for user %s.", m.username)
+	version := "of unknown version" // the host's own
+	if started.release != "" {
+		version = filepath.Base(started.release)
+	}
+	log.Info().Msgf("code-server %s started for user %s from %s (Alpamon pins v%s).", version, m.username, started.path, editorReleaseVersion)
 
 	// Not from a home directory, which may be shared with a host whose processes this one cannot see.
 	if prefix, isRoot, err := editorInstallLocation(); err == nil && isRoot && started.release == pinnedEditorRelease(prefix) {
@@ -441,15 +453,23 @@ func (m *CodeServerManager) codeServers(prefix string, isRoot bool) iter.Seq2[co
 				return
 			}
 		} else if needsPinnedRelease(prefix, isRoot) {
-			install, shared := joinEditorInstall(m.ctx, prefix, isRoot)
-			if shared { // an earlier release can start without waiting for another session
+			var install *editorInstall
+			if !editorInstallPaused() {
+				install, triedEarlier = joinEditorInstall(m.ctx, prefix, isRoot)
+			}
+			if install == nil || triedEarlier { // an earlier release can start without waiting for an install
 				triedEarlier = true
 				for cs := range earlierCodeServers(prefix, isRoot) {
 					if !yield(cs, nil) {
-						install.leave()
+						if install != nil {
+							install.leave()
+						}
 						return
 					}
 				}
+			}
+			if install == nil {
+				install, _ = joinEditorInstall(m.ctx, prefix, isRoot)
 			}
 			err := m.waitForInstall(install)
 			if err != nil {
@@ -963,8 +983,20 @@ type editorInstall struct {
 	err     error // set before done closes
 }
 
+// Replaced in tests.
+var editorDiskUsage = disk.Usage
+var editorDownloadTransport http.RoundTripper = http.DefaultTransport
+
 var editorInstallMu sync.Mutex
 var currentEditorInstall *editorInstall // guarded by editorInstallMu
+var editorInstallFailedAt time.Time     // guarded by editorInstallMu
+
+// editorInstallPaused reports that an install failed a short while ago, so an earlier release goes first.
+func editorInstallPaused() bool {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	return !editorInstallFailedAt.IsZero() && time.Since(editorInstallFailedAt) < editorInstallPause
+}
 
 // joinEditorInstall returns the install that is running, or starts one. The caller has to call wait or leave.
 func joinEditorInstall(ctx context.Context, prefix string, isRoot bool) (install *editorInstall, running bool) {
@@ -992,6 +1024,9 @@ func (i *editorInstall) finish(err error) {
 	defer editorInstallMu.Unlock()
 	if currentEditorInstall == i {
 		currentEditorInstall = nil
+	}
+	if err != nil && i.waiting > 0 { // not because the last session left
+		editorInstallFailedAt = time.Now()
 	}
 	i.err = err
 	close(i.done)
@@ -1221,6 +1256,20 @@ var editorInstallLocation = func() (prefix string, isRoot bool, err error) {
 	return filepath.Join(usr.HomeDir, ".local", "lib", "alpamon", "code-server"), false, nil
 }
 
+// checkEditorDiskSpace verifies that a release fits before it is downloaded. Like checkEditorResources, it
+// allows the install when the free space cannot be read.
+func checkEditorDiskSpace(installDir, archiveDir string) error {
+	for _, need := range []struct {
+		dir   string
+		bytes uint64
+	}{{installDir, editorInstallSpace}, {archiveDir, editorArchiveSpace}} {
+		if usage, err := editorDiskUsage(need.dir); err == nil && usage.Free < need.bytes {
+			return fmt.Errorf("insufficient disk space in %s: %dMB available, %dMB required", need.dir, usage.Free>>20, need.bytes>>20)
+		}
+	}
+	return nil
+}
+
 func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) error {
 	ctx, cancel := context.WithTimeout(parentCtx, GetCodeServerConfig().InstallTimeout)
 	defer cancel()
@@ -1237,16 +1286,6 @@ func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) er
 	if err != nil {
 		return err
 	}
-	archive, err := os.CreateTemp("", "alpamon-editor-*.tar.gz")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(archive.Name()) }()
-	defer func() { _ = archive.Close() }()
-	asset := "code-server-" + editorReleaseVersion + "-" + platform + ".tar.gz"
-	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, http.DefaultTransport); err != nil {
-		return err
-	}
 	if err := prepareEditorReleaseParent(prefix); err != nil {
 		return err
 	}
@@ -1255,6 +1294,19 @@ func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) er
 		return err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
+	if err := checkEditorDiskSpace(stage, os.TempDir()); err != nil {
+		return err
+	}
+	archive, err := os.CreateTemp("", "alpamon-editor-*.tar.gz")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(archive.Name()) }()
+	defer func() { _ = archive.Close() }()
+	asset := "code-server-" + editorReleaseVersion + "-" + platform + ".tar.gz"
+	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, editorDownloadTransport); err != nil {
+		return err
+	}
 	install := func() error {
 		if _, err := archive.Seek(0, io.SeekStart); err != nil {
 			return err

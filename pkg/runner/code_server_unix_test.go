@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -359,6 +361,7 @@ func usePinnedEditorFixture(t *testing.T, script string) string {
 	tarBinaries = nil
 	editorProcessIDs = func() ([]int32, error) { return nil, nil }
 	t.Cleanup(func() { editorInstallLocation, tarBinaries, editorProcessIDs = location, tar, pids })
+	setEditorInstallFailedAt(time.Time{})
 	return prefix
 }
 
@@ -438,6 +441,136 @@ func TestInstallComesBeforeTheLookupOfHostCodeServers(t *testing.T) {
 	}
 }
 
+func TestFailedInstallWaitsBeforeTheNextOneWhileAnEarlierReleaseWorks(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+	earlier := releaseCodeServer(writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n"))
+	m := &CodeServerManager{ctx: t.Context()}
+	untilStarted := func(works bool) (tried []string) {
+		for cs := range m.codeServers(prefix, false) {
+			tried = append(tried, cs.path) // a failed install has no path
+			if works && cs.path != "" {
+				break
+			}
+		}
+		return tried
+	}
+
+	assert.Equal(t, []string{"", earlier}, untilStarted(true))
+	assert.Equal(t, []string{earlier}, untilStarted(true), "the install must not be tried again yet")
+	assert.Equal(t, []string{earlier, ""}, untilStarted(false), "nothing else works, so it is worth another try")
+	setEditorInstallFailedAt(time.Now().Add(-editorInstallPause))
+	assert.Equal(t, []string{"", earlier}, untilStarted(true))
+}
+
+func TestFirstStatusSaysInstallingOnlyWhenAnInstallComesFirst(t *testing.T) {
+	prefix := usePinnedEditorFixture(t, "")
+	require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+	writeRunnableRelease(t, prefix, "v4.146.0", "#!/bin/sh\n")
+	firstStatus := func() CodeServerStatus {
+		m := &CodeServerManager{ctx: t.Context(), status: CodeServerStatusIdle}
+		m.startOnce.Do(func() {}) // only the status matters here
+		m.StartAsync()
+		status, _ := m.Status()
+		return status
+	}
+
+	assert.Equal(t, CodeServerStatusInstalling, firstStatus())
+	setEditorInstallFailedAt(time.Now())
+	assert.Equal(t, CodeServerStatusStarting, firstStatus())
+}
+
+func TestInstallThatEverySessionLeftIsNotAFailedOne(t *testing.T) {
+	usePinnedEditorFixture(t, "")
+	install := runEditorInstall(t)
+
+	install.leave()
+	install.finish(context.Canceled)
+
+	assert.False(t, editorInstallPaused())
+}
+
+func TestInstallChecksTheDirectoryAndTheSpaceBeforeItDownloads(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a root agent only installs under a directory that root owns")
+	}
+	enough := map[string]uint64{"install": editorInstallSpace, "archive": editorArchiveSpace}
+	for name, tc := range map[string]struct {
+		readOnly bool
+		free     map[string]uint64
+		want     string
+	}{
+		"install directory is read-only": {readOnly: true, free: enough, want: "permission denied"},
+		"no room for the release":        {free: map[string]uint64{"install": editorInstallSpace - 1, "archive": editorArchiveSpace}, want: "899MB available, 900MB required"},
+		"no room for the archive":        {free: map[string]uint64{"install": editorInstallSpace, "archive": 0}, want: "0MB available, 256MB required"},
+		"enough room":                    {free: enough},
+		"free space is unknown":          {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefix, archives := t.TempDir(), t.TempDir()
+			t.Setenv("TMPDIR", archives)
+			usage, transport := editorDiskUsage, editorDownloadTransport
+			t.Cleanup(func() { editorDiskUsage, editorDownloadTransport = usage, transport })
+			editorDiskUsage = func(dir string) (*disk.UsageStat, error) {
+				kind := "install"
+				if dir == archives {
+					kind = "archive"
+				}
+				if tc.free == nil {
+					return nil, errors.New("not supported")
+				}
+				return &disk.UsageStat{Free: tc.free[kind]}, nil
+			}
+			downloads := 0
+			editorDownloadTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				downloads++
+				return nil, errors.New("no network")
+			})
+			if tc.readOnly {
+				require.NoError(t, os.Chmod(prefix, 0500))
+			}
+
+			err := installCodeServer(t.Context(), prefix, false)
+
+			if tc.want == "" {
+				assert.ErrorContains(t, err, "no network")
+				assert.Equal(t, 1, downloads)
+			} else {
+				assert.ErrorContains(t, err, tc.want)
+				assert.Zero(t, downloads)
+			}
+			for _, dir := range []string{prefix, archives} {
+				left, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				assert.Empty(t, left)
+			}
+		})
+	}
+}
+
+func TestEditorLogNamesTheCodeServerThatStarted(t *testing.T) {
+	for name, version := range map[string]string{"v4.146.0": "v4.146.0", "": "of unknown version"} {
+		t.Run(version, func(t *testing.T) {
+			m, script := newEditorTestManager(t)
+			prefix := usePinnedEditorFixture(t, "")
+			require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+			path := filepath.Join(t.TempDir(), "code-server")
+			if name == "" {
+				codeServerPaths = []string{path}
+			} else {
+				path = releaseCodeServer(writeRunnableRelease(t, prefix, name, "#!/bin/sh\n"))
+			}
+			require.NoError(t, os.WriteFile(path, []byte(script), 0755))
+			logs := captureLogsSync(t)
+
+			require.NoError(t, m.doStart())
+			require.NoError(t, m.Stop()) // nothing may log once the test puts the logger back
+
+			assert.Contains(t, logs.String(), `"message":"code-server `+version+" started for user "+m.username+" from "+path+" (Alpamon pins v"+editorReleaseVersion+`)."`)
+		})
+	}
+}
+
 func TestHostCodeServersAreLookedUpOnlyWhenTheirTurnComes(t *testing.T) {
 	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
 		t.Skip("a root macOS host only runs code-server from its own install")
@@ -473,6 +606,16 @@ func TestHostWithOnlyItsOwnCodeServerKeepsIt(t *testing.T) {
 	assert.Empty(t, errs, "it must not try to install anything")
 	assert.Equal(t, []string{host, second}, paths)
 	assert.True(t, isCodeServerInstalled())
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func setEditorInstallFailedAt(at time.Time) {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	editorInstallFailedAt = at
 }
 
 // runEditorInstall stands in for an install that another session has started. The test finishes it.
