@@ -128,6 +128,9 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 		return nil, err
 	}
 
+	if !slices.Contains(required, "disks") {
+		diskDeletes = nil // left to a disk sync, which follows because no hash was sent
+	}
 	return without(required, "disks", "partitions"), sendRows(session, deadline, diskDeletes, diskHash, true)
 }
 

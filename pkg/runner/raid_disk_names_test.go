@@ -925,3 +925,88 @@ func TestSyncRAIDDisksWithholdsTheHashOfAPutOffDelete(t *testing.T) {
 		})
 	}
 }
+
+// A disk can be missing from one read. Only a sync that was asked for disks may delete
+// its row, because the partitions linked to it are deleted with it.
+func TestSyncRAIDDisksLeavesMissingDisksToADiskSync(t *testing.T) {
+	partitionsOnly, both := []string{"partitions"}, []string{"disks", "partitions"}
+	withSDB := []Disk{diskRow("", "md0"), diskRow("", "md1"), diskRow("", "sdb")}
+	withoutSDB := withSDB[:2]
+	mounted := []string{"/dev/md0", "/dev/md1", "/dev/sdb1"}
+	tests := []struct {
+		name      string
+		remote    []Disk
+		remoteOn  []storedPartition
+		seen      []Disk // while the first sync runs
+		seenLater []Disk // during the full sync
+		mounted   []string
+		failWrite int
+		first     []string
+		complete  bool // the first sync may record the disks hash
+		want      []string
+	}{
+		{
+			name:     "another disk that is back later",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md0", "d1"), storedOn("p3", "/dev/md1", "d1")},
+			seen:     withoutSDB, seenLater: withSDB, mounted: mounted,
+			first: []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+			want:  []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+		},
+		{
+			name:     "another disk, after a failed write and a retry",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md0", "d1"), storedOn("p3", "/dev/md1", "d1")},
+			seen:     withoutSDB, seenLater: withSDB, mounted: mounted, failWrite: 3,
+			first: []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+			want:  []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+		},
+		{
+			name:     "another disk that is gone",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p2", "/dev/md0", "d1")},
+			seen:     withoutSDB, seenLater: withoutSDB, mounted: mounted[:1],
+			first: []string{"d1 md0", "d2 sdb", "new-1 md1", "p2 /dev/md0 on md0"},
+			want:  []string{"d1 md0", "new-1 md1", "p2 /dev/md0 on md0"},
+		},
+		{
+			name:     "old names",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "md0"), diskRow("d3", "md0p1"), diskRow("d4", "md1")},
+			remoteOn: []storedPartition{storedOn("p2", "/dev/md0", "d1"), storedOn("p3", "/dev/md1", "d1")},
+			seen:     withoutSDB, seenLater: withoutSDB, mounted: mounted[:2],
+			first: []string{"d1 md", "d2 md0", "d3 md0p1", "d4 md1", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+			want:  []string{"d2 md0", "d4 md1", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+		},
+		{
+			name:     "nothing to delete",
+			remote:   []Disk{diskRow("d1", "md")},
+			remoteOn: []storedPartition{storedOn("p2", "/dev/md0", "d1")},
+			seen:     withoutSDB, seenLater: withoutSDB, mounted: mounted[:1],
+			first: []string{"d1 md0", "new-1 md1", "p2 /dev/md0 on md0"}, complete: true,
+			want: []string{"d1 md0", "new-1 md1", "p2 /dev/md0 on md0"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeDiskServer{disks: slices.Clone(tt.remote), partitions: slices.Clone(tt.remoteOn), failWrite: tt.failWrite}
+			session := startDiskSync(t, fake, nil, tt.mounted)
+			seen := tt.seen
+			syncerMap["disks"].(*multiRowSyncer[Disk]).collect = func() ([]Disk, error) { return seen, nil }
+
+			SyncSystemInfo(session, partitionsOnly)
+			if tt.failWrite > 0 {
+				require.True(t, raidSyncPending)
+				SyncSystemInfo(session, partitionsOnly)
+			}
+			assert.Equal(t, tt.first, fake.state())
+			fake.mu.Lock()
+			_, recorded := fake.hashes["disks"]
+			fake.mu.Unlock()
+			assert.Equal(t, tt.complete, recorded, "the disks hash must wait for the deletes")
+
+			seen = tt.seenLater
+			SyncSystemInfo(session, both)
+			require.Eventually(t, func() bool { return slices.Equal(tt.want, fake.state()) }, 5*time.Second, 10*time.Millisecond, "want %v", tt.want)
+		})
+	}
+}
