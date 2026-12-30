@@ -32,6 +32,7 @@ var configPath = filepath.Join(utils.ConfigDir(), "alpamon.conf")
 var (
 	serverURL    string
 	apiToken     string
+	tokenStdin   bool
 	serverName   string
 	platform     string
 	sslVerify    bool
@@ -96,6 +97,12 @@ var RegisterCmd = &cobra.Command{
 	Short: "Register this server with Alpacon",
 	Long: `Register this server with Alpacon.
 Requires an API token with servers:register scope.
+Use exactly one of --token-stdin and --token. With --token-stdin, paste the
+token at the hidden prompt and press Enter. This keeps the token out of the
+shell history. Without a terminal, the token is read to the end of input and
+must be one line of up to 4096 bytes.
+If sudo asks for a password, it reads from the terminal. Do not use sudo -S.
+
 Groups are automatically assigned from the token's allowed_groups configuration.
 
 On cloud hosts (AWS / GCP / Azure), alpamon probes the link-local IMDS to
@@ -104,13 +111,14 @@ includes the results as cloud:* tags. Operator-supplied --tag flags override
 auto-detected values on key conflicts. Pass --no-cloud-probe to skip detection.
 
 Examples:
-  sudo alpamon register --url https://alpacon.example.com --token <TOKEN>
-  sudo alpamon register --url https://alpacon.example.com --token <TOKEN> --name my-server
-  sudo alpamon register --url https://alpacon.example.com --token <TOKEN> --tag env=prod --tag role=web
-  sudo alpamon register --url https://alpacon.example.com --token <TOKEN> --no-cloud-probe
+  sudo alpamon register --url https://alpacon.example.com --token-stdin
+  sudo alpamon register --url https://alpacon.example.com --token-stdin --name my-server
+  sudo alpamon register --url https://alpacon.example.com --token-stdin --tag env=prod --tag role=web
+  sudo alpamon register --url https://alpacon.example.com --token-stdin --no-cloud-probe
 
 Options:
   --url             Alpacon server URL (required)
+  --token-stdin     Read the registration token from standard input
   --token           API token (servers:register scope required)
   --name            Server name (optional, defaults to hostname)
   --platform        Platform (debian/rhel/darwin/windows, auto-detected if omitted; server record only)
@@ -125,6 +133,7 @@ Options:
 
 func init() {
 	RegisterCmd.Flags().StringVar(&serverURL, "url", "", "Alpacon server URL (required)")
+	RegisterCmd.Flags().BoolVar(&tokenStdin, "token-stdin", false, "Read the registration token from standard input")
 	RegisterCmd.Flags().StringVar(&apiToken, "token", "", "API token (servers:register scope required)")
 	RegisterCmd.Flags().StringVar(&serverName, "name", "", "Server name (optional, defaults to hostname)")
 	RegisterCmd.Flags().StringVar(&platform, "platform", "",
@@ -139,15 +148,29 @@ func init() {
 	RegisterCmd.Flags().BoolVar(&noRollback, "no-rollback", false, "On failure, leave partial state in place instead of cleaning it up (for debugging)")
 
 	_ = RegisterCmd.MarkFlagRequired("url")
-	_ = RegisterCmd.MarkFlagRequired("token")
+	RegisterCmd.MarkFlagsOneRequired("token", "token-stdin")
+	RegisterCmd.MarkFlagsMutuallyExclusive("token", "token-stdin")
 }
 
 func runRegister(cmd *cobra.Command, args []string) error {
+	var stdin io.Reader = os.Stdin
+	if tokenStdin {
+		token, err := readRegistrationToken(cmd.InOrStdin(), cmd.ErrOrStderr())
+		if err != nil {
+			return err
+		}
+		apiToken = token
+		// A Windows relaunch gets the validated line through a private pipe.
+		stdin = strings.NewReader(token)
+	} else if strings.TrimSpace(apiToken) == "" {
+		return errors.New("registration token is empty: use --token-stdin or --token")
+	}
+
 	// 0. On Windows, place the binary in %ProgramFiles%\alpamon and
 	// re-exec from there so the Service Manager entry we're about to
 	// create points at a stable path. No-op on Linux/macOS, where
 	// apt/brew already handled placement.
-	if relaunched, err := ensureInstalledFn(); err != nil {
+	if relaunched, err := ensureInstalledFn(stdin); err != nil {
 		return err
 	} else if relaunched {
 		return nil
@@ -526,7 +549,8 @@ func sendRegisterRequest(req RegisterRequest) (*RegisterResponse, error) {
 		if httpResp.StatusCode == http.StatusPaymentRequired {
 			return nil, errors.New(migrate.PlanLimitMessage(body, serverURL))
 		}
-		return nil, fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, string(body))
+		reason := strings.ReplaceAll(string(body), apiToken, "[redacted]")
+		return nil, fmt.Errorf("registration failed (status %d): %s", httpResp.StatusCode, reason)
 	}
 
 	var resp RegisterResponse
