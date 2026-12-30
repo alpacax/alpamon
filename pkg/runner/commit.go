@@ -595,7 +595,7 @@ func collectData() *commitData {
 		log.Debug().Err(err).Msg("Failed to retrieve load average.")
 	}
 
-	for _, s := range syncers {
+	for _, s := range collectionOrder() {
 		result, err := s.Collect()
 		if err != nil {
 			log.Debug().Err(err).Msgf("Failed to collect %s data.", s.Key())
