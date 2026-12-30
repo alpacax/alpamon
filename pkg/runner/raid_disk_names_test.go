@@ -582,34 +582,57 @@ func (h *hostArrays) install() {
 	}
 }
 
-func TestDisksAreCollectedAfterPartitions(t *testing.T) {
-	arrays := func() *hostArrays {
-		return &hostArrays{before: []string{"sdb"}, after: []string{"md0", "sdb"}, changeAfter: 1}
+// The two lists cannot be read at the same moment. The partition of an array that starts
+// between the reads is linked by the next sync, and keeps its row.
+func TestNextSyncLinksAnArrayThatStartsBetweenTheReads(t *testing.T) {
+	for _, slow := range []string{"disks", "partitions"} {
+		t.Run("slow "+slow, func(t *testing.T) {
+			fake := &fakeDiskServer{
+				disks:      []Disk{diskRow("d1", "sdb")},
+				partitions: []storedPartition{storedOn("p1", "/dev/sdb", "d1")},
+				slow:       slow,
+			}
+			session := startDiskSync(t, fake, nil, nil)
+			(&hostArrays{before: []string{"sdb"}, after: []string{"md0", "sdb"}, changeAfter: 1}).install()
+
+			keys := []string{"disks", "partitions"}
+			SyncSystemInfo(session, keys)
+			require.Eventually(t, func() bool { return len(fake.state()) == 3 }, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, []string{"d1 sdb", "new-1 /dev/md0 on no disk", "p1 /dev/sdb on sdb"}, fake.state())
+
+			SyncSystemInfo(session, keys)
+			assert.Equal(t, []string{"d1 sdb", "new-1 /dev/md0 on md0", "new-2 md0", "p1 /dev/sdb on sdb"}, fake.state())
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			assert.Empty(t, fake.deleted)
+		})
 	}
-	t.Run("sync", func(t *testing.T) {
-		fake := &fakeDiskServer{
-			disks:      []Disk{diskRow("d1", "sdb")},
-			partitions: []storedPartition{storedOn("p1", "/dev/sdb", "d1")},
-			slow:       "disks",
-		}
-		session := startDiskSync(t, fake, nil, nil)
-		arrays().install()
+}
 
-		SyncSystemInfo(session, []string{"disks", "partitions"})
-		require.Eventually(t, func() bool { return len(fake.state()) == 4 }, 2*time.Second, 10*time.Millisecond,
-			"one sync must store the array and its partition")
-		assert.Equal(t, []string{"d1 sdb", "new-1 md0", "new-2 /dev/md0 on md0", "p1 /dev/sdb on sdb"}, fake.state())
-	})
-	t.Run("commit", func(t *testing.T) {
-		startDiskSync(t, &fakeDiskServer{}, nil, nil)
-		arrays().install()
+// An array that is back before or after the partitions are read keeps its rows.
+func TestSyncKeepsAnArrayThatComesBackDuringTheReads(t *testing.T) {
+	for _, stored := range []string{"md0", "md"} {
+		for changeAfter := range 3 {
+			t.Run(fmt.Sprintf("stored as %s/back after read %d", stored, changeAfter), func(t *testing.T) {
+				fake := &fakeDiskServer{
+					disks:      []Disk{diskRow("d1", stored), diskRow("d2", "sdb")},
+					partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1"), storedOn("p2", "/dev/sdb", "d2")},
+				}
+				session := startDiskSync(t, fake, nil, nil)
+				(&hostArrays{before: []string{"sdb"}, after: []string{"md0", "sdb"}, changeAfter: changeAfter}).install()
 
-		data := collectData()
-		require.NotEmpty(t, data.Partitions)
-		for _, p := range data.Partitions {
-			assert.True(t, hasDisk(data.Disks, p.DiskName), "%s names %s, which is not listed", p.Name, p.DiskName)
+				want := []string{"d1 md0", "d2 sdb", "p1 /dev/md0 on md0", "p2 /dev/sdb on sdb"}
+				for range 2 {
+					SyncSystemInfo(session, []string{"disks", "partitions"})
+					assert.Equal(t, want, fake.state())
+				}
+				assertRowsSettled(t, session, []Disk{diskRow("", "md0"), diskRow("", "sdb")}, nil)
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				assert.Empty(t, fake.deleted)
+			})
 		}
-	})
+	}
 }
 
 // The rows of the other disks stay when an array stops, whichever list is read next.

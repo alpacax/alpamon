@@ -272,13 +272,6 @@ type syncSnapshot struct {
 	data   map[string]any
 }
 
-// collectionOrder returns syncers with disks last, so that they are read after the
-// partitions that name them. Rows are still sent in the order of syncers.
-func collectionOrder() []syncable {
-	order := slices.DeleteFunc(slices.Clone(syncers), func(s syncable) bool { return s.Key() == "disks" })
-	return append(order, syncerMap["disks"])
-}
-
 // collectSnapshot collects data and computes hashes for the given syncers.
 // If keys is empty, all syncers are collected (full sync).
 func collectSnapshot(keys []string) syncSnapshot {
@@ -287,7 +280,7 @@ func collectSnapshot(keys []string) syncSnapshot {
 		hashes: make(SyncHashes, len(syncers)),
 		data:   make(map[string]any, len(syncers)),
 	}
-	for _, s := range collectionOrder() {
+	for _, s := range syncers {
 		if !fullSync && !slices.Contains(keys, s.Key()) {
 			continue
 		}
