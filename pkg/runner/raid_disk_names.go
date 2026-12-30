@@ -109,18 +109,42 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 	if err != nil {
 		return nil, err
 	}
+	complete := true
+	if !slices.Contains(required, "partitions") {
+		// The server did not ask for partitions, so none is deleted. The hash is left out
+		// then, and a later sync compares the partitions again.
+		absent := absentPartitions(partitions, storedPartitions, disks)
+		complete = len(absent) == 0
+		partitions = append(partitions, absent...)
+	}
 	writes, deletes := diffRows(partitionDef, partitions, storedPartitions, nil)
 	writes = append(writes, deletes...)
-	if len(writes) == 0 && len(storedPartitions) > 0 {
+	if complete && len(writes) == 0 && len(storedPartitions) > 0 {
 		// Renaming the disk was enough, but the server records a hash only with a write.
 		row := storedPartitions[0]
 		writes = []rowWrite{{http.MethodPatch, partitionDef.URL + row.GetID() + "/", row.GetData()}}
 	}
-	if err := sendRows(session, deadline, writes, computeFingerprint(partitions), true); err != nil {
+	if err := sendRows(session, deadline, writes, computeFingerprint(partitions), complete); err != nil {
 		return nil, err
 	}
 
 	return without(required, "disks", "partitions"), sendRows(session, deadline, diskDeletes, diskHash, true)
+}
+
+// absentPartitions returns the stored partitions that are not mounted now. One on an
+// array names its current disk, because the disk it is linked to may be deleted next.
+func absentPartitions(mounted, stored []Partition, disks []Disk) []Partition {
+	var absent []Partition
+	for _, row := range stored {
+		if slices.ContainsFunc(mounted, func(p Partition) bool { return p.Name == row.Name }) {
+			continue
+		}
+		if name := utils.ParseDiskName(row.Name); raidDiskPattern.MatchString(name) && hasDisk(disks, name) {
+			row.DiskName = name
+		}
+		absent = append(absent, row)
+	}
+	return absent
 }
 
 // hasRAIDPartition reports whether a collected partition is on an array, whose new name

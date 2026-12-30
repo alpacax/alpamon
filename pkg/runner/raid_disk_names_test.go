@@ -776,3 +776,152 @@ func setRAIDSyncTimeout(t *testing.T, timeout time.Duration) {
 	t.Cleanup(func() { raidSyncTimeout = previous })
 	raidSyncTimeout = timeout
 }
+
+// A partition can be unmounted for a moment. Only a sync that was asked for partitions
+// may delete its row; a disks-only sync leaves it, and leaves the category unfinished.
+func TestSyncRAIDDisksLeavesUnmountedPartitionsToAPartitionSync(t *testing.T) {
+	disksOnly, both := []string{"disks"}, []string{"disks", "partitions"}
+	tests := []struct {
+		name      string
+		remote    []Disk
+		remoteOn  []storedPartition
+		disks     []Disk
+		mounted   []string // while the first sync runs
+		unmounted []string // back before the full sync when remount is set
+		failWrite int
+		first     []string // state after the disks-only sync, not checked when a write fails
+		remount   bool
+		want      []string // state after the full sync
+	}{
+		{
+			name:     "on another disk, mounted again",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md0", "d1"), storedOn("p3", "/dev/md1", "d1")},
+			disks:    []Disk{diskRow("", "md0"), diskRow("", "md1"), diskRow("", "sdb")},
+			mounted:  []string{"/dev/md0", "/dev/md1"}, unmounted: []string{"/dev/sdb1"},
+			first:   []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+			remount: true,
+			want:    []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0", "p3 /dev/md1 on md1"},
+		},
+		{
+			name:     "on another disk, not mounted again",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md0", "d1")},
+			disks:    []Disk{diskRow("", "md0"), diskRow("", "sdb")},
+			mounted:  []string{"/dev/md0"}, unmounted: []string{"/dev/sdb1"},
+			first: []string{"d1 md0", "d2 sdb", "p1 /dev/sdb1 on sdb", "p2 /dev/md0 on md0"},
+			want:  []string{"d1 md0", "d2 sdb", "p2 /dev/md0 on md0"},
+		},
+		{
+			name:      "on an array whose old disk row is deleted",
+			remote:    []Disk{diskRow("d1", "md_d0"), diskRow("d2", "md_d0p1")},
+			remoteOn:  []storedPartition{storedOn("p1", "/dev/md_d0p1", "d2")},
+			disks:     []Disk{diskRow("", "md_d0")},
+			unmounted: []string{"/dev/md_d0p1"},
+			first:     []string{"d1 md_d0", "p1 /dev/md_d0p1 on md_d0"},
+			remount:   true,
+			want:      []string{"d1 md_d0", "p1 /dev/md_d0p1 on md_d0"},
+		},
+		{
+			name:     "on an array that is gone",
+			remote:   []Disk{diskRow("d1", "md0"), diskRow("d2", "md127")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/md127", "d2"), storedOn("p2", "/dev/md0", "d1")},
+			disks:    []Disk{diskRow("", "md0")},
+			mounted:  []string{"/dev/md0"}, unmounted: []string{"/dev/md127"},
+			first: []string{"d1 md0", "p2 /dev/md0 on md0"},
+			want:  []string{"d1 md0", "p2 /dev/md0 on md0"},
+		},
+		{
+			name:     "after a failed write and a retry",
+			remote:   []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+			remoteOn: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md1", "d1")},
+			disks:    []Disk{diskRow("", "md0"), diskRow("", "md1"), diskRow("", "sdb")},
+			mounted:  []string{"/dev/md1"}, unmounted: []string{"/dev/sdb1"},
+			failWrite: 3,
+			first:     []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md1 on md1"},
+			remount:   true,
+			want:      []string{"d1 md0", "d2 sdb", "new-1 md1", "p1 /dev/sdb1 on sdb", "p2 /dev/md1 on md1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeDiskServer{disks: slices.Clone(tt.remote), partitions: slices.Clone(tt.remoteOn), failWrite: tt.failWrite}
+			session := startDiskSync(t, fake, tt.disks, tt.mounted)
+			SyncSystemInfo(session, disksOnly)
+			if tt.failWrite > 0 {
+				require.True(t, raidSyncPending)
+				SyncSystemInfo(session, disksOnly)
+			}
+			assert.Equal(t, tt.first, fake.state())
+
+			if tt.remount {
+				readMounted := listPartitions
+				listPartitions = func(all bool) ([]disk.PartitionStat, error) {
+					mounts, err := readMounted(all)
+					for _, device := range tt.unmounted {
+						mounts = append(mounts, disk.PartitionStat{Device: device, Mountpoint: "/mnt/" + device, Fstype: "ext4"})
+					}
+					return mounts, err
+				}
+			}
+			SyncSystemInfo(session, both)
+			require.Eventually(t, func() bool { return slices.Equal(tt.want, fake.state()) }, 5*time.Second, 10*time.Millisecond, "want %v", tt.want)
+		})
+	}
+}
+
+// The completion hash follows the rows: it is withheld while a delete is put off.
+func TestSyncRAIDDisksWithholdsTheHashOfAPutOffDelete(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		keys     []string
+		known    bool // the server already has the hash of the partitions collected first
+		deletes  bool
+		complete bool
+	}{
+		{"disks only", []string{"disks"}, false, false, false},
+		{"both, and the server asks for disks only", []string{"disks", "partitions"}, true, false, false},
+		{"both", []string{"disks", "partitions"}, false, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeDiskServer{
+				disks:      []Disk{diskRow("d1", "md"), diskRow("d2", "sdb")},
+				partitions: []storedPartition{storedOn("p1", "/dev/sdb1", "d2"), storedOn("p2", "/dev/md0", "d1")},
+			}
+			session := startDiskSync(t, fake, []Disk{diskRow("", "md0"), diskRow("", "sdb")}, []string{"/dev/md0"})
+			without := listPartitions
+			before := ""
+			if tt.known {
+				all := func(bool) ([]disk.PartitionStat, error) {
+					mounts, err := without(true)
+					return append(mounts, disk.PartitionStat{Device: "/dev/sdb1", Mountpoint: "/mnt//dev/sdb1", Fstype: "ext4"}), err
+				}
+				reads := 0
+				listPartitions = all
+				partitions, err := getPartitions()
+				require.NoError(t, err)
+				before = computeFingerprint(partitions)
+				fake.hashes["partitions"] = before
+				listPartitions = func(b bool) ([]disk.PartitionStat, error) {
+					if reads++; reads == 1 {
+						return all(b)
+					}
+					return without(b)
+				}
+			}
+
+			SyncSystemInfo(session, tt.keys)
+			assert.Equal(t, tt.deletes, !slices.Contains(fake.state(), "p1 /dev/sdb1 on sdb"))
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			listPartitions = without
+			partitions, err := getPartitions()
+			require.NoError(t, err)
+			if tt.complete {
+				assert.Equal(t, computeFingerprint(partitions), fake.hashes["partitions"])
+			} else {
+				assert.Equal(t, before, fake.hashes["partitions"], "the next full sync would not compare the partitions")
+			}
+		})
+	}
+}
