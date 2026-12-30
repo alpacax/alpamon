@@ -71,8 +71,8 @@ const minFreeMemoryForEditor uint64 = 512 * 1024 * 1024 // 512MB
 
 // Minimum free disk space required to install code-server.
 const (
-	editorArchiveSpace uint64 = 256 << 20
-	editorInstallSpace uint64 = 900 << 20 // the release, and the archive that may be on the same file system
+	editorArchiveSpace uint64 = 225 << 20
+	editorReleaseSpace uint64 = 675 << 20
 )
 
 const (
@@ -488,7 +488,16 @@ func (m *CodeServerManager) codeServers(prefix string, isRoot bool) iter.Seq2[co
 			}
 		}
 		// Looked up last, so a directory on PATH that does not answer cannot hold up a better one.
+		check := isRoot && len(managedEditorReleases(prefix, isRoot)) > 0
 		for path := range hostCodeServers(runtime.GOOS, isRoot) {
+			if check {
+				resolved, err := resolveFallbackPath(m, path)
+				if err != nil {
+					log.Warn().Err(err).Str("path", path).Msg("Skipped a code-server on this host.")
+					continue
+				}
+				path = resolved
+			}
 			if !yield(codeServer{path: path}, nil) {
 				return
 			}
@@ -985,6 +994,7 @@ type editorInstall struct {
 
 // Replaced in tests.
 var editorDiskUsage = disk.Usage
+var editorSameFileSystem = sameFileSystem
 var editorDownloadTransport http.RoundTripper = http.DefaultTransport
 
 var editorInstallMu sync.Mutex
@@ -1259,10 +1269,14 @@ var editorInstallLocation = func() (prefix string, isRoot bool, err error) {
 // checkEditorDiskSpace verifies that a release fits before it is downloaded. Like checkEditorResources, it
 // allows the install when the free space cannot be read.
 func checkEditorDiskSpace(installDir, archiveDir string) error {
+	installSpace := editorReleaseSpace
+	if editorSameFileSystem(installDir, archiveDir) {
+		installSpace += editorArchiveSpace
+	}
 	for _, need := range []struct {
 		dir   string
 		bytes uint64
-	}{{installDir, editorInstallSpace}, {archiveDir, editorArchiveSpace}} {
+	}{{installDir, installSpace}, {archiveDir, editorArchiveSpace}} {
 		if usage, err := editorDiskUsage(need.dir); err == nil && usage.Free < need.bytes {
 			return fmt.Errorf("insufficient disk space in %s: %dMB available, %dMB required", need.dir, usage.Free>>20, need.bytes>>20)
 		}

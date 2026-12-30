@@ -13,7 +13,7 @@ Installed on each managed server, Alpamon establishes an outbound-only connectio
 | macOS | 11 (Big Sur) or later | amd64, arm64 (Apple Silicon) |
 | Windows | Windows 10 (1803+) / Windows 11, Windows Server 2019 or later | amd64 |
 
-**System requirements**: 128MB RAM, 150MB free disk, outbound HTTPS to your Alpacon workspace. A server that installs the web editor needs another 900MB of free disk where Alpamon installs it, and 256MB in the temporary directory. The installed editor takes about 650MB.
+**System requirements**: 128MB RAM, 150MB free disk, outbound HTTPS to your Alpacon workspace. A server that installs the web editor needs another 900MB of free disk where Alpamon installs it. When the temporary directory is on another disk, that is 675MB for the editor and 225MB in the temporary directory. The installed editor takes about 650MB.
 
 On Linux and macOS, the web editor runs the code-server release that Alpamon pins. A server that has only its own code-server keeps using that one. Automatic setup requires outbound HTTPS to `github.com` and `release-assets.githubusercontent.com` to download the release, and on Linux the release needs glibc 2.28 or later. When it cannot be installed or does not start, the editor uses an earlier release that Alpamon installed or a code-server already on the server, and does not start if there is neither. After a failed install, Alpamon waits 10 minutes before it tries again, as long as an earlier release works. An agent that runs as root on macOS uses only what is installed under `/opt/alpamon/code-server`. Once the pinned release has started, an agent that runs as root deletes the earlier releases it installed, unless a process still runs from them.
 

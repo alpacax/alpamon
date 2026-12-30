@@ -407,6 +407,29 @@ func validateEditorRunDir(parent *os.Root, euid uint32) error {
 	return nil
 }
 
+// resolveFallbackPath returns the file that path leads to, once verifyOwnedPath accepts it. Run the returned
+// path, not the original one.
+func resolveFallbackPath(m *CodeServerManager, path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	uid := uint32(os.Geteuid())
+	if m.procAttr != nil && m.procAttr.Credential != nil {
+		uid = m.procAttr.Credential.Uid
+	}
+	return resolved, verifyOwnedPath(resolved, 0, uid)
+}
+
+// sameFileSystem also reports true when it cannot tell.
+func sameFileSystem(a, b string) bool {
+	var first, second unix.Stat_t
+	if unix.Stat(a, &first) != nil || unix.Stat(b, &second) != nil {
+		return true
+	}
+	return first.Dev == second.Dev
+}
+
 func prepareEditorReleaseParent(prefix string) error {
 	if os.Geteuid() != 0 {
 		return os.MkdirAll(prefix, 0700)

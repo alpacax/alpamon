@@ -24,6 +24,12 @@ func validateEditorPeer(conn *net.UnixConn, attr *syscall.SysProcAttr) error {
 	return fmt.Errorf("code-server is not supported on Windows")
 }
 
+func resolveFallbackPath(*CodeServerManager, string) (string, error) {
+	return "", fmt.Errorf("code-server is not supported on Windows")
+}
+
+func sameFileSystem(string, string) bool { return true }
+
 func prepareEditorReleaseParent(string) error {
 	return fmt.Errorf("code-server is not supported on Windows")
 }

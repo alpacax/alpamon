@@ -494,32 +494,36 @@ func TestInstallChecksTheDirectoryAndTheSpaceBeforeItDownloads(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("a root agent only installs under a directory that root owns")
 	}
-	enough := map[string]uint64{"install": editorInstallSpace, "archive": editorArchiveSpace}
+	const both = editorReleaseSpace + editorArchiveSpace
 	for name, tc := range map[string]struct {
-		readOnly bool
-		free     map[string]uint64
-		want     string
+		readOnly, otherDisk bool
+		install, archive    uint64
+		want                string
 	}{
-		"install directory is read-only": {readOnly: true, free: enough, want: "permission denied"},
-		"no room for the release":        {free: map[string]uint64{"install": editorInstallSpace - 1, "archive": editorArchiveSpace}, want: "899MB available, 900MB required"},
-		"no room for the archive":        {free: map[string]uint64{"install": editorInstallSpace, "archive": 0}, want: "0MB available, 256MB required"},
-		"enough room":                    {free: enough},
-		"free space is unknown":          {},
+		"install directory is read-only":       {readOnly: true, install: both, archive: both, want: "permission denied"},
+		"no room for both on one disk":         {install: both - 1, archive: both - 1, want: "899MB available, 900MB required"},
+		"enough room on one disk":              {install: both, archive: both},
+		"no room for the release on its disk":  {otherDisk: true, install: editorReleaseSpace - 1, archive: both, want: "674MB available, 675MB required"},
+		"no room for the archive on its disk":  {otherDisk: true, install: both, archive: editorArchiveSpace - 1, want: "224MB available, 225MB required"},
+		"enough room for each on its own disk": {otherDisk: true, install: editorReleaseSpace, archive: editorArchiveSpace},
+		"free space is unknown":                {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			prefix, archives := t.TempDir(), t.TempDir()
 			t.Setenv("TMPDIR", archives)
-			usage, transport := editorDiskUsage, editorDownloadTransport
-			t.Cleanup(func() { editorDiskUsage, editorDownloadTransport = usage, transport })
+			usage, same, transport := editorDiskUsage, editorSameFileSystem, editorDownloadTransport
+			t.Cleanup(func() { editorDiskUsage, editorSameFileSystem, editorDownloadTransport = usage, same, transport })
+			if tc.otherDisk {
+				editorSameFileSystem = func(string, string) bool { return false }
+			}
 			editorDiskUsage = func(dir string) (*disk.UsageStat, error) {
-				kind := "install"
-				if dir == archives {
-					kind = "archive"
-				}
-				if tc.free == nil {
+				if tc.install == 0 {
 					return nil, errors.New("not supported")
 				}
-				return &disk.UsageStat{Free: tc.free[kind]}, nil
+				if dir == archives {
+					return &disk.UsageStat{Free: tc.archive}, nil
+				}
+				return &disk.UsageStat{Free: tc.install}, nil
 			}
 			downloads := 0
 			editorDownloadTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -588,6 +592,90 @@ func TestHostCodeServersAreLookedUpOnlyWhenTheirTurnComes(t *testing.T) {
 	}
 
 	assert.Equal(t, []string{releaseCodeServer(pinnedEditorRelease(prefix)), later}, paths)
+}
+
+func TestSameFileSystem(t *testing.T) {
+	dir := t.TempDir()
+
+	assert.True(t, sameFileSystem(dir, filepath.Dir(dir)))
+	assert.False(t, sameFileSystem(dir, "/dev"))
+	assert.True(t, sameFileSystem(dir, filepath.Join(dir, "missing")))
+}
+
+func TestResolveFallbackPath(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	file := filepath.Join(dir, "lib", "code-server")
+	require.NoError(t, os.Mkdir(filepath.Dir(file), 0755))
+	require.NoError(t, os.WriteFile(file, nil, 0755))
+	link := filepath.Join(dir, "code-server")
+	require.NoError(t, os.Symlink(file, link))
+	m := &CodeServerManager{}
+
+	resolved, err := resolveFallbackPath(m, link)
+
+	require.NoError(t, err)
+	assert.Equal(t, file, resolved)
+
+	_, err = resolveFallbackPath(m, filepath.Join(dir, "missing"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+	if os.Geteuid() == 0 {
+		require.NoError(t, os.Lchown(file, 501, 20))
+		m.procAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 501}}
+		_, err = resolveFallbackPath(m, link)
+		require.NoError(t, err)
+	}
+	m.procAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 502}}
+	_, err = resolveFallbackPath(m, link)
+	assert.ErrorContains(t, err, "which is not allowed")
+}
+
+func TestFallbackFromAnAlpamonReleaseResolvesThePath(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("a root macOS host only runs code-server from its own install")
+	}
+	for name, tc := range map[string]struct{ isRoot, managed, resolves bool }{
+		"root agent, Alpamon installed a release": {isRoot: true, managed: true, resolves: true},
+		"root agent, only the host's own":         {isRoot: true},
+		"non-root agent":                          {managed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefix := usePinnedEditorFixture(t, "")
+			require.NoError(t, os.RemoveAll(pinnedEditorRelease(prefix)))
+			if tc.managed {
+				release := filepath.Join(prefix, "v4.146.0") // incomplete, so the host's own is next
+				require.NoError(t, os.Mkdir(release, 0755))
+				markEditorRelease(t, release)
+			}
+			dir := t.TempDir()
+			var links, files []string
+			for _, mode := range []os.FileMode{0775, 0755} {
+				file := filepath.Join(dir, fmt.Sprintf("lib-%o", mode), "code-server")
+				require.NoError(t, os.Mkdir(filepath.Dir(file), 0755))
+				require.NoError(t, os.WriteFile(file, nil, 0755))
+				require.NoError(t, os.Chmod(filepath.Dir(file), mode))
+				link := filepath.Join(t.TempDir(), "code-server")
+				require.NoError(t, os.Symlink(file, link))
+				links, files = append(links, link), append(files, file)
+			}
+			codeServerPaths = links
+			m := &CodeServerManager{ctx: t.Context()}
+			var tried []string
+
+			for cs := range m.codeServers(prefix, tc.isRoot) {
+				if cs.path != "" { // a failed install has no path
+					tried = append(tried, cs.path)
+				}
+			}
+
+			if tc.resolves {
+				assert.Equal(t, files[1:], tried)
+			} else {
+				assert.Equal(t, links, tried)
+			}
+		})
+	}
 }
 
 func TestHostWithOnlyItsOwnCodeServerKeepsIt(t *testing.T) {
