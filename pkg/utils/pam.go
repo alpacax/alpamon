@@ -57,10 +57,11 @@ func queryPamVersion() string {
 	ctx, cancel := context.WithTimeout(context.Background(), pamQueryTimeout)
 	defer cancel()
 
-	// Try dpkg first (Debian/Ubuntu)
-	out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Version}", "alpamon-pam").Output()
-	if err == nil {
-		return strings.TrimSpace(string(out))
+	// Try dpkg first (Debian/Ubuntu). It can keep the version of a removed
+	// package, so only an installed one counts.
+	out, err := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "alpamon-pam").Output()
+	if version, installed := strings.CutPrefix(string(out), "installed "); err == nil && installed {
+		return strings.TrimSpace(version)
 	}
 	// Try rpm (RHEL/CentOS)
 	out, err = exec.CommandContext(ctx, "rpm", "-q", "--queryformat", "%{VERSION}", "alpamon-pam").Output()
