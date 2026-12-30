@@ -126,16 +126,26 @@ func groupFile(pid int) string {
 }
 
 // SessionPath returns the group that decides whether a process belongs to a
-// service. The unified path wins unless it is missing, invalid or "/", as on
-// cgroup v1 hosts, where the name=systemd path is used. An invalid path is "".
+// service. The unified path wins unless it is missing or "/", as on cgroup v1
+// hosts, where the name=systemd path is used. An invalid path is "".
 func SessionPath(pid int) string {
 	return sessionPath(groupFile(pid))
 }
 
 func sessionPath(data string) string {
-	unified := unifiedPath(data)
-	if unified != "" && unified != "/" {
-		return unified
+	unified := ""
+	for line := range strings.SplitSeq(data, "\n") {
+		path, ok := strings.CutPrefix(line, "0::")
+		if !ok {
+			continue
+		}
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return ""
+		}
+		if path != "/" {
+			return path
+		}
+		unified = path
 	}
 	systemd := ""
 	for line := range strings.SplitSeq(data, "\n") {

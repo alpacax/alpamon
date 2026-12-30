@@ -304,6 +304,7 @@ func TestSessionGroupLookup(t *testing.T) {
 	}{
 		{"unit path", service, service, "1000", true},
 		{"sibling path", service, "/system.slice/cron.service", "1000", false},
+		{"user unit with the same name", service, "/user.slice/user-1000.slice/user@1000.service/app.slice/alpamon.service", "1000", false},
 		{"second identity", service, service, "0", false},
 		{"no path", service, "", "1000", true},
 		{"no path with second identity", service, "", "0", false},
