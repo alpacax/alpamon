@@ -42,9 +42,10 @@ type fakeDiskServer struct {
 	loseReply  bool   // apply the failed write before answering with an error
 	slow       string // category whose writes the other one overtakes unless it waits
 	diskReads  int
-	failReads  bool     // answer every read of the disks with an error
-	requests   []string // "METHOD path body hash" of every write
-	deleted    []string // names of the deleted rows, with the partitions deleted along with a disk
+	failReads  bool          // answer every read of the disks with an error
+	requests   []string      // "METHOD path body hash" of every write
+	stalled    chan struct{} // when set, partition PATCH requests wait until it is closed
+	deleted    []string      // names of the deleted rows, with the partitions deleted along with a disk
 }
 
 func (f *fakeDiskServer) id() string {
@@ -84,6 +85,15 @@ func (f *fakeDiskServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	body, _ := io.ReadAll(r.Body) // also lets the server notice a client that gives up
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if f.stalled != nil && key == "partitions" && r.Method == http.MethodPatch {
+		select {
+		case <-f.stalled:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if key == f.slow && r.Method != http.MethodGet {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -102,8 +112,6 @@ func (f *fakeDiskServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.writes++
-	body, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(bytes.NewReader(body))
 	f.requests = append(f.requests, strings.Join([]string{r.Method, r.URL.Path, string(body), r.Header.Get("X-Sync-Hash")}, " "))
 	refused := f.writes == f.failWrite
 	if refused && !f.loseReply {
@@ -244,7 +252,7 @@ func startDiskSync(t *testing.T, fake *fakeDiskServer, disks []Disk, devices []s
 // partition is still sent again, because the server answers with a name of its own.
 func assertRowsSettled(t *testing.T, session *scheduler.Session, disks []Disk, partitions []Partition) {
 	t.Helper()
-	storedDisks, err := fetchRows[Disk](session, commitDefs["disks"])
+	storedDisks, err := fetchRows[Disk](session, commitDefs["disks"], time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	assert.False(t, needsOrderedSync(disks, storedDisks))
 	writes, deletes := diffRows(commitDefs["disks"], disks, storedDisks, nil)
@@ -252,7 +260,7 @@ func assertRowsSettled(t *testing.T, session *scheduler.Session, disks []Disk, p
 	if partitions == nil {
 		return
 	}
-	storedPartitions, err := fetchRows[Partition](session, commitDefs["partitions"])
+	storedPartitions, err := fetchRows[Partition](session, commitDefs["partitions"], time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	writes, deletes = diffRows(commitDefs["partitions"], partitions, storedPartitions, nil)
 	assert.Empty(t, deletes)
@@ -708,4 +716,63 @@ func TestSyncWithoutRAIDSendsTheSameRequests(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return len(sent()) >= len(want) }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, want, sent())
+}
+
+// A failed read is not an empty host. The names already match here, as after a restart
+// between the rename and the partition updates.
+func TestSyncKeepsPartitionsWhenTheMountsCannotBeRead(t *testing.T) {
+	for _, name := range []string{"md0", "sda"} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeDiskServer{
+				disks:      []Disk{diskRow("d1", name)},
+				partitions: []storedPartition{storedOn("p1", "/dev/"+name, "d1")},
+			}
+			session := startDiskSync(t, fake, []Disk{diskRow("", name)}, nil)
+			listPartitions = func(bool) ([]disk.PartitionStat, error) { return nil, errors.New("mounts unreadable") }
+
+			assert.NotContains(t, collectSnapshot([]string{"disks", "partitions"}).data, "partitions",
+				"the ordinary sync would delete by this list")
+			SyncSystemInfo(session, []string{"disks", "partitions"})
+			assert.Equal(t, []string{"d1 " + name, "p1 /dev/" + name + " on " + name}, fake.state())
+		})
+	}
+}
+
+// Other categories do not wait for a server that answers partition updates too slowly.
+func TestSyncRAIDDisksGivesOtherSyncsATurn(t *testing.T) {
+	fake := &fakeDiskServer{
+		disks:      []Disk{diskRow("d1", "md")},
+		partitions: []storedPartition{storedOn("p1", "/dev/md0", "d1"), storedOn("p2", "/dev/md1", "d1")},
+		stalled:    make(chan struct{}),
+	}
+	session := startDiskSync(t, fake, []Disk{diskRow("", "md0"), diskRow("", "md1")}, []string{"/dev/md0", "/dev/md1"})
+	setRAIDSyncTimeout(t, 300*time.Millisecond)
+
+	raidDone, usersDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(raidDone)
+		SyncSystemInfo(session, []string{"disks", "partitions"})
+	}()
+	require.Eventually(t, func() bool { return slices.Contains(fake.state(), "d1 md0") }, 5*time.Second, 5*time.Millisecond)
+	go func() {
+		defer close(usersDone)
+		SyncSystemInfo(session, []string{"users"})
+	}()
+	select {
+	case <-usersDone:
+	case <-time.After(5 * time.Second):
+		t.Error("the users sync waited for the partition updates")
+	}
+	close(fake.stalled)
+	<-raidDone
+	<-usersDone
+
+	SyncSystemInfo(session, []string{"disks", "partitions"}) // continues from the stored rows
+	assert.Equal(t, []string{"d1 md0", "new-1 md1", "p1 /dev/md0 on md0", "p2 /dev/md1 on md1"}, fake.state())
+}
+
+func setRAIDSyncTimeout(t *testing.T, timeout time.Duration) {
+	previous := raidSyncTimeout
+	t.Cleanup(func() { raidSyncTimeout = previous })
+	raidSyncTimeout = timeout
 }

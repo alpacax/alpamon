@@ -904,15 +904,6 @@ func getDisks() ([]Disk, error) {
 }
 
 func getPartitions() ([]Partition, error) {
-	partitions, err := readPartitions()
-	if err != nil {
-		return []Partition{}, nil
-	}
-	return partitions, nil
-}
-
-// readPartitions is getPartitions for callers that must tell a failed read from an empty host.
-func readPartitions() ([]Partition, error) {
 	seen := make(map[string]Partition)
 	partitions, err := listPartitions(true)
 	if err != nil {

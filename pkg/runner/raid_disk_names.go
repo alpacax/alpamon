@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -21,6 +22,10 @@ var (
 	raidDiskPattern     = regexp.MustCompile(`^md(_d)?\d+$`)
 	numberedRAIDPattern = regexp.MustCompile(`^md(\d+)$`)
 )
+
+// raidSyncTimeout bounds one ordered sync, because every other sync waits for it. The
+// next one continues from the rows stored by then.
+var raidSyncTimeout = 30 * time.Second
 
 // raidSyncPending is set while an ordered sync has not finished. The stored disks alone
 // may then look complete although a partition still has to move. Guarded by syncMutex.
@@ -73,7 +78,8 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 		return nil, err
 	}
 	diskDef, partitionDef := commitDefs["disks"], commitDefs["partitions"]
-	storedDisks, err := fetchRows[Disk](session, diskDef)
+	deadline := time.Now().Add(raidSyncTimeout)
+	storedDisks, err := fetchRows[Disk](session, diskDef, deadline)
 	if err != nil && !hasRAID {
 		log.Warn().Err(err).Msg("Failed to read the stored disks, leaving them for the next sync.")
 		return without(required, "disks"), nil
@@ -84,7 +90,7 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 	if !raidSyncPending && !needsOrderedSync(disks, storedDisks) {
 		return required, nil
 	}
-	partitions, err := readPartitions()
+	partitions, err := getPartitions()
 	if err != nil {
 		return nil, err
 	}
@@ -95,11 +101,11 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 
 	diskWrites, diskDeletes := diffRows(diskDef, disks, storedDisks, renamedRAIDDisk(disks, storedDisks))
 	diskHash := computeFingerprint(disks)
-	if err := sendRows(session, diskWrites, diskHash, len(diskDeletes) == 0); err != nil {
+	if err := sendRows(session, deadline, diskWrites, diskHash, len(diskDeletes) == 0); err != nil {
 		return nil, err
 	}
 
-	storedPartitions, err := fetchRows[Partition](session, partitionDef)
+	storedPartitions, err := fetchRows[Partition](session, partitionDef, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -110,11 +116,11 @@ func syncRAIDRows(session *scheduler.Session, snap syncSnapshot, required []stri
 		row := storedPartitions[0]
 		writes = []rowWrite{{http.MethodPatch, partitionDef.URL + row.GetID() + "/", row.GetData()}}
 	}
-	if err := sendRows(session, writes, computeFingerprint(partitions), true); err != nil {
+	if err := sendRows(session, deadline, writes, computeFingerprint(partitions), true); err != nil {
 		return nil, err
 	}
 
-	return without(required, "disks", "partitions"), sendRows(session, diskDeletes, diskHash, true)
+	return without(required, "disks", "partitions"), sendRows(session, deadline, diskDeletes, diskHash, true)
 }
 
 // hasRAIDPartition reports whether a collected partition is on an array, whose new name
@@ -225,13 +231,17 @@ func diffRows[T ComparableData](def commitDef, current, stored []T, renamed map[
 
 // sendRows sends the writes in order and stops at the first failure. The hash tells the
 // server that the category is complete, so only its last write carries it.
-func sendRows(session *scheduler.Session, writes []rowWrite, hash string, completes bool) error {
+func sendRows(session *scheduler.Session, deadline time.Time, writes []rowWrite, hash string, completes bool) error {
 	for i, w := range writes {
 		var headers scheduler.Headers
 		if completes && i == len(writes)-1 {
 			headers = syncHashHeader(hash)
 		}
-		_, status, _, err := session.RequestWithHeaders(w.method, w.url, w.data, scheduler.DefaultRequestTimeout, headers)
+		timeout, err := timeoutBefore(deadline)
+		if err != nil {
+			return err
+		}
+		_, status, _, err := session.RequestWithHeaders(w.method, w.url, w.data, timeout, headers)
 		if err != nil {
 			return err
 		}
@@ -242,9 +252,22 @@ func sendRows(session *scheduler.Session, writes []rowWrite, hash string, comple
 	return nil
 }
 
-func fetchRows[T any](session *scheduler.Session, def commitDef) ([]T, error) {
+// timeoutBefore returns the timeout of a request that must end by the deadline.
+func timeoutBefore(deadline time.Time) (time.Duration, error) {
+	left := time.Until(deadline)
+	if left <= 0 {
+		return 0, fmt.Errorf("not finished within %s", raidSyncTimeout)
+	}
+	return min(left, scheduler.DefaultRequestTimeout), nil
+}
+
+func fetchRows[T any](session *scheduler.Session, def commitDef, deadline time.Time) ([]T, error) {
+	timeout, err := timeoutBefore(deadline)
+	if err != nil {
+		return nil, err
+	}
 	url := utils.JoinPath(def.URL, def.URLSuffix)
-	resp, status, err := session.Get(url, scheduler.DefaultRequestTimeout)
+	resp, status, err := session.Get(url, timeout)
 	if err != nil {
 		return nil, err
 	}
