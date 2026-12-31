@@ -3,9 +3,13 @@ package executor
 import (
 	"runtime"
 	"testing"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/pool"
+	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPlatformHandlers(t *testing.T) {
@@ -64,4 +68,22 @@ func assertHasHandler(t *testing.T, names []string, name string) {
 func assertNoHandler(t *testing.T, names []string, name string) {
 	t.Helper()
 	assert.NotContains(t, names, name, "platformHandlers() should not include handler on %s", runtime.GOOS)
+}
+
+// Each of these packages has a test that ends the connection after every process a
+// command launches and fails for a command it does not know. Give a new handler one too.
+func TestEveryHandlerEndsTheConnectionOfItsCommands(t *testing.T) {
+	tested := []common.HandlerType{
+		common.System, common.Group, common.Info, common.Shell, common.User,
+		common.Firewall, common.FileTransfer, common.Terminal, common.Tunnel,
+	}
+	workers := pool.NewPool(1, 1)
+	t.Cleanup(func() { _ = workers.Shutdown(time.Second) })
+	contexts := agent.NewContextManager()
+	t.Cleanup(contexts.Shutdown)
+	dispatcher := NewCommandDispatcher(workers, contexts)
+	require.NoError(t, NewHandlerFactory(dispatcher, NewExecutor()).RegisterAll(workers, contexts, nil, nil, SystemInfoCallbacks{}, nil))
+	for name := range dispatcher.registry.handlers {
+		assert.Contains(t, tested, common.HandlerType(name))
+	}
 }

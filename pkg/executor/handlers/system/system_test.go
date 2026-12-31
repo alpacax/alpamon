@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/pool"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
@@ -1706,7 +1707,7 @@ func TestSystemHandler_Uninstall_AptWaitsForDpkgLock(t *testing.T) {
 	handler := NewSystemHandler(mockExec, &MockWSClient{}, ctxManager, workerPool, newMockVersionResolver(), nil)
 	setPackageManagerAndID(t, utils.PkgApt, "")
 
-	handler.executeUninstall()
+	handler.executeUninstall(nil)
 
 	var purge string
 	for _, c := range mockExec.GetExecutedCommands() {
@@ -1733,7 +1734,7 @@ func TestSystemHandler_Uninstall_UsesZypper(t *testing.T) {
 	handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, newMockVersionResolver(), nil)
 	setPackageManagerAndID(t, utils.PkgZypper, "opensuse-leap")
 
-	handler.executeUninstall()
+	handler.executeUninstall(nil)
 
 	var found bool
 	for _, c := range mockExec.GetExecutedCommands() {
@@ -1745,6 +1746,29 @@ func TestSystemHandler_Uninstall_UsesZypper(t *testing.T) {
 		assert.NotContains(t, joined, "apt-get purge", "a zypper host must not run apt")
 	}
 	assert.True(t, found, "expected a zypper remove command, got %+v", mockExec.GetExecutedCommands())
+}
+
+func TestSystemHandler_Uninstall_UnregistersOnlyUnderItsOwnConnection(t *testing.T) {
+	setPackageManagerAndID(t, utils.PkgBrew, "")
+	for _, ended := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			lease := &agentlease.Lease{}
+			lease.Protect()
+			api, ws := &MockAPISession{}, &MockWSClient{}
+			handler := NewSystemHandler(common.NewMockCommandExecutor(t), ws, nil, nil, newMockVersionResolver(), api)
+			handler.uninstallDone = make(chan struct{})
+			grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+			code, _, err := handler.Execute(agentlease.WithGrant(t.Context(), grant), common.ByeBye.String(), nil)
+			require.NoError(t, err)
+			require.Zero(t, code)
+			if ended {
+				lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+			}
+			<-handler.uninstallDone
+			assert.Equal(t, ended, len(api.DeleteCalls) == 0)
+			assert.True(t, ws.ShutDownCalled, "the uninstall itself goes on")
+		})
+	}
 }
 
 // Without systemd the deferred removal must leave the command's process group: run as an ordinary
@@ -1764,7 +1788,7 @@ func TestSystemHandler_Uninstall_WithoutSystemdStartsDetached(t *testing.T) {
 	handler := NewSystemHandler(mockExec, mockWS, ctxManager, workerPool, newMockVersionResolver(), nil)
 	setPackageManagerAndID(t, utils.PkgApt, "ubuntu")
 
-	handler.executeUninstall()
+	handler.executeUninstall(nil)
 
 	commands := mockExec.GetExecutedCommands()
 	require.Len(t, commands, 1, "want only the detached removal, got %+v", commands)

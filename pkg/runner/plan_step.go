@@ -151,6 +151,9 @@ func (wc *WebsocketClient) dispatchPlanStep(grant *signing.PlanStepGrant, revisi
 			IssuedAt: grant.IssuedAt, ExpiresAt: grant.ExpiresAt, SessionExpiresAt: grant.WorkSessionExpiresAt,
 		},
 	}
+	if grant := wc.deliveredUnder; grant != nil {
+		admission.journal = func() (bool, error) { return wc.journalCommand(grant, admission.claim.CommandID) }
+	}
 	if admission.resolveIdentity == nil {
 		if !planStepConfigured() {
 			wc.refusePlanStep(admission, "plan_step execution identity unavailable")
@@ -226,10 +229,14 @@ type planStepAdmission struct {
 	store           *planstep.Store
 	claim           planstep.Claim
 	resolveIdentity planStepIdentityResolver
-	consumed        bool
-	attempted       bool
+	// journal records the command once its nonce is consumed, nil when not protected.
+	journal   func() (ignore bool, err error)
+	consumed  bool
+	attempted bool
 }
 
+// consume uses up the nonce and records the command, before any answer to it. A
+// command that must not be answered is reported as consumed.
 func (p *planStepAdmission) consume(ctx context.Context) (time.Time, error) {
 	if p.store == nil {
 		p.store = localPlanStepStore()
@@ -241,6 +248,16 @@ func (p *planStepAdmission) consume(ctx context.Context) (time.Time, error) {
 	defer cancel()
 	deadline, err := p.store.Consume(burnCtx, p.claim)
 	notifyCapabilityRefresh()
+	if p.journal == nil || err != nil && !committedRefusal(err) {
+		return deadline, err
+	}
+	ignore, journalErr := p.journal()
+	if ignore {
+		return time.Time{}, planstep.ErrConsumed
+	}
+	if err == nil {
+		err = journalErr
+	}
 	return deadline, err
 }
 
@@ -263,8 +280,10 @@ func (p *planStepAdmission) canReportFailure(ctx context.Context, wc *WebsocketC
 	return false
 }
 
+// committedRefusal reports whether err refuses a plan step whose nonce was consumed.
 func committedRefusal(err error) bool {
-	return errors.Is(err, planstep.ErrQuarantine) || errors.Is(err, planstep.ErrClock) || errors.Is(err, planstep.ErrExpired)
+	return errors.Is(err, planstep.ErrQuarantine) || errors.Is(err, planstep.ErrClock) || errors.Is(err, planstep.ErrExpired) ||
+		errors.Is(err, errNotRecorded) || errors.Is(err, errNoRecord) || errors.Is(err, errGrantEnded)
 }
 
 func (p *planStepAdmission) recordExit(ctx context.Context, exitCode int) {
@@ -320,9 +339,7 @@ func (p *planStepAdmission) admit(ctx context.Context, session *scheduler.Sessio
 		return ctx, ctx.Err()
 	}
 	if err != nil {
-		if errors.Is(err, planstep.ErrConsumed) || errors.Is(err, planstep.ErrNonceConflict) ||
-			errors.Is(err, planstep.ErrClock) ||
-			errors.Is(err, planstep.ErrQuarantine) || errors.Is(err, planstep.ErrExpired) {
+		if errors.Is(err, planstep.ErrConsumed) || errors.Is(err, planstep.ErrNonceConflict) || committedRefusal(err) {
 			return ctx, err
 		}
 		log.Warn().Err(err).Msg("Plan-step consumption failed.")

@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/gorilla/websocket"
@@ -35,6 +37,8 @@ type ControlClient struct {
 	// keepalive and forgetGrant belong to Conn and are replaced with it.
 	keepalive   *connKeepalive
 	forgetGrant func()
+	// grant is what Conn was opened under, nil when the installation is not protected.
+	grant atomic.Pointer[agentlease.Grant]
 
 	// connectBackoff outlives a single Connect call: the escalation after
 	// repeated rejections is only visible across reconnects.
@@ -196,6 +200,7 @@ func (cc *ControlClient) Connect(ctx context.Context) error {
 		cc.Conn = conn
 		cc.keepalive = ka
 		cc.connected = true
+		cc.grant.Store(grant)
 		cc.forgetGrant = grant.OnEnd(func() { _ = conn.Close() })
 		cc.mu.Unlock()
 
@@ -251,6 +256,7 @@ func (cc *ControlClient) detachControlConnection(expected *websocket.Conn, fence
 		cc.forgetGrant()
 		cc.forgetGrant = nil
 	}
+	cc.grant.Store(nil)
 	if fence && cc.workSessions != nil {
 		cc.workSessions.invalidateAll()
 	}
@@ -347,9 +353,13 @@ func (cc *ControlClient) handleMessage(message []byte, waitForEffects bool) {
 	var kind struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(ctrlMsg.Data, &kind); err == nil && isWorkSessionControl(kind.Type) {
+	kindErr := json.Unmarshal(ctrlMsg.Data, &kind)
+	if grant := cc.grant.Load(); !meantForAgent(grant, message, "data", protocol.Preview(kind.Type), "") || !grant.Live() {
+		return // Alpacon sends a safety action again, to the next connection
+	}
+	if kindErr == nil && isWorkSessionControl(kind.Type) {
 		if cc.workSessions == nil {
-			log.Warn().Str("type", kind.Type).Msg("Work session control is not available")
+			log.Warn().Str("type", protocol.Preview(kind.Type)).Msg("Work session control is not available")
 			return
 		}
 		if waitForEffects {

@@ -187,6 +187,9 @@ func runAgent(ready chan<- struct{}) {
 	// Commit - pass context manager for coordinated lifecycle management
 	if protected {
 		wsClient.SetPrimaryLink(newPrimaryLink(installation, session, settings, wsClient.Restart))
+		if client != nil {
+			wsClient.SetDispatchJournal(db.NewDispatchJournal(client))
+		}
 		commitOnceAdmitted(session, ctxManager)
 	} else {
 		runner.CommitAsync(session, commissioned, ctxManager)

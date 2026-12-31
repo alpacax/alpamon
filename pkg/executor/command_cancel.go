@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/internal/commandcancel"
 	"github.com/alpacax/alpamon/v2/internal/commandgroup"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -48,14 +49,18 @@ func runTrackedProcessCommand(ctx context.Context, cmd *exec.Cmd, cleanup *comma
 	}
 	release := sync.OnceFunc(commandgroup.BeginStart(ctx, cmd))
 	defer release()
-	start := (*exec.Cmd).Start
-	if check := common.ProcessLaunchCheckFromContext(ctx); check != nil {
-		start = func(cmd *exec.Cmd) error {
+	check := common.ProcessLaunchCheckFromContext(ctx)
+	start := func(cmd *exec.Cmd) error {
+		if check != nil {
 			if err := check(); err != nil {
 				return err
 			}
-			return cmd.Start()
 		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		agentlease.Started(ctx)
+		return nil
 	}
 	cmd, err = commandgroup.StartCommand(ctx, cmd, start)
 	if err != nil {

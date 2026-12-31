@@ -49,7 +49,14 @@ func (d *cancelTestDispatcher) Execute(ctx context.Context, _ string, _ *common.
 func cancelTestClient(t *testing.T, d CommandDispatcher) (*WebsocketClient, <-chan map[string]any) {
 	t.Helper()
 	reports := make(chan map[string]any, 10)
+	return commandTestClient(t, d, reports, func(string) {}), reports
+}
+
+// commandTestClient calls request with the path of each request before it answers.
+func commandTestClient(t *testing.T, d CommandDispatcher, reports chan<- map[string]any, request func(path string)) *WebsocketClient {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request(r.URL.Path)
 		if strings.HasSuffix(r.URL.Path, "/fin/") {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -69,7 +76,7 @@ func cancelTestClient(t *testing.T, d CommandDispatcher) (*WebsocketClient, <-ch
 		server.Close()
 		config.GlobalSettings = previous
 	})
-	return &WebsocketClient{pool: p, ctxManager: cm, dispatcher: d}, reports
+	return &WebsocketClient{pool: p, ctxManager: cm, dispatcher: d}
 }
 func receiveCancelReport(t *testing.T, reports <-chan map[string]any) map[string]any {
 	t.Helper()

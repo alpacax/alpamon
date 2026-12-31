@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -314,4 +315,37 @@ func TestPinnedSelfUpdate_KeepsAPendingAttemptsRollbackCopy(t *testing.T) {
 	got, err := os.ReadFile(f.current + ".rollback")
 	require.NoError(t, err)
 	assert.Equal(t, "pending attempt's copy", string(got))
+}
+
+func TestAnUpdateLeavesTheBinaryWhenItsConnectionEndsDuringTheDownload(t *testing.T) {
+	for name, update := range map[string]func(context.Context, *pinnedFixture) error{
+		"pinned": func(ctx context.Context, f *pinnedFixture) error {
+			return PinnedSelfUpdate(ctx, PinnedRequest{TargetVersion: "v2.5.0", FromVersion: "2.4.0"}, f.opts)
+		},
+		"latest": func(ctx context.Context, f *pinnedFixture) error {
+			f.opts.ChecksumsSHA256 = sha256Hex(f.release.files["/v2.5.0/alpamon-2.5.0-checksums.sha256"])
+			return SelfUpdate(ctx, "v2.5.0", f.opts)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPinnedFixture(t)
+			f.release.publish(t, f.signer, "v2.5.0", fakeBinary(t, "new"))
+			lease := &agentlease.Lease{}
+			lease.Protect()
+			grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+			next := f.release.srv.Config.Handler
+			f.release.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, archiveFilename("v2.5.0")) {
+					grant.End()
+				}
+				next.ServeHTTP(w, r)
+			})
+			t.Cleanup(ReleaseSelfUpdateLatch)
+			err := update(agentlease.WithGrant(t.Context(), grant), f)
+			require.ErrorIs(t, err, agentlease.ErrEnded)
+			assert.Equal(t, string(fakeBinary(t, "old")), f.currentContent(t))
+			assert.NoFileExists(t, f.current+".rollback")
+			assert.False(t, selfUpdateInFlight.Load())
+		})
+	}
 }

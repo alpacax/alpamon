@@ -32,7 +32,7 @@ func TestAnFtpSessionEndsOnBothSides(t *testing.T) {
 			url, headers, ended := newHeaderServer(t)
 			setServerURL(t, url)
 			lease := useLease(t, true)
-			grant := lease.Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+			grant := lease.Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 			cmd := exec.Command("worker")
 			settings, started, err := LeaseFtpWorker(t.Context(), cmd, FtpWorkerConfig{URL: strings.Replace(url, "http", "ws", 1) + "/ftp"}, grant)
 			require.NoError(t, err)
@@ -61,7 +61,7 @@ func TestAnFtpSessionEndsOnBothSides(t *testing.T) {
 func TestAnFtpSessionWithoutAWorkerEnds(t *testing.T) {
 	url, _, ended := newHeaderServer(t)
 	setServerURL(t, url)
-	grant := useLease(t, true).Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+	grant := useLease(t, true).Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 	target := FtpWorkerConfig{URL: strings.Replace(url, "http", "ws", 1) + "/ftp"}
 	_, started, err := LeaseFtpWorker(t.Context(), exec.Command("worker"), target, grant)
 	require.NoError(t, err)
@@ -86,7 +86,7 @@ func leasedWorker(t *testing.T, serve func(*websocket.Conn)) net.Conn {
 	}))
 	t.Cleanup(server.Close)
 	setServerURL(t, server.URL)
-	grant := useLease(t, true).Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+	grant := useLease(t, true).Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 	cmd := exec.Command("worker")
 	_, started, err := LeaseFtpWorker(t.Context(), cmd, FtpWorkerConfig{URL: strings.Replace(server.URL, "http", "ws", 1) + "/ftp"}, grant)
 	require.NoError(t, err)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 )
 
@@ -33,7 +34,7 @@ func (l *linuxAccountLocker) unitProperty(ctx context.Context, unit, property st
 	if strings.HasSuffix(unit, "@.service") {
 		unit = strings.TrimSuffix(unit, "@.service") + "@alpamon-lock-probe.service"
 	}
-	value, err := l.run(ctx, l.systemctl, "show", "--property="+property, "--value", "--", unit)
+	value, err := l.probe(ctx, l.systemctl, "show", "--property="+property, "--value", "--", unit)
 	return strings.TrimSpace(value), err
 }
 
@@ -48,7 +49,7 @@ func (l *linuxAccountLocker) unitProperties(ctx context.Context, names []string)
 			}
 			args = append(args, name)
 		}
-		output, err := l.run(ctx, l.systemctl, args...)
+		output, err := l.probe(ctx, l.systemctl, args...)
 		var blocks []map[string]string
 		block := make(map[string]string)
 		for line := range strings.SplitSeq(output, "\n") {
@@ -95,7 +96,7 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 	var names []string
 	seenNames := make(map[string]bool)
 	var errs []error
-	output, err := l.run(ctx, l.systemctl, "list-units", "--all", "--type=service,timer,socket,path", "--no-legend", "--no-pager", "--plain")
+	output, err := l.probe(ctx, l.systemctl, "list-units", "--all", "--type=service,timer,socket,path", "--no-legend", "--no-pager", "--plain")
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -109,7 +110,7 @@ func (l *linuxAccountLocker) accountUnits(ctx context.Context, name string, uid 
 			names = append(names, fields[0])
 		}
 	}
-	output, err = l.run(ctx, l.systemctl, "list-unit-files", "--type=service", "--no-legend")
+	output, err = l.probe(ctx, l.systemctl, "list-unit-files", "--type=service", "--no-legend")
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -285,7 +286,7 @@ func (l *linuxAccountLocker) nssUID(ctx context.Context, budget time.Time, name 
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	code, output, err := l.handler.Executor.Run(ctx, getent, "passwd", "--", name)
+	code, output, err := l.handler.Executor.Run(agentlease.Probe(ctx), getent, "passwd", "--", name)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return 0, false, fmt.Errorf("getent did not finish: %w", ctxErr)
 	}
@@ -407,7 +408,7 @@ func (l *linuxAccountLocker) socketServices(ctx context.Context, names []string)
 	result := make(map[string]string)
 	var errs []error
 	for _, name := range names {
-		output, err := l.run(ctx, l.systemctl, "cat", "--", name)
+		output, err := l.probe(ctx, l.systemctl, "cat", "--", name)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("unit_unresolved: %s: %w", name, err))
 			continue

@@ -43,7 +43,7 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 			waited <- grant
 		}()
 		synctest.Wait()
-		first := lease.Install("vector", "id.secret", Now().Add(10*time.Second))
+		first := lease.Install("vector", "id.secret", "1", Now().Add(10*time.Second))
 		assert.Same(t, first, <-waited)
 		shared := http.Header{"Origin": {"server"}}
 		assert.Equal(t, http.Header{
@@ -66,11 +66,11 @@ func TestProtectedInstallationNeedsALiveGrant(t *testing.T) {
 func TestEndRunsEachCallbackOnce(t *testing.T) {
 	var lease Lease
 	lease.Protect()
-	first := lease.Install("vector", "one", Now().Add(time.Hour))
+	first := lease.Install("vector", "one", "1", Now().Add(time.Hour))
 	var ended, forgotten, late int
 	first.OnEnd(func() { ended++ })
 	first.OnEnd(func() { forgotten++ })()
-	second := lease.Install("vector", "two", Now().Add(time.Hour))
+	second := lease.Install("vector", "two", "1", Now().Add(time.Hour))
 	assert.Equal(t, 1, ended, "a new grant ends the previous one")
 	assert.Zero(t, forgotten)
 	first.OnEnd(func() { late++ })
@@ -102,7 +102,7 @@ func TestADeadlineRunsWhileTheMachineIsSuspended(t *testing.T) {
 		var lease Lease
 		lease.Protect()
 		sent := Now()
-		grant := lease.Install("vector", "id.secret", sent.Add(30*time.Second))
+		grant := lease.Install("vector", "id.secret", "1", sent.Add(30*time.Second))
 		time.Sleep(time.Second)
 		away = 28 * time.Second
 		assert.True(t, grant.Live())
@@ -115,11 +115,11 @@ func TestADeadlineRunsWhileTheMachineIsSuspended(t *testing.T) {
 		assert.True(t, sent.Add(30*time.Second).Passed(), "a reply after the suspension is late too")
 
 		// Where the system does not tell, the wall clock does.
-		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant = lease.Install("vector", "id.secret", "1", Now().Add(30*time.Second))
 		grant.deadline.wall = grant.deadline.wall.Add(-time.Hour)
 		assert.False(t, grant.Live())
 		// A wall clock that was set back gives no more time.
-		grant = lease.Install("vector", "id.secret", Now().Add(30*time.Second))
+		grant = lease.Install("vector", "id.secret", "1", Now().Add(30*time.Second))
 		grant.deadline.wall = grant.deadline.wall.Add(time.Hour)
 		assert.True(t, grant.Live())
 		time.Sleep(30 * time.Second)
@@ -131,4 +131,65 @@ func TestTheSystemTellsHowLongItWasSuspended(t *testing.T) {
 	first := suspended()
 	assert.GreaterOrEqual(t, first, time.Duration(0))
 	assert.InDelta(t, first, suspended(), float64(time.Second))
+}
+
+func TestWorkStartsOnlyUnderItsOwnGrant(t *testing.T) {
+	previous := Agent
+	t.Cleanup(func() { Agent = previous })
+	Agent = &Lease{}
+	require.NoError(t, Begin(t.Context()), "unprotected")
+	grant, err := ForRequest(WithGrant(t.Context(), nil))
+	require.NoError(t, err)
+	assert.Nil(t, grant)
+
+	Agent.Protect()
+	first := Agent.Install("", "first", "1", Now().Add(time.Minute))
+	waiting, running := WithGrant(t.Context(), first), WithGrant(t.Context(), first)
+	require.NoError(t, CheckStart(waiting))
+	require.NoError(t, Begin(running))
+	grant, err = ForRequest(running)
+	require.NoError(t, err)
+	assert.Same(t, first, grant)
+
+	second := Agent.Install("", "second", "1", Now().Add(time.Minute))
+	assert.ErrorIs(t, Begin(waiting), ErrEnded)
+	assert.ErrorIs(t, CheckStart(waiting), ErrEnded, "a refused start is not a start")
+	assert.NoError(t, Begin(running))
+	_, err = ForRequest(waiting)
+	assert.ErrorIs(t, err, ErrEnded)
+	_, err = ForRequest(running)
+	assert.ErrorIs(t, err, errEndedSince)
+	grant, err = ForRequest(t.Context()) // not the work of a command
+	require.NoError(t, err)
+	assert.Same(t, second, grant)
+}
+
+func TestOnStartRunsWhenTheWorkStarts(t *testing.T) {
+	ran := 0
+	start := func() { ran++ }
+	OnStart(t.Context(), start)
+	OnStart(WithGrant(t.Context(), nil), start)
+	assert.Equal(t, 2, ran, "at once without a grant")
+	assert.True(t, HasStarted(t.Context()))
+
+	lease := &Lease{}
+	lease.Protect()
+	grant := lease.Install("", "", "1", Now().Add(time.Minute))
+	ctx := WithGrant(t.Context(), grant)
+	OnStart(ctx, start)
+	Started(Probe(ctx))
+	assert.Equal(t, 2, ran)
+	assert.False(t, HasStarted(ctx))
+	require.NoError(t, Begin(ctx))
+	require.NoError(t, Begin(ctx))
+	assert.Equal(t, 3, ran)
+	assert.True(t, HasStarted(ctx))
+	OnStart(ctx, start)
+	assert.Equal(t, 4, ran, "at once after the start")
+
+	ended := WithGrant(t.Context(), grant)
+	OnStart(ended, start)
+	grant.End()
+	require.ErrorIs(t, Begin(ended), ErrEnded)
+	assert.Equal(t, 4, ran)
 }

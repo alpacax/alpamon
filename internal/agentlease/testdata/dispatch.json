@@ -1,0 +1,285 @@
+{
+  "messages": {
+    "CommandExecute": {
+      "envelope": {
+        "query": "command",
+        "command": {}
+      },
+      "target_member": "command"
+    },
+    "CommandCancel": {
+      "envelope": {
+        "query": "cancel",
+        "command": {}
+      },
+      "target_member": "command"
+    },
+    "SudoApprovalResponse": {
+      "envelope": {
+        "query": "control",
+        "data": {
+          "type": "sudo_approval_response"
+        }
+      },
+      "target_member": "data"
+    },
+    "WorkSessionResume": {
+      "envelope": {
+        "query": "control",
+        "data": {
+          "type": "work_session_resume"
+        }
+      },
+      "target_member": "data"
+    },
+    "WorkSessionPause": {
+      "envelope": {
+        "query": "control",
+        "data": {
+          "type": "work_session_pause"
+        }
+      },
+      "target_member": "data"
+    },
+    "WorkSessionEnd": {
+      "envelope": {
+        "query": "control",
+        "data": {
+          "type": "work_session_end"
+        }
+      },
+      "target_member": "data"
+    },
+    "WorkSessionStopProcesses": {
+      "envelope": {
+        "query": "control",
+        "data": {
+          "type": "work_session_stop_processes"
+        }
+      },
+      "target_member": "data"
+    }
+  },
+  "cases": [
+    {
+      "name": "legacy",
+      "destination": "legacy",
+      "host_generation_present": false,
+      "target_connection_id_present": false,
+      "outcome": "accept",
+      "target_json": "{}"
+    },
+    {
+      "name": "protected_missing_pair",
+      "destination": "protected",
+      "host_generation_present": false,
+      "target_connection_id_present": false,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{}"
+    },
+    {
+      "name": "protected_generation_only",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": false,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\"}"
+    },
+    {
+      "name": "protected_target_only",
+      "destination": "protected",
+      "host_generation_present": false,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "protected",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "accept",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "empty_uuid",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"\"}"
+    },
+    {
+      "name": "protected_pair_to_legacy",
+      "destination": "legacy",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "protobuf_explicit_zero",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"0\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "stale_generation",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"2\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "stale_target",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"b0fbd978-0d96-4fa8-9214-1bd1fa39fdc3\"}"
+    },
+    {
+      "name": "nil_uuid",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"00000000-0000-0000-0000-000000000000\"}"
+    },
+    {
+      "name": "malformed_uuid",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":\"not-a-uuid\"}"
+    },
+    {
+      "name": "numeric_json_generation",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":1,\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "null_generation",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":null,\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "null_target",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"1\",\"target_connection_id\":null}"
+    },
+    {
+      "name": "overflow",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"18446744073709551616\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "noncanonical_decimal",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"01\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "duplicate_generation",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "agent_dispatch_target_invalid",
+      "assignment": {
+        "host_generation": "1",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"2\",\"host_generation\":\"1\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    },
+    {
+      "name": "uint64_max",
+      "destination": "protected",
+      "host_generation_present": true,
+      "target_connection_id_present": true,
+      "outcome": "accept",
+      "assignment": {
+        "host_generation": "18446744073709551615",
+        "target_connection_id": "01234567-89ab-cdef-0123-456789abcdef"
+      },
+      "target_json": "{\"host_generation\":\"18446744073709551615\",\"target_connection_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}"
+    }
+  ]
+}

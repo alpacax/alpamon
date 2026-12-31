@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 )
@@ -61,4 +62,11 @@ type ReorderResult struct {
 	ReorderedCount int    `json:"reordered_count,omitempty"`
 	DeletedRules   int    `json:"deleted_rules,omitempty"`
 	Message        string `json:"message,omitempty"`
+}
+
+// ruleNotFoundError says that DeleteRule had no rule to delete.
+type ruleNotFoundError struct{ ruleID, chainName string }
+
+func (e *ruleNotFoundError) Error() string {
+	return fmt.Sprintf("rule with ID %s not found in chain %s", e.ruleID, e.chainName)
 }

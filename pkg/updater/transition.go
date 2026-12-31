@@ -1,12 +1,14 @@
 package updater
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 )
@@ -49,7 +51,7 @@ const staleMarkerAge = 1 * time.Hour
 // flight, and ErrStateDirInsecure when the directory holding the marker could
 // not be secured. A marker long past its deadline is discarded instead of
 // blocking.
-func CheckNoPending(sm ServiceManager, now time.Time) error {
+func CheckNoPending(ctx context.Context, sm ServiceManager, now time.Time) error {
 	if !stateDirSecureFn() {
 		return ErrStateDirInsecure
 	}
@@ -59,6 +61,9 @@ func CheckNoPending(sm ServiceManager, now time.Time) error {
 	}
 	if now.Before(existing.Deadline.Add(staleMarkerAge)) {
 		return fmt.Errorf("%w (attempt %q to %s)", ErrUpgradePending, existing.AttemptID, existing.ToVersion)
+	}
+	if err := agentlease.Begin(ctx); err != nil {
+		return err
 	}
 	log.Warn().Str("attempt_id", existing.AttemptID).Time("deadline", existing.Deadline).
 		Msg("Discarding an upgrade marker long past its deadline.")
@@ -83,8 +88,8 @@ var stateDirSecureFn = utils.ConfigDirSecured
 //
 // A host with no service manager gets no guard; the new process's own health
 // check is then the only way back.
-func BeginTransition(p *PendingUpgrade, sm ServiceManager, settle, grace time.Duration, now time.Time) (abort func(), err error) {
-	if err := CheckNoPending(sm, now); err != nil {
+func BeginTransition(ctx context.Context, p *PendingUpgrade, sm ServiceManager, settle, grace time.Duration, now time.Time) (abort func(), err error) {
+	if err := CheckNoPending(ctx, sm, now); err != nil {
 		return nil, err
 	}
 

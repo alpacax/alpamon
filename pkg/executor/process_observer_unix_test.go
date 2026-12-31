@@ -97,3 +97,13 @@ func TestExecutor_ProcessObserverPreservesPIDHook(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutor_ProcessObserverIgnoresAFailedLaunch(t *testing.T) {
+	observed, released := false, false
+	ctx := common.WithProcessObserver(t.Context(), func(string, int) { observed = true })
+	ctx = common.WithProcessStartGuard(ctx, func() (func(), error) { return func() { released = true }, nil })
+	_, _, err := NewExecutor().Run(ctx, "/nonexistent/program")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.False(t, observed)
+	assert.True(t, released)
+}

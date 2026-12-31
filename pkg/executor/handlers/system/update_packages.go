@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -21,6 +22,9 @@ var (
 )
 
 func holdFailure(err error) string {
+	if errors.Is(err, agentlease.ErrEnded) {
+		return agentlease.ErrEnded.Error()
+	}
 	path := ". State file: " + updater.PackageHoldPath()
 	if errors.Is(err, updater.ErrPackageHoldBusy) {
 		return "Alpamon skipped because " + updater.ErrPackageHoldBusy.Error() + path
@@ -66,7 +70,7 @@ func (h *SystemHandler) updateWithoutAlpamon(ctx context.Context, cmd string, re
 			}
 			holdErr = errors.Join(errHoldLock, guardErr)
 		}
-		save := updater.SetPackageHold
+		save := recordHold(ctx)
 		if holdErr != nil {
 			save = skipHoldRecord
 		}
@@ -133,7 +137,7 @@ func skipNotice(refusal error) string {
 // empty argument list would upgrade everything, including Alpamon.
 func (h *SystemHandler) upgradeOtherBrewPackages(ctx context.Context, refusal error) (int, string, error) {
 	// RunAsUser combines both streams. Only stdout contains package names.
-	code, out, err := h.Executor.RunAsUser(ctx, "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
+	code, out, err := h.Executor.RunAsUser(agentlease.Probe(ctx), "root", "sh", "-c", "brew outdated --quiet 2>/dev/null")
 	if code != 0 || err != nil {
 		if ctx.Err() != nil {
 			return 1, refusal.Error(), ctx.Err()
@@ -206,7 +210,7 @@ func (h *SystemHandler) holdAbsent(ctx context.Context) bool {
 	if list == nil {
 		return false
 	}
-	current, err := h.runHoldCommand(ctx, list...)
+	current, err := h.runHoldCommand(agentlease.Probe(ctx), list...)
 	id, _ := alpamonHold(current)
 	return err == nil && id == ""
 }
@@ -218,7 +222,7 @@ func (h *SystemHandler) releaseInterruptedHold(ctx context.Context) error {
 		if !h.holdAbsent(ctx) {
 			return errors.Join(errHoldState, err)
 		}
-		if err := updater.SetPackageHold(updater.NoPackageHold); err != nil {
+		if err := recordHold(ctx)(updater.NoPackageHold); err != nil {
 			return errors.Join(errHoldWrite, err)
 		}
 		return nil
@@ -230,10 +234,20 @@ func (h *SystemHandler) releaseInterruptedHold(ctx context.Context) error {
 	if list == nil {
 		return errors.New("unsupported package manager")
 	}
-	return h.releasePackageHold(ctx, list, release, state, updater.SetPackageHold)
+	return h.releasePackageHold(ctx, list, release, state, recordHold(ctx))
 }
 
 type holdRecorder func(updater.PackageHoldState) error
+
+// recordHold saves the state for the command of ctx, which starts it.
+func recordHold(ctx context.Context) holdRecorder {
+	return func(state updater.PackageHoldState) error {
+		if err := agentlease.Begin(ctx); err != nil {
+			return err
+		}
+		return updater.SetPackageHold(state)
+	}
+}
 
 func skipHoldRecord(updater.PackageHoldState) error { return nil }
 
@@ -243,15 +257,15 @@ func (h *SystemHandler) holdAlpamon(ctx context.Context, save holdRecorder) (fun
 		return nil, errors.New("unsupported package manager")
 	}
 	if utils.PackageManager == utils.PkgBrew {
-		installed, err := h.runHoldCommand(ctx, "brew", "list", "--formula", "-1")
+		installed, err := h.runHoldCommand(agentlease.Probe(ctx), "brew", "list", "--formula", "-1")
 		if err != nil || !listsAlpamon(installed) {
 			return nil, err
 		}
 	}
-	before, err := h.runHoldCommand(ctx, list...)
+	before, err := h.runHoldCommand(agentlease.Probe(ctx), list...)
 	if err != nil && ctx.Err() == nil {
 		// Recheck ownership before taking a hold we intend to release.
-		before, err = h.runHoldCommand(ctx, list...)
+		before, err = h.runHoldCommand(agentlease.Probe(ctx), list...)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -278,7 +292,7 @@ func (h *SystemHandler) holdAlpamon(ctx context.Context, save holdRecorder) (fun
 			return nil, err
 		}
 		clearErr := save(updater.NoPackageHold)
-		if current, queryErr := h.runHoldCommand(ctx, list...); queryErr == nil {
+		if current, queryErr := h.runHoldCommand(agentlease.Probe(ctx), list...); queryErr == nil {
 			if id, _ := alpamonHold(current); id != "" {
 				return nil, errHoldUnconfirmed
 			}
@@ -300,7 +314,7 @@ func (h *SystemHandler) holdAlpamon(ctx context.Context, save holdRecorder) (fun
 }
 
 func (h *SystemHandler) releasePackageHold(ctx context.Context, list, release []string, state updater.PackageHoldState, save holdRecorder) error {
-	current, err := h.runHoldCommand(ctx, list...)
+	current, err := h.runHoldCommand(agentlease.Probe(ctx), list...)
 	if err != nil {
 		return err
 	}

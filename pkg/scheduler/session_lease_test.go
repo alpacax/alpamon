@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,7 +70,7 @@ func TestSessionCarriesTheLeaseOnlyToTheServer(t *testing.T) {
 				assert.False(t, strings.HasPrefix(field, "Alpacon-"), "an unprotected agent sent %s", field)
 			}
 
-			useLease(t, true).Install("vector", "id.secret", agentlease.Now().Add(time.Minute))
+			useLease(t, true).Install("vector", "id.secret", "1", agentlease.Now().Add(time.Minute))
 			require.NoError(t, send())
 			protected := <-hits
 			if name == "get" || name == "post" || name == "upload" {
@@ -80,6 +81,25 @@ func TestSessionCarriesTheLeaseOnlyToTheServer(t *testing.T) {
 			assert.Equal(t, released, protected, "nothing else may differ")
 		})
 	}
+}
+
+func TestAnUploadUsesTheLeaseOfItsCommand(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	t.Cleanup(server.Close)
+	previous := config.GlobalSettings
+	t.Cleanup(func() { config.GlobalSettings = previous })
+	config.GlobalSettings = config.Settings{ServerURL: server.URL, ID: "agent-id", Key: "agent-key"}
+	session, lease := InitSession(), useLease(t, true)
+	ctx := agentlease.WithGrant(t.Context(), lease.Install("", "first", "1", agentlease.Now().Add(time.Minute)))
+	upload := func() error {
+		_, _, err := session.MultipartRequest(ctx, "/here", strings.NewReader("x"), "text/plain", 1)
+		return err
+	}
+	require.NoError(t, upload())
+	lease.Install("", "second", "1", agentlease.Now().Add(time.Minute))
+	require.Error(t, upload())
+	assert.EqualValues(t, 1, hits.Load())
 }
 
 func TestReporterKeepsItsRetriesWhileThereIsNoGrant(t *testing.T) {
@@ -100,7 +120,7 @@ func TestReporterKeepsItsRetriesWhileThereIsNoGrant(t *testing.T) {
 		t.Fatal("the report did not wait for a grant")
 	case <-time.After(100 * time.Millisecond):
 	}
-	lease.Install("", "", agentlease.Now().Add(time.Minute))
+	lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
 	<-done
 	assert.EqualValues(t, 1, *hits)
 	assert.Zero(t, queueSize())

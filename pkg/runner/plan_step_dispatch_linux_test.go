@@ -546,7 +546,10 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 						registry.mu.Unlock()
 						close(dispatcher.resume)
 						wc.handlePlanStep(payload)
-						require.NoError(t, workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }))
+						// The one place in the queue is taken until a worker picks up the delivery above.
+						require.Eventually(t, func() bool {
+							return workers.Submit(ctx, func() error { scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{}); return nil }) == nil
+						}, 5*time.Second, time.Millisecond)
 						select {
 						case <-reportsDrained:
 						case <-time.After(5 * time.Second):
@@ -630,4 +633,60 @@ func signedPlanStepPayload(t *testing.T, grant signing.PlanStepGrant, private ed
 	})
 	require.NoError(t, err)
 	return payload
+}
+
+func TestAPlanStepStartsOnlyWhileItsConnectionIsCurrent(t *testing.T) {
+	previous := planStepCanSetIdentity
+	planStepCanSetIdentity = func() bool { return true }
+	t.Cleanup(func() { planStepCanSetIdentity = previous })
+	lease := useLease(t, true)
+	for name, tc := range map[string]struct {
+		end, taken bool
+		want       string
+	}{
+		"current":                             {want: "started"},
+		"ended during the ACK":                {end: true},
+		"command ID that was accepted before": {taken: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			grant := admitted(lease, connectionA, "1")
+			store, _ := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonce.sqlite3"), 0)
+			journal := &memJournal{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				assert.True(t, journal.has("step"), "it is recorded before the ACK")
+				assert.False(t, tc.taken, "a repeat gets no ACK")
+				if tc.end {
+					grant.End()
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			if tc.taken {
+				journal.commands = map[string]string{"step": connectionB}
+			}
+			got := ""
+			client := newBoundClient(t, grant, journal, nil)
+			now := time.Now().Unix()
+			command := governedCommand(0)
+			command.ID = "step"
+			step := NewCommandRunner(client.WebsocketClient, &scheduler.Session{BaseURL: server.URL, Client: server.Client()},
+				command, protocol.CommandData{}, funcDispatcher(func(context.Context) error { got = "started"; return nil }))
+			step.grant = grant
+			step.planStep = &planStepAdmission{
+				store: store, resolveIdentity: func(string, string) (*syscall.SysProcAttr, error) { return &syscall.SysProcAttr{}, nil },
+				claim:   planstep.Claim{Enrollment: "e1", Nonce: make([]byte, 16), CommandID: "step", IssuedAt: now, ExpiresAt: now + 300, SessionExpiresAt: now + 600},
+				journal: func() (bool, error) { return client.journalCommand(grant, "step") },
+			}
+			state := &fakeControlServer{}
+			state.set(workSessionActive, 0)
+			step.workSessions = newTestRegistry(state)
+			require.NoError(t, step.Run(t.Context()))
+			assert.Equal(t, tc.want, got)
+			if tc.taken {
+				assert.NotContains(t, client.sent(), "/api/events/commands/step/fin/", "the first delivery reports the result")
+			} else {
+				assert.True(t, journal.has("step"))
+			}
+		})
+	}
 }

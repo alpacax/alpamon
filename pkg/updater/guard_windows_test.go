@@ -1,10 +1,13 @@
 package updater
 
 import (
+	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -152,7 +155,7 @@ func TestEnsureRecoveryRestart(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := tt.fake
-			err := ensureRecoveryRestart(&f)
+			err := ensureRecoveryRestart(t.Context(), &f)
 			require.Equal(t, tt.wantErr, err != nil, "ensureRecoveryRestart() error = %v", err)
 			assert.Equal(t, tt.wantSet, f.setCalled, "SetRecoveryActions called")
 			if !tt.wantSet {
@@ -164,4 +167,50 @@ func TestEnsureRecoveryRestart(t *testing.T) {
 			assert.Equal(t, uint32(svcdef.RecoveryResetSeconds), f.setReset, "SetRecoveryActions reset")
 		})
 	}
+}
+
+func TestAnEndedConnectionLeavesTheRecoveryActionsAndTheOldBinary(t *testing.T) {
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	old := exe + ".old"
+	t.Cleanup(func() { _ = os.Remove(old) })
+	for _, ended := range []bool{true, false} {
+		require.NoError(t, os.WriteFile(old, nil, 0o600))
+		lease := &agentlease.Lease{}
+		lease.Protect()
+		command := func() (context.Context, *agentlease.Grant) {
+			grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+			ctx := agentlease.WithGrant(t.Context(), grant)
+			if ended {
+				grant.End()
+			}
+			return ctx, grant
+		}
+
+		f := &fakeRecovery{queries: [][]mgr.RecoveryAction{{{Type: mgr.NoAction}}, restartDefaults}}
+		ctx, grant := command()
+		err := ensureRecoveryRestart(ctx, f)
+		assert.Equal(t, ended, errors.Is(err, agentlease.ErrEnded))
+		assert.Equal(t, !ended, f.setCalled)
+		grant.End()
+		assert.Equal(t, ended, agentlease.CheckStart(ctx) != nil, "a repair starts the command")
+
+		ctx, grant = command()
+		err = cleanupStaleOld(ctx)
+		assert.Equal(t, ended, errors.Is(err, agentlease.ErrEnded))
+		_, statErr := os.Stat(old)
+		assert.Equal(t, ended, statErr == nil)
+		grant.End()
+		assert.Equal(t, ended, agentlease.CheckStart(ctx) != nil, "a removal starts the command")
+	}
+
+	// Without a change the command has not started.
+	lease := &agentlease.Lease{}
+	lease.Protect()
+	grant := lease.Install("", "", "1", agentlease.Now().Add(time.Minute))
+	ctx := agentlease.WithGrant(t.Context(), grant)
+	require.NoError(t, ensureRecoveryRestart(ctx, &fakeRecovery{queries: [][]mgr.RecoveryAction{restartDefaults}}))
+	require.NoError(t, cleanupStaleOld(ctx))
+	grant.End()
+	assert.ErrorIs(t, agentlease.CheckStart(ctx), agentlease.ErrEnded)
 }

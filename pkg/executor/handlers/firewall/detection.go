@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -90,7 +91,11 @@ func (d *FirewallDetector) Detect(ctx context.Context) *DetectionResult {
 	result.IptablesAvailable = result.Backend == BackendIptables
 	result.Disabled = result.Backend == BackendNone
 
-	d.result = result
+	// Every check was refused if the command may no longer start, so there is
+	// nothing to remember for the next one.
+	if agentlease.CheckStart(ctx) == nil {
+		d.result = result
+	}
 	return result
 }
 
@@ -134,7 +139,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 
 	if systemdAvailable {
 		// Check ufw via systemctl (most reliable)
-		exitCode, output, _ := d.executor.RunWithTimeout(ctx, 5*time.Second, "systemctl", "is-active", "ufw")
+		exitCode, output, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "systemctl", "is-active", "ufw")
 		if exitCode == 0 && strings.TrimSpace(output) == "active" {
 			log.Info().Msg("Detected active ufw firewall - Alpacon firewall management will be disabled")
 			return HighLevelUFW
@@ -142,7 +147,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 	}
 
 	// Check ufw via direct command
-	exitCode, output, _ := d.executor.RunWithTimeout(ctx, 5*time.Second, "ufw", "status")
+	exitCode, output, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "ufw", "status")
 	if exitCode == 0 && strings.Contains(strings.ToLower(output), "status: active") {
 		log.Info().Msg("Detected active ufw firewall - Alpacon firewall management will be disabled")
 		return HighLevelUFW
@@ -150,7 +155,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 
 	if systemdAvailable {
 		// Check firewalld via systemctl
-		exitCode, output, _ := d.executor.RunWithTimeout(ctx, 5*time.Second, "systemctl", "is-active", "firewalld")
+		exitCode, output, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "systemctl", "is-active", "firewalld")
 		if exitCode == 0 && strings.TrimSpace(output) == "active" {
 			log.Info().Msg("Detected active firewalld - Alpacon firewall management will be disabled")
 			return HighLevelFirewalld
@@ -158,7 +163,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 	}
 
 	// Check firewalld via firewall-cmd
-	exitCode, output, _ = d.executor.RunWithTimeout(ctx, 5*time.Second, "firewall-cmd", "--state")
+	exitCode, output, _ = d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "firewall-cmd", "--state")
 	if exitCode == 0 && strings.Contains(strings.ToLower(output), "running") {
 		log.Info().Msg("Detected active firewalld - Alpacon firewall management will be disabled")
 		return HighLevelFirewalld
@@ -166,7 +171,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 
 	if systemdAvailable {
 		// SuSEfirewall2 has no query command of its own; the unit is the only signal.
-		exitCode, output, _ := d.executor.RunWithTimeout(ctx, 5*time.Second, "systemctl", "is-active", "SuSEfirewall2")
+		exitCode, output, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "systemctl", "is-active", "SuSEfirewall2")
 		if exitCode == 0 && strings.TrimSpace(output) == "active" {
 			log.Info().Msg("Detected active SuSEfirewall2 - Alpacon firewall management will be disabled")
 			return HighLevelSuSEfirewall2
@@ -180,7 +185,7 @@ func (d *FirewallDetector) detectHighLevelFirewall(ctx context.Context) HighLeve
 // detectBackend detects which firewall backend to use based on existing rules
 func (d *FirewallDetector) detectBackend(ctx context.Context) BackendType {
 	// Try iptables-save to check for existing iptables rules
-	exitCode, output, _ := d.executor.RunWithTimeout(ctx, 10*time.Second, "iptables-save")
+	exitCode, output, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 10*time.Second, "iptables-save")
 
 	if exitCode == 0 {
 		// Count actual rules (lines starting with -A or -I)
@@ -198,7 +203,7 @@ func (d *FirewallDetector) detectBackend(ctx context.Context) BackendType {
 		}
 
 		// iptables-save succeeded but no rules - check if nft is available
-		exitCode, _, _ := d.executor.RunWithTimeout(ctx, 5*time.Second, "which", "nft")
+		exitCode, _, _ := d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "which", "nft")
 		if exitCode == 0 {
 			log.Debug().Msg("No iptables rules, nft available")
 			return BackendNftables
@@ -210,7 +215,7 @@ func (d *FirewallDetector) detectBackend(ctx context.Context) BackendType {
 	}
 
 	// iptables-save failed, try fallback with iptables -S
-	exitCode, output, _ = d.executor.RunWithTimeout(ctx, 10*time.Second, "iptables", "-S")
+	exitCode, output, _ = d.executor.RunWithTimeout(agentlease.Probe(ctx), 10*time.Second, "iptables", "-S")
 	if exitCode == 0 {
 		// Check for rules (iptables -S output starts with -P, -A, -I, etc)
 		for line := range strings.SplitSeq(output, "\n") {
@@ -223,7 +228,7 @@ func (d *FirewallDetector) detectBackend(ctx context.Context) BackendType {
 	}
 
 	// No iptables rules found, check if nft is available
-	exitCode, _, _ = d.executor.RunWithTimeout(ctx, 5*time.Second, "which", "nft")
+	exitCode, _, _ = d.executor.RunWithTimeout(agentlease.Probe(ctx), 5*time.Second, "which", "nft")
 	if exitCode == 0 {
 		log.Debug().Msg("No iptables rules, using nftables")
 		return BackendNftables

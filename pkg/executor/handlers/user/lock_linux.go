@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/internal/agentlease"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
@@ -116,7 +117,10 @@ func (l *linuxAccountLocker) change(ctx context.Context, cmd string, args *commo
 		l.toolsResolved = true
 	}
 
-	states, stateErr := l.store.load()
+	if err := agentlease.CheckStart(ctx); err != nil {
+		return "", err
+	}
+	states, stateErr := l.store.load() // may move a damaged file aside
 	if stateErr != nil && cmd == common.UnlockUser.String() {
 		return "", fmt.Errorf("lock_state_failed: %w", stateErr)
 	}
@@ -181,6 +185,8 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 	}
 	if stateErr != nil {
 		errs = append(errs, fmt.Errorf("lock_state_failed: %w", stateErr))
+	} else if err := agentlease.Begin(ctx); err != nil {
+		return "", err
 	}
 	// Preserve restore data when possible, but bookkeeping cannot prevent containment.
 	save()
@@ -191,6 +197,10 @@ func (l *linuxAccountLocker) lock(ctx context.Context, name string, uid uint64, 
 				return "", errors.Join(append(errs, identityErr)...)
 			}
 		}
+	}
+	// Without a state to save, the connection may have ended before usermod started.
+	if err := agentlease.Begin(ctx); err != nil {
+		return "", errors.Join(append(errs, err)...)
 	}
 	if err := l.files.marker(name, true); err != nil {
 		errs = append(errs, fmt.Errorf("lock_marker_failed: %w", err))
@@ -295,6 +305,9 @@ func (l *linuxAccountLocker) unlock(ctx context.Context, name string, states map
 			return "", err
 		}
 	}
+	if err := agentlease.Begin(ctx); err != nil {
+		return "", err
+	}
 	removed, left, cleanupErr := l.cleanup(name, states, state)
 	var triggersLeft []string
 	if l.systemctl != "" {
@@ -361,6 +374,11 @@ func (l *linuxAccountLocker) run(ctx context.Context, path string, args ...strin
 	return output, nil
 }
 
+// probe runs a program that only reads.
+func (l *linuxAccountLocker) probe(ctx context.Context, path string, args ...string) (string, error) {
+	return l.run(agentlease.Probe(ctx), path, args...)
+}
+
 func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string, uid uint64) error {
 	if err := l.verifyUID(name, uid); err != nil {
 		return err
@@ -371,7 +389,7 @@ func (l *linuxAccountLocker) terminateSessions(ctx context.Context, name string,
 	}
 	// logind forgets a user after its final session and linger are removed.
 	// Verify absence rather than matching localized error messages.
-	output, err := l.run(ctx, l.loginctl, "list-users", "--no-legend", "--no-pager")
+	output, err := l.probe(ctx, l.loginctl, "list-users", "--no-legend", "--no-pager")
 	if err != nil {
 		return errors.Join(terminateErr, err)
 	}
