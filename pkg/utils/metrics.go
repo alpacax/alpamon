@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ var (
 	mmcDiskPattern           = regexp.MustCompile(`^(mmcblk\d+)(p\d+)?$`)
 	lvmDiskPattern           = regexp.MustCompile(`^(dm-\d+)$`)
 	macDiskPattern           = regexp.MustCompile(`^(disk\d+)(s\d+)*$`)
+	mdDiskPattern            = regexp.MustCompile(`^(md(?:_d)?\d+)(p\d+)?$`)
 	numberedDiskPattern      = regexp.MustCompile(`^([a-z]+\d+)p\d+$`)
 )
 
@@ -130,13 +132,22 @@ func IsVirtualDisk(name string) bool {
 	return virtaulDiskPattern.MatchString(name)
 }
 
+var evalSymlinks = filepath.EvalSymlinks // swapped by tests for a fixed set of links
+
 // ParseDiskName returns the disk name for a partition's device, by the rules of GetDiskBaseName.
 // A device that is not directly under /dev yields only its leading letters, if it has any.
 func ParseDiskName(device string) string {
+	if strings.HasPrefix(device, "/dev/md/") { // a link to the array's numbered device
+		target, err := evalSymlinks(device)
+		if err != nil {
+			return strings.TrimPrefix(device, "/dev/") // names no disk, so not a wrong one
+		}
+		device = target
+	}
 	name, inDev := strings.CutPrefix(device, "/dev/")
 	if inDev && !strings.Contains(name, "/") {
 		if m := numberedDiskPattern.FindStringSubmatch(name); m != nil {
-			name = m[1] // md0p1 is on md0, which GetDiskBaseName alone does not see
+			name = m[1] // nbd0p1 is on nbd0, which GetDiskBaseName alone does not see
 		}
 		return GetDiskBaseName(name)
 	}
@@ -156,7 +167,13 @@ func ParseDiskName(device string) string {
 	return device
 }
 
+// GetDiskBaseName returns the name of the disk that a device is, or is a partition of.
+// A software RAID array keeps its number, because the number tells arrays apart.
 func GetDiskBaseName(name string) string {
+	if m := mdDiskPattern.FindStringSubmatch(name); m != nil {
+		return m[1]
+	}
+
 	switch {
 	case strings.HasPrefix(name, "nvme"):
 		if m := nvmeDiskPattern.FindStringSubmatch(name); len(m) >= 2 {
