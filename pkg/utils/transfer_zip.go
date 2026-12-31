@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
@@ -229,7 +230,7 @@ func (x *transferExtraction) preflight(ctx context.Context, r *zip.Reader, root 
 		}
 		dir = filepath.Dir(dir)
 	}
-	free, err := availableZipSpace(dir)
+	free, err := transferio.AvailableSpace(dir)
 	if err != nil {
 		return fmt.Errorf("check free space for ZIP extraction: %w", err)
 	}

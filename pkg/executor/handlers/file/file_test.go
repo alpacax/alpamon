@@ -567,7 +567,7 @@ func TestFileHandler_UploadValidatesGroup(t *testing.T) {
 			}
 			missing := filepath.Join(testutil.CanonicalTempDir(t), "missing-file")
 			args := &common.CommandArgs{Username: "member", Groupname: tt.groupname, Paths: []string{missing}}
-			code, output := h.handleUpload(context.Background(), args)
+			code, output, _ := h.handleUpload(context.Background(), args)
 			assert.Equal(t, 1, code)
 			if tt.wantError == "" {
 				assert.Contains(t, output, missing, "an accepted group must reach the file read")

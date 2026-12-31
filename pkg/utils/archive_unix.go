@@ -59,11 +59,3 @@ func defaultExtractionMode(ctx context.Context) (os.FileMode, error) {
 	mask, err := strconv.ParseUint(strings.TrimSpace(string(output)), 8, 32)
 	return 0755 &^ os.FileMode(mask), err
 }
-
-func availableZipSpace(dir string) (uint64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(dir, &stat); err != nil {
-		return 0, err
-	}
-	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
-}

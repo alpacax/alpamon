@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/retry"
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/executor/handlers/common"
@@ -87,7 +89,12 @@ func (h *FileHandler) Execute(ctx context.Context, cmd string, args *common.Comm
 }
 
 func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.CommandArgs) (int, string, error) {
-	ctx, cancel := common.WithHandlerTimeout(ctx, common.FileTimeout)
+	var cancel context.CancelFunc
+	if args.MayUseParts(cmd) {
+		ctx, cancel = withTransferLimit(ctx, commandLimit(cmd, args))
+	} else {
+		ctx, cancel = common.WithHandlerTimeout(ctx, common.FileTimeout)
+	}
 	defer cancel()
 
 	if cmd == common.Upload.String() || cmd == common.Download.String() {
@@ -99,11 +106,12 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 	var code int
 	var message string
 	var err error
+	var report *partsReport
 
 	switch cmd {
 	case common.Upload.String():
-		code, message = h.handleUpload(ctx, args)
-		h.statFileTransfer(ctx, code, download, message, args)
+		code, message, report = h.handleUpload(ctx, args)
+		h.statFileTransfer(ctx, code, download, message, args, report)
 	case common.Download.String():
 		code, message, err = h.handleDownload(ctx, args)
 	case common.Rm.String():
@@ -112,13 +120,26 @@ func (h *FileHandler) execute(ctx context.Context, cmd string, args *common.Comm
 		return 1, "", fmt.Errorf("unknown file command: %s", cmd)
 	}
 
-	if context.Cause(ctx) == errFileIdle {
-		return common.TimeoutError(fileIdleTimeout)
+	return commandOutcome(ctx, code, message, err)
+}
+
+// commandOutcome replaces the result of a command that ran out of time.
+func commandOutcome(ctx context.Context, code int, message string, err error) (int, string, error) {
+	if err == nil && finished(ctx, code) {
+		return code, message, nil
 	}
-	if common.IsTimeout(ctx) {
-		return common.TimeoutError(common.FileTimeout)
+	var limit time.Duration
+	if cause := context.Cause(ctx); cause == errFileIdle {
+		limit = fileIdleTimeout
+	} else if ran, ok := errors.AsType[transferLimitError](cause); ok {
+		limit = ran.elapsed
+	} else if common.IsTimeout(ctx) {
+		limit = common.FileTimeout
+	} else {
+		return code, message, err
 	}
-	return code, message, err
+	code, banner, err := common.TimeoutError(limit)
+	return code, timeoutMessage(banner, message), err
 }
 
 // Validate checks if the arguments are valid for the command
@@ -155,7 +176,7 @@ func (h *FileHandler) Validate(cmd string, args *common.CommandArgs) error {
 }
 
 // handleUpload handles the upload command
-func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs) (int, string) {
+func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs) (int, string, *partsReport) {
 	log.Debug().
 		Str("username", args.Username).
 		Str("groupname", args.Groupname).
@@ -163,25 +184,25 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 		Msg("Uploading files")
 
 	if len(args.Paths) == 0 {
-		return 1, "No paths provided"
+		return 1, "No paths provided", nil
 	}
 
 	sysProcAttr, homeDirectory, err := h.demoteWithHomeDir(args.Username, args.Groupname, true, args.HomeDirectory)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to demote user.")
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 
 	paths, bulk, recursive, err := h.parsePaths(ctx, homeDirectory, args.Paths, sysProcAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to parse paths")
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 
-	name, cleanupPath, skipped, err := h.makeArchive(ctx, paths, bulk, recursive, sysProcAttr)
+	name, cleanupPath, skipped, err := h.makeArchive(ctx, paths, bulk, recursive, sysProcAttr, archiveSpaceCheck(args))
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to create archive")
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 
 	if cleanupPath != "" {
@@ -201,7 +222,18 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 	src, size, err := readFileAs(ctx, name, readAttr)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to read file for upload.")
-		return 1, err.Error()
+		return 1, err.Error(), nil
+	}
+
+	if args.InParts && size >= partsThreshold(args) {
+		report, err := h.uploadInParts(ctx, args, src, size, func() (int64, error) {
+			return fileSizeAs(ctx, name, readAttr)
+		})
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to upload file in parts")
+			return 1, err.Error(), nil
+		}
+		return 0, uploadSummary(len(paths), skipped), report
 	}
 
 	// fileUpload owns src.Close() so a non-zero exit from the demoted-cat
@@ -209,14 +241,14 @@ func (h *FileHandler) handleUpload(ctx context.Context, args *common.CommandArgs
 	statusCode, err := h.fileUpload(ctx, args, src, size, filepath.Base(name), recursive)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to upload file")
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 
 	if statusCode == http.StatusOK {
-		return 0, uploadSummary(len(paths), skipped)
+		return 0, uploadSummary(len(paths), skipped), nil
 	}
 
-	return 1, "You do not have permission to read on the directory. or directory does not exist"
+	return 1, "You do not have permission to read on the directory. or directory does not exist", nil
 }
 
 // handleDownload handles the download command
@@ -236,11 +268,12 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 		sysProcAttr, _, err := h.demoteWithHomeDir(args.Username, args.Groupname, true, args.HomeDirectory)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to demote user.")
-			h.statFileTransfer(ctx, 1, upload, err.Error(), args)
+			h.statFileTransfer(ctx, 1, upload, err.Error(), args, nil)
 			return 1, err.Error(), nil
 		}
-		code, message = h.fileDownload(ctx, args, sysProcAttr)
-		h.statFileTransfer(ctx, code, upload, message, args)
+		var report *partsReport
+		code, message, report = h.fileDownload(ctx, args, sysProcAttr)
+		h.statFileTransfer(ctx, code, upload, message, args, report)
 	} else {
 		// Each file entry may target a different user/group, so demote
 		// per file to get the correct sysProcAttr and home directory
@@ -260,17 +293,20 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 				AllowUnzip:     file.AllowUnzip,
 				URL:            file.URL,
 				HomeDirectory:  args.HomeDirectory,
+				CommandID:      args.CommandID,
+				Multipart:      file.Multipart,
 			}
 			sysProcAttr, _, err := h.demoteWithHomeDir(cmdArgs.Username, cmdArgs.Groupname, true, cmdArgs.HomeDirectory)
 			if err != nil {
 				log.Error().Err(err).Str("username", cmdArgs.Username).Msg("Failed to demote user.")
 				code = 1
 				message = err.Error()
-				h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+				h.statFileTransfer(ctx, code, upload, message, cmdArgs, nil)
 				continue
 			}
-			code, message = h.fileDownload(ctx, cmdArgs, sysProcAttr)
-			h.statFileTransfer(ctx, code, upload, message, cmdArgs)
+			var report *partsReport
+			code, message, report = h.fileDownload(ctx, cmdArgs, sysProcAttr)
+			h.statFileTransfer(ctx, code, upload, message, cmdArgs, report)
 		}
 	}
 
@@ -282,50 +318,59 @@ func (h *FileHandler) handleDownload(ctx context.Context, args *common.CommandAr
 }
 
 // fileDownload handles single file download
-func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs, sysProcAttr *syscall.SysProcAttr) (int, string) {
+func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs, sysProcAttr *syscall.SysProcAttr) (int, string, *partsReport) {
 	if err := ctx.Err(); err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 	native, err := utils.TransferPath(args.Path, false)
 	if err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
-	src, err := h.getFileData(ctx, args)
-	if err != nil {
-		return 1, err.Error()
+	var src io.ReadCloser
+	var parts *partsDownload
+	var size int64 // known only for a file stored in parts
+	if args.InParts {
+		if err := checkStoredParts(args); err != nil {
+			return 1, err.Error(), nil
+		}
+		parts = h.newPartsDownload(ctx, args)
+		src, size = parts, args.DeclaredSize
+	} else if src, err = h.getFileData(ctx, args); err != nil {
+		return 1, err.Error(), nil
 	}
 	defer func() { _ = src.Close() }()
 
 	// Paths arrive in wire format from the web client.
 	downloadPath, err := utils.SanitizePath(native)
 	if err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 	args.Path = downloadPath
 
 	if err := validateTransferDestination(args.Path, sysProcAttr); err != nil {
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 	if !args.AllowOverwrite {
 		exists, err := fileExistsAs(ctx, args.Path, sysProcAttr)
 		if err != nil {
-			return 1, err.Error()
+			return 1, err.Error(), nil
 		}
 		if exists {
-			return 1, fmt.Sprintf("%s already exists.", args.Path)
+			return 1, fmt.Sprintf("%s already exists.", args.Path), nil
 		}
 	}
 
 	// Write file, preserving privilege demotion on Unix when available.
-	if err := writeFileAs(ctx, args.Path, src, sysProcAttr, args.AllowOverwrite); err != nil {
+	if err := writeSizedFileAs(ctx, args.Path, src, sysProcAttr, args.AllowOverwrite, size); err != nil {
 		if !args.AllowOverwrite && errors.Is(err, os.ErrExist) {
-			return 1, fmt.Sprintf("%s already exists.", args.Path)
+			return 1, fmt.Sprintf("%s already exists.", args.Path), nil
 		}
 		log.Error().Err(err).Msg("Failed to write file.")
-		if os.IsPermission(err) || errors.Is(err, syscall.EACCES) {
-			return 1, "You do not have permission to write to the directory, or directory does not exist"
+		damaged := strings.Contains(err.Error(), transferio.DamageWarning)
+		if !damaged && (os.IsPermission(err) || errors.Is(err, syscall.EACCES)) {
+			return 1, "You do not have permission to write to the directory, or directory does not exist", nil
 		}
-		return 1, err.Error()
+		return 1, err.Error(), nil
 	}
 
 	if args.AllowUnzip {
@@ -335,11 +380,15 @@ func (h *FileHandler) fileDownload(ctx context.Context, args *common.CommandArgs
 		// user's to swap, so that decision belongs to the worker too.
 		if err := extractZipAs(ctx, args.Path, filepath.Dir(args.Path), sysProcAttr, args.AllowOverwrite); err != nil {
 			log.Error().Err(err).Msg("Failed to unzip file.")
-			return 1, err.Error()
+			return 1, err.Error(), nil
 		}
 	}
 
-	return 0, fmt.Sprintf("Successfully downloaded %s.", args.Path)
+	var report *partsReport
+	if parts != nil {
+		report = parts.digest.report()
+	}
+	return 0, fmt.Sprintf("Successfully downloaded %s.", args.Path), report
 }
 
 // stagePrefix is the fixed, non-user-controlled directory-plus-name prefix of
@@ -512,7 +561,10 @@ const archiveNamePrefix = "alpamon-webftp-"
 // sysProcAttr is the requesting user's demotion descriptor. createArchiveAs
 // applies it, so the walk and every open below run as that user rather than
 // as the agent's root.
-func (h *FileHandler) makeArchive(ctx context.Context, paths []string, bulk, recursive bool, sysProcAttr *syscall.SysProcAttr) (string, string, utils.SkippedReport, error) {
+//
+// With checkSpaceFrom above zero, sources that add up to that many bytes or
+// more must fit in the temp directory before the archive is started.
+func (h *FileHandler) makeArchive(ctx context.Context, paths []string, bulk, recursive bool, sysProcAttr *syscall.SysProcAttr, checkSpaceFrom int64) (string, string, utils.SkippedReport, error) {
 	path := paths[0]
 
 	if !bulk && !recursive {
@@ -524,7 +576,7 @@ func (h *FileHandler) makeArchive(ctx context.Context, paths []string, bulk, rec
 	// names the owner and makes a future sweep of stale archives possible.
 	archiveName := filepath.Join(os.TempDir(), archiveNamePrefix+uuid.New().String()+".zip")
 
-	skipped, err := createArchiveAs(ctx, archiveName, paths, recursive || bulk, sysProcAttr)
+	skipped, err := createArchiveAs(ctx, archiveName, paths, recursive || bulk, sysProcAttr, checkSpaceFrom)
 	if err != nil {
 		_ = os.Remove(archiveName)
 		return "", "", utils.SkippedReport{}, err
@@ -595,10 +647,36 @@ func (h *FileHandler) getFileData(ctx context.Context, args *common.CommandArgs)
 }
 
 // fetchFromURL returns the response body. Caller must Close to release the connection.
+func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.ReadCloser, error) {
+	resp, err := h.requestContent(ctx, contentURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode/100 != 2 {
+		_ = resp.Body.Close()
+		return nil, errors.New("downloading content failed")
+	}
+
+	// Apply size cap only when configured (0 = unlimited).
+	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 {
+		if resp.ContentLength > limit {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("download too large: %d bytes (max %d)", resp.ContentLength, limit)
+		}
+		// limitedReadCloser catches servers that lie in Content-Length or use chunked encoding.
+		return &limitedReadCloser{r: io.LimitReader(resp.Body, limit+1), rc: resp.Body, limit: limit}, nil
+	}
+
+	return resp.Body, nil
+}
+
+// requestContent gets contentURL with the given extra headers and returns the
+// response whatever its status. Caller must close its body.
 // A path-only contentURL resolves to the configured server. The agent's key is
 // attached only when the URL points at the configured server; any other host,
 // such as object storage, is fetched without it.
-func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.ReadCloser, error) {
+func (h *FileHandler) requestContent(ctx context.Context, contentURL string, header http.Header) (*http.Response, error) {
 	parsedServerURL, err := url.Parse(config.GlobalSettings.ServerURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse url: %w", err)
@@ -606,7 +684,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 
 	parsedRequestURL, err := utils.ResolveServerURL(contentURL, parsedServerURL, parsedServerURL.Scheme)
 	if err != nil {
-		return nil, fmt.Errorf("invalid file URL: %w", err)
+		return nil, retry.Permanent(fmt.Errorf("invalid file URL: %w", err))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedRequestURL.String(), nil)
@@ -625,6 +703,7 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 		req.Header.Set("Authorization", fmt.Sprintf(`id="%s", key="%s"`,
 			config.GlobalSettings.ID, config.GlobalSettings.Key))
 	}
+	maps.Copy(req.Header, header)
 
 	// lgtm[go/request-forgery]: Intentional - Admin-specified URL for file content
 	client := fileHTTPClient()
@@ -637,35 +716,25 @@ func (h *FileHandler) fetchFromURL(ctx context.Context, contentURL string) (io.R
 		}
 		return nil, fmt.Errorf("failed to download content from URL: %w", err)
 	}
-
 	if resp.StatusCode/100 != 2 {
-		_ = resp.Body.Close()
 		log.Error().Msgf("Failed to download content from %s: %d", parsedRequestURL.Host, resp.StatusCode)
-		return nil, errors.New("downloading content failed")
 	}
-
-	// Apply size cap only when configured (0 = unlimited).
-	if limit := config.GlobalSettings.MaxDownloadBytes; limit > 0 {
-		if resp.ContentLength > limit {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("download too large: %d bytes (max %d)", resp.ContentLength, limit)
-		}
-		// limitedReadCloser catches servers that lie in Content-Length or use chunked encoding.
-		return &limitedReadCloser{r: io.LimitReader(resp.Body, limit+1), rc: resp.Body, limit: limit}, nil
-	}
-
-	return resp.Body, nil
+	return resp, nil
 }
 
 // statFileTransfer reports the file transfer status
-func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferType transferType, message string, args *common.CommandArgs) {
+func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferType transferType, message string, args *common.CommandArgs, report *partsReport) {
 	if scheduler.Rqueue == nil {
 		log.Warn().Msg("Request queue not initialized, skipping stat")
 		return
 	}
 
-	if cause := context.Cause(ctx); cause == errFileIdle {
-		code, message = common.TimeoutExitCode, cause.Error()
+	if cause := context.Cause(ctx); finished(ctx, code) {
+		// Keep what the transfer said.
+	} else if cause == errFileIdle {
+		code, message = common.TimeoutExitCode, timeoutMessage(cause.Error(), message)
+	} else if limit, ok := errors.AsType[transferLimitError](cause); ok {
+		message = timeoutMessage(limit.Error(), message)
 	}
 	statURL := fmt.Sprint(args.URL + "stat/")
 	isSuccess := code == 0
@@ -675,6 +744,9 @@ func (h *FileHandler) statFileTransfer(ctx context.Context, code int, transferTy
 		// Execute escapes on its way out, but this reads the raw result.
 		Message: utils.EscapeControlBytes(message),
 		Type:    transferType,
+	}
+	if isSuccess && report != nil {
+		payload.addParts(args.CommandID, report)
 	}
 	scheduler.Rqueue.Post(statURL, payload, 10, time.Time{})
 }

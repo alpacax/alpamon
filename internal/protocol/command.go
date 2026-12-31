@@ -41,6 +41,7 @@ type File struct {
 	AllowOverwrite bool   `json:"allow_overwrite"`
 	AllowUnzip     bool   `json:"allow_unzip"`
 	URL            string `json:"url"`
+	common.Multipart
 }
 
 // CommandData holds additional command parameters
@@ -94,6 +95,9 @@ type CommandData struct {
 	AssignmentID            string                `json:"assignment_id"`
 	ServerID                string                `json:"server_id"`
 	ChainNames              []string              `json:"chain_names"`
+
+	// Large file transfer
+	common.Multipart
 
 	// Backend information
 	Backend string `json:"backend"`
@@ -183,6 +187,7 @@ func (c *CommandData) ToArgs() *common.CommandArgs {
 		AllowOverwrite: c.AllowOverwrite,
 		AllowUnzip:     c.AllowUnzip,
 		UseBlob:        c.UseBlob,
+		Multipart:      c.Multipart,
 
 		// Terminal operations
 		Rows: c.Rows,
@@ -258,6 +263,7 @@ func (c *CommandData) ToArgs() *common.CommandArgs {
 				AllowOverwrite: f.AllowOverwrite,
 				AllowUnzip:     f.AllowUnzip,
 				URL:            f.URL,
+				Multipart:      f.Multipart,
 			}
 		}
 	}

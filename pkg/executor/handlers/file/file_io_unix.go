@@ -4,7 +4,6 @@ package file
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/internal/transferio"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -56,24 +54,13 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 		}
 		return f, st.Size(), nil
 	}
-	env, err := fileHelperEnvironment(sysProcAttr)
+	size, err := fileSizeAs(ctx, path, sysProcAttr)
 	if err != nil {
 		return nil, 0, err
 	}
-	statArgs := []string{"-L", "-c", "%s", "--", path}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		statArgs = []string{"-L", "-f", "%z", "--", path}
-	}
-	stat := fileHelperCommand(ctx, "/usr/bin/stat", statArgs...)
-	stat.SysProcAttr = sysProcAttr
-	stat.Env = env
-	output, err := stat.Output()
+	env, err := fileHelperEnvironment(sysProcAttr)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to stat source file: %w", err)
-	}
-	size, err := strconv.ParseInt(strings.TrimSpace(string(output)), 10, 64)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to parse source file size: %w", err)
+		return nil, 0, err
 	}
 	cmd := fileHelperCommand(ctx, "/bin/cat", "--", path)
 	cmd.SysProcAttr = sysProcAttr
@@ -85,6 +72,37 @@ func readFileAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAt
 		return nil, 0, fmt.Errorf("failed to start cat: %w", err)
 	}
 	return rc, size, nil
+}
+
+// fileSizeAs returns the size of a file, with the requested credentials.
+func fileSizeAs(ctx context.Context, path string, sysProcAttr *syscall.SysProcAttr) (int64, error) {
+	if sysProcAttr == nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			return 0, err
+		}
+		return info.Size(), nil
+	}
+	env, err := fileHelperEnvironment(sysProcAttr)
+	if err != nil {
+		return 0, err
+	}
+	statArgs := []string{"-L", "-c", "%s", "--", path}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
+		statArgs = []string{"-L", "-f", "%z", "--", path}
+	}
+	stat := fileHelperCommand(ctx, "/usr/bin/stat", statArgs...)
+	stat.SysProcAttr = sysProcAttr
+	stat.Env = env
+	output, err := stat.Output()
+	if err != nil {
+		return 0, fmt.Errorf("failed to stat source file: %w", err)
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(string(output)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse source file size: %w", err)
+	}
+	return size, nil
 }
 
 // firstMissingAncestor returns the highest ancestor of dir that mkdir -p would create,
@@ -190,6 +208,15 @@ done`, "sh", dir)
 // path must already be absolute: callers sanitize it via utils.SanitizePath, which rejects
 // null bytes, UNC/device prefixes, and literal ".." after cleaning.
 func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *syscall.SysProcAttr, allowOverwrite bool) error {
+	return writeSizedFileAs(ctx, path, src, sysProcAttr, allowOverwrite, 0)
+}
+
+// writeSizedFileAs is writeFileAs for a src of a known size that ends without
+// an error only when its content is right. It checks the free space before it
+// reads src and leaves an existing file alone until src has ended well, unless
+// the requester cannot create a file beside it. A size of zero makes neither
+// promise.
+func writeSizedFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *syscall.SysProcAttr, allowOverwrite bool, size int64) error {
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("invalid argument: path must be absolute: %s", path)
 	}
@@ -200,26 +227,16 @@ func writeFileAs(ctx context.Context, path string, src io.Reader, sysProcAttr *s
 	}
 	if sysProcAttr == nil {
 		status := &stderrCap{cap: stderrCapSize}
-		err := transferio.WriteFile(ctx, path, temporaryWriteName(filepath.Base(path)), allowOverwrite, src, transferProgress(ctx), status)
+		err := transferio.WriteFile(ctx, path, temporaryWriteName(filepath.Base(path)), allowOverwrite, size, src, transferProgress(ctx), status)
 		if msg := strings.TrimSpace(status.buf.String()); msg != "" {
 			log.Warn().Str("detail", msg).Msg("File publication reported a warning")
 		}
 		return err
 	}
-	return writeFileAsRequester(ctx, path, src, sysProcAttr, allowOverwrite)
+	return writeFileAsRequester(ctx, path, src, sysProcAttr, allowOverwrite, size)
 }
 
-func temporaryWriteName(base string) string {
-	suffix := ".alpamon-" + rand.Text()
-	// Leave room for the prefix and suffix without splitting a UTF-8 rune.
-	end := min(len(base), 254-len(suffix))
-	for end > 0 && end < len(base) && !utf8.RuneStart(base[end]) {
-		end--
-	}
-	return "." + base[:end] + suffix
-}
-
-func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr *syscall.SysProcAttr, overwrite bool) error {
+func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr *syscall.SysProcAttr, overwrite bool, size int64) error {
 	parent := filepath.Dir(path)
 	createdRoot := firstMissingAncestor(parent)
 	executable, err := utils.SelfExecPath()
@@ -234,7 +251,20 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	defer func() { _ = reader.Close() }()
 	defer func() { _ = commit.Close() }()
 
-	cmd := fileHelperCommand(ctx, executable, transferio.WriteWorkerCommand, path, temporary, strconv.FormatBool(overwrite))
+	args := []string{transferio.WriteWorkerCommand, path, temporary, strconv.FormatBool(overwrite)}
+	if size > 0 {
+		args = append(args, strconv.FormatInt(size, 10))
+	}
+	// Only a sized write can replace a file, and its worker's context ends with
+	// ctx until it starts to.
+	workerCtx, cancelWorker, detach := ctx, func() {}, func() bool { return true }
+	if size > 0 {
+		workerCtx, cancelWorker = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancelWorker()
+		detach = context.AfterFunc(ctx, cancelWorker)
+		defer detach()
+	}
+	cmd := fileHelperCommand(workerCtx, executable, args...)
 	cmd.SysProcAttr = attr
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{reader}
@@ -268,7 +298,8 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	var token [1]byte
 	_, readyErr := io.ReadFull(ready, token[:])
 	staged := readyErr == nil && token[0] == transferio.WriteWorkerStaged
-	prepared := staged || readyErr == nil && token[0] == transferio.WriteWorkerInPlace
+	replacing := readyErr == nil && token[0] == transferio.WriteWorkerReplacing
+	prepared := staged || replacing || readyErr == nil && token[0] == transferio.WriteWorkerInPlace
 	source := &errCapReader{r: src}
 	var copyErr error
 	if prepared {
@@ -277,7 +308,22 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	}
 	_ = stdin.Close()
 	committed := false
-	if staged && copyErr == nil && ctx.Err() == nil {
+	progress := transferProgress(ctx)
+	// Stopping the worker while it replaces the file would leave neither the
+	// old content nor the new, so past the commit byte only a stalled one ends.
+	if copyErr == nil && (staged && ctx.Err() == nil || replacing && detach()) {
+		if replacing {
+			replaceCtx, stop := newIdleWatchdog(workerCtx, fileIdleTimeout)
+			defer stop()
+			defer context.AfterFunc(replaceCtx, cancelWorker)()
+			transfer, replace := progress, transferProgress(replaceCtx)
+			progress = func(n int) {
+				replace(n)
+				if transfer != nil {
+					transfer(n)
+				}
+			}
+		}
 		_, copyErr = commit.Write(token[:])
 		committed = copyErr == nil
 	}
@@ -285,7 +331,7 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 		_ = commit.Close()
 	}
 	// A copy-based publication can still make progress after the body closes.
-	_, _ = io.Copy(io.Discard, transferio.Reader(context.Background(), ready, transferProgress(ctx)))
+	_, _ = io.Copy(io.Discard, transferio.Reader(context.Background(), ready, progress))
 	_ = ready.Close()
 	runErr := cmd.Wait()
 
@@ -294,12 +340,16 @@ func writeFileAsRequester(ctx context.Context, path string, src io.Reader, attr 
 	if runErr == nil && msg != "" {
 		log.Warn().Str("detail", msg).Msg("File write worker reported a warning")
 	}
-	if runErr == nil && prepared && copyErr == nil && ctx.Err() == nil {
+	if runErr == nil && prepared && copyErr == nil && (ctx.Err() == nil || replacing && committed) {
 		return nil
+	}
+	signaled := cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled()
+	if replacing && committed && signaled {
+		runErr = fmt.Errorf(transferio.DamageWarning+": %w", runErr)
 	}
 	// A normal exit runs worker cleanup. After a signal, also try removing
 	// the acknowledged temporary name under the requester's credentials.
-	if staged && cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+	if staged && signaled {
 		if identity != "" {
 			recoverCopyAsRequester(ctx, executable, path, identity, attr)
 		}

@@ -525,7 +525,7 @@ func TestFileDownloadRejectsDanglingDestinationSymlink(t *testing.T) {
 		Content:        "payload",
 		AllowOverwrite: false,
 	}
-	code, message := (&FileHandler{}).fileDownload(t.Context(), args, &syscall.SysProcAttr{})
+	code, message, _ := (&FileHandler{}).fileDownload(t.Context(), args, &syscall.SysProcAttr{})
 	assert.Equal(t, 1, code)
 	assert.Equal(t, args.Path+" already exists.", message)
 	_, err := os.Lstat(target)
@@ -568,11 +568,11 @@ func TestFileDownloadAsRequesterWithoutOverwrite(t *testing.T) {
 	attr := &syscall.SysProcAttr{}
 	args := &common.CommandArgs{Type: "text", Path: path, Content: "payload"}
 
-	code, msg := handler.fileDownload(t.Context(), args, attr)
+	code, msg, _ := handler.fileDownload(t.Context(), args, attr)
 	require.Zero(t, code, "%s", msg)
 
 	args.Content = "replacement"
-	code, msg = handler.fileDownload(t.Context(), args, attr)
+	code, msg, _ = handler.fileDownload(t.Context(), args, attr)
 	require.Equal(t, 1, code)
 	assert.Equal(t, path+" already exists.", msg)
 	data, err := os.ReadFile(path)

@@ -25,8 +25,15 @@ const archiveWorkerCommand = "archive"
 // so the directory walk and every file open are subject to that user's
 // filesystem permissions. Without demotion, which is every non-root agent, it
 // builds in-process, because there is no identity to drop to.
-func createArchiveAs(ctx context.Context, destPath string, paths []string, recursive bool, sysProcAttr *syscall.SysProcAttr) (utils.SkippedReport, error) {
+func createArchiveAs(ctx context.Context, destPath string, paths []string, recursive bool, sysProcAttr *syscall.SysProcAttr, checkSpaceFrom int64) (utils.SkippedReport, error) {
+	space, err := newArchiveSpace(destPath, checkSpaceFrom)
+	if err != nil {
+		return utils.SkippedReport{}, err
+	}
 	if sysProcAttr == nil {
+		if err := space.Check(ctx, paths, recursive, transferProgress(ctx)); err != nil {
+			return utils.SkippedReport{}, err
+		}
 		skipped, err := utils.CreateZipWithProgress(ctx, destPath, paths, recursive, transferProgress(ctx))
 		return utils.SkippedReport{Entries: skipped, Total: len(skipped)}, err
 	}
@@ -36,7 +43,7 @@ func createArchiveAs(ctx context.Context, destPath string, paths []string, recur
 		return utils.SkippedReport{}, fmt.Errorf("failed to locate the alpamon binary: %w", err)
 	}
 
-	request, err := json.Marshal(utils.ArchiveRequest{Paths: paths, Recursive: recursive})
+	request, err := json.Marshal(utils.ArchiveRequest{Paths: paths, Recursive: recursive, Space: space})
 	if err != nil {
 		return utils.SkippedReport{}, fmt.Errorf("failed to build the archive request: %w", err)
 	}

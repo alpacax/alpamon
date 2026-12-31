@@ -20,6 +20,9 @@ const (
 	WriteWorkerDeniedExitCode = 3
 	WriteWorkerStaged         = '1'
 	WriteWorkerInPlace        = '2'
+	// WriteWorkerReplacing announces a write that replaces an existing file
+	// after the commit byte. From then on the worker must run to its end.
+	WriteWorkerReplacing = '3'
 )
 
 var errDestinationExists = fmt.Errorf("destination already exists: %w", os.ErrExist)
@@ -36,18 +39,26 @@ type fileWrite struct {
 	src, commit   io.Reader
 	ready, status io.Writer
 	progress      func(int)
+	// size is the length src promises, or zero when it promises none. With it,
+	// the write checks the free space before it reads src, and an overwrite
+	// leaves the existing file alone until src has ended without an error.
+	size int64
 }
 
 // WriteFile writes in the caller's process when no credential change is needed.
-func WriteFile(ctx context.Context, path, temporary string, overwrite bool, src io.Reader, progress func(int), status io.Writer) error {
-	write := fileWrite{ctx: ctx, src: src, ready: io.Discard, status: status, progress: progress}
+// A size above zero is the length of src, which then replaces an existing file
+// only once it is complete, unless the caller cannot create a file beside it.
+func WriteFile(ctx context.Context, path, temporary string, overwrite bool, size int64, src io.Reader, progress func(int), status io.Writer) error {
+	write := fileWrite{ctx: ctx, src: src, ready: io.Discard, status: status, progress: progress, size: size}
 	return write.destination(path, temporary, overwrite, 0644)
 }
 
 // RunWriteWorker receives file contents on src. For a new file it waits for
-// the parent's commit byte before publishing. Call it in a dedicated process.
-func RunWriteWorker(path, temporary string, overwrite bool, src, commit io.Reader, ready, status io.Writer) int {
-	write := fileWrite{ctx: context.Background(), src: src, commit: commit, ready: ready, status: status}
+// the parent's commit byte before publishing, and with a size above zero, see
+// WriteFile, also before it replaces an existing one. Call it in a dedicated
+// process.
+func RunWriteWorker(path, temporary string, overwrite bool, size int64, src, commit io.Reader, ready, status io.Writer) int {
+	write := fileWrite{ctx: context.Background(), src: src, commit: commit, ready: ready, status: status, size: size}
 	err := write.destination(path, temporary, overwrite, 0666)
 	switch {
 	case err == nil:
@@ -74,6 +85,9 @@ func (w fileWrite) destination(path, temporary string, overwrite bool, requested
 		if !overwrite {
 			return errDestinationExists
 		}
+		if w.size > 0 {
+			return w.replace(path, temporary, requested)
+		}
 		return w.overwrite(path, requested)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -98,21 +112,39 @@ func (w fileWrite) destination(path, temporary string, overwrite bool, requested
 		}
 		requested = 0644
 	}
+	if err := CheckSpace(parent, w.size); err != nil {
+		return err
+	}
 	return w.stage(dir, path, name, temporary, requested, systemPublish)
 }
 
 func (w fileWrite) overwrite(path string, requested os.FileMode) error {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	var sharedRoot bool
+	file, sharedRoot, err := openExisting(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, requested)
+	if err != nil {
+		return err
+	}
+	if sharedRoot {
+		err = file.Truncate(0)
+	}
+	if err == nil {
+		err = w.writeExisting(file)
+	}
+	return errors.Join(w.ctx.Err(), err, file.Close())
+}
+
+// openExisting opens the file an overwrite writes to. In a sticky directory
+// other users can write to, root ignores flags and checks the open file first,
+// so the caller truncates it.
+func openExisting(path string, flags int, requested os.FileMode) (_ *os.File, sharedRoot bool, err error) {
 	if os.Geteuid() == 0 {
 		parent, err := os.Stat(filepath.Dir(path))
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		sharedRoot = parent.Mode()&os.ModeSticky != 0 && parent.Mode().Perm()&0022 != 0
 		if sharedRoot {
 			if parent.Sys().(*syscall.Stat_t).Uid != 0 {
-				return fmt.Errorf("root transfer requires a root-owned directory: %s", filepath.Dir(path))
+				return nil, false, fmt.Errorf("root transfer requires a root-owned directory: %s", filepath.Dir(path))
 			}
 			// Check the open file before taking any action on it.
 			flags = os.O_WRONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
@@ -120,29 +152,33 @@ func (w fileWrite) overwrite(path string, requested os.FileMode) error {
 	}
 	file, err := os.OpenFile(path, flags, requested)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	err = w.writeExisting(file, sharedRoot)
-	return errors.Join(w.ctx.Err(), err, file.Close())
+	if sharedRoot {
+		if err := checkSharedRootDestination(file); err != nil {
+			_ = file.Close()
+			return nil, false, err
+		}
+	}
+	return file, sharedRoot, nil
 }
 
-func (w fileWrite) writeExisting(file *os.File, sharedRoot bool) error {
-	if sharedRoot {
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s is not a regular file", file.Name())
-		}
-		stat := info.Sys().(*syscall.Stat_t)
-		if stat.Uid != 0 || stat.Nlink != 1 || info.Mode().Perm()&0022 != 0 {
-			return fmt.Errorf("root transfer requires a root-owned destination with one link: %s", file.Name())
-		}
-		if err := file.Truncate(0); err != nil {
-			return err
-		}
+func checkSharedRootDestination(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", file.Name())
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if stat.Uid != 0 || stat.Nlink != 1 || info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("root transfer requires a root-owned destination with one link: %s", file.Name())
+	}
+	return nil
+}
+
+func (w fileWrite) writeExisting(file *os.File) error {
 	if _, err := w.ready.Write([]byte{WriteWorkerInPlace}); err != nil {
 		return err
 	}
@@ -192,11 +228,10 @@ func (w fileWrite) stage(dir int, path, name, temporary string, requested os.Fil
 	if err != nil {
 		return err
 	}
+	if err := w.awaitCommit(WriteWorkerStaged); err != nil {
+		return err
+	}
 	if w.commit != nil {
-		var token [1]byte
-		if _, err := io.ReadFull(w.commit, token[:]); err != nil || token[0] != WriteWorkerStaged {
-			return errors.New("file write canceled before publication")
-		}
 		if err := file.Chmod(finalMode); err != nil {
 			return err
 		}
@@ -317,7 +352,11 @@ func (w fileWrite) publishByCopy(dir int, name, path string, staged *os.File, si
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := destination.Sync(); err != nil {
+	if w.size == 0 {
+		// A write of unknown size keeps the plain idle limit.
+		progress = nil
+	}
+	if err := SyncWithProgress(destination.Sync, progress); err != nil {
 		return err
 	}
 	matches, err := sameDirectoryEntry(dir, name, identity)

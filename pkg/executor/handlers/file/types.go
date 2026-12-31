@@ -12,6 +12,23 @@ type commandStat struct {
 	Success bool         `json:"success"`
 	Message string       `json:"message"`
 	Type    transferType `json:"type"`
+
+	// Only a transfer in parts that succeeded sends the rest. The expected
+	// digest is of what the agent read, the observed one of what it received.
+	CommandID      string `json:"command_id,omitempty"`
+	Size           int64  `json:"size,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	ObservedSHA256 string `json:"observed_sha256,omitempty"`
+	PartsSHA256    string `json:"parts_sha256,omitempty"`
+}
+
+func (s *commandStat) addParts(commandID string, report *partsReport) {
+	s.CommandID, s.Size, s.PartsSHA256 = commandID, report.size, report.partsSHA256
+	if s.Type == download {
+		s.ExpectedSHA256 = report.sha256
+	} else {
+		s.ObservedSHA256 = report.sha256
+	}
 }
 
 // FileData contains data for file operations

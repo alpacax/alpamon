@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"unicode/utf8"
 )
 
@@ -25,6 +27,71 @@ import (
 type ArchiveRequest struct {
 	Paths     []string `json:"paths"`
 	Recursive bool     `json:"recursive"`
+	// Space is nil when the free space needs no check.
+	Space *ArchiveSpace `json:"space,omitempty"`
+}
+
+// ArchiveSpace is the room for an archive. The agent measures it, because it
+// owns the archive's directory, and the worker compares it with the sources,
+// because only it reads them with the requesting user's permissions.
+type ArchiveSpace struct {
+	// From is the total source size in bytes from which the check applies.
+	From int64  `json:"from"`
+	Free uint64 `json:"free"`
+}
+
+// Check fails when the sources add up to s.From bytes or more and to more than
+// is free. How well they compress is unknown until they are read, so it counts
+// their full size. A nil s checks nothing.
+func (s *ArchiveSpace) Check(ctx context.Context, paths []string, recursive bool, progress func(int)) error {
+	if s == nil {
+		return nil
+	}
+	total, err := sourceSize(ctx, paths, recursive, progress)
+	if err != nil {
+		return err
+	}
+	if total >= s.From && uint64(total) > s.Free {
+		return fmt.Errorf("not enough free space for the archive: the files hold %d bytes, %d are free", total, s.Free)
+	}
+	return nil
+}
+
+// sourceSize adds up the regular files writeZip would read. It passes over
+// what it cannot reach, which writeZip leaves out and reports.
+func sourceSize(ctx context.Context, paths []string, recursive bool, progress func(int)) (total int64, err error) {
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() || !recursive {
+			if info.Mode().IsRegular() {
+				total += info.Size()
+			}
+			continue
+		}
+		root, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		err = filepath.Walk(root, func(_ string, fi os.FileInfo, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if progress != nil {
+				progress(1) // a large tree takes a while before the first byte
+			}
+			if err == nil && fi.Mode().IsRegular() {
+				total += fi.Size()
+			}
+			return nil
+		})
+		if err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 // ArchiveSkipped is one SkippedEntry flattened for the wire, since an error
@@ -126,6 +193,8 @@ func RunArchiveWorker(ctx context.Context, in io.Reader, dst io.Writer, status i
 	var req ArchiveRequest
 	if err := json.NewDecoder(in).Decode(&req); err != nil {
 		resp.Error = fmt.Sprintf("failed to read archive request: %v", err)
+	} else if err := req.Space.Check(ctx, req.Paths, req.Recursive, progress); err != nil {
+		resp.Error = EscapeControlBytes(err.Error())
 	} else {
 		skipped, err := writeZip(ctx, dst, req.Paths, req.Recursive, progress)
 		resp.SkippedTotal = len(skipped)

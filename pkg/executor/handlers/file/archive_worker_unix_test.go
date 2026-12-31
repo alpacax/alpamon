@@ -101,7 +101,7 @@ func TestMakeArchive_ArchivesADirectoryWithoutDemotion(t *testing.T) {
 	h := &FileHandler{}
 	// A nil descriptor is every non-root agent and the whole Windows path, so
 	// this branch carries the archive whenever demotion is unavailable.
-	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{tree}, false, true, nil)
+	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{tree}, false, true, nil, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(cleanup) })
 
@@ -147,7 +147,7 @@ func TestMakeArchive_ReportsWhatItCouldNotRead(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
 
 	h := &FileHandler{}
-	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{tree}, false, true, nil)
+	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{tree}, false, true, nil, 0)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(cleanup) })
 
@@ -170,7 +170,7 @@ func TestMakeArchive_LeavesASingleFileAlone(t *testing.T) {
 	require.NoError(t, os.WriteFile(single, []byte("x"), 0644))
 
 	h := &FileHandler{}
-	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{single}, false, false, nil)
+	name, cleanup, skipped, err := h.makeArchive(context.Background(), []string{single}, false, false, nil, 0)
 
 	require.NoError(t, err)
 	// No archive is built, so the caller must not be handed a cleanup path,

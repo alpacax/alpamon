@@ -146,7 +146,7 @@ func TestFileHandler_fileDownload_Windows_OutsideHome(t *testing.T) {
 	}
 
 	handler := NewFileHandler(common.NewMockCommandExecutor(t), nil)
-	code, msg := handler.fileDownload(context.Background(), args, nil)
+	code, msg, _ := handler.fileDownload(context.Background(), args, nil)
 	require.Equal(t, 0, code, "fileDownload returned msg=%q, want code=0", msg)
 
 	// The function mutates args.Path with the native, cleaned absolute form.
@@ -185,7 +185,7 @@ func TestFileHandler_fileDownload_Windows_RejectsUnsafeShapes(t *testing.T) {
 				Username:       "test",
 				AllowOverwrite: true,
 			}
-			code, msg := handler.fileDownload(context.Background(), args, nil)
+			code, msg, _ := handler.fileDownload(context.Background(), args, nil)
 			require.NotEqual(t, 0, code, "fileDownload(%q) expected non-zero code, msg=%q", tc.path, msg)
 		})
 	}
@@ -213,7 +213,7 @@ func TestWindowsTransferDestinations(t *testing.T) {
 	wire := utils.ToWirePath(dir)
 	for _, suffix := range []string{"/file/", "/./file", "/dir/../file", `/dir\..\file`, "/a./file", "/.. ./file", "/a:stream", "/COM1.txt", "/PROGRA~1"} {
 		args := &common.CommandArgs{Path: wire + suffix, Type: "text", Content: "data"}
-		code, msg := h.fileDownload(t.Context(), args, nil)
+		code, msg, _ := h.fileDownload(t.Context(), args, nil)
 		assert.Equal(t, 1, code, suffix)
 		assert.Contains(t, msg, "invalid Windows transfer path")
 	}
