@@ -64,6 +64,7 @@ const (
 
 var syncMutex sync.Mutex
 var startupTime startupTimeSync
+var getSudoReport = utils.GetSudoReport
 
 // essentialSyncKeys are categories included in the lightweight commit.
 // These provide enough data for the server to set commissioned=True
@@ -219,8 +220,7 @@ func (*commitData) WithReportSend(send func()) {
 }
 
 // collectEssentialData collects only the essential categories (info, os)
-// plus server-level fields (version, pam_version, load). The resulting
-// commitData omits deferred fields via omitempty tags.
+// plus server-level fields. The commit omits deferred fields.
 // Returns nil if any essential category fails to collect, signaling the
 // caller to fall back to the full commit path.
 func collectEssentialData() *commitData {
@@ -229,6 +229,7 @@ func collectEssentialData() *commitData {
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
+		Sudo:         getSudoReport(),
 		Capabilities: agentCapabilities(),
 	}
 
@@ -426,6 +427,7 @@ func serverDataWithCapabilities(load float64, capabilities []string) *ServerData
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
+		Sudo:         getSudoReport(),
 		Load:         load,
 		Capabilities: capabilities,
 	}
@@ -586,6 +588,7 @@ func collectData() *commitData {
 		PamVersion:   utils.GetPamVersion(),
 		SshdUsePam:   utils.GetSSHDUsePAM(),
 		LoginCapture: utils.GetLoginCapture(),
+		Sudo:         getSudoReport(),
 		Capabilities: agentCapabilities(),
 	}
 

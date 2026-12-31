@@ -106,7 +106,7 @@ sudo yum install alpamon-pam
 sudo zypper install alpamon-pam
 ```
 
-The package's install script adds a `pam_alpamon.so` auth line to `/etc/pam.d/sudo` and `Plugin approval_plugin alpacon_approval.so` to `/etc/sudo.conf`, the plugin only where sudo is 1.9 or later. It prints a warning for any step it skips.
+The package's install script adds a `pam_alpamon.so` auth line to `/etc/pam.d/sudo` and, on classic sudo 1.9 or later, adds `Plugin approval_plugin /usr/libexec/sudo/alpacon_approval.so` to `/etc/sudo.conf`. It prints a warning for any step it skips.
 The alpamon service must be running with the socket at `/var/run/alpamon/auth.sock`.
 
 ### Where to run sudo
