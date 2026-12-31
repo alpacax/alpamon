@@ -607,6 +607,132 @@ func TestHandlePlanStepDispatchAndPreConsumptionRefusals(t *testing.T) {
 	}
 }
 
+// verifiedFileTestExecutor runs the verified copy of a file command.
+type verifiedFileTestExecutor struct{}
+
+func (verifiedFileTestExecutor) HasHandler(string) bool { return true }
+
+func (verifiedFileTestExecutor) Execute(ctx context.Context, _ string, args *common.CommandArgs) (int, string, error) {
+	cmd := exec.CommandContext(ctx, args.ExecArgs[0], args.ExecArgs[1:]...)
+	cmd.ExtraFiles = []*os.File{args.VerifiedFile}
+	output, err := cmd.CombinedOutput()
+	return cmd.ProcessState.ExitCode(), string(output), err
+}
+
+// A file that changed after its grant was signed uses the grant up, so putting
+// the signed bytes back does not let the same grant run them.
+func TestPlanStepChangedFileUsesUpTheGrant(t *testing.T) {
+	previousPrivileges, previousStore := planStepCanSetIdentity, localPlanStepStore
+	previousSettings, previousQueue := config.GlobalSettings, scheduler.Rqueue
+	t.Cleanup(func() {
+		planStepCanSetIdentity, localPlanStepStore = previousPrivileges, previousStore
+		config.GlobalSettings, scheduler.Rqueue = previousSettings, previousQueue
+	})
+	store, db := readyPlanStepStore(t, filepath.Join(t.TempDir(), "nonces.sqlite3"), 90*24*time.Hour)
+	planStepCanSetIdentity = func() bool { return true }
+	localPlanStepStore = func() *planstep.Store { return store }
+	config.GlobalSettings = config.Settings{HTTPThreads: 1}
+
+	type report struct {
+		path   string
+		result protocol.CommandResponse
+	}
+	reports := make(chan report, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The reporter also announces its startup.
+		if r.URL.Path != "/api/events/events/" {
+			got := report{path: r.URL.Path}
+			if strings.HasSuffix(got.path, "/fin/") {
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&got.result))
+			}
+			reports <- got
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	nextReport := func(path string) protocol.CommandResponse {
+		t.Helper()
+		select {
+		case got := <-reports:
+			require.Equal(t, path, got.path)
+			return got.result
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing report %s", path)
+			return protocol.CommandResponse{}
+		}
+	}
+
+	public, private, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	keyServer := newTestKeyServer(t, public, "k1")
+	t.Cleanup(keyServer.Close)
+	session := &scheduler.Session{BaseURL: server.URL, Client: server.Client()}
+	cm := agent.NewContextManager()
+	reporters := scheduler.StartReporters(session, cm)
+	workers := pool.NewPool(1, 1)
+	t.Cleanup(func() {
+		cm.Shutdown()
+		assert.NoError(t, workers.Shutdown(5*time.Second))
+		assert.NoError(t, reporters.Shutdown(5*time.Second))
+	})
+	wc := &WebsocketClient{
+		serverID: "s1", apiSession: session, ctxManager: cm, pool: workers,
+		dispatcher: verifiedFileTestExecutor{},
+		keyManager: signing.NewKeyManager(keyServer.URL, 3600, "", keyServer.Client()),
+		workSessions: newWorkSessionRegistry(func(context.Context, string) (WorkSessionSnapshot, error) {
+			return WorkSessionSnapshot{State: workSessionActive, Revision: 7, ExpiresAt: time.Now().Add(5 * time.Minute)}, nil
+		}, nil),
+		planStepIdentity: func(string, string) (*syscall.SysProcAttr, error) { return &syscall.SysProcAttr{}, nil },
+	}
+
+	signed, changed := []byte("echo signed >> \"$1\"\n"), []byte("echo changed >> \"$1\"\n")
+	script, ran := writeScript(t, signed), filepath.Join(t.TempDir(), "ran")
+	data, err := json.Marshal(map[string]any{
+		"args": []string{ran}, "interpreter": "/bin/sh", "path": script, "sha256": digestOf(signed),
+	})
+	require.NoError(t, err)
+	grant := planStepDispatchGrant(time.Now().Unix())
+	grant.Shell, grant.Data = "file", string(data)
+	payload := signedPlanStepPayload(t, grant, private)
+	requireNothingRan := func() {
+		t.Helper()
+		_, err := os.Stat(ran)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+
+	require.NoError(t, os.WriteFile(script, changed, 0o700))
+	wc.handlePlanStep(payload)
+	result := nextReport("/api/events/commands/c1/fin/")
+	assert.False(t, result.Success)
+	assert.Equal(t, 1, result.ExitCode)
+	assert.Contains(t, result.Result, FileHashMismatchCode)
+	requireNothingRan()
+	var consumed int
+	require.NoError(t, db.QueryRow("SELECT count(*) FROM consumed WHERE command_id='c1'").Scan(&consumed))
+	assert.Equal(t, 1, consumed)
+
+	// The barrier is the next report, so the second delivery made none.
+	require.NoError(t, os.WriteFile(script, signed, 0o700))
+	wc.handlePlanStep(payload)
+	require.NoError(t, workers.Submit(t.Context(), func() error {
+		scheduler.Rqueue.Post("/test/report-barrier/", nil, 99, time.Time{})
+		return nil
+	}))
+	nextReport("/test/report-barrier/")
+	requireNothingRan()
+
+	// A new grant for the same file runs, so only the used grant stopped it.
+	grant.CommandID = "c2"
+	grant.Nonce = base64.RawURLEncoding.EncodeToString([]byte("another nonce 16"))
+	wc.handlePlanStep(signedPlanStepPayload(t, grant, private))
+	nextReport("/api/events/commands/c2/ack/")
+	result = nextReport("/api/events/commands/c2/fin/")
+	assert.True(t, result.Success, result.Result)
+	written, err := os.ReadFile(ran)
+	require.NoError(t, err)
+	assert.Equal(t, "signed\n", string(written))
+}
+
 func planStepDispatchGrant(now int64) signing.PlanStepGrant {
 	return signing.PlanStepGrant{
 		Format: signing.PlanStepSignatureV1, CommandID: "c1", EnrollmentID: "e1",
