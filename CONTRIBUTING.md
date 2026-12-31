@@ -8,6 +8,12 @@ Thanks for helping improve Alpamon.
 - Run the tests before you open a pull request, and describe how you verified the change.
 - For a larger change, open an issue first so the approach can be agreed before you write it.
 
+## AI-assisted contributions
+
+You may use AI tools to prepare a contribution, as the maintainers do. Read and test the change yourself before you open the pull request, and answer the review comments on it.
+
+We don't accept contributions from accounts that use AI to repeatedly open pull requests in bulk across open source projects. A maintainer closes such a pull request with a short comment, even when the change itself is correct. The maintainers may then review the change and apply it separately. If we closed yours by mistake, say so in a comment on the pull request and a maintainer will look at it again.
+
 ## How work is tracked and reviewed
 
 The maintainers and their AI agents follow the same conventions on every issue and pull request in
