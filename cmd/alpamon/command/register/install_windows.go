@@ -25,7 +25,7 @@ const installExeName = "alpamon.exe"
 // re-executes register with the original arguments, then exits with
 // the child's status. The child process sees "already installed" and
 // continues to the normal register flow.
-func ensureInstalled(stdin io.Reader) (relaunched bool, err error) {
+func ensureInstalled() (relaunched bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return false, fmt.Errorf("determine current executable: %w", err)
@@ -52,7 +52,7 @@ func ensureInstalled(stdin io.Reader) (relaunched bool, err error) {
 	cmd := exec.Command(target, os.Args[1:]...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Stdin = stdin
+	cmd.Stdin = os.Stdin
 	exitCode := 0
 	if runErr := cmd.Run(); runErr != nil {
 		var exitErr *exec.ExitError

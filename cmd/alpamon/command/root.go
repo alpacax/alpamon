@@ -54,7 +54,7 @@ transfer, sudo verification (via alpamon-pam), and remote management.
 
 Typical usage:
 
-  alpamon register --url https://<workspace> --token-stdin     # one-time setup
+  alpamon register --url https://<workspace> --token <TOKEN>   # one-time setup
   systemctl status alpamon                                     # service state
   alpamon migrate --to-workspace <new-workspace>               # workspace move
 
