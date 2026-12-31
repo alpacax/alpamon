@@ -340,7 +340,7 @@ func TestARestoredConfigurationNeverStartsUnprotected(t *testing.T) {
 	require.ErrorIs(t, err, identity.ErrReplaced)
 	assert.ErrorContains(t, err, second)
 	assert.ErrorContains(t, err, "Put the current file back")
-	assert.ErrorContains(t, err, "alpamon register --force --url https://alpacon.example.com --token-stdin")
+	assert.ErrorContains(t, err, "alpamon register --force --url https://alpacon.example.com --token <token>")
 	assert.Equal(t, source, restored.ID)
 	assert.Equal(t, utils.ConfigErrorExitCode, startupExitCode(err), "a restart cannot help")
 	assert.Equal(t, 1, startupExitCode(errors.New("another failure")))

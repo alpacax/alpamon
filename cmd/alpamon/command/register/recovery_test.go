@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,7 +99,7 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	// that would touch the OS. Individual tests override as needed.
 	// ensureInstalled is a no-op on Unix but copies the binary + re-execs +
 	// os.Exit on Windows, so it MUST be stubbed for hermetic, cross-platform tests.
-	ensureInstalledFn = func(io.Reader) (bool, error) { return false, nil }
+	ensureInstalledFn = func() (bool, error) { return false, nil }
 	writeConfigFileFn = writeConfigFile
 	ensureDirectoriesFn = func() error { return nil }
 	startServiceFn = func() error { return nil }
