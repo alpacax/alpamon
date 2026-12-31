@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -129,26 +132,6 @@ func TestEditorEnvironmentAllowList(t *testing.T) {
 	}
 }
 
-func TestIsCodeServerInstalled(t *testing.T) {
-	// This test just verifies the function doesn't panic
-	// Result depends on whether code-server is installed on the system
-	result := isCodeServerInstalled()
-	assert.IsType(t, true, result, "Should return a boolean")
-}
-
-func TestGetCodeServerPath(t *testing.T) {
-	// This test verifies function behavior
-	// If code-server is installed, it should return a path
-	// If not, it should return an error
-	path, err := getCodeServerPath()
-	if isCodeServerInstalled() {
-		assert.NoError(t, err, "Should not error when code-server is installed")
-		assert.NotEmpty(t, path, "Path should not be empty when code-server is installed")
-	} else {
-		assert.Error(t, err, "Should error when code-server is not installed")
-	}
-}
-
 // TestValidateUserDataDirNameRejectsUnsafeNames covers the precondition the
 // O_NOFOLLOW helpers rely on: the name must be one usable path component. The
 // check is exercised directly rather than through the config singleton, which
@@ -249,6 +232,55 @@ func TestDownloadEditorArchive(t *testing.T) {
 	}
 }
 
+func TestDownloadEditorArchiveGivesUpOnlyWhenNothingArrives(t *testing.T) {
+	const step = editorDownloadStallTimeout - time.Second
+	headers := "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n"
+	for _, tc := range []struct {
+		name  string
+		dial  bool
+		parts []string // sent one step apart; the server then stays silent
+		took  time.Duration
+		want  string
+	}{
+		{name: "connection never opens", took: editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "no response", dial: true, took: editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "archive stops", dial: true, parts: []string{headers, "edi"}, took: 2*step + editorDownloadStallTimeout, want: errEditorDownloadStalled.Error()},
+		{name: "archive is slow", dial: true, parts: []string{headers, "ed", "it", "or"}, took: 4 * step},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer func() { _ = server.Close() }()
+				go func() { _, _ = io.Copy(io.Discard, server) }()
+				go func() {
+					for _, part := range tc.parts {
+						time.Sleep(step)
+						_, _ = io.WriteString(server, part)
+					}
+				}()
+				transport := &http.Transport{DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					if !tc.dial {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return client, nil
+				}}
+				defer transport.CloseIdleConnections()
+				start := time.Now()
+
+				err := downloadEditorArchive(t.Context(), "https://github.com/code-server.tar.gz", fmt.Sprintf("%x", sha256.Sum256([]byte("editor"))), io.Discard, transport)
+
+				if tc.want == "" {
+					require.NoError(t, err)
+				} else {
+					assert.ErrorContains(t, err, tc.want)
+				}
+				assert.Equal(t, tc.took, time.Since(start))
+			})
+		})
+	}
+}
+
 func TestEditorSocketBasePaths(t *testing.T) {
 	assert.Equal(t, "/run/alpamon-editor", editorSocketBase("linux", 0, "/run/alpamon"))
 	assert.Equal(t, "/private/var/alpamon-editor", editorSocketBase("darwin", 0, "/var/run/alpamon"))
@@ -297,6 +329,11 @@ func writeEditorRuntimeFixture(t *testing.T, dir string) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 		require.NoError(t, os.WriteFile(path, nil, 0755))
 	}
+	version := editorReleaseVersion
+	if name := filepath.Base(dir); editorReleaseDirName.MatchString(editorReleaseTag(name)) {
+		version = strings.TrimPrefix(editorReleaseTag(name), "v")
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"version":"`+version+`"}`), 0644))
 }
 
 func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {
@@ -304,9 +341,10 @@ func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {
 		t.Skip("code-server is unavailable on Windows")
 	}
 	parent := t.TempDir()
-	release := filepath.Join(parent, "release")
+	release := filepath.Join(parent, "v"+editorReleaseVersion)
 	stage := filepath.Join(parent, "stage")
 	writeEditorRuntimeFixture(t, release)
+	require.NoError(t, os.WriteFile(filepath.Join(release, editorReleaseMarker), nil, 0600))
 	writeEditorRuntimeFixture(t, stage)
 
 	for _, name := range []string{"lib/node", "package.json", "out/node/entry.js"} {
@@ -317,5 +355,5 @@ func TestPublishEditorReleaseRepairsMissingRuntime(t *testing.T) {
 	}
 	require.NoError(t, os.Remove(filepath.Join(release, "lib", "node")))
 	require.NoError(t, publishEditorRelease(stage, release, false))
-	require.NoError(t, checkEditorRuntime(release))
+	require.NoError(t, checkInstalledRelease(release, false))
 }

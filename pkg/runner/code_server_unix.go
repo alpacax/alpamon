@@ -27,11 +27,7 @@ var editorOpenRootAt = (*os.Root).OpenRoot
 
 // startCodeServerProcess starts code-server in its own process group as m.procAttr's user,
 // or as Alpamon's own user when it is nil.
-func startCodeServerProcess(ctx context.Context, m *CodeServerManager, userDataDir string) (*exec.Cmd, error) {
-	codeServerPath, err := getCodeServerPath()
-	if err != nil {
-		return nil, err
-	}
+func startCodeServerProcess(ctx context.Context, m *CodeServerManager, codeServerPath, userDataDir string) (*exec.Cmd, error) {
 	if runtime.GOOS == "darwin" && os.Getuid() == 0 {
 		if err := verifyOwnedPath(codeServerPath, 0); err != nil {
 			return nil, fmt.Errorf("refusing to start code-server: %w", err)
@@ -409,6 +405,29 @@ func validateEditorRunDir(parent *os.Root, euid uint32) error {
 		return fmt.Errorf("editor RunDir must be owned by the agent or root and not writable by group or other")
 	}
 	return nil
+}
+
+// resolveFallbackPath returns the file that path leads to, once verifyOwnedPath accepts it. Run the returned
+// path, not the original one.
+func resolveFallbackPath(m *CodeServerManager, path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	uid := uint32(os.Geteuid())
+	if m.procAttr != nil && m.procAttr.Credential != nil {
+		uid = m.procAttr.Credential.Uid
+	}
+	return resolved, verifyOwnedPath(resolved, 0, uid)
+}
+
+// sameFileSystem also reports true when it cannot tell.
+func sameFileSystem(a, b string) bool {
+	var first, second unix.Stat_t
+	if unix.Stat(a, &first) != nil || unix.Stat(b, &second) != nil {
+		return true
+	}
+	return first.Dev == second.Dev
 }
 
 func prepareEditorReleaseParent(prefix string) error {

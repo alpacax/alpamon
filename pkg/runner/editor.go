@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,7 +17,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +30,10 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
+	"github.com/shirou/gopsutil/v4/disk"
 	"github.com/shirou/gopsutil/v4/mem"
+	"github.com/shirou/gopsutil/v4/process"
+	"golang.org/x/mod/semver"
 )
 
 // CodeServerConfig holds all code-server configuration in one place.
@@ -62,10 +69,19 @@ type CodeServerConfig struct {
 // Minimum free memory required to start code-server.
 const minFreeMemoryForEditor uint64 = 512 * 1024 * 1024 // 512MB
 
+// Minimum free disk space required to install code-server.
+const (
+	editorArchiveSpace uint64 = 225 << 20
+	editorReleaseSpace uint64 = 675 << 20
+)
+
 const (
 	codeServerReadyPollInterval = time.Second
 	codeServerReadyDialTimeout  = time.Second
 	codeServerStopGrace         = 10 * time.Second
+	editorDownloadStallTimeout  = 15 * time.Second // a stalled download must not hold up the fallback
+	editorRunCheckTimeout       = 10 * time.Second
+	editorInstallPause          = 10 * time.Minute // after a failed install, while an earlier release works
 )
 
 // Layout of the user-data-dir that the platform-specific setupUserDataFiles
@@ -317,7 +333,7 @@ func (m *CodeServerManager) StartAsync() {
 	}
 
 	// Set initial status based on installation state
-	if isCodeServerInstalled() {
+	if isCodeServerInstalled() || editorInstallPaused() {
 		m.status = CodeServerStatusStarting
 	} else {
 		m.status = CodeServerStatusInstalling
@@ -357,29 +373,161 @@ func (m *CodeServerManager) doStart() error {
 		return err
 	}
 
-	// Install if missing (long operation—m.mu is not held)
-	if err := ensureCodeServerInstalled(m.ctx); err != nil {
+	started, err := m.startFirstWorking()
+	if err != nil {
+		_ = m.stopProcess() // not Stop: the status has to carry this error
 		return err
 	}
+	version := "of unknown version" // the host's own
+	if started.release != "" {
+		version = filepath.Base(started.release)
+	}
+	log.Info().Msgf("code-server %s started for user %s from %s (Alpamon pins v%s).", version, m.username, started.path, editorReleaseVersion)
 
-	m.mu.Lock()
-	starting := m.setStatusLocked(CodeServerStatusStarting)
-	m.mu.Unlock()
-	if !starting {
-		return errCodeServerStopped
+	// Not from a home directory, which may be shared with a host whose processes this one cannot see.
+	if prefix, isRoot, err := editorInstallLocation(); err == nil && isRoot && started.release == pinnedEditorRelease(prefix) {
+		if err := removeStaleEditorReleases(prefix); err != nil {
+			log.Warn().Err(err).Msg("Could not clean up old code-server releases.")
+		}
+	}
+	return nil
+}
+
+// editorStarts is read-locked while an editor picks and starts a code-server, so cleanup cannot take it away.
+var editorStarts sync.RWMutex
+
+// startFirstWorking starts the best code-server this host can run and returns once it is ready.
+func (m *CodeServerManager) startFirstWorking() (codeServer, error) {
+	editorStarts.RLock()
+	defer editorStarts.RUnlock()
+
+	prefix, isRoot, err := editorInstallLocation()
+	if err != nil {
+		return codeServer{}, err
 	}
 
 	// Setup user data directory with settings (no lock needed)
 	userDataDir, err := setupUserDataDir(m.ctx, m.homeDir, m.username, m.groupname)
 	if err != nil {
-		return fmt.Errorf("failed to setup user data dir: %w", err)
+		return codeServer{}, fmt.Errorf("failed to setup user data dir: %w", err)
 	}
 
-	proc, err := m.launch(userDataDir)
-	if err != nil {
-		return err
+	var firstErr error
+	ran := make(map[string]bool) // by file, since another path to one that ran only repeats the failure
+	for cs, err := range m.codeServers(prefix, isRoot) {
+		retry := true // after an install that failed there may be another one
+		if err == nil {
+			file, linkErr := filepath.EvalSymlinks(cs.path)
+			if linkErr != nil {
+				file = cs.path
+			}
+			if ran[file] {
+				continue
+			}
+			if ran[file], retry, err = m.run(cs, userDataDir); err == nil {
+				return cs, nil
+			}
+			log.Warn().Err(err).Str("path", cs.path).Msg("code-server did not start.")
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if !retry {
+			break
+		}
 	}
+	if firstErr == nil {
+		firstErr = errors.New("code-server not found")
+	}
+	return codeServer{}, firstErr
+}
+
+// codeServers yields the code-servers to try, best first, and installs the pinned release when it is needed.
+// It yields the error of a failed install in place of that release.
+func (m *CodeServerManager) codeServers(prefix string, isRoot bool) iter.Seq2[codeServer, error] {
+	return func(yield func(codeServer, error) bool) {
+		pinned := pinnedCodeServer(prefix)
+		triedEarlier := false
+		if checkInstalledRelease(pinned.release, isRoot) == nil {
+			if !yield(pinned, nil) {
+				return
+			}
+		} else if needsPinnedRelease(prefix, isRoot) {
+			var install *editorInstall
+			if !editorInstallPaused() {
+				install, triedEarlier = joinEditorInstall(m.ctx, prefix, isRoot)
+			}
+			if install == nil || triedEarlier { // an earlier release can start without waiting for an install
+				triedEarlier = true
+				for cs := range earlierCodeServers(prefix, isRoot) {
+					if !yield(cs, nil) {
+						if install != nil {
+							install.leave()
+						}
+						return
+					}
+				}
+			}
+			if install == nil {
+				install, _ = joinEditorInstall(m.ctx, prefix, isRoot)
+			}
+			err := m.waitForInstall(install)
+			if err != nil {
+				log.Warn().Err(err).Msg("Pinned code-server release is unavailable.")
+				pinned = codeServer{}
+			}
+			if !yield(pinned, err) || m.ctx.Err() != nil {
+				return
+			}
+		}
+		if !triedEarlier {
+			for cs := range earlierCodeServers(prefix, isRoot) {
+				if !yield(cs, nil) {
+					return
+				}
+			}
+		}
+		// Looked up last, so a directory on PATH that does not answer cannot hold up a better one.
+		check := isRoot && len(managedEditorReleases(prefix, isRoot)) > 0
+		for path := range hostCodeServers(runtime.GOOS, isRoot) {
+			if check {
+				resolved, err := resolveFallbackPath(m, path)
+				if err != nil {
+					log.Warn().Err(err).Str("path", path).Msg("Skipped a code-server on this host.")
+					continue
+				}
+				path = resolved
+			}
+			if !yield(codeServer{path: path}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (m *CodeServerManager) waitForInstall(install *editorInstall) error {
+	m.setStatus(CodeServerStatusInstalling)
+	return install.wait(m.ctx)
+}
+
+// run starts cs and returns once the status is ready. ran reports that its process started, and retry that
+// nothing of it is left running, so another one can be started in its place.
+func (m *CodeServerManager) run(cs codeServer, userDataDir string) (ran, retry bool, err error) {
+	if !m.setStatus(CodeServerStatusStarting) {
+		return false, false, errCodeServerStopped
+	}
+	if cs.release != "" {
+		if err := checkEditorRuns(m.ctx, cs.release); err != nil {
+			return false, m.ctx.Err() == nil, err
+		}
+	}
+	proc, err := m.launch(cs.path, userDataDir)
+	if err != nil {
+		return false, !errors.Is(err, errCodeServerStopped), err
+	}
+	watched := make(chan struct{})
 	safego.Go("code-server exit watcher", func() {
+		defer close(watched)
 		<-proc.done
 		m.mu.Lock()
 		if m.status == CodeServerStatusReady {
@@ -391,44 +539,64 @@ func (m *CodeServerManager) doStart() error {
 	}, nil)
 
 	// Wait for code-server to be ready (no lock needed)
-	if err := m.waitForReady(proc.done); err != nil {
-		_ = m.stopProcess() // not Stop: the status has to carry this error
-		return fmt.Errorf("code-server failed to start: %w", err)
+	err = m.waitForReady(proc.done)
+	if err == nil {
+		err = m.markReady(proc.done)
 	}
+	if err == nil {
+		return true, false, nil
+	}
+	if errors.Is(err, errCodeServerStopped) {
+		return true, false, err // Stop took the process with it
+	}
+	err = fmt.Errorf("code-server failed to start: %w", err)
 
-	m.mu.Lock()
-	ready := m.setStatusLocked(CodeServerStatusReady)
+	// m.proc stays, so a Stop from here on waits for this process too.
+	_ = proc.end(m.terminateFn, m.stopGrace) // an error means it had to be killed, which the wait below covers
+	timer := time.NewTimer(m.stopGrace)
+	defer timer.Stop()
 	select {
-	case <-proc.done:
-		if ready {
-			m.status = CodeServerStatusError
-			m.lastError = "code-server exited"
-		}
+	case <-watched: // the session directory is gone, so the next attempt can create it again
+		return true, m.ctx.Err() == nil, err
+	case <-m.ctx.Done():
+	case <-timer.C:
+	}
+	return true, false, err
+}
+
+// markReady publishes the ready status unless Stop got there first or the process is already gone.
+func (m *CodeServerManager) markReady(done <-chan struct{}) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.status == CodeServerStatusStopped {
+		return errCodeServerStopped
+	}
+	select {
+	case <-done:
+		return errCodeServerExited
 	default:
 	}
-	m.mu.Unlock()
-	if !ready {
-		return errCodeServerStopped // Stop took the process with it
-	}
-
-	log.Info().Msgf("code-server started successfully for user %s.", m.username)
-
+	m.status = CodeServerStatusReady
 	return nil
 }
 
 var (
 	errCodeServerStopped  = errors.New("code-server was stopped while starting")
 	errCodeServerPanicked = errors.New("code-server startup panicked")
+	errCodeServerExited   = errors.New("code-server process exited unexpectedly")
 )
 
 // launch prepares the socket directory and starts code-server under m.mu, so
 // Stop cannot slip in between; the deferred unlock keeps a panic from leaving m.mu held.
-func (m *CodeServerManager) launch(userDataDir string) (*codeServerProcess, error) {
+func (m *CodeServerManager) launch(codeServerPath, userDataDir string) (*codeServerProcess, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.status == CodeServerStatusStopped || m.ctx.Err() != nil {
 		return nil, errCodeServerStopped
 	}
+	m.socketCleanupMu.Lock()
+	m.socketRemoved = false // an earlier attempt removed its own
+	m.socketCleanupMu.Unlock()
 	prepare := m.prepareSocketDir
 	if prepare == nil {
 		prepare = prepareEditorSocketDir
@@ -436,13 +604,19 @@ func (m *CodeServerManager) launch(userDataDir string) (*codeServerProcess, erro
 	if err := prepare(m); err != nil {
 		return nil, fmt.Errorf("failed to prepare editor socket: %w", err)
 	}
-	cmd, err := startCodeServerProcess(m.ctx, m, userDataDir)
+	cmd, err := startCodeServerProcess(m.ctx, m, codeServerPath, userDataDir)
 	if err != nil {
 		m.removeSocketDir()
 		return nil, err
 	}
 	m.proc = startReaper(cmd, waitExit)
 	return m.proc, nil
+}
+
+func (m *CodeServerManager) setStatus(status CodeServerStatus) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.setStatusLocked(status)
 }
 
 // setStatusLocked moves m to status unless Stop got there first, so a start racing
@@ -551,10 +725,14 @@ func (m *CodeServerManager) stopProcess() error {
 		default:
 		}
 	}()
+	return proc.end(terminate, grace)
+}
 
+// end terminates the process group and waits for the reap, up to grace before it kills the group.
+func (p *codeServerProcess) end(terminate func(*os.Process) error, grace time.Duration) error {
 	// A reaped leader was the reaper's to sweep, so its pgid is nothing to signal.
 	// A failed signal still leaves a child to collect, so the wait below runs anyway.
-	switch err := proc.signal(terminate); {
+	switch err := p.signal(terminate); {
 	case errors.Is(err, os.ErrProcessDone):
 		return nil
 	case err != nil:
@@ -566,10 +744,10 @@ func (m *CodeServerManager) stopProcess() error {
 	defer timer.Stop()
 
 	select {
-	case <-proc.done:
+	case <-p.done:
 	case <-timer.C:
 		// Not terminate: it would repeat the SIGTERM just ignored.
-		if killErr := proc.signal(killProcess); !errors.Is(killErr, os.ErrProcessDone) {
+		if killErr := p.signal(killProcess); !errors.Is(killErr, os.ErrProcessDone) {
 			log.Warn().Err(killErr).Dur("grace", grace).Msg("code-server did not exit in time, sending SIGKILL.")
 			return fmt.Errorf("code-server did not exit within %v", grace)
 		}
@@ -597,7 +775,7 @@ func (m *CodeServerManager) waitForReady(waitDone <-chan struct{}) error {
 		// A completed process cannot be ready, even if its socket still answers.
 		select {
 		case <-waitDone:
-			return fmt.Errorf("code-server process exited unexpectedly")
+			return errCodeServerExited
 		default:
 		}
 
@@ -675,63 +853,252 @@ func primaryGroupName(username string) (string, error) {
 	return grp.Name, nil
 }
 
+// codeServer is one this host can run. release is its directory when Alpamon installed it.
+type codeServer struct{ path, release string }
+
+// isCodeServerInstalled reports whether an editor can start without installing the pinned release.
 func isCodeServerInstalled() bool {
-	_, err := getCodeServerPath()
-	return err == nil
+	prefix, isRoot, err := editorInstallLocation()
+	if err != nil {
+		return false
+	}
+	return checkInstalledRelease(pinnedEditorRelease(prefix), isRoot) == nil || !needsPinnedRelease(prefix, isRoot)
 }
 
-func getCodeServerPath() (string, error) {
-	return lookupCodeServerPath(runtime.GOOS, os.Getuid() == 0, editorInstallPrefix)
+// needsPinnedRelease reports whether a host without the pinned release gets it. One that has only its own
+// code-server keeps running that one.
+func needsPinnedRelease(prefix string, isRoot bool) bool {
+	return len(managedEditorReleases(prefix, isRoot)) > 0 || isEmpty(hostCodeServers(runtime.GOOS, isRoot))
 }
 
-// lookupCodeServerPath limits a root macOS host to its own install, since a binary on PATH or under
-// Homebrew may be one another account can change.
-func lookupCodeServerPath(goos string, isRoot bool, installPrefix func() (string, error)) (string, error) {
-	if prefix, err := installPrefix(); err == nil {
-		release := filepath.Join(prefix, "v"+editorReleaseVersion)
-		candidate := filepath.Join(release, "bin", "code-server")
-		if _, err := os.Lstat(release); !errors.Is(err, os.ErrNotExist) {
-			if isRoot {
-				err = checkEditorRelease(release)
-			} else {
-				err = checkEditorRuntime(release)
-			}
-			if err == nil {
-				return candidate, nil
-			}
-			if isRoot {
-				return "", err
+// earlierCodeServers yields the usable releases Alpamon installed besides the pinned one, newest first.
+func earlierCodeServers(prefix string, isRoot bool) iter.Seq[codeServer] {
+	return func(yield func(codeServer) bool) {
+		for _, name := range managedEditorReleases(prefix, isRoot) { // a set-aside one never passes the check
+			release := filepath.Join(prefix, name)
+			if release != pinnedEditorRelease(prefix) && checkInstalledRelease(release, isRoot) == nil && !yield(codeServer{releaseCodeServer(release), release}) {
+				return
 			}
 		}
 	}
-	if goos == "darwin" && isRoot {
-		path := filepath.Join(rootCodeServerPrefix, "bin", "code-server")
-		if !isExecutableFile(path) {
-			return "", fmt.Errorf("code-server not found")
+}
+
+func isEmpty[T any](seq iter.Seq[T]) bool {
+	for range seq {
+		return false
+	}
+	return true
+}
+
+// managedEditorReleases names the releases Alpamon installed under prefix, newest first and with set-aside
+// ones included. As root it needs the marker to tell them from what somebody else put there.
+func managedEditorReleases(prefix string, isRoot bool) []string {
+	entries, err := os.ReadDir(prefix)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warn().Err(err).Msg("Could not list installed code-server releases.")
 		}
-		return path, nil
+		return nil
 	}
-
-	if path, err := exec.LookPath("code-server"); err == nil {
-		return path, nil
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !editorReleaseDirName.MatchString(editorReleaseTag(name)) {
+			continue
+		}
+		release := filepath.Join(prefix, name)
+		managed := hasEditorMarker(release)
+		if !isRoot { // older agents left no marker, and the user may have moved a release and linked it
+			info, err := os.Stat(release)
+			managed = err == nil && info.IsDir()
+		}
+		if managed {
+			names = append(names, name)
+		}
 	}
+	slices.SortStableFunc(names, func(a, b string) int { return semver.Compare(editorReleaseTag(b), editorReleaseTag(a)) })
+	return names
+}
 
-	if !isRoot {
-		if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
-			path := filepath.Join(home, ".local", "bin", "code-server")
-			if isExecutableFile(path) {
-				return path, nil
+func editorReleaseTag(name string) string {
+	return strings.TrimPrefix(name, editorReleaseRemovingPrefix)
+}
+
+func hasEditorMarker(release string) bool {
+	dir, err := os.Lstat(release)
+	if err != nil || !dir.IsDir() {
+		return false
+	}
+	marker, err := os.Lstat(filepath.Join(release, editorReleaseMarker))
+	return err == nil && marker.Mode().IsRegular()
+}
+
+func pinnedCodeServer(prefix string) codeServer {
+	release := pinnedEditorRelease(prefix)
+	return codeServer{releaseCodeServer(release), release}
+}
+
+func pinnedEditorRelease(prefix string) string {
+	return filepath.Join(prefix, "v"+editorReleaseVersion)
+}
+
+func releaseCodeServer(release string) string {
+	return filepath.Join(release, "bin", "code-server")
+}
+
+func checkInstalledRelease(release string, isRoot bool) error {
+	check := checkEditorRuntime
+	if isRoot {
+		check = checkEditorRelease
+	}
+	if err := check(release); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(release, "package.json"))
+	if err != nil {
+		return err
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return fmt.Errorf("read the code-server version of %s: %w", release, err)
+	}
+	if "v"+manifest.Version != filepath.Base(release) {
+		return fmt.Errorf("%s holds code-server %s", release, manifest.Version)
+	}
+	return nil
+}
+
+// checkEditorRuns starts the release's own Node.js, which fails on a host whose glibc is too old for it.
+func checkEditorRuns(ctx context.Context, release string) error {
+	ctx, cancel := context.WithTimeout(ctx, editorRunCheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(release, "lib", "node"), "--version")
+	cmd.Env = []string{}
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("code-server release cannot run on this host: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// editorInstall is one install of the pinned release. Every session that needs it shares it, and the last
+// one to leave cancels it.
+type editorInstall struct {
+	cancel  context.CancelFunc
+	waiting int // guarded by editorInstallMu
+	done    chan struct{}
+	err     error // set before done closes
+}
+
+// Replaced in tests.
+var editorDiskUsage = disk.Usage
+var editorSameFileSystem = sameFileSystem
+var editorDownloadTransport http.RoundTripper = http.DefaultTransport
+
+var editorInstallMu sync.Mutex
+var currentEditorInstall *editorInstall // guarded by editorInstallMu
+var editorInstallFailedAt time.Time     // guarded by editorInstallMu
+
+// editorInstallPaused reports that an install failed a short while ago, so an earlier release goes first.
+func editorInstallPaused() bool {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	return !editorInstallFailedAt.IsZero() && time.Since(editorInstallFailedAt) < editorInstallPause
+}
+
+// joinEditorInstall returns the install that is running, or starts one. The caller has to call wait or leave.
+func joinEditorInstall(ctx context.Context, prefix string, isRoot bool) (install *editorInstall, running bool) {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	previous := currentEditorInstall
+	if previous != nil && previous.waiting > 0 {
+		previous.waiting++
+		return previous, true
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx)) // it may outlive the session that starts it
+	install = &editorInstall{cancel: cancel, waiting: 1, done: make(chan struct{})}
+	currentEditorInstall = install
+	safego.Go("code-server install", func() {
+		if previous != nil {
+			<-previous.done // canceled, but still cleaning up
+		}
+		install.finish(installPinnedRelease(ctx, prefix, isRoot))
+	}, func() { install.finish(errors.New("code-server installation panicked")) })
+	return install, false
+}
+
+func (i *editorInstall) finish(err error) {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	if currentEditorInstall == i {
+		currentEditorInstall = nil
+	}
+	if err != nil && i.waiting > 0 { // not because the last session left
+		editorInstallFailedAt = time.Now()
+	}
+	i.err = err
+	close(i.done)
+}
+
+// wait returns the result of the install, or stops waiting when ctx ends.
+func (i *editorInstall) wait(ctx context.Context) error {
+	defer i.leave()
+	select {
+	case <-i.done:
+		return i.err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func (i *editorInstall) leave() {
+	editorInstallMu.Lock()
+	defer editorInstallMu.Unlock()
+	if i.waiting--; i.waiting == 0 {
+		i.cancel()
+	}
+}
+
+func installPinnedRelease(ctx context.Context, prefix string, isRoot bool) error {
+	if checkInstalledRelease(pinnedEditorRelease(prefix), isRoot) == nil {
+		return nil // another session installed it after this one looked
+	}
+	log.Info().Msg("Pinned code-server release missing or invalid, installing...")
+	if err := installCodeServer(ctx, prefix, isRoot); err != nil {
+		return fmt.Errorf("code-server installation failed: %w", err)
+	}
+	log.Info().Msg("code-server installed successfully.")
+	return nil
+}
+
+// hostCodeServers yields the code-servers Alpamon did not install, in the order to try them. A root macOS
+// host gets only its own install, since another account may be able to change one on PATH.
+func hostCodeServers(goos string, isRoot bool) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if goos == "darwin" && isRoot {
+			if path := releaseCodeServer(rootCodeServerPrefix); isExecutableFile(path) {
+				yield(path)
+			}
+			return
+		}
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			if path, err := exec.LookPath(filepath.Join(dir, "code-server")); err == nil && filepath.IsAbs(path) && !yield(path) {
+				return
+			}
+		}
+		if home, err := os.UserHomeDir(); err == nil && !isRoot && filepath.IsAbs(home) {
+			if path := filepath.Join(home, ".local", "bin", "code-server"); isExecutableFile(path) && !yield(path) {
+				return
+			}
+		}
+		for _, path := range codeServerPaths {
+			if isExecutableFile(path) && !yield(path) {
+				return
 			}
 		}
 	}
-
-	for _, path := range codeServerPaths {
-		if isExecutableFile(path) {
-			return path, nil
-		}
-	}
-
-	return "", fmt.Errorf("code-server not found")
 }
 
 func isExecutableFile(path string) bool {
@@ -739,29 +1106,135 @@ func isExecutableFile(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0
 }
 
-// codeServerInstallMu serializes installs across editor sessions, which share one install dir.
-var codeServerInstallMu sync.Mutex
+const editorReleaseRemovingPrefix = "removing-" // a release moved here can no longer be launched
 
-func ensureCodeServerInstalled(ctx context.Context) error {
-	codeServerInstallMu.Lock()
-	defer codeServerInstallMu.Unlock()
+var editorReleaseDirName = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+var editorProcessIDs = process.Pids
 
-	if isCodeServerInstalled() {
-		return nil
+// removeStaleEditorReleases deletes the other releases a root agent installed, except one a process still runs from.
+func removeStaleEditorReleases(prefix string) error {
+	unused, err := setAsideStaleReleases(prefix)
+	for _, dir := range unused {
+		err = errors.Join(err, removeEditorRelease(dir))
 	}
-	log.Info().Msg("code-server not found, installing...")
-	if err := installCodeServer(ctx); err != nil {
-		return fmt.Errorf("code-server installation failed: %w", err)
-	}
-
-	if !isCodeServerInstalled() {
-		return fmt.Errorf("code-server installation completed but binary not found")
-	}
-	log.Info().Msg("code-server installed successfully.")
-	return nil
+	return err
 }
 
-const editorReleaseVersion = "4.146.0"
+// setAsideStaleReleases moves each unused old release to a name nothing starts from and returns the new paths.
+func setAsideStaleReleases(prefix string) (unused []string, err error) {
+	if !editorStarts.TryLock() {
+		return nil, nil // an editor is starting; a later start cleans up
+	}
+	defer editorStarts.Unlock()
+
+	info, err := os.Lstat(prefix)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", prefix)
+	}
+	return setAsideReleases(prefix, staleEditorReleases(prefix), true)
+}
+
+// staleEditorReleases names the releases older than the pinned one, which a newer agent may still need, and
+// the ones an earlier cleanup set aside.
+func staleEditorReleases(prefix string) []string {
+	return slices.DeleteFunc(managedEditorReleases(prefix, true), func(name string) bool {
+		return name == editorReleaseTag(name) && semver.Compare(name, "v"+editorReleaseVersion) >= 0
+	})
+}
+
+// setAsideReleases moves each of names that no process runs from to a name nothing starts from, and returns
+// the new paths.
+func setAsideReleases(prefix string, names []string, isRoot bool) (unused []string, err error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	inUse, err := editorReleasesInUse(prefix, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	var moved []string
+	for _, name := range names {
+		if inUse[name] {
+			continue
+		}
+		if name != editorReleaseTag(name) { // left by an interrupted cleanup
+			unused = append(unused, filepath.Join(prefix, name))
+			continue
+		}
+		if renameErr := os.Rename(filepath.Join(prefix, name), filepath.Join(prefix, editorReleaseRemovingPrefix+name)); renameErr != nil {
+			err = errors.Join(err, renameErr)
+			continue
+		}
+		moved = append(moved, name)
+	}
+	if len(moved) == 0 {
+		return unused, err
+	}
+
+	// A process may have started from a release between the first look and the rename, so look again.
+	inUse, scanErr := editorReleasesInUse(prefix, isRoot)
+	err = errors.Join(err, scanErr)
+	for _, name := range moved {
+		dir := filepath.Join(prefix, editorReleaseRemovingPrefix+name)
+		if scanErr != nil || inUse[editorReleaseRemovingPrefix+name] {
+			err = errors.Join(err, os.Rename(dir, filepath.Join(prefix, name)))
+			continue
+		}
+		unused = append(unused, dir)
+	}
+	return unused, err
+}
+
+// removeEditorRelease deletes the marker last, so a later cleanup recognizes what an interrupted one left.
+func removeEditorRelease(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() != editorReleaseMarker {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, entry.Name())))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
+// editorReleasesInUse returns the names of the directories under prefix that a process runs from. As root it
+// fails when a process cannot be read. Otherwise only the agent's own account can run anything in prefix.
+func editorReleasesInUse(prefix string, isRoot bool) (map[string]bool, error) {
+	prefix, err := filepath.EvalSymlinks(prefix) // process paths have their links resolved
+	if err != nil {
+		return nil, err
+	}
+	pids, err := editorProcessIDs()
+	if err != nil {
+		return nil, fmt.Errorf("list processes: %w", err)
+	}
+	inUse := make(map[string]bool)
+	for _, pid := range pids {
+		proc := process.Process{Pid: pid}
+		exe, err := proc.Exe()
+		if isRoot && errors.Is(err, os.ErrPermission) { // root without CAP_SYS_PTRACE cannot see a demoted user's editor
+			return nil, fmt.Errorf("read the executable of process %d: %w", pid, err)
+		}
+		if err != nil {
+			continue
+		}
+		if rel, ok := strings.CutPrefix(exe, prefix+string(filepath.Separator)); ok {
+			name, _, _ := strings.Cut(rel, string(filepath.Separator))
+			inUse[name] = true
+		}
+	}
+	return inUse, nil
+}
+
+const editorReleaseVersion = "4.151.0"
 const editorReleaseMarker = ".alpamon-verified"
 
 var tarBinaries = []string{"/usr/bin/tar", "/bin/tar"}
@@ -776,24 +1249,42 @@ func findEditorTar(candidates []string) (string, error) {
 }
 
 var editorReleaseDigests = map[string]string{
-	"linux-amd64": "cf7e82ca5fe1df664d43a43d900c3c9710f8f3403a5e8d0e18f6a12d10d7401b",
-	"linux-arm64": "3df88f7f1feecce3583ab0109c5f6bf14f90ae3a44939b4257ccd9850ef37a6e",
-	"macos-amd64": "57f4df733efc49651c7174eb32cf165c355e56aa96d307bfec5b482d33bfcbb3",
-	"macos-arm64": "aaf5fc548965bf9d9142951083877ac7391e13d1b4df3d2dbcfd739231250ea3",
+	"linux-amd64": "91df6a8166151ff511b353a9e6b55eb07ac510c72f22d1ec2b6283e97a3bdd1a",
+	"linux-arm64": "c63a93feaf4f902ca3af7a0ce784777d0a0abbcfcf29376a722406696b75b4ef",
+	"macos-amd64": "91fd50e7cc3671f37975b97d4ae47fd91d8e5a4a65fcc4a8c6b15dfa6b8457f8",
+	"macos-arm64": "8c52d4e66586bd2ba4c5d29ebd013d9a6a6f0e66f4d7ce65f56c9d09aa78cdc5",
 }
 
-func editorInstallPrefix() (string, error) {
+var editorInstallLocation = func() (prefix string, isRoot bool, err error) {
 	if os.Geteuid() == 0 {
-		return rootCodeServerPrefix, nil
+		return rootCodeServerPrefix, true, nil
 	}
 	usr, err := user.Current()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return filepath.Join(usr.HomeDir, ".local", "lib", "alpamon", "code-server"), nil
+	return filepath.Join(usr.HomeDir, ".local", "lib", "alpamon", "code-server"), false, nil
 }
 
-func installCodeServer(parentCtx context.Context) error {
+// checkEditorDiskSpace verifies that a release fits before it is downloaded. Like checkEditorResources, it
+// allows the install when the free space cannot be read.
+func checkEditorDiskSpace(installDir, archiveDir string) error {
+	installSpace := editorReleaseSpace
+	if editorSameFileSystem(installDir, archiveDir) {
+		installSpace += editorArchiveSpace
+	}
+	for _, need := range []struct {
+		dir   string
+		bytes uint64
+	}{{installDir, installSpace}, {archiveDir, editorArchiveSpace}} {
+		if usage, err := editorDiskUsage(need.dir); err == nil && usage.Free < need.bytes {
+			return fmt.Errorf("insufficient disk space in %s: %dMB available, %dMB required", need.dir, usage.Free>>20, need.bytes>>20)
+		}
+	}
+	return nil
+}
+
+func installCodeServer(parentCtx context.Context, prefix string, isRoot bool) error {
 	ctx, cancel := context.WithTimeout(parentCtx, GetCodeServerConfig().InstallTimeout)
 	defer cancel()
 	platform := runtime.GOOS
@@ -809,8 +1300,15 @@ func installCodeServer(parentCtx context.Context) error {
 	if err != nil {
 		return err
 	}
-	prefix, err := editorInstallPrefix()
+	if err := prepareEditorReleaseParent(prefix); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(prefix, "release-")
 	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	if err := checkEditorDiskSpace(stage, os.TempDir()); err != nil {
 		return err
 	}
 	archive, err := os.CreateTemp("", "alpamon-editor-*.tar.gz")
@@ -820,17 +1318,9 @@ func installCodeServer(parentCtx context.Context) error {
 	defer func() { _ = os.Remove(archive.Name()) }()
 	defer func() { _ = archive.Close() }()
 	asset := "code-server-" + editorReleaseVersion + "-" + platform + ".tar.gz"
-	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, http.DefaultTransport); err != nil {
+	if err := downloadEditorArchive(ctx, "https://github.com/coder/code-server/releases/download/v"+editorReleaseVersion+"/"+asset, digest, archive, editorDownloadTransport); err != nil {
 		return err
 	}
-	if err := prepareEditorReleaseParent(prefix); err != nil {
-		return err
-	}
-	stage, err := os.MkdirTemp(prefix, "release-")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(stage) }()
 	install := func() error {
 		if _, err := archive.Seek(0, io.SeekStart); err != nil {
 			return err
@@ -844,7 +1334,6 @@ func installCodeServer(parentCtx context.Context) error {
 		}
 		return checkEditorRuntime(stage)
 	}
-	isRoot := os.Geteuid() == 0
 	if isRoot {
 		err = installRootOwnedCodeServer(stage, 0, 0, install)
 	} else {
@@ -853,7 +1342,7 @@ func installCodeServer(parentCtx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return publishEditorRelease(stage, filepath.Join(prefix, "v"+editorReleaseVersion), isRoot)
+	return publishEditorRelease(stage, pinnedEditorRelease(prefix), isRoot)
 }
 
 func publishEditorRelease(stage, release string, isRoot bool) error {
@@ -861,26 +1350,54 @@ func publishEditorRelease(stage, release string, isRoot bool) error {
 		if err := verifyEditorRelease(stage); err != nil {
 			return err
 		}
-		marker, err := os.OpenFile(filepath.Join(stage, editorReleaseMarker), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		if err := marker.Close(); err != nil {
-			return err
-		}
+	}
+	marker, err := os.OpenFile(filepath.Join(stage, editorReleaseMarker), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := marker.Close(); err != nil {
+		return err
+	}
+	if isRoot {
 		if err := checkEditorRelease(stage); err != nil {
 			return err
 		}
-		if err := checkEditorRelease(release); err == nil {
-			return nil
-		}
-	} else if err := checkEditorRuntime(release); err == nil {
+	}
+	if checkInstalledRelease(release, isRoot) == nil {
 		return nil
 	}
-	if err := os.RemoveAll(release); err != nil {
-		return fmt.Errorf("remove incomplete code-server release: %w", err)
+	if err := removeUnusableRelease(release, isRoot); err != nil {
+		return fmt.Errorf("replace the unusable code-server release: %w", err)
 	}
 	return os.Rename(stage, release)
+}
+
+// removeUnusableRelease makes room for a new release, but only deletes one that Alpamon installed and that
+// nothing runs from.
+func removeUnusableRelease(release string, isRoot bool) error {
+	if _, err := os.Lstat(release); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if !hasEditorMarker(release) {
+		return fmt.Errorf("%s was not installed by Alpamon, move it elsewhere", release)
+	}
+	prefix, name := filepath.Dir(release), filepath.Base(release)
+	for _, name := range []string{editorReleaseRemovingPrefix + name, name} { // an interrupted attempt blocks the rename
+		if !hasEditorMarker(filepath.Join(prefix, name)) {
+			continue
+		}
+		unused, err := setAsideReleases(prefix, []string{name}, isRoot)
+		if err != nil {
+			return err
+		}
+		if len(unused) == 0 {
+			return fmt.Errorf("a process still runs from %s", filepath.Join(prefix, name))
+		}
+		if err := removeEditorRelease(unused[0]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkEditorRuntime(dir string) error {
@@ -897,7 +1414,30 @@ func checkEditorRuntime(dir string) error {
 	return nil
 }
 
+var errEditorDownloadStalled = fmt.Errorf("no data for %v", editorDownloadStallTimeout)
+
+// progressReader calls progress after every read that returned data.
+type progressReader struct {
+	io.Reader
+	progress func()
+}
+
+func (r progressReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.progress()
+	}
+	return n, err
+}
+
+// downloadEditorArchive gives up when a connection, a response or the next part of the archive takes
+// longer than editorDownloadStallTimeout. The caller's ctx limits the whole download.
 func downloadEditorArchive(ctx context.Context, location, digest string, dst io.Writer, transport http.RoundTripper) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stall := time.AfterFunc(editorDownloadStallTimeout, func() { cancel(errEditorDownloadStalled) })
+	defer stall.Stop()
+	progress := func() { stall.Reset(editorDownloadStallTimeout) }
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
 		return err
@@ -912,6 +1452,7 @@ func downloadEditorArchive(ctx context.Context, location, digest string, dst io.
 		if len(via) >= 10 {
 			return errors.New("too many code-server redirects")
 		}
+		progress()
 		return nil
 	}}
 	resp, err := client.Do(req)
@@ -919,12 +1460,13 @@ func downloadEditorArchive(ctx context.Context, location, digest string, dst io.
 		return fmt.Errorf("download code-server (automatic installation requires outbound HTTPS to github.com and release-assets.githubusercontent.com): %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	progress()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download code-server: HTTP %d (automatic installation requires outbound HTTPS to github.com and release-assets.githubusercontent.com)", resp.StatusCode)
 	}
 	hash := sha256.New()
 	const maxArchiveSize = 512 << 20
-	n, err := io.Copy(io.MultiWriter(dst, hash), io.LimitReader(resp.Body, maxArchiveSize+1))
+	n, err := io.Copy(io.MultiWriter(dst, hash), io.LimitReader(progressReader{resp.Body, progress}, maxArchiveSize+1))
 	if n > maxArchiveSize {
 		return fmt.Errorf("code-server archive exceeds %d bytes", maxArchiveSize)
 	}

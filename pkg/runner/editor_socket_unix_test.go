@@ -12,10 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -233,30 +230,12 @@ func TestEditorSocketSweepDoesNotFollowLinks(t *testing.T) {
 }
 
 func TestEditorStartsOnSocketAndReportsExit(t *testing.T) {
-	if runtime.GOOS == "darwin" && os.Geteuid() == 0 {
-		t.Skip("root code-server path ignores PATH on darwin")
-	}
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	dir, err := os.MkdirTemp("/tmp", "es-")
-	require.NoError(t, err)
-	defer func() { _ = os.RemoveAll(dir) }()
-	bin := filepath.Join(dir, "code-server")
-	script := "#!/bin/sh\nALPAMON_EDITOR_SOCKET_HELPER=1 exec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' -test.run=^TestEditorSocketProcessHelper$ -- \"$@\"\n"
-	require.NoError(t, os.WriteFile(bin, []byte(script), 0700))
-	t.Setenv("PATH", dir)
-	usr, err := user.LookupId(strconv.Itoa(os.Geteuid()))
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	m := &CodeServerManager{ctx: ctx, cancel: cancel, username: usr.Username, homeDir: dir,
-		socketPath: filepath.Join(dir, "session", "cs.sock"), status: CodeServerStatusIdle,
-		stopGrace: time.Second, terminateFn: terminateProcess,
-		prepareSocketDir: func(m *CodeServerManager) error {
-			return prepareTestEditorSocketDir(m, os.Geteuid(), os.Getegid(), os.Lchown)
-		}}
-	defer func() { _ = m.Stop() }()
+	m, script := newEditorTestManager(t)
+	prefix := usePinnedEditorFixture(t, script)
+	stale := markEditorRelease(t, filepath.Join(prefix, "v4.146.0"))
 	require.NoError(t, m.doStart())
+
+	assert.DirExists(t, stale, "only a root agent cleans up")
 	status, lastError := m.Status()
 	assert.Equal(t, CodeServerStatusReady, status)
 	assert.Empty(t, lastError)
