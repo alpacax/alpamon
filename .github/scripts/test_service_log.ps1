@@ -1,4 +1,4 @@
-# Called by TestWindowsServiceLog on a disposable Windows Server runner.
+# Run only on a disposable Windows Server runner.
 param([switch]$CheckAccess)
 
 $ErrorActionPreference = 'Stop'

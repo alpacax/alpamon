@@ -170,16 +170,8 @@ func (r *Receiver) reportApplied(id, hash string) {
 	r.post(id, applySuccess{Success: true, AppliedHash: hash})
 }
 
-// maxReportedErrorBytes caps the error string posted to the server.
-// Applier and fetch errors can include full upstream response bodies
-// or large stack traces; truncating prevents DB bloat and accidental
-// secret leakage via log/error fields.
-//
-// Byte-based cap rather than rune-based: “[]rune(s)“ allocates a
-// whole rune slice for the entire input, which is wasteful on a 10
-// MiB error string. “truncateUTF8“ walks the byte budget and only
-// pulls back to the nearest rune boundary, so the truncation never
-// produces an invalid UTF-8 sequence either.
+// An applier error can include a large stack trace. Bound the report
+// in bytes without allocating a rune slice for the whole string.
 const maxReportedErrorBytes = 2048
 
 // truncateUTF8 caps s at maxBytes bytes, then pulls the boundary

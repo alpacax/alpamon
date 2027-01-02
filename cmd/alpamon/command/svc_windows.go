@@ -54,7 +54,7 @@ func triggerShutdown() {
 	}
 }
 
-func openServiceLog() io.WriteCloser { return utils.NewServiceLog() }
+func openServiceLog() io.Writer { return utils.NewServiceLog() }
 
 // runningAsWindowsService reports whether the current process was
 // launched by the Windows Service Control Manager.

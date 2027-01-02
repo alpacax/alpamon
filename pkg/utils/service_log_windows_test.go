@@ -253,3 +253,61 @@ func TestServiceLogDirectoryLink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "resumed\n", string(data))
 }
+
+func TestServiceLogReopens(t *testing.T) {
+	for _, operation := range []string{"delete", "move", "remove directory", "recreate directory"} {
+		t.Run(operation, func(t *testing.T) {
+			path := serviceLogPath(t)
+			w := startLog(t)
+			putLine(t, w, "first\n")
+			switch operation {
+			case "move":
+				require.NoError(t, os.Rename(path, path+".saved"))
+			case "delete":
+				require.NoError(t, os.Remove(path))
+			default:
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Remove(LogDir()))
+				if operation == "recreate directory" {
+					require.NoError(t, os.Mkdir(LogDir(), 0700))
+				}
+			}
+			putLine(t, w, "second\n")
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, "second\n", string(data))
+			checkLogACL(t, path)
+			if operation == "move" {
+				saved, err := os.ReadFile(path + ".saved")
+				require.NoError(t, err)
+				assert.Equal(t, "first\n", string(saved))
+			}
+		})
+	}
+}
+
+func TestServiceLogOtherProcessRotates(t *testing.T) {
+	if os.Getenv("ALPAMON_TEST_ROTATE") == "1" {
+		putLine(t, startLog(t), "child\n")
+		return
+	}
+	path := serviceLogPath(t)
+	w := startLog(t)
+	putLine(t, w, "first\n")
+	require.NoError(t, os.Truncate(path, 20<<20))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServiceLogOtherProcessRotates$")
+	cmd.Env = append(os.Environ(), "ALPAMON_TEST_ROTATE=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	before, err := w.root.Lstat(logBackup)
+	require.NoError(t, err)
+	require.EqualValues(t, 20<<20, before.Size())
+	putLine(t, w, "parent\n")
+	after, err := w.root.Lstat(logBackup)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(before, after))
+	assert.Equal(t, before.Size(), after.Size())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "child\nparent\n", string(data))
+}

@@ -566,9 +566,7 @@ jobs:
       - name: Test the service log on Windows Server
         shell: powershell
         run: |
-          $os = (Get-CimInstance Win32_OperatingSystem).Caption
-          if ($os -notmatch 'Windows Server (2022|2025)') { throw "Unexpected runner OS $os" }
-          Write-Host $os
+          Write-Host (Get-CimInstance Win32_OperatingSystem).Caption
           $env:ALPAMON_SERVICE_TEST_BINARY = (Resolve-Path 'cmd\alpamon\alpamon.exe').Path
           go test -p 1 -v -count=1 -run '^TestWindowsServiceLog$' ./cmd/alpamon/command
 

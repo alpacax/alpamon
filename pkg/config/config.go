@@ -2,7 +2,9 @@ package config
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -92,24 +94,35 @@ func firstConfigFile(configFiles []string) string {
 	return ""
 }
 
+func loadConfigFile(path string) *ini.File {
+	iniData, err := ini.Load(path)
+	if err != nil {
+		event := log.Fatal()
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			event.Err(pathErr)
+		} else {
+			event.Type("error", err)
+		}
+		event.Msgf("failed to load config file %s.", path)
+	}
+	return iniData
+}
+
 func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Settings {
 	validConfigFile := firstConfigFile(configFiles)
 	if validConfigFile == "" {
 		log.Fatal().Msg("No valid config file found.")
 	}
 
-	iniData, err := ini.Load(validConfigFile)
-	if err != nil {
-		log.Fatal().Msgf("failed to load config file %s.", validConfigFile)
-	}
-
+	iniData := loadConfigFile(validConfigFile)
 	verify, explicit, _ := readSSL(iniData)
 	if !explicit {
 		log.Warn().Msg("TLS verification is off because [ssl] verify is not set or is not valid; set verify = true and ca_cert, or verify = false explicitly")
 	}
 
 	var config Config
-	err = iniData.MapTo(&config)
+	err := iniData.MapTo(&config)
 	if err != nil {
 		log.Fatal().Err(err).Msgf("failed to parse config file %s.", validConfigFile)
 	}

@@ -4,7 +4,7 @@ package command
 
 import "io"
 
-func openServiceLog() io.WriteCloser { return nil }
+func openServiceLog() io.Writer { return nil }
 
 // runningAsWindowsService is the non-Windows stub. Always false so the
 // normal interactive runAgent() path is taken.

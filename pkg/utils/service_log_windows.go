@@ -37,19 +37,18 @@ func NewServiceLog() *ServiceLog {
 	w := &ServiceLog{write: (*os.File).Write}
 	// A separate directory can fail its checks before the walk reaches log.
 	// The full startup check still runs before processing upgrade state.
-	if err := SecureConfigDir(); err != nil {
-		_ = restrictTreeACL(LogDir())
-	}
-	w.open()
+	w.open(SecureConfigDir() == nil)
 	return w
 }
 
-func (w *ServiceLog) open() {
-	w.retry = time.Now().Add(5 * time.Second)
-	if w.root == nil {
-		if err := w.openDir(); err != nil {
-			return
+func (w *ServiceLog) open(aclApplied bool) {
+	defer func() {
+		if w.file == nil {
+			w.backoff()
 		}
+	}()
+	if err := w.openDir(aclApplied); err != nil {
+		return
 	}
 	if err := w.checkEntry(logBackup); err != nil {
 		return
@@ -60,14 +59,14 @@ func (w *ServiceLog) open() {
 	w.file, _ = w.openFile(logName, windows.FILE_APPEND_DATA, windows.FILE_OPEN_IF)
 }
 
-func (w *ServiceLog) openDir() error {
+func (w *ServiceLog) openDir(aclApplied bool) error {
 	path := LogDir()
-	if err := os.Mkdir(path, 0700); err == nil {
-		if err := restrictTreeACL(path); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrExist) {
+	err := os.Mkdir(path, 0700)
+	if err != nil && !errors.Is(err, os.ErrExist) {
 		return err
+	}
+	if err == nil || !aclApplied {
+		_ = restrictTreeACL(path)
 	}
 	// Root.Lstat records the file ID from a handle. A path-based Lstat
 	// can defer that lookup until SameFile, after the open.
@@ -158,7 +157,7 @@ func (w *ServiceLog) Write(p []byte) (int, error) {
 		return n, nil
 	}
 	if w.file == nil && !time.Now().Before(w.retry) {
-		w.open()
+		w.open(false)
 	}
 	if w.file == nil {
 		return n, nil
@@ -167,17 +166,22 @@ func (w *ServiceLog) Write(p []byte) (int, error) {
 		p = append(p[:logLimit-1:logLimit-1], '\n')
 	}
 	if err := w.appendLine(p); err != nil {
-		if w.file != nil {
-			_ = w.file.Close()
-			w.file = nil
-		}
-		w.retry = time.Now().Add(5 * time.Second)
+		w.backoff()
 	}
 	return n, nil
 }
 
 func (w *ServiceLog) appendLine(p []byte) error {
 	info, err := w.file.Stat()
+	named, lookupErr := w.root.Lstat(logName)
+	if err != nil || lookupErr != nil || !os.SameFile(info, named) {
+		_ = w.release()
+		w.open(false)
+		if w.file == nil {
+			return nil
+		}
+		info, err = w.file.Stat()
+	}
 	if err != nil {
 		return err
 	}
@@ -217,10 +221,16 @@ func (w *ServiceLog) appendLine(p []byte) error {
 func (w *ServiceLog) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
-		return nil
-	}
 	w.closed = true
+	return w.release()
+}
+
+func (w *ServiceLog) backoff() {
+	_ = w.release()
+	w.retry = time.Now().Add(5 * time.Second)
+}
+
+func (w *ServiceLog) release() error {
 	var err error
 	if w.file != nil {
 		err = w.file.Close()
@@ -228,6 +238,7 @@ func (w *ServiceLog) Close() error {
 	if w.root != nil {
 		err = errors.Join(err, w.dir.Close(), w.root.Close())
 	}
+	w.file, w.dir, w.root = nil, nil, nil
 	return err
 }
 

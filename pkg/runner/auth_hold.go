@@ -155,7 +155,7 @@ func parseApprovalPending(body []byte) (*sudoHold, bool) {
 	// A JSON integer only: a quoted or fractional value is not a wait.
 	wait, err := strconv.ParseInt(string(p.WaitSeconds), 10, 64)
 	if err != nil || wait <= 0 || !approvalRefPattern.MatchString(p.ApprovalRequest) {
-		log.Warn().Str("approval_request", p.ApprovalRequest).Str("wait_seconds", string(p.WaitSeconds)).
+		log.Warn().Str("approval_request", p.ApprovalRequest).Int("wait_seconds_size", len(p.WaitSeconds)).
 			Msg("approval_pending answer without a usable reference or wait")
 		return nil, true
 	}

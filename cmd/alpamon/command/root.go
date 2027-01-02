@@ -100,13 +100,10 @@ func runAgent(ready chan<- struct{}) {
 	setupSignalHandler(ctxManager)
 	setShutdownFunc(ctxManager.Shutdown)
 	defer setShutdownFunc(nil)
-	var serviceLog io.WriteCloser
+	var serviceLog io.Writer
 	if ready != nil {
 		close(ready)
 		serviceLog = openServiceLog()
-	}
-	if serviceLog != nil {
-		defer func() { _ = serviceLog.Close() }()
 	}
 	logger.InitLogger(serviceLog)
 

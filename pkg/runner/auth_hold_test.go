@@ -1873,3 +1873,16 @@ func TestEndedExpiryQueueBoundsRepeatedEndings(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidApprovalWaitDiagnostic(t *testing.T) {
+	logs := captureLogs(t)
+	const wait = `"invalid wait"`
+	hold, pending := parseApprovalPending([]byte(`{"status":"approval_pending","approval_request":"ab12","wait_seconds":` + wait + `}`))
+	assert.True(t, pending)
+	assert.Nil(t, hold)
+	var event map[string]any
+	require.NoError(t, json.Unmarshal(logs.Bytes(), &event))
+	assert.Equal(t, "warn", event["level"])
+	assert.EqualValues(t, len(wait), event["wait_seconds_size"])
+	assert.NotContains(t, logs.String(), "invalid wait")
+}

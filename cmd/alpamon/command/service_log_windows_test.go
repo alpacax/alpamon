@@ -215,6 +215,7 @@ func TestWindowsServiceLog(t *testing.T) {
 	require.NoError(t, os.WriteFile(conf, []byte("[server]\nkey malformed-example\n"), 0600))
 	require.NoError(t, s.Start())
 	wait(svc.Stopped, ready, start, "failed to load config file")
+	assert.Contains(t, string(read(path)), "ini.ErrDelimiterNotFound")
 	for _, value := range []string{"malformed-example", "example-key", "example-token"} {
 		assert.NotContains(t, string(read(path)), value)
 	}
