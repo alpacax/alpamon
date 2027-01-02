@@ -31,7 +31,7 @@ func getAlpamonBinPath() string {
 	return alpamonBinPathFallback
 }
 
-func ensureDirectories(_ bool) error {
+func ensureDirectories() error {
 	return utils.EnsureDirectories()
 }
 

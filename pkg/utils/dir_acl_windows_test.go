@@ -1,11 +1,14 @@
 package utils
 
 import (
+	"bytes"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
@@ -124,6 +127,41 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			assert.Equal(t, "original", string(got))
 		}
 	})
+	for _, location := range []string{"top", "log", "archive"} {
+		t.Run("Optional/"+location, func(t *testing.T) {
+			t.Setenv("ProgramData", t.TempDir())
+			require.NoError(t, EnsureDirectories())
+			dir := ConfigDir()
+			if location != "top" {
+				dir = LogDir()
+			}
+			unavailable := filepath.Join(dir, "optional.txt")
+			if location == "archive" {
+				require.NoError(t, os.Mkdir(unavailable, 0700))
+			} else {
+				require.NoError(t, os.WriteFile(unavailable, nil, 0600))
+			}
+			users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+			require.NoError(t, err)
+			enablePrivilege(t, "SeRestorePrivilege")
+			require.NoError(t, windows.SetNamedSecurityInfo(unavailable, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, users, nil, nil, nil))
+			before := descriptor(t, unavailable).String()
+			later := filepath.Join(dir, "second.txt")
+			require.NoError(t, os.WriteFile(later, nil, 0600))
+			addInstallationGrant(t, later)
+
+			var logs bytes.Buffer
+			previous := log.Logger
+			log.Logger = zerolog.New(&logs)
+			t.Cleanup(func() { log.Logger = previous })
+			release, err := PinInstallation()
+			require.NoError(t, err)
+			release()
+			assert.Regexp(t, `"level":"warn".*optional\.txt`, logs.String())
+			assert.Equal(t, before, descriptor(t, unavailable).String())
+			assert.True(t, protectedConfigACL(descriptor(t, later), false, managedChild))
+		})
+	}
 	t.Run("Runtime", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
 		require.NoError(t, EnsureDirectories())

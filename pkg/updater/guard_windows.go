@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -21,6 +22,17 @@ const maxAcceptableRestartDelay = 60 * time.Second
 type recoveryConfigurer interface {
 	RecoveryActions() ([]mgr.RecoveryAction, error)
 	SetRecoveryActions(actions []mgr.RecoveryAction, resetPeriod uint32) error
+}
+
+// Check the same installation the service will use on restart before
+// downloading a program or removing a previous one.
+func checkInstallationForUpdate() error {
+	release, err := utils.PinInstallation()
+	if err != nil {
+		return abortf("Windows installation check failed before update. Check permissions on %s before retrying", utils.UpdateCheckEntry(err))
+	}
+	release()
+	return nil
 }
 
 // ensureSelfRestartable aborts the self-update unless a relaunch is guaranteed

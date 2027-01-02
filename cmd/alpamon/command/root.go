@@ -107,10 +107,6 @@ func runAgent(ready chan<- struct{}) {
 	// Logger
 	logger.InitLogger()
 
-	// On Windows, clean up any ".old" binary left behind by a prior
-	// self-update before the new process takes over. No-op on Unix.
-	updater.CleanupStaleOld()
-
 	// platform
 	if err := utils.InitPlatform(); err != nil {
 		log.Error().Err(err).Msg("Failed to initialize platform.")
@@ -121,11 +117,14 @@ func runAgent(ready chan<- struct{}) {
 	// SYSTEM and Administrators only. No-op elsewhere.
 	releaseConfig, err := utils.PinInstallation()
 	if err != nil {
-		reportServiceFailure(err)
+		if ready != nil && recoverInstallation(ctx, err) {
+			return
+		}
 		log.Error().Err(err).Msg("Cannot start Alpamon.")
 		os.Exit(utils.StartupExitCode(err))
 	}
 	defer releaseConfig()
+	updater.CleanupStaleOld()
 	pidFilePath := pidfile.FilePath(name)
 	var settings config.Settings
 	installation, err := openDaemonInstallation(ctx, func(ctx context.Context) (*identity.Store, error) {

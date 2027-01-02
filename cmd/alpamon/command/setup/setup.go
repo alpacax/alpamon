@@ -17,6 +17,10 @@ import (
 	"golang.org/x/term"
 )
 
+// PrepareAgentDirectories lets the Windows agent select its store without
+// importing the database into plugins that use SetupCmd.
+var PrepareAgentDirectories func() error
+
 var (
 	name             string
 	configTarget     string
@@ -77,6 +81,10 @@ var SetupCmd = &cobra.Command{
 			output, err := exec.Command("systemd-tmpfiles", "--create").CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("%w\n%s", err, string(output))
+			}
+		} else if PrepareAgentDirectories != nil {
+			if err := PrepareAgentDirectories(); err != nil {
+				return fmt.Errorf("failed to prepare installation: %w", err)
 			}
 		} else if runtime.GOOS != "windows" || !configExists {
 			if err := utils.EnsureDirectories(); err != nil {

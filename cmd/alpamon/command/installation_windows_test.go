@@ -1,13 +1,17 @@
 package command
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
@@ -99,7 +103,9 @@ func TestWindowsInstallationRestart(t *testing.T) {
 		t.Chdir(t.TempDir())
 		require.NoError(t, utils.SecureConfigDir())
 		_, err := openConfiguredStore(t.Context(), config.Files(name)[0])
-		require.ErrorContains(t, err, utils.ConfigDir()+": Alpamon cannot verify this folder's permissions.")
+		require.ErrorContains(t, err, utils.DataDir())
+		assert.ErrorContains(t, err, "register --force")
+		assert.NotContains(t, err.Error(), "set it aside")
 		_, err = os.Stat(utils.DataDir())
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
@@ -137,8 +143,24 @@ func TestWindowsInstallationStartup(t *testing.T) {
 		require.NoError(t, os.WriteFile(utils.ConfigDir(), nil, 0600))
 		release, err := utils.PinInstallation()
 		require.ErrorContains(t, err, utils.ConfigDir())
-		assert.ErrorContains(t, err, "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder.")
+		assert.ErrorContains(t, err, "set it aside")
+		assert.ErrorContains(t, err, "alpamon register")
+		assert.ErrorContains(t, err, "workspace URL and token")
 		assert.Nil(t, release)
 		assert.False(t, utils.ConfigDirSecured())
+	})
+}
+
+func TestWindowsInstallationRecoveryWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		assert.False(t, waitForRecovery(t.Context()))
+		assert.Greater(t, time.Since(start), svcdef.RecoveryResetSeconds*time.Second)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		time.AfterFunc(time.Second, stop)
+		start = time.Now()
+		assert.True(t, waitForRecovery(ctx))
+		assert.Equal(t, time.Second, time.Since(start))
 	})
 }

@@ -119,6 +119,9 @@ func SelfUpdate(ctx context.Context, latestVersion string, opts Options) error {
 	if !versionRe.MatchString(latestVersion) {
 		return fmt.Errorf("invalid version format: %q", latestVersion)
 	}
+	if err := checkInstallationForUpdate(); err != nil {
+		return err
+	}
 
 	// Abort before touching anything if nothing would restart us afterward.
 	if err := ensureSelfRestartable(); err != nil {

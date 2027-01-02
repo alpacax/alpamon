@@ -64,7 +64,7 @@ func TestWindowsInstallationExistingDirectory(t *testing.T) {
 		force = replace
 		err := runRegister(testCmd(), nil)
 		require.ErrorContains(t, err, utils.ConfigDir())
-		assert.ErrorContains(t, err, "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder.")
+		assert.ErrorContains(t, err, "Alpamon cannot verify this folder's permissions.")
 		_, err = os.Lstat(configPath)
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	}
@@ -78,10 +78,10 @@ func TestWindowsInstallationForceWithoutData(t *testing.T) {
 			detectPlatformFn = func() (string, error) { return "windows", nil }
 			require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
 			store := filepath.Join(t.TempDir(), "alpamon.db")
-			ensureDirectoriesFn = func(replacing bool) error {
-				require.True(t, replacing)
-				return ensureReplacementDirectories(filepath.Dir(store))
-			}
+			ensureDirectoriesFn = ensureDirectories
+			previous := serviceDirectory
+			serviceDirectory = func() (string, error) { return filepath.Dir(store), nil }
+			t.Cleanup(func() { serviceDirectory = previous })
 			switch state {
 			case "Existing":
 				require.NoError(t, os.WriteFile(store, []byte("fixture"), 0600))
@@ -112,6 +112,57 @@ func TestWindowsInstallationForceWithoutData(t *testing.T) {
 			} else {
 				_, err = os.Lstat(utils.DataDir())
 				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+func TestWindowsInstallationRegistrationStore(t *testing.T) {
+	for _, state := range []string{"Identity", "EmptyDatabase", "NoConfig", "EmptyConfig"} {
+		t.Run(state, func(t *testing.T) {
+			var deleted []string
+			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
+			detectPlatformFn = func() (string, error) { return "windows", nil }
+			ensureDirectoriesFn = ensureDirectories
+			working := t.TempDir()
+			previous := serviceDirectory
+			serviceDirectory = func() (string, error) { return working, nil }
+			t.Cleanup(func() { serviceDirectory = previous })
+
+			dir := working
+			var original []byte
+			switch state {
+			case "Identity", "EmptyDatabase":
+				require.NoError(t, utils.EnsureDirectories())
+				dir = utils.DataDir()
+				require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
+				var err error
+				original, err = os.ReadFile(cfg)
+				require.NoError(t, err)
+			case "EmptyConfig":
+				require.NoError(t, os.WriteFile(cfg, nil, 0600))
+			}
+			store := filepath.Join(dir, "alpamon.db")
+			if state == "Identity" {
+				identity := filepath.Join(dir, "identity")
+				require.NoError(t, os.Mkdir(identity, 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(identity, "fixture.material"), []byte("fixture"), 0600))
+			} else {
+				require.NoError(t, os.WriteFile(store, nil, 0600))
+			}
+
+			force = true
+			err := runRegister(testCmd(), nil)
+			assert.ErrorContains(t, err, store)
+			assert.Equal(t, []string{"new-id"}, deleted)
+			got, err := os.ReadFile(cfg)
+			if original == nil {
+				assert.ErrorIs(t, err, os.ErrNotExist)
+				_, err = os.Lstat(utils.DataDir())
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, original, got)
 			}
 		})
 	}

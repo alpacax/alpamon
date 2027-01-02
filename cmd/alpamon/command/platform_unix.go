@@ -56,3 +56,5 @@ func openConfiguredStore(ctx context.Context, _ string) (*identity.Store, error)
 }
 
 func reportServiceFailure(error) {}
+
+func recoverInstallation(context.Context, error) bool { return false }

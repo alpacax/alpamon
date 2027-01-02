@@ -108,7 +108,7 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	// os.Exit on Windows, so it MUST be stubbed for hermetic, cross-platform tests.
 	ensureInstalledFn = func() (bool, error) { return false, nil }
 	writeConfigFileFn = writeConfigFile
-	ensureDirectoriesFn = func(bool) error { return nil }
+	ensureDirectoriesFn = func() error { return nil }
 	startServiceFn = func() error { return nil }
 	stopServiceFn = func() error { return nil }
 	removeServiceFn = func() error { return nil }
@@ -312,7 +312,7 @@ func TestRunRegister_ForceRestoresOldConfigWhenDirSetupFails(t *testing.T) {
 	force = true
 	// writeConfigFile (real) succeeds and replaces the config with new-id; the
 	// next step then fails, so the rollback must restore the old config.
-	ensureDirectoriesFn = func(bool) error { return errors.New("mkdir failed") }
+	ensureDirectoriesFn = func() error { return errors.New("mkdir failed") }
 
 	err := runRegister(testCmd(), nil)
 	require.Error(t, err)

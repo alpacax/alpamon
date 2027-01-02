@@ -456,10 +456,11 @@ func TestResumePending_StateCheckPreservesMarker(t *testing.T) {
 	}
 	t.Cleanup(func() { stateDirSecureFn = prev })
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, done := ResumePending(ctx, f.deps)
+	close(f.authed)
+	_, done := ResumePending(t.Context(), f.deps)
 	<-done
+	assert.Equal(t, 2, checks)
+	assert.Empty(t, f.poster.all())
 	assert.Equal(t, before, fileContent(t, MarkerPath()))
 }
 

@@ -8,16 +8,24 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/register"
+	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/setup"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/windows/svc/eventlog"
 )
+
+func init() {
+	setup.PrepareAgentDirectories = register.EnsureServiceDirectories
+}
 
 // platformCommands returns no subcommands: tunnel-daemon is Unix-only, since
 // the Windows relay dials in process and never spawns a daemon.
@@ -79,12 +87,35 @@ func openConfiguredStore(ctx context.Context, configPath string) (*identity.Stor
 		return nil, err
 	}
 	if path == "" {
-		return nil, utils.FolderError(utils.ConfigDir())
+		return nil, fmt.Errorf("data folder %s is missing. Run alpamon register --force with the workspace URL and token", utils.DataDir())
 	}
 	return identity.OpenAt(ctx, path)
 }
 
+// A clean stop during the recovery window must leave the service stopped.
+func recoverInstallation(ctx context.Context, cause error) bool {
+	if err := updater.RestorePrevious(identity.PinProgram); err != nil {
+		serviceEvent(fmt.Sprintf("Alpamon could not start. %v Previous program unavailable (%v). Repair the installation and run Start-Service alpamon.", cause, err))
+		return false
+	}
+	serviceEvent(fmt.Sprintf("Alpamon rolled back the update. Have an administrator check permissions on %s before retrying.", utils.UpdateCheckEntry(cause)))
+	return waitForRecovery(ctx)
+}
+
+func waitForRecovery(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After((svcdef.RecoveryResetSeconds + 1) * time.Second):
+		return ctx.Err() != nil
+	}
+}
+
 func reportServiceFailure(err error) {
+	serviceEvent(fmt.Sprintf("Alpamon could not start. %v", err))
+}
+
+func serviceEvent(message string) {
 	if !runningAsWindowsService() {
 		return
 	}
@@ -96,7 +127,7 @@ func reportServiceFailure(err error) {
 		return
 	}
 	defer func() { _ = events.Close() }()
-	message := fmt.Sprintf("Alpamon could not start. %v See https://docs.alpacax.com/reference/platforms/windows/", err)
+	message += " See https://docs.alpacax.com/reference/platforms/windows/"
 	if writeErr := events.Error(100, message); writeErr != nil {
 		log.Error().Err(writeErr).Msg("Cannot record service startup error.")
 	}

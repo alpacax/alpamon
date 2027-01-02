@@ -36,27 +36,28 @@ func defaultInstallBinPath() string {
 	return filepath.Join(installDir(), installExeName)
 }
 
-func ensureDirectories(replacing bool) error {
-	if !replacing {
-		return utils.EnsureDirectories()
-	}
+var serviceDirectory = windows.GetSystemDirectory
+
+func ensureDirectories() error { return EnsureServiceDirectories() }
+
+// EnsureServiceDirectories prepares the Windows agent's store for registration and setup.
+func EnsureServiceDirectories() error {
 	// SCM starts Alpamon in the system directory, regardless of the installer's working directory.
-	system, err := windows.GetSystemDirectory()
+	system, err := serviceDirectory()
 	if err != nil {
 		return err
 	}
-	return ensureReplacementDirectories(system)
-}
-
-func ensureReplacementDirectories(workingDir string) error {
-	path, err := db.InstallationPath(workingDir, updater.MarkerPath())
+	if err := utils.SecureConfigDir(); err != nil {
+		return err
+	}
+	path, err := db.InstallationPath(system, updater.MarkerPath())
 	if err != nil {
 		return err
 	}
 	if path == "" {
 		return utils.EnsureDirectories()
 	}
-	return utils.SecureConfigDir()
+	return nil
 }
 
 func startService() error {

@@ -17,9 +17,20 @@ import (
 
 const protectedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 const protectedFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
-const folderMessage = "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder."
+const folderMessage = "Alpamon cannot verify this folder's permissions. Have an administrator set it aside. Moving the installation folder removes the local registration. Run alpamon register with the workspace URL and token. Delete the previous server in the console if still listed."
 
-func FolderError(path string) error { return fmt.Errorf("%s: %s", path, folderMessage) }
+// FolderError names the entry that failed the installation check.
+type FolderError string
+
+func (e FolderError) Error() string { return string(e) + ": " + folderMessage }
+
+// UpdateCheckEntry omits new registration instructions on an existing server.
+func UpdateCheckEntry(err error) string {
+	if path, ok := errors.AsType[FolderError](err); ok {
+		return string(path)
+	}
+	return err.Error()
+}
 
 func folderFailure(path string, err error) error {
 	return fmt.Errorf("%w (%w)", FolderError(path), err)
@@ -279,6 +290,10 @@ func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool, kind en
 }
 
 func checkConfigFile(root *os.Root, name string) error {
+	return checkFile(root, name, configuration)
+}
+
+func checkFile(root *os.Root, name string, kind entryKind) error {
 	before, err := root.Lstat(name)
 	if entryGone(err) {
 		return nil
@@ -287,10 +302,10 @@ func checkConfigFile(root *os.Root, name string) error {
 	if err != nil {
 		return folderFailure(path, err)
 	}
-	if !before.Mode().IsRegular() {
+	if kind == configuration && !before.Mode().IsRegular() {
 		return FolderError(path)
 	}
-	f, err := checkEntry(root, name, before, configuration)
+	f, err := checkEntry(root, name, before, kind)
 	if errors.Is(err, errEntryGone) {
 		return nil
 	}
@@ -379,59 +394,50 @@ func entryGone(err error) bool {
 func checkContents(root *os.Root, kind entryKind) error {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
-		return folderFailure(root.Name(), err)
+		if kind != logEntry {
+			return folderFailure(root.Name(), err)
+		}
+		log.Warn().Err(err).Str("path", root.Name()).Msg("Could not list Alpamon log files.")
 	}
 	for _, entry := range entries {
-		name := entry.Name()
-		if kind == topEntry {
-			if strings.EqualFold(name, "alpamon.conf") {
-				continue
-			}
-			if strings.EqualFold(filepath.Ext(name), ".conf") {
-				if err := checkConfigFile(root, name); err != nil {
-					log.Warn().Err(err).Msg("Could not verify additional configuration file.")
-				}
-				continue
-			}
-			if entry.IsDir() {
-				continue
-			}
-		}
-		if kind == logEntry && entry.IsDir() {
-			child, err := managedDir(root, name, false, managedChild)
-			if err != nil {
+		if err := checkListedEntry(root, entry, kind); err != nil {
+			if kind != topEntry && kind != logEntry {
 				return err
 			}
-			if child != nil {
-				err = checkContents(child, logEntry)
-				releasePin(child)
-				if err != nil {
-					return err
-				}
-			}
-			continue
+			log.Warn().Str("path", filepath.Join(root.Name(), entry.Name())).Msg("Could not verify optional Alpamon entry.")
 		}
-		if kind == managedChild && strings.EqualFold(name, "identity") {
-			continue
-		}
-		before, err := root.Lstat(name)
-		if entryGone(err) {
-			continue
-		}
-		path := filepath.Join(root.Name(), name)
-		if err != nil {
-			return folderFailure(path, err)
-		}
-		f, err := checkEntry(root, name, before, kind)
-		if errors.Is(err, errEntryGone) {
-			continue
-		}
-		if err != nil {
-			return folderFailure(path, err)
-		}
-		releasePin(f)
 	}
 	return nil
+}
+
+func checkListedEntry(root *os.Root, entry fs.DirEntry, kind entryKind) error {
+	name := entry.Name()
+	switch kind {
+	case topEntry:
+		if strings.EqualFold(name, "alpamon.conf") {
+			return nil
+		}
+		if strings.EqualFold(filepath.Ext(name), ".conf") {
+			return checkConfigFile(root, name)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+	case logEntry:
+		if entry.IsDir() {
+			child, err := managedDir(root, name, false, managedChild)
+			if err != nil || child == nil {
+				return err
+			}
+			defer releasePin(child)
+			return checkContents(child, logEntry)
+		}
+	case managedChild:
+		if strings.EqualFold(name, "identity") {
+			return nil
+		}
+	}
+	return checkFile(root, name, kind)
 }
 
 // ConfigDirSecured checks permissions for a pinned upgrade. It may repair

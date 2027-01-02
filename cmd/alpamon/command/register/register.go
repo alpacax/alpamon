@@ -260,7 +260,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	// 8. Create required directories
-	if err := ensureDirectoriesFn(oldConf != nil); err != nil {
+	if err := ensureDirectoriesFn(); err != nil {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
