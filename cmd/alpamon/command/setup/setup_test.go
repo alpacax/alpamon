@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -15,9 +16,13 @@ func useConfigPaths(t *testing.T, template string) {
 	target, source := configTarget, templateFilePath
 	t.Cleanup(func() { configTarget, templateFilePath = target, source })
 	root := t.TempDir()
-	t.Setenv("ProgramData", root) // writeConfig restricts the ACL of the directory below it on Windows
+	t.Setenv("ProgramData", root)
 	dir := filepath.Join(root, "alpamon")
-	require.NoError(t, os.Mkdir(dir, 0o700))
+	if runtime.GOOS == "windows" {
+		require.NoError(t, utils.SecureConfigDir())
+	} else {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
 	configTarget, templateFilePath = filepath.Join(dir, "alpamon.conf"), filepath.Join(dir, "alpamon.config.tmpl")
 	require.NoError(t, os.WriteFile(templateFilePath, []byte(template), 0o600))
 	t.Setenv("ALPACON_URL", "https://alpacon.example.com")
@@ -84,4 +89,23 @@ func TestWriteConfig_GivenSymlink_WhenWritten_ThenTheLinkIsReplacedAndItsTargetS
 	content, err := os.ReadFile(linked)
 	require.NoError(t, err)
 	assert.Equal(t, "old", string(content), "the key must not reach a file outside the config directory")
+}
+
+func TestWindowsInstallationKeepConfig(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows setup")
+	}
+	input, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	previous := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = previous; assert.NoError(t, input.Close()) })
+	useConfigPaths(t, "unused")
+	require.NoError(t, os.WriteFile(configTarget, []byte("existing"), 0600))
+	require.NoError(t, os.Remove(templateFilePath))
+	require.NoError(t, os.Mkdir(templateFilePath, 0700))
+	require.NoError(t, SetupCmd.RunE(SetupCmd, nil))
+	data, err := os.ReadFile(configTarget)
+	require.NoError(t, err)
+	assert.Equal(t, "existing", string(data))
 }

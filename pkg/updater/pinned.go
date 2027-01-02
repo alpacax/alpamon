@@ -226,6 +226,9 @@ func PinnedSelfUpdate(ctx context.Context, req PinnedRequest, opts Options) erro
 	if _, err := NormalizeTag(req.FromVersion); err != nil {
 		return Classify(ClassUnknown, fmt.Errorf("running version: %w", err))
 	}
+	if err := checkInstallationForUpdate(src.tag); err != nil {
+		return Classify(ClassUnknown, err)
+	}
 	currentPath, err := currentBinaryPath(opts)
 	if err != nil {
 		return Classify(ClassUnknown, err)

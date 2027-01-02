@@ -115,3 +115,33 @@ func TestWindowsInstallationRejectsJunctionAncestor(t *testing.T) {
 	_, err = os.Stat(filepath.Join(root, "target", "installation", "alpamon.db"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestWindowsInstallationRecoveryMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, acl string
+		command   bool
+	}{
+		{"Explicit", "D:P(A;;FA;;;SY)(A;;FA;;;BA)", true},
+		{"Directory", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", true},
+		{"ChildrenOnly", "D:P(A;OICIIO;FA;;;SY)(A;;FA;;;BA)", false},
+		{"ReadOnly", "D:P(A;;FR;;;SY)(A;;FA;;;BA)", false},
+		{"AdditionalRead", "D:P(A;;FA;;;SY)(A;;FR;;;BA)", false},
+		{"AdditionalChildren", "D:P(A;OICI;FA;;;SY)(A;OICIIO;FA;;;BA)", false},
+		{"Inherited", "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)", false},
+		{"Unprotected", "D:(A;;FA;;;SY)(A;;FA;;;BA)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd, err := windows.SecurityDescriptorFromString("O:SY" + tc.acl)
+			require.NoError(t, err)
+			owner, _, err := sd.Owner()
+			require.NoError(t, err)
+			message := identityRecovery(sd, owner, "identity")
+			if tc.command {
+				assert.Contains(t, message, "/remove:g '*S-1-5-32-544'")
+			} else {
+				assert.Contains(t, message, "restore the original owner-only permissions")
+				assert.NotContains(t, message, "icacls.exe")
+			}
+		})
+	}
+}

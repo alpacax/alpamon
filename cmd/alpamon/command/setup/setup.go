@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/template"
 
@@ -15,6 +16,10 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
+
+// PrepareAgentDirectories lets the Windows agent select its store without
+// importing the database into plugins that use SetupCmd.
+var PrepareAgentDirectories func() error
 
 var (
 	name             string
@@ -47,6 +52,11 @@ var SetupCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Starting %s setup...\n", name)
 
+		release, err := utils.PinConfigFiles(true, configTarget)
+		if err != nil {
+			return err
+		}
+		defer release()
 		var isOverwrite bool
 		configExists := fileExists(configTarget)
 
@@ -65,6 +75,11 @@ var SetupCmd = &cobra.Command{
 			}
 		}
 
+		releaseTemplate, err := utils.PinConfigFiles(true, templateFilePath)
+		if err != nil {
+			return err
+		}
+		defer releaseTemplate()
 		fmt.Println("Applying a new configuration automatically...")
 
 		if utils.HasSystemd() {
@@ -72,13 +87,17 @@ var SetupCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("%w\n%s", err, string(output))
 			}
-		} else {
+		} else if PrepareAgentDirectories != nil {
+			if err := PrepareAgentDirectories(); err != nil {
+				return fmt.Errorf("failed to prepare installation: %w", err)
+			}
+		} else if runtime.GOOS != "windows" || !configExists {
 			if err := utils.EnsureDirectories(); err != nil {
 				return fmt.Errorf("failed to create directories: %w", err)
 			}
 		}
 
-		err := writeConfig()
+		err = writeConfig()
 		if err != nil {
 			return err
 		}
@@ -114,9 +133,10 @@ func writeConfig() error {
 		return nil
 	}
 
-	err = os.MkdirAll(filepath.Dir(configTarget), 0755)
-	if err != nil {
-		return fmt.Errorf("failed to create config directory: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(filepath.Dir(configTarget), 0755); err != nil {
+			return fmt.Errorf("failed to create config directory: %w", err)
+		}
 	}
 	if err := utils.SecureConfigDir(); err != nil {
 		return fmt.Errorf("failed to secure config directory: %w", err)

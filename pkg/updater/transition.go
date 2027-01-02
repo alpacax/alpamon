@@ -50,10 +50,10 @@ const staleMarkerAge = 1 * time.Hour
 // not be secured. A marker long past its deadline is discarded instead of
 // blocking.
 func CheckNoPending(sm ServiceManager, now time.Time) error {
-	if !stateDirSecureFn() {
-		return ErrStateDirInsecure
-	}
 	existing, err := LoadPending()
+	if errors.Is(err, ErrStateDirInsecure) && utils.CanCreateUpgradeState() {
+		return nil
+	}
 	if err != nil || existing == nil {
 		return err
 	}
@@ -88,9 +88,14 @@ func BeginTransition(p *PendingUpgrade, sm ServiceManager, settle, grace time.Du
 		return nil, err
 	}
 
+	removeState, err := utils.PrepareUpgradeState()
+	if err != nil {
+		return nil, err
+	}
 	p.StartedAt = now.UTC()
 	if err := armGuard(p, sm, settle+RestartDelay+grace, now); err != nil {
 		_ = ClearPending()
+		removeState()
 		return nil, err
 	}
 
@@ -100,6 +105,7 @@ func BeginTransition(p *PendingUpgrade, sm ServiceManager, settle, grace time.Du
 			log.Warn().Err(err).Msg("Failed to clear the upgrade marker.")
 		}
 		removeRollbackCopy(p)
+		removeState()
 	}
 	return abort, nil
 }

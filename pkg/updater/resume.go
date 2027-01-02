@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -48,12 +49,12 @@ type ResumeDeps struct {
 // reporting.
 func ResumePending(ctx context.Context, d ResumeDeps) (found bool, done <-chan struct{}) {
 	finished := make(chan struct{})
-	if !stateDirSecureFn() {
+	p, err := LoadPending()
+	if errors.Is(err, ErrStateDirInsecure) {
 		log.Error().Msg("Not resuming a pinned upgrade: the data directory could not be secured.")
 		close(finished)
 		return false, finished
 	}
-	p, err := LoadPending()
 	if err != nil {
 		log.Warn().Err(err).Str("path", MarkerPath()).Msg("Unreadable upgrade marker; removing it.")
 		_ = ClearPending()

@@ -486,7 +486,7 @@ func (s *Store) readMaterial(row *ent.IdentityRecord) ([]byte, error) {
 	if errors.Is(err, os.ErrNotExist) && row.State == identityrecord.StateReserved {
 		return nil, nil
 	}
-	if errors.Is(err, errProtectedOwnerMismatch) {
+	if errors.Is(err, errProtectedOwnerMismatch) || errors.Is(err, errCorruptStore) {
 		return nil, err
 	}
 	if err != nil || len(blob) != size+sha256.Size {
@@ -508,7 +508,7 @@ func (s *Store) readBody(row *ent.IdentityRecord, material []byte) ([]byte, Fing
 	if errors.Is(err, os.ErrNotExist) && row.State != identityrecord.StateSealed {
 		return nil, Fingerprint{}, nil
 	}
-	if errors.Is(err, errProtectedOwnerMismatch) {
+	if errors.Is(err, errProtectedOwnerMismatch) || errors.Is(err, errCorruptStore) {
 		return nil, Fingerprint{}, err
 	}
 	if err != nil || len(blob) <= sha256.Size || !isRegistrationScope(row.Scope) || row.State == identityrecord.StateReserved {

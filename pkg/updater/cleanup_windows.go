@@ -6,30 +6,17 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// CleanupStaleOld removes the ".old" copy of the current executable
-// left behind by a previous self-update. Windows cannot delete a
-// running .exe, so the updater renames the running binary aside and
-// relies on the next startup (or reboot) to clean it up.
-//
-// Safe to call unconditionally at startup; no-op when the file is
-// absent.
+// CleanupStaleOld removes programs left by an update or a rollback.
 func CleanupStaleOld() {
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
-	oldPath := exe + ".old"
-	info, err := os.Stat(oldPath)
-	if err != nil {
-		return
+	for _, path := range []string{exe + ".old", exe + failedSuffix} {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			if err := os.Remove(path); err != nil {
+				log.Debug().Err(err).Str("path", path).Msg("Could not remove the previous program.")
+			}
+		}
 	}
-	if info.IsDir() {
-		return
-	}
-	if err := os.Remove(oldPath); err != nil {
-		log.Debug().Err(err).Str("path", oldPath).
-			Msg("Could not remove stale .old binary; reboot will clear it.")
-		return
-	}
-	log.Debug().Str("path", oldPath).Msg("Removed stale .old binary.")
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -52,7 +53,11 @@ func acquireLock(root string) (result *installationLock, err error) {
 	// The lock holds no proof material. Allow the service account and an
 	// interactive administrator to contend on the same byte range.
 	sid := owner.User.Sid.String()
-	sd, err := windows.SecurityDescriptorFromString("O:" + sid + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid + ")")
+	sddl := "O:" + sid + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid + ")"
+	if strings.EqualFold(root, utils.DataDir()) {
+		sddl = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +93,7 @@ func acquireLock(root string) (result *installationLock, err error) {
 	if !trusted {
 		return nil, errors.Join(errors.New("unsafe installation lock owner"), lock.Close())
 	}
-	if err := checkWindowsWriteACL(windows.Handle(parents[len(parents)-1].Fd())); err != nil {
+	if err := checkWindowsWriteACL(windows.Handle(parents[len(parents)-1].Fd()), root, false); err != nil {
 		return nil, errors.Join(fmt.Errorf("check installation directory ACL: %w", err), lock.Close())
 	}
 	lock.parents = parents
@@ -140,7 +145,26 @@ func pinWindowsInstallationDirectory(path string, access uint32) (*os.File, erro
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-func checkDatabaseFile(path string) error {
+// PinProgram holds the service directory while the updater checks and restores
+// a program. Program Files inherits write access for TrustedInstaller.
+func PinProgram(path string) (func(), error) {
+	dir := filepath.Dir(path)
+	parents, err := pinWindowsInstallationPath(dir, installationPathAccess|windows.READ_CONTROL)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkWindowsWriteACL(windows.Handle(parents[len(parents)-1].Fd()), dir, true); err == nil {
+		err = checkInstallationFile(path, true)
+	}
+	if err != nil {
+		return nil, errors.Join(err, closeWindowsInstallationPath(parents))
+	}
+	return func() { _ = closeWindowsInstallationPath(parents) }, nil
+}
+
+func checkDatabaseFile(path string) error { return checkInstallationFile(path, false) }
+
+func checkInstallationFile(path string, program bool) error {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
@@ -148,7 +172,7 @@ func checkDatabaseFile(path string) error {
 	handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
 		windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+	if !program && errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 		return nil
 	}
 	if err != nil {
@@ -157,23 +181,20 @@ func checkDatabaseFile(path string) error {
 	var info windows.ByHandleFileInformation
 	err = windows.GetFileInformationByHandle(handle, &info)
 	if err == nil && (info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 || info.NumberOfLinks != 1) {
-		err = errors.New("unsafe installation database file")
+		err = errors.New("unsafe installation file")
 	}
 	if err == nil {
-		err = checkWindowsWriteACL(handle)
+		err = checkWindowsWriteACL(handle, "", false)
 	}
 	return errors.Join(err, windows.CloseHandle(handle))
 }
 
-func checkWindowsWriteACL(handle windows.Handle) error {
+func checkWindowsWriteACL(handle windows.Handle, dir string, program bool) error {
 	trusted, err := utils.HandleOwnedByAdministrators(handle)
 	if err != nil {
 		return err
 	}
-	if !trusted {
-		return errors.New("untrusted owner of installation state")
-	}
-	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
@@ -184,6 +205,18 @@ func checkWindowsWriteACL(handle windows.Handle) error {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return err
+	}
+	var installer *windows.SID
+	if dir != "" && user.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+		if system, err := windows.GetSystemDirectory(); program || (err == nil && strings.EqualFold(system, dir)) {
+			installer, _, _, _ = windows.LookupSID("", `NT SERVICE\TrustedInstaller`)
+			if owner, _, err := sd.Owner(); err == nil && installer != nil && windows.EqualSid(owner, installer) {
+				trusted = true
+			}
+		}
+	}
+	if !trusted {
+		return errors.New("untrusted owner of installation state")
 	}
 	const fileDeleteChild = 0x40
 	const writeRights = windows.GENERIC_ALL | windows.GENERIC_WRITE | windows.DELETE |
@@ -206,7 +239,7 @@ func checkWindowsWriteACL(handle windows.Handle) error {
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||
-			windows.EqualSid(sid, user.User.Sid) ||
+			windows.EqualSid(sid, user.User.Sid) || installer != nil && windows.EqualSid(sid, installer) ||
 			(sid.IsWellKnown(windows.WinCreatorOwnerSid) && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0) {
 			continue
 		}

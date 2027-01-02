@@ -178,6 +178,9 @@ func validatePending(p *PendingUpgrade) error {
 // marker that fails validation, or that a non-administrative account owns, is
 // logged, removed and treated as absent.
 func LoadPending() (*PendingUpgrade, error) {
+	if !stateDirSecureFn() {
+		return nil, ErrStateDirInsecure
+	}
 	path := MarkerPath()
 	var p PendingUpgrade
 	data, err := readStateFile(path)
@@ -209,9 +212,14 @@ func LoadPending() (*PendingUpgrade, error) {
 // WritePending persists the marker durably: temp file, fsync, rename, then
 // fsync of the directory, so a crash never leaves a partial marker.
 func WritePending(p *PendingUpgrade) error {
+	if !stateDirSecureFn() {
+		return ErrStateDirInsecure
+	}
 	dir := filepath.Dir(MarkerPath())
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return fmt.Errorf("ensure marker dir: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			return fmt.Errorf("ensure marker dir: %w", err)
+		}
 	}
 	if err := validatePending(p); err != nil {
 		return fmt.Errorf("refusing to write an invalid upgrade marker: %w", err)
@@ -226,6 +234,9 @@ func WritePending(p *PendingUpgrade) error {
 // ClearPending removes the marker, and any guard result beside it.
 // Idempotent.
 func ClearPending() error {
+	if !stateDirSecureFn() {
+		return ErrStateDirInsecure
+	}
 	if err := os.Remove(MarkerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

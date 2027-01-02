@@ -153,6 +153,20 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	release, err := utils.PinConfigFiles(true, configPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if !force {
+		if err := ensureNotAlreadyRegistered(); err != nil {
+			return err
+		}
+	}
+	if err := utils.SecureConfigDir(); err != nil {
+		return err
+	}
+
 	// 0b. With --force, capture the existing registration up front: the parsed
 	// [server] block (to retire the old remote record) and the raw config bytes
 	// (to restore on rollback). Reading now—before the new POST—is harmless;
@@ -183,14 +197,6 @@ func runRegister(cmd *cobra.Command, args []string) error {
 				priorReg = srv
 			}
 			oldSSLVerify, oldCACert = config.ReadSSL(configPath)
-		}
-	}
-
-	// 1. Reject a re-register when a live config already exists (skipped under
-	// --force, which intentionally replaces an existing registration).
-	if !force {
-		if err := ensureNotAlreadyRegistered(); err != nil {
-			return err
 		}
 	}
 

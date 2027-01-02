@@ -2,9 +2,12 @@ package updater
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -21,6 +24,31 @@ const maxAcceptableRestartDelay = 60 * time.Second
 type recoveryConfigurer interface {
 	RecoveryActions() ([]mgr.RecoveryAction, error)
 	SetRecoveryActions(actions []mgr.RecoveryAction, resetPeriod uint32) error
+}
+
+// Check the same installation the service will use on restart before
+// downloading a program or removing a previous one.
+func checkInstallationForUpdate(target string) error {
+	release, err := utils.PinInstallation()
+	if err != nil {
+		return abortf("Windows installation check failed before update. %s", utils.UpdateCheckReason(err))
+	}
+	defer release()
+	// Older releases use data as soon as it exists, even if the updater
+	// created it only for a marker and the database is elsewhere.
+	if target != "" && utils.CheckInstallationIdentity != nil {
+		order := CompareVersions(target, "2.14.0")
+		if order < 0 || order == 0 && strings.Contains(target, "-") {
+			path, err := utils.CheckInstallationIdentity()
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
+				return abortf("choose 2.14.0 or later to keep the installation identity in the service working directory")
+			}
+		}
+	}
+	return nil
 }
 
 // ensureSelfRestartable aborts the self-update unless a relaunch is guaranteed

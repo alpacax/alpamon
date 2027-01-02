@@ -3,8 +3,10 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -64,6 +66,41 @@ func createProtectedFile(root *os.Root, name string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), fullPath), nil
 }
 
+// CheckPermissions checks existing identity entries without taking the store
+// lock, creating files or reading key material.
+func CheckPermissions(root string) error {
+	path := filepath.Join(root, materialDirName)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	files, err := openExistingFiles(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = files.Close() }()
+	entries, err := fs.ReadDir(files.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		info, err := files.Lstat(entry.Name())
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errCorruptStore
+		}
+		file, err := files.Open(entry.Name())
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(checkProtected(file, info, false), file.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func checkProtected(file *os.File, before os.FileInfo, directory bool) error {
 	info, err := file.Stat()
 	if err != nil {
@@ -100,9 +137,44 @@ func checkOwnerSecurity(handle windows.Handle, path string) error {
 		return fmt.Errorf("%w: %q", errProtectedOwnerMismatch, path)
 	}
 	if !utils.OwnerOnlyFileACL(sd) {
-		return errCorruptStore
+		return fmt.Errorf("%w: permissions on %s have changed. %s", errCorruptStore, filepath.Clean(path), identityRecovery(sd, owner, path))
 	}
 	return nil
+}
+
+func identityRecovery(sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, path string) string {
+	const fallback = "Have an administrator restore the original owner-only permissions before restarting Alpamon."
+	control, _, err := sd.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return fallback
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil || dacl.AceCount != 2 {
+		return fallback
+	}
+	var extra *windows.SID
+	var found bool
+	for i := uint32(0); i < 2; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(dacl, i, &ace) != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return fallback
+		}
+		const fullControl = 0x1f01ff
+		const inherit = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+		if flags := ace.Header.AceFlags; ace.Mask != fullControl || flags != 0 && flags != inherit {
+			return fallback
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if windows.EqualSid(owner, sid) {
+			found = true
+		} else {
+			extra = sid
+		}
+	}
+	if !found || extra == nil {
+		return fallback
+	}
+	return fmt.Sprintf("%s If you received the extra grant, run this command in administrator PowerShell.\nicacls.exe '%s' /remove:g '*%s' /L", fallback, strings.ReplaceAll(filepath.Clean(path), "'", "''"), extra.String())
 }
 
 func commitProtectedFile(root *os.Root, tmp, name string) error {

@@ -211,6 +211,9 @@ func BackupConf(srcPath string) (string, error) {
 // parent directory is created with 0700 to mirror configs/tmpfile.conf,
 // keeping the alpamon config dir confidential (it holds secrets).
 func WriteConfAtomic(confPath string, content []byte, mode os.FileMode) error {
+	if managed, err := utils.WriteManagedConfig(confPath, content); managed {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(confPath), 0700); err != nil {
 		return fmt.Errorf("ensure conf dir: %w", err)
 	}

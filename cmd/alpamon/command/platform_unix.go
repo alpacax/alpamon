@@ -3,12 +3,14 @@
 package command
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/alpacax/alpamon/v2/cmd/alpamon/command/tunnel"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
 	"github.com/alpacax/alpamon/v2/pkg/runner"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
@@ -48,3 +50,11 @@ func restartAgent() {
 		log.Error().Err(err).Msgf("Failed to restart the %s.", name)
 	}
 }
+
+func openConfiguredStore(ctx context.Context, _ string) (*identity.Store, error) {
+	return identity.Open(ctx)
+}
+
+func reportServiceFailure(error) {}
+
+func recoverInstallation(context.Context, error) bool { return false }

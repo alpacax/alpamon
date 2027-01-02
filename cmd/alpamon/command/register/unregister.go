@@ -2,6 +2,7 @@ package register
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,6 +71,25 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 	} else if relaunched {
 		return nil
 	}
+
+	release, err := utils.PinConfigFiles(false, configPath)
+	if err != nil {
+		if !unregisterYes && !confirm(fmt.Sprintf("Remove local registration state at %s?", configPath)) {
+			return fmt.Errorf("aborted")
+		}
+		fmt.Printf("%v\nSkipping remote unregister. Remove the server from the Alpacon console.\n", err)
+		serviceErr := removeServiceFn()
+		if unregisterKeepConfig {
+			return serviceErr
+		}
+		return errors.Join(serviceErr, utils.RemoveLocalConfig(configPath))
+	}
+	if release == nil {
+		fmt.Printf("No registration found at %s.\n", configPath)
+		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
+		return clearLocalSudoPolicy()
+	}
+	defer release()
 
 	// Genuinely nothing to do only when there is no local config (or just an
 	// empty size-0 placeholder). A present-but-malformed config still needs

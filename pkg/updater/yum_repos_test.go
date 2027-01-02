@@ -3,6 +3,7 @@ package updater
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -47,6 +48,11 @@ func TestMain(m *testing.M) {
 	DnfConfFile = filepath.Join(dir, "missing-dnf.conf")
 	YumConfFile = filepath.Join(dir, "missing-yum.conf")
 	UpgradeLockPath = filepath.Join(dir, "upgrade.lock")
+	if runtime.GOOS == "windows" {
+		if err := os.Setenv("ProgramData", dir); err != nil {
+			panic(err)
+		}
+	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

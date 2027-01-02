@@ -445,6 +445,25 @@ func TestResumePending_GuardFiredBeforeConfirmation(t *testing.T) {
 	})
 }
 
+func TestResumePending_StateCheckPreservesMarker(t *testing.T) {
+	f := newResumeFixture(t, time.Minute)
+	before := fileContent(t, MarkerPath())
+	prev := stateDirSecureFn
+	checks := 0
+	stateDirSecureFn = func() bool {
+		checks++
+		return checks != 2
+	}
+	t.Cleanup(func() { stateDirSecureFn = prev })
+
+	close(f.authed)
+	_, done := ResumePending(t.Context(), f.deps)
+	<-done
+	assert.Equal(t, 2, checks)
+	assert.Empty(t, f.poster.all())
+	assert.Equal(t, before, fileContent(t, MarkerPath()))
+}
+
 func TestResumePending_InsecureStateDirIsNotActedOn(t *testing.T) {
 	f := newResumeFixture(t, time.Minute)
 	prev := stateDirSecureFn

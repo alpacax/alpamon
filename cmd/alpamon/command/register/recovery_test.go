@@ -15,6 +15,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,7 +50,13 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	cfg := filepath.Join(t.TempDir(), "alpamon.conf")
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("ProgramData", dir)
+		require.NoError(t, utils.SecureConfigDir())
+		dir = utils.ConfigDir()
+	}
+	cfg := filepath.Join(dir, "alpamon.conf")
 
 	// Snapshot everything we mutate.
 	var (
