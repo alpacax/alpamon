@@ -443,8 +443,10 @@ To follow the log, run this command in an elevated PowerShell window.
 Get-Content "$env:ProgramData\alpamon\log\alpamon.log" -Wait -Tail 50
 ```
 
-If output stops at rotation, press Ctrl+C and run the command again
-to follow the new file. Check `alpamon.log.1` for earlier messages.
+On Windows Server 2022 and 2025, Windows PowerShell 5.1 can follow the
+log across rotation. If output stops, press Ctrl+C and run the command
+again to follow the new file. Check `alpamon.log.1` for earlier messages.
+
 If the log is unavailable, the service keeps running and retries on
 later messages. Missed lines are lost. Alpamon does not send these
 messages to the Windows Event Log.

@@ -29,6 +29,7 @@ if ($CheckAccess) {
 
 if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Requires Windows PowerShell 5.1' }
 Stop-Service alpamon
+if (Test-Path "$path.1") { throw 'Expected a single log before rotation' }
 $stream = [IO.File]::Open($path, 'Open', 'Write', 'ReadWrite, Delete')
 try {
     $marker = [Text.Encoding]::ASCII.GetBytes("`nrotation check`n")
@@ -52,8 +53,11 @@ function Wait-ForLine($pattern) {
 try {
     if (-not (Wait-ForLine 'rotation check')) { throw 'Tail did not start' }
     Start-Service alpamon
-    $followed = Wait-ForLine 'Starting alpamon'
-    Write-Host "Windows PowerShell 5.1 followed rotation: $followed"
+    $sawStart = Wait-ForLine 'Starting alpamon'
+    $rotated = Test-Path "$path.1"
+    Write-Host "Windows PowerShell 5.1 rotated with reader open: $rotated"
+    Write-Host "Windows PowerShell 5.1 saw the next start: $sawStart"
+    if (-not $rotated -and -not $sawStart) { throw 'Tail missed a write to the original file' }
 } finally {
     Stop-Job $job
     Remove-Job $job
@@ -61,6 +65,17 @@ try {
 # A reader may prevent rotation until it closes. Generate another line in that case.
 if (-not (Test-Path "$path.1")) { Restart-Service alpamon }
 if (-not (Test-Path "$path.1")) { throw 'No previous log' }
+$previous = [IO.File]::OpenRead("$path.1")
+try {
+    $previous.Position = 20MB - $marker.Length
+    $saved = New-Object byte[] $marker.Length
+    if ($previous.Read($saved, 0, $saved.Length) -ne $marker.Length -or
+        [Text.Encoding]::ASCII.GetString($saved) -ne "`nrotation check`n") {
+        throw 'Previous log did not retain the marker'
+    }
+} finally {
+    $previous.Dispose()
+}
 $until = (Get-Date).AddSeconds(15)
 while (-not ((Get-Content -LiteralPath $path -Tail 100) -match 'Starting alpamon')) {
     if ((Get-Date) -gt $until) { throw 'Reopening the log did not show the new start' }

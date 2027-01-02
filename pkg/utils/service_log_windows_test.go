@@ -144,7 +144,9 @@ func TestServiceLogDirectory(t *testing.T) {
 	require.NoError(t, os.MkdirAll(LogDir(), 0700))
 	name, err := windows.UTF16PtrFromString(LogDir())
 	require.NoError(t, err)
-	h, err := windows.CreateFile(name, windows.WRITE_DAC|windows.FILE_WRITE_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	// SetSecurityInfo propagates inheritable permissions to directory entries.
+	const access = windows.GENERIC_READ | windows.WRITE_DAC | windows.FILE_WRITE_ATTRIBUTES
+	h, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, windows.CloseHandle(h)) }()
 	w := startLog(t)
@@ -156,10 +158,17 @@ func TestServiceLogDirectory(t *testing.T) {
 	dacl, _, err := sd.DACL()
 	require.NoError(t, err)
 	require.NoError(t, windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
+	current, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	require.Contains(t, current.String(), ";;;WD)")
+	checkLogACL(t, path)
 	require.NoError(t, os.Truncate(path, 20<<20))
 	putLine(t, w, "second\n")
 	checkLogACL(t, path)
 	checkLogACL(t, path+".1")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "second\n", string(data))
 }
 
 func TestServiceLogLinks(t *testing.T) {
