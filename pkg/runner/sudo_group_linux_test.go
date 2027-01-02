@@ -21,6 +21,7 @@ type ownershipPeer struct {
 	sid, parent int
 	owner       func(string) string
 	readGroup   func(int) string
+	legacy      bool
 }
 
 func (p ownershipPeer) exchange(t *testing.T, am *AuthManager, kind string, response any) {
@@ -30,7 +31,7 @@ func (p ownershipPeer) exchange(t *testing.T, am *AuthManager, kind string, resp
 	}
 	resolve := func(pid, parent int, _ sudoPeerBinding) sudoIdentity {
 		return observeSudoIdentity(pid, parent, sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }}, sudoProcessView{
-			unified:   true,
+			unified:   !p.legacy,
 			start:     func(int) (uint64, bool) { return 42, false },
 			sid:       func(int) (int, bool) { return p.sid, true },
 			parent:    func(i int) (int, bool) { return parent, i == pid },
@@ -89,6 +90,7 @@ func TestSudoGroupWiring(t *testing.T) {
 
 	id := sudoIdentityFor(os.Getpid(), os.Getppid(), sudoPeerBinding{state: func() sudoPeerState { return sudoPeerLive }})
 	require.NotNil(t, id.process.ownerPath)
+	assert.Equal(t, reflect.ValueOf(commandgroup.SessionPath).Pointer(), reflect.ValueOf(id.process.group).Pointer())
 	assert.Equal(t, reflect.ValueOf(commandgroup.Owner).Pointer(), reflect.ValueOf(id.process.ownerPath).Pointer())
 }
 
@@ -292,4 +294,27 @@ func TestSudoGroupDuringTerminalClose(t *testing.T) {
 	}
 	pc.close()
 	assert.True(t, cleaned)
+}
+
+func TestSessionGroupLookup(t *testing.T) {
+	const service = "/system.slice/alpamon.service"
+	for _, tc := range []struct {
+		name, service, group, uid string
+		deny                      bool
+	}{
+		{"unit path", service, service, "1000", true},
+		{"sibling path", service, "/system.slice/cron.service", "1000", false},
+		{"user unit with the same name", service, "/user.slice/user-1000.slice/user@1000.service/app.slice/alpamon.service", "1000", false},
+		{"second identity", service, service, "0", false},
+		{"no path", service, "", "1000", true},
+		{"no path with second identity", service, "", "0", false},
+		{"no path without service", "", "", "1000", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			am := newTestAuthManager()
+			am.systemdGroup = tc.service
+			peer := ownershipPeer{uid: tc.uid, group: tc.group, legacy: true, sid: 900, parent: 1}
+			peer.checkLocal(t, am, tc.deny)
+		})
+	}
 }
