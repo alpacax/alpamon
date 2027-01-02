@@ -306,7 +306,8 @@ before trying again.
 
 If Alpamon keeps its database and identity in the service's working
 directory, both kinds of update leave them there. A targeted update
-can create the data folder to record the update in progress.
+can create the data folder to record the update in progress. Choose
+2.14.0 or later so the agent keeps using the same installation identity.
 
 The service checks the folder again at startup. Leave `alpamon.exe.old`
 in place until that check finishes. If the check fails after an update,
@@ -314,7 +315,9 @@ Alpamon restores the previous program when it can verify the copy and
 complete the replacement. It records the rollback in **Windows Logs →
 Application** as Alpamon event 100. Windows may show the service as
 `Running` for about a minute while it waits for the restart limit to
-reset. The agent reconnects after Windows starts the previous version.
+reset. The agent reconnects when Windows starts the previous version.
+If the identity files have incorrect permissions, an administrator must
+[repair them](#repair-the-installation) before either version can reconnect.
 If you stop the service during this wait, start it again yourself.
 
 Check the version and connection in Alpacon even if the original update
@@ -347,6 +350,8 @@ and confirm that the same server reconnects. If the program itself needs
 replacement, use the manual steps below.
 
 ### Manual fallback
+
+If the database is in the service's working directory, do not install a version earlier than 2.14.0 after an update.
 
 To replace the program manually, download the archive from
 [Option B](#option-b-manual-extract--alpamon-register). Verify its SHA-256

@@ -6,7 +6,8 @@ package utils
 // create the directories with root ownership and restrictive modes.
 func SecureConfigDir() error { return nil }
 
-func PrepareUpgradeState() error { return nil }
+func CanCreateUpgradeState() bool          { return false }
+func PrepareUpgradeState() (func(), error) { return func() {}, nil }
 
 // ConfigDirSecured is always true outside Windows.
 func ConfigDirSecured() bool { return true }

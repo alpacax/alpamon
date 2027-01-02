@@ -106,10 +106,11 @@ func openConfiguredStore(ctx context.Context, configPath string) (*identity.Stor
 // A clean stop during the recovery window must leave the service stopped.
 func recoverInstallation(ctx context.Context, cause error) bool {
 	if err := updater.RestorePrevious(identity.PinProgram); err != nil {
-		serviceEvent(fmt.Sprintf("Alpamon could not start. %v Previous program unavailable (%v). Repair the installation and run Start-Service alpamon.", cause, err))
+		message := fmt.Sprintf("Alpamon could not start. Previous program unavailable (%v). Repair the installation and run Start-Service alpamon.", err)
+		serviceEvent(installationEvent(message, cause.Error()))
 		return false
 	}
-	message := fmt.Sprintf("Alpamon rolled back the update. Have an administrator check permissions on %s before retrying.", utils.UpdateCheckEntry(cause))
+	message := installationEvent("Alpamon rolled back the update.", utils.UpdateCheckReason(cause))
 	serviceEvent(message)
 	if waitForRecovery(ctx) {
 		return true
@@ -129,7 +130,12 @@ func waitForRecovery(ctx context.Context) bool {
 }
 
 func reportServiceFailure(err error) {
-	serviceEvent(fmt.Sprintf("Alpamon could not start. %v", err))
+	serviceEvent(installationEvent("Alpamon could not start.", err.Error()))
+}
+
+// An identity repair command must stay on the last line by itself.
+func installationEvent(message, detail string) string {
+	return message + " See https://docs.alpacax.com/reference/platforms/windows/\n" + detail
 }
 
 func serviceEvent(message string) {
@@ -144,7 +150,6 @@ func serviceEvent(message string) {
 		return
 	}
 	defer func() { _ = events.Close() }()
-	message += " See https://docs.alpacax.com/reference/platforms/windows/"
 	if writeErr := events.Error(100, message); writeErr != nil {
 		log.Error().Err(writeErr).Msg("Cannot record service startup error.")
 	}

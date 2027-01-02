@@ -6,4 +6,4 @@ package updater
 // so no external restarter is needed.
 func ensureSelfRestartable() error { return nil }
 
-func checkInstallationForUpdate() error { return nil }
+func checkInstallationForUpdate(string) error { return nil }

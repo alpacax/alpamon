@@ -24,10 +24,10 @@ type FolderError string
 
 func (e FolderError) Error() string { return string(e) + ": " + folderMessage }
 
-// UpdateCheckEntry omits new registration instructions on an existing server.
-func UpdateCheckEntry(err error) string {
+// UpdateCheckReason omits new registration instructions on an existing server.
+func UpdateCheckReason(err error) string {
 	if path, ok := errors.AsType[FolderError](err); ok {
-		return string(path)
+		return fmt.Sprintf("Check permissions on %s before retrying.", string(path))
 	}
 	return err.Error()
 }
@@ -446,28 +446,43 @@ func checkListedEntry(root *os.Root, entry fs.DirEntry, kind entryKind) error {
 	return checkFile(root, name, kind)
 }
 
-// PrepareUpgradeState creates a missing marker directory only for a targeted
-// request on a server with an existing working-directory store. Startup and
-// ordinary updates must not create a data directory.
-func PrepareUpgradeState() error {
+// CanCreateUpgradeState reports a working-directory installation with
+// no marker directory. An inaccessible directory must still block updates.
+func CanCreateUpgradeState() bool {
 	if _, err := os.Lstat(DataDir()); !errors.Is(err, os.ErrNotExist) || CheckInstallationIdentity == nil {
-		return nil
+		return false
+	}
+	path, err := CheckInstallationIdentity()
+	return err == nil && path != ""
+}
+
+// PrepareUpgradeState creates a directory only when a verified update needs
+// its marker. On abort, remove only the empty directory this attempt created.
+func PrepareUpgradeState() (func(), error) {
+	if !CanCreateUpgradeState() {
+		return func() {}, nil
 	}
 	root, err := openConfigRoot(false)
 	if err != nil || root == nil {
-		return err
+		return nil, FolderError(ConfigDir())
 	}
 	defer releasePin(root)
-	path, err := CheckInstallationIdentity()
-	if err != nil || path == "" {
-		return err
-	}
-	data, err := managedDir(root, "data", true, managedChild)
+	data, err := openPrivate(root, "data", true, windows.FILE_CREATE, windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
-		return err
+		return nil, folderFailure(DataDir(), err)
 	}
-	releasePin(data)
-	return nil
+	defer releasePin(data)
+	created, err := data.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if current, err := os.Lstat(data.Name()); err == nil && os.SameFile(created, current) {
+			if err := os.Remove(data.Name()); err != nil {
+				log.Warn().Err(err).Msg("Could not remove the empty update directory.")
+			}
+		}
+	}, nil
 }
 
 // ConfigDirSecured checks permissions for a pinned upgrade. It may repair

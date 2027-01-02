@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -83,7 +84,15 @@ func TestWindowsInstallationRestart(t *testing.T) {
 			}
 			if layout == "working" {
 				require.NoError(t, updater.CheckNoPending(nil, time.Now()))
-				require.True(t, utils.ConfigDirSecured())
+				_, err := os.Lstat(utils.DataDir())
+				require.ErrorIs(t, err, os.ErrNotExist)
+				for _, target := range []string{"2.13.0", "v2.14.0-rc1"} {
+					req := updater.PinnedRequest{TargetVersion: target, FromVersion: "2.14.0"}
+					err := updater.PinnedSelfUpdate(ctx, req, updater.Options{})
+					require.ErrorContains(t, err, "2.14.0 or later")
+					_, err = os.Lstat(utils.DataDir())
+					require.ErrorIs(t, err, os.ErrNotExist)
+				}
 				selected, err := installationPath()
 				require.NoError(t, err)
 				assert.Equal(t, path, selected)
@@ -158,6 +167,15 @@ func TestWindowsInstallationStartup(t *testing.T) {
 		assert.Nil(t, release)
 		assert.False(t, utils.ConfigDirSecured())
 	})
+}
+
+func TestWindowsInstallationEvent(t *testing.T) {
+	const command = "icacls.exe 'identity' /remove:g '*S-1-5-32-544' /L"
+	cause := errors.New("Restore the original permissions.\n" + command)
+	text := installationEvent("Alpamon rolled back the update.", utils.UpdateCheckReason(cause))
+	assert.Equal(t, "Alpamon rolled back the update. See https://docs.alpacax.com/reference/platforms/windows/\n"+cause.Error(), text)
+	assert.Equal(t, "missing database", utils.UpdateCheckReason(errors.New("missing database")))
+	assert.Equal(t, "Check permissions on data before retrying.", utils.UpdateCheckReason(utils.FolderError("data")))
 }
 
 func TestWindowsInstallationRecoveryWindow(t *testing.T) {

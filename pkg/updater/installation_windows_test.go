@@ -35,6 +35,33 @@ func TestWindowsInstallationUpgradeGate(t *testing.T) {
 	assert.ErrorIs(t, ClearPending(), ErrStateDirInsecure)
 }
 
+func TestWindowsInstallationAbort(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	require.NoError(t, utils.SecureConfigDir())
+	working := filepath.Join(t.TempDir(), "alpamon.db")
+	previous := utils.CheckInstallationIdentity
+	utils.CheckInstallationIdentity = func() (string, error) { return working, nil }
+	t.Cleanup(func() { utils.CheckInstallationIdentity = previous })
+
+	marker := binaryMarker(t, t.TempDir())
+	marker.FromVersion, marker.ToVersion = "2.14.0", "2.14.1"
+	for _, existing := range []bool{false, true} {
+		if existing {
+			require.NoError(t, utils.EnsureDirectories())
+		}
+		abort, err := BeginTransition(marker, noServiceManager{}, 0, time.Minute, time.Now())
+		require.NoError(t, err)
+		require.FileExists(t, MarkerPath())
+		abort()
+		if existing {
+			assert.DirExists(t, utils.DataDir())
+		} else {
+			_, err = os.Lstat(utils.DataDir())
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		}
+	}
+}
+
 func TestWindowsInstallationBeforeUpdate(t *testing.T) {
 	t.Setenv("ProgramData", t.TempDir())
 	require.NoError(t, utils.EnsureDirectories())
