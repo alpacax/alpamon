@@ -138,16 +138,14 @@ func (c *Client) handleMessage(ctx context.Context, message []byte) handlerOutco
 
 	var cmd command
 	if err := json.Unmarshal(message, &cmd); err != nil {
-		log.Error().
-			Err(err).
-			Int("messageSize", len(message)).
-			Str("messagePreview", protocol.Preview(message)).
-			Msg("Failed to unmarshal command")
+		log.Error().Type("error", err).Int("size", len(message)).Msg("Failed to unmarshal command")
+		log.Debug().Str("preview", protocol.Preview(message)).Msg("Rejected command")
 		return outcomeContinue
 	}
 
 	if !validQueries[cmd.Query] {
-		log.Warn().Str("query", protocol.Preview(cmd.Query)).Msg("Invalid query type")
+		log.Warn().Int("size", len(message)).Msg("Invalid query type")
+		log.Debug().Str("query", protocol.Preview(cmd.Query)).Msg("Unknown query")
 		return outcomeContinue
 	}
 
@@ -155,7 +153,8 @@ func (c *Client) handleMessage(ctx context.Context, message []byte) handlerOutco
 	case "config_updated":
 		var payload configUpdatedPayload
 		if err := json.Unmarshal(message, &payload); err != nil {
-			log.Error().Err(err).Msg("Bad config_updated payload")
+			log.Error().Type("error", err).Int("size", len(message)).Msg("Bad config_updated payload")
+			log.Debug().Str("preview", protocol.Preview(message)).Msg("Rejected config update")
 			return outcomeContinue
 		}
 		if payload.PluginConfigID == "" {

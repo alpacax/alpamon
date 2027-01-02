@@ -52,19 +52,17 @@ var logRecordFileHandlers = map[string]int{
 	"safego.go":  40, // a recovered goroutine panic
 }
 
-func InitLogger() {
-	recordWriter := &logRecordWriter{}
-
-	var output io.Writer
-	if version.Version == "dev" {
-		// In development, log to stderr with caller info
-		output = zerolog.MultiLevelWriter(PrettyWriter(os.Stderr, true), recordWriter)
-	} else {
-		// In production, log to stderr without caller info (systemd/journald will capture)
-		output = zerolog.MultiLevelWriter(PrettyWriter(os.Stderr, false), recordWriter)
+// InitLogger also sends Info and higher levels to any service log supplied.
+func InitLogger(serviceLogs ...io.Writer) {
+	dev := version.Version == "dev"
+	writers := []io.Writer{PrettyWriter(os.Stderr, dev), &logRecordWriter{}}
+	for _, serviceLog := range serviceLogs {
+		if serviceLog != nil {
+			out := zerolog.LevelWriterAdapter{Writer: PrettyWriter(serviceLog, dev)}
+			writers = append(writers, &zerolog.FilteredLevelWriter{Level: zerolog.InfoLevel, Writer: out})
+		}
 	}
-	// Always include .Caller() so entry.Caller is set for logRecordWriter
-	log.Logger = zerolog.New(output).With().Timestamp().Caller().Logger()
+	log.Logger = zerolog.New(zerolog.MultiLevelWriter(writers...)).With().Timestamp().Caller().Logger()
 }
 
 // PrettyWriter returns a zerolog.ConsoleWriter with or without caller info

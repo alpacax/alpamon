@@ -1,9 +1,11 @@
 package command
 
 import (
+	"io"
 	"sync"
 
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows/svc"
 )
@@ -52,6 +54,8 @@ func triggerShutdown() {
 	}
 }
 
+func openServiceLog() io.Writer { return utils.NewServiceLog() }
+
 // runningAsWindowsService reports whether the current process was
 // launched by the Windows Service Control Manager.
 func runningAsWindowsService() bool {
@@ -77,7 +81,7 @@ func runningAsWindowsService() bool {
 // transitions, so we report Running as soon as runAgent has started
 // and Stopped once it returns.
 func runService() {
-	handler := &alpamonService{}
+	handler := alpamonService(runAgent)
 	// svc.Run blocks until the service stops. It returns the last
 	// error it encountered, if any; log it and exit normally so SCM
 	// doesn't reboot the service under a Recovery Action for a
@@ -87,13 +91,13 @@ func runService() {
 	}
 }
 
-type alpamonService struct{}
+type alpamonService func(chan<- struct{})
 
 // Execute is the svc.Handler contract. It accepts SCM requests on r
 // and reports service status on changes. When the goroutine running
 // runAgent returns (because ctx is cancelled), Execute reports
 // Stopped and exits.
-func (s *alpamonService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (ssec bool, errno uint32) {
+func (run alpamonService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (ssec bool, errno uint32) {
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 
 	changes <- svc.Status{State: svc.StartPending}
@@ -105,10 +109,17 @@ func (s *alpamonService) Execute(args []string, r <-chan svc.ChangeRequest, chan
 	// We wait for it before reporting Running so SCM can't deliver a
 	// Stop that we'd be unable to honor.
 	agentDone := make(chan struct{})
+	stop := make(chan func(), 1)
 	ready := make(chan struct{})
 	go func() {
 		defer close(agentDone)
-		runAgent(ready)
+		run(ready)
+		// The agent has installed its logger before it reports the stop.
+		select {
+		case report := <-stop:
+			report()
+		default:
+		}
 	}()
 	<-ready
 
@@ -121,33 +132,22 @@ func (s *alpamonService) Execute(args []string, r <-chan svc.ChangeRequest, chan
 			return false, 0
 
 		case c, ok := <-r:
-			if !ok {
-				// SCM closed the request channel without sending
-				// Stop; treat as a stop so we don't spin. Wait for
-				// runAgent to drain before reporting Stopped.
-				log.Warn().Msg("Windows Service control channel closed unexpectedly; shutting down.")
-				triggerShutdown()
-				<-agentDone
-				changes <- svc.Status{State: svc.Stopped}
-				return false, 0
-			}
-			switch c.Cmd {
-			case svc.Interrogate:
+			switch {
+			case ok && c.Cmd == svc.Interrogate:
 				changes <- c.CurrentStatus
-
-			case svc.Stop, svc.Shutdown:
-				log.Info().Msgf("Windows Service received %v; initiating shutdown.", c.Cmd)
+			case !ok || c.Cmd == svc.Stop || c.Cmd == svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				stop <- func() {
+					if ok {
+						log.Info().Msgf("Windows Service received %v; initiating shutdown.", c.Cmd)
+					} else {
+						log.Warn().Msg("Windows Service control channel closed unexpectedly; shutting down.")
+					}
+				}
 				triggerShutdown()
-				// Wait for runAgent to finish rather than returning
-				// immediately; SCM kills the process once Execute
-				// returns, cutting off in-flight graceful-shutdown.
 				<-agentDone
 				changes <- svc.Status{State: svc.Stopped}
 				return false, 0
-
-			default:
-				log.Debug().Msgf("Unexpected Windows Service control request: %v", c.Cmd)
 			}
 		}
 	}

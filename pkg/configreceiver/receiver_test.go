@@ -1,6 +1,7 @@
 package configreceiver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/alpacax/alpamon/v2/pkg/scheduler"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -290,4 +293,48 @@ func TestHandle_GivenApplierThatPanics_WhenUpdatesArrive_ThenEachIsReportedAsFai
 		assert.Equal(t, false, call["success"])
 		assert.Equal(t, "config update panicked", call["error"])
 	}
+}
+
+func TestFailedResponseDiagnostic(t *testing.T) {
+	old := log.Logger
+	t.Cleanup(func() { log.Logger = old })
+	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs).Level(zerolog.InfoLevel)
+	body := `{"code":"bad_1","detail":"response fixture"}`
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, body)
+	}
+	server := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(server.Close)
+	r := newReceiver(&fakeServer{Server: server}, &recordingApplier{})
+	r.Handle(t.Context(), pluginConfigID)
+	assert.NotContains(t, logs.String(), "response fixture")
+	assert.Contains(t, logs.String(), `"status":400`)
+	assert.Contains(t, logs.String(), `"size":44`)
+	assert.Equal(t, 2, strings.Count(logs.String(), `"code":"bad_1"`))
+	log.Logger = zerolog.New(&logs)
+	r.Handle(t.Context(), pluginConfigID)
+	assert.Equal(t, 2, strings.Count(logs.String(), "response fixture"))
+}
+
+func TestMalformedConfigDiagnostics(t *testing.T) {
+	old := log.Logger
+	t.Cleanup(func() { log.Logger = old })
+	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs)
+	body := `{"version":999999999999999}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	r := newReceiver(&fakeServer{Server: server}, &recordingApplier{})
+	r.Handle(t.Context(), pluginConfigID)
+	assert.NotContains(t, logs.String(), "999999")
+	assert.Contains(t, logs.String(), "27 bytes")
+	logs.Reset()
+	r = newReceiver(newFakeServer(t, "bad envelope", 0, ""), &recordingApplier{})
+	r.Handle(t.Context(), pluginConfigID)
+	assert.Contains(t, logs.String(), `"size":12`)
+	assert.Contains(t, logs.String(), "SyntaxError")
 }

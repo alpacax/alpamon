@@ -4,16 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"regexp"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
 
@@ -26,6 +31,27 @@ const (
 	// panicPause is how long a reporter waits after a panic before it takes the next entry.
 	panicPause = time.Second
 )
+
+var responseIdentifier = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// FailedResponse keeps the reply preview at Debug and returns the error event.
+func FailedResponse(status int, body []byte) *zerolog.Event {
+	log.Debug().Int("status", status).Str("preview", protocol.Preview(body)).Msg("Failed response")
+	event := log.Error().Int("status", status).Int("size", len(body))
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(body, &reply) != nil {
+		return event
+	}
+	var code string
+	if json.Unmarshal(reply["code"], &code) == nil && responseIdentifier.MatchString(code) {
+		return event.Str("code", code)
+	}
+	fields := slices.DeleteFunc(slices.Collect(maps.Keys(reply)), func(name string) bool {
+		return !responseIdentifier.MatchString(name)
+	})
+	slices.Sort(fields)
+	return event.Strs("fields", fields[:min(5, len(fields))])
+}
 
 func NewReporter(index int, session *Session) *Reporter {
 	return &Reporter{
@@ -130,11 +156,7 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	} else if utils.IsSuccessStatusCode(statusCode) {
 		success = true
 	} else {
-		if statusCode == http.StatusBadRequest {
-			log.Error().Err(err).Msgf("%s %s: %d Bad Request: %s", entry.method, entry.url, statusCode, resp)
-		} else {
-			log.Error().Msgf("%s %s: %d %s.", entry.method, entry.url, statusCode, resp)
-		}
+		FailedResponse(statusCode, resp).Msgf("%s %s", entry.method, entry.url)
 		success = false
 	}
 

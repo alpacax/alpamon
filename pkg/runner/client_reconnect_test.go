@@ -69,16 +69,27 @@ func TestCommandRequestHandler_LogsOnlyAPreviewOfARejectedMessage(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			wc, _ := cancelTestClient(t, &cancelTestDispatcher{}) // the command data path posts an ack first
 			logs := captureLogsSync(t)
+			zerolog.SetGlobalLevel(zerolog.DebugLevel)
 
 			outcome := wc.commandRequestHandler([]byte(tc.message))
 
 			assert.Equal(t, outcomeContinue, outcome)
 			entry := warnEntry(t, logs.String())
 			assert.Equal(t, tc.wantMsg, entry["message"])
-			assert.Equal(t, protocol.Preview(tc.preview), entry[tc.field])
+			assert.NotContains(t, entry, tc.field)
+			var debug map[string]any
+			for line := range strings.Lines(logs.String()) {
+				var event map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &event))
+				if event["level"] == "debug" && event[tc.field] != nil {
+					debug = event
+				}
+			}
+			assert.Equal(t, protocol.Preview(tc.preview), debug[tc.field])
 			assert.EqualValues(t, len(tc.message), entry["size"])
 			if tc.wantCutError {
 				require.IsType(t, "", entry["error"])
+				assert.NotContains(t, entry["error"], "999999")
 				assert.LessOrEqual(t, len(entry["error"].(string)), protocol.PreviewBytes+len("..."), "the error quoted the message whole")
 			}
 			assert.Less(t, len(logs.String()), 4*protocol.PreviewBytes, "the log carried more than the previews")

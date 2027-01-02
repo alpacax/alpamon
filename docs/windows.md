@@ -426,25 +426,30 @@ succeeding.
 
 ## Logs
 
-Alpamon writes to a single log file:
+The Windows service writes Info and higher-level messages to
+`%ProgramData%\alpamon\log\alpamon.log` starting before it reads the
+configuration. Existing installations start logging on the first service
+start after upgrade. Only administrators and SYSTEM can read or write
+the logs. Running Alpamon in a console still writes to the console.
 
-- **Path:** `%ProgramData%\alpamon\log\alpamon.log`
-- **Retention:** no automatic rotation today. On long-running
-  Windows servers the file will grow unbounded; operators who need
-  rotation should configure it externally (for example with a
-  scheduled task that archives and truncates on a size threshold) or
-  track this limitation for the log-rotation work item.
+At 20 MiB, Alpamon rotates the log to `alpamon.log.1`, replacing the
+previous file. If a reader prevents rotation, Alpamon retries on each
+write and allows up to 1 MiB of extra space before truncating the active
+log. A single line is limited to 20 MiB.
 
-To tail the log live:
+To follow the log, run this command in an elevated PowerShell window.
 
 ```powershell
 Get-Content "$env:ProgramData\alpamon\log\alpamon.log" -Wait -Tail 50
 ```
 
-The Windows Event Log is **not** currently a sink—failures that
-happen before the log file is open (for example, missing config file)
-are reported to stdout and, under SCM, mirrored to the service
-recovery log.
+On Windows Server 2022 and 2025, Windows PowerShell 5.1 can follow the
+log across rotation. If output stops, press Ctrl+C and run the command
+again to follow the new file. Check `alpamon.log.1` for earlier messages.
+
+If the log is unavailable, the service keeps running and retries on
+later messages. Missed lines are lost. Alpamon does not send these
+messages to the Windows Event Log.
 
 ## Troubleshooting
 
@@ -455,6 +460,6 @@ recovery log.
 | `failed to create destination ... the process cannot access the file because it is being used by another process` | Existing `alpamon` service still holds the binary open (only seen when running `alpamon register` directly, not via `install.ps1`) | `Stop-Service alpamon` before rerunning, or use `install.ps1` which stops the service automatically |
 | `Install failed; attempting to restart previously-running alpamon service` (warning from `install.ps1`) | Download, checksum, extract, or `register` failed after the service was stopped | Read the preceding error for the root cause; the previously-running service is restarted on a best-effort basis, so the host is back in its prior state |
 | `connect to service manager: access is denied` | Non-elevated session, or Group Policy blocking SCM access | Elevate; if policy-blocked, contact your domain admin |
-| Service enters `StartPending` and never reaches `Running` | Bad config file, missing network, or dispatcher panic at startup | Inspect `%ProgramData%\alpamon\log\alpamon.log`; the crash reason is logged before SCM times the service out |
+| Service stops shortly after startup or fails to connect | Missing or invalid configuration, or a network problem | Check `%ProgramData%\alpamon\log\alpamon.log` for startup errors |
 | `alpamon.exe.old` lingering after upgrade | Normal: deletion is scheduled for next service start | `Restart-Service alpamon` to force the cleanup |
 | SmartScreen blocks the downloaded binary | No Authenticode signature on the archive yet | Unblock the specific file via `Unblock-File`, or use `install.ps1` which triggers the run outside of the zone-taint flow |

@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -92,6 +93,16 @@ func firstConfigFile(configFiles []string) string {
 	return ""
 }
 
+func configLoadFailure(path string, err error) {
+	event := log.Fatal()
+	if cause, ok := errors.AsType[*os.PathError](err); ok {
+		event.Err(cause)
+	} else {
+		event.Type("error", err)
+	}
+	event.Msgf("failed to load config file %s.", path)
+}
+
 func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Settings {
 	validConfigFile := firstConfigFile(configFiles)
 	if validConfigFile == "" {
@@ -100,7 +111,7 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 
 	iniData, err := ini.Load(validConfigFile)
 	if err != nil {
-		log.Fatal().Err(err).Msgf("failed to load config file %s.", validConfigFile)
+		configLoadFailure(validConfigFile, err)
 	}
 
 	verify, explicit, _ := readSSL(iniData)

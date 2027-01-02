@@ -580,6 +580,28 @@ jobs:
           }
           Write-Host "alpamon --version: $output"
 
+  # Registration tests and the service test each need a clean ProgramData directory.
+  windows-service-log:
+    name: Windows service log
+    runs-on: windows-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go and generate ent code
+        uses: ./.github/actions/setup-go-generate
+
+      - name: Build
+        run: go build -v .
+        working-directory: ./cmd/alpamon
+
+      - name: Test the service log on Windows Server
+        shell: powershell
+        run: |
+          Write-Host (Get-CimInstance Win32_OperatingSystem).Caption
+          $env:ALPAMON_SERVICE_TEST_BINARY = (Resolve-Path 'cmd\alpamon\alpamon.exe').Path
+          go test -p 1 -v -count=1 -run '^TestWindowsServiceLog$' ./cmd/alpamon/command
+
   build-and-test-macos:
     name: Build and Test (macos-arm64)
     runs-on: macos-15
@@ -633,6 +655,7 @@ jobs:
       - race
       - build-and-test-linux
       - build-and-test-windows
+      - windows-service-log
       - build-and-test-macos
     if: always()
     runs-on: ubuntu-latest
