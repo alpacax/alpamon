@@ -106,6 +106,9 @@ func runAgent(ready chan<- struct{}) {
 		serviceLog = openServiceLog()
 	}
 	logger.InitLogger(serviceLog)
+	if ready != nil && ctx.Err() != nil {
+		return
+	}
 
 	// On Windows, clean up any ".old" binary left behind by a prior
 	// self-update before the new process takes over. No-op on Unix.

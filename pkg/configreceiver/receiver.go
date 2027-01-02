@@ -102,7 +102,6 @@ func (r *Receiver) Handle(ctx context.Context, pluginConfigID string) {
 
 	cfg, err := r.fetch(pluginConfigID)
 	if err != nil {
-		log.Error().Err(err).Str("id", pluginConfigID).Msg("Failed to fetch plugin config")
 		r.reportError(pluginConfigID, "fetch failed: "+err.Error())
 		return
 	}
@@ -141,14 +140,18 @@ func (r *Receiver) fetch(id string) (*configResponse, error) {
 	url := fmt.Sprintf(fetchURLFmt, id)
 	body, statusCode, err := r.Session.Get(url, requestTimeout)
 	if err != nil {
+		log.Error().Err(err).Str("id", id).Msg("Failed to fetch plugin config")
 		return nil, err
 	}
 	if statusCode < 200 || statusCode >= 300 {
+		scheduler.FailedResponse(statusCode, body).Str("id", id).Msg("Failed to fetch plugin config")
 		return nil, fmt.Errorf("unexpected status %d from %s (%d bytes)", statusCode, url, len(body))
 	}
 	var resp configResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("decode response (%d bytes): %T", len(body), err)
+		err = fmt.Errorf("decode response (%d bytes): %T", len(body), err)
+		log.Error().Err(err).Str("id", id).Msg("Failed to fetch plugin config")
+		return nil, err
 	}
 	return &resp, nil
 }
@@ -200,11 +203,7 @@ func (r *Receiver) post(id string, payload any) {
 		return
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		log.Error().
-			Int("status", statusCode).
-			Str("id", id).
-			Int("size", len(body)).
-			Msg("Unexpected status reporting config apply")
+		scheduler.FailedResponse(statusCode, body).Str("id", id).Msg("Unexpected status reporting config apply")
 	}
 }
 

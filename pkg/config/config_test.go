@@ -178,7 +178,10 @@ func TestExplicitTLSVerification(t *testing.T) {
 
 func TestBadConfigDiagnostic(t *testing.T) {
 	if path := os.Getenv("ALPAMON_TEST_BAD_CONFIG"); path != "" {
-		loadConfigFile(path)
+		if _, err := os.ReadFile(path); err != nil {
+			configLoadFailure(path, err)
+		}
+		LoadConfig([]string{path}, "/ws", "/control")
 		return
 	}
 	check := func(path, cause string) {

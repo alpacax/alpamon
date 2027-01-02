@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/internal/agentlease"
+	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/internal/safego"
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/alpacax/alpamon/v2/pkg/version"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
 
@@ -26,6 +29,29 @@ const (
 	// panicPause is how long a reporter waits after a panic before it takes the next entry.
 	panicPause = time.Second
 )
+
+var responseIdentifier = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// FailedResponse keeps the reply preview at Debug and returns the error event.
+func FailedResponse(status int, body []byte) *zerolog.Event {
+	log.Debug().Int("status", status).Str("preview", protocol.Preview(body)).Msg("Failed response")
+	event := log.Error().Int("status", status).Int("size", len(body))
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(body, &reply) != nil {
+		return event
+	}
+	var code string
+	if json.Unmarshal(reply["code"], &code) == nil && responseIdentifier.MatchString(code) {
+		return event.Str("code", code)
+	}
+	var fields []string
+	for name := range reply {
+		if responseIdentifier.MatchString(name) && len(fields) < 5 {
+			fields = append(fields, name)
+		}
+	}
+	return event.Strs("fields", fields)
+}
 
 func NewReporter(index int, session *Session) *Reporter {
 	return &Reporter{
@@ -130,7 +156,7 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	} else if utils.IsSuccessStatusCode(statusCode) {
 		success = true
 	} else {
-		log.Error().Int("status", statusCode).Int("size", len(resp)).Msgf("%s %s", entry.method, entry.url)
+		FailedResponse(statusCode, resp).Msgf("%s %s", entry.method, entry.url)
 		success = false
 	}
 

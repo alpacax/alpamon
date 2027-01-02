@@ -299,10 +299,11 @@ func TestFailedResponseDiagnostic(t *testing.T) {
 	old := log.Logger
 	t.Cleanup(func() { log.Logger = old })
 	var logs bytes.Buffer
-	log.Logger = zerolog.New(&logs)
+	log.Logger = zerolog.New(&logs).Level(zerolog.InfoLevel)
+	body := `{"code":"bad_1","detail":"response fixture"}`
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, "response fixture")
+		_, _ = io.WriteString(w, body)
 	}
 	server := httptest.NewServer(http.HandlerFunc(handler))
 	t.Cleanup(server.Close)
@@ -310,7 +311,11 @@ func TestFailedResponseDiagnostic(t *testing.T) {
 	r.Handle(t.Context(), pluginConfigID)
 	assert.NotContains(t, logs.String(), "response fixture")
 	assert.Contains(t, logs.String(), `"status":400`)
-	assert.Contains(t, logs.String(), `"size":16`)
+	assert.Contains(t, logs.String(), `"size":44`)
+	assert.Equal(t, 2, strings.Count(logs.String(), `"code":"bad_1"`))
+	log.Logger = zerolog.New(&logs)
+	r.Handle(t.Context(), pluginConfigID)
+	assert.Equal(t, 2, strings.Count(logs.String(), "response fixture"))
 }
 
 func TestMalformedConfigDiagnostics(t *testing.T) {

@@ -57,13 +57,10 @@ func InitLogger(serviceLogs ...io.Writer) {
 	dev := version.Version == "dev"
 	writers := []io.Writer{PrettyWriter(os.Stderr, dev), &logRecordWriter{}}
 	for _, serviceLog := range serviceLogs {
-		if serviceLog == nil {
-			continue
+		if serviceLog != nil {
+			out := zerolog.LevelWriterAdapter{Writer: PrettyWriter(serviceLog, dev)}
+			writers = append(writers, &zerolog.FilteredLevelWriter{Level: zerolog.InfoLevel, Writer: out})
 		}
-		writers = append(writers, &zerolog.FilteredLevelWriter{
-			Level:  zerolog.InfoLevel,
-			Writer: zerolog.LevelWriterAdapter{Writer: PrettyWriter(serviceLog, dev)},
-		})
 	}
 	log.Logger = zerolog.New(zerolog.MultiLevelWriter(writers...)).With().Timestamp().Caller().Logger()
 }

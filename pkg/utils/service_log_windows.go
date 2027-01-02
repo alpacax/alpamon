@@ -2,7 +2,6 @@ package utils
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -42,21 +41,12 @@ func NewServiceLog() *ServiceLog {
 }
 
 func (w *ServiceLog) open(aclApplied bool) {
-	defer func() {
-		if w.file == nil {
-			w.backoff()
-		}
-	}()
-	if err := w.openDir(aclApplied); err != nil {
-		return
+	if w.openDir(aclApplied) == nil && w.checkEntry(logBackup) && w.checkEntry(logName) {
+		w.file, _ = w.openFile(logName, windows.GENERIC_READ|windows.FILE_APPEND_DATA, windows.FILE_OPEN_IF)
 	}
-	if err := w.checkEntry(logBackup); err != nil {
-		return
+	if w.file == nil {
+		_ = w.release()
 	}
-	if err := w.checkEntry(logName); err != nil {
-		return
-	}
-	w.file, _ = w.openFile(logName, windows.FILE_APPEND_DATA, windows.FILE_OPEN_IF)
 }
 
 func (w *ServiceLog) openDir(aclApplied bool) error {
@@ -76,10 +66,7 @@ func (w *ServiceLog) openDir(aclApplied bool) error {
 	}
 	defer func() { _ = parent.Close() }()
 	before, err := parent.Lstat(filepath.Base(path))
-	if err != nil {
-		return err
-	}
-	if !before.IsDir() {
+	if err != nil || !before.IsDir() {
 		return os.ErrInvalid
 	}
 	root, err := parent.OpenRoot(filepath.Base(path))
@@ -98,24 +85,21 @@ func (w *ServiceLog) openDir(aclApplied bool) error {
 	return nil
 }
 
-func (w *ServiceLog) checkEntry(name string) error {
+func (w *ServiceLog) checkEntry(name string) bool {
 	info, err := w.root.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
-		return err
+		return errors.Is(err, os.ErrNotExist)
 	}
 	if info.Mode().IsRegular() {
 		f, err := w.openFile(name, 0, windows.FILE_OPEN)
 		if err == nil {
-			return f.Close()
+			return f.Close() == nil
 		}
 		if !errors.Is(err, errLogAccess) {
-			return err
+			return false
 		}
 	}
-	return w.root.Remove(name)
+	return w.root.Remove(name) == nil
 }
 
 func (w *ServiceLog) openFile(name string, access, disposition uint32) (*os.File, error) {
@@ -153,69 +137,76 @@ func (w *ServiceLog) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	n := len(p)
-	if w.closed {
-		return n, nil
-	}
-	if w.file == nil && !time.Now().Before(w.retry) {
-		w.open(false)
-	}
-	if w.file == nil {
+	if w.closed || w.file == nil && time.Now().Before(w.retry) {
 		return n, nil
 	}
 	if n > logLimit {
 		p = append(p[:logLimit-1:logLimit-1], '\n')
 	}
-	if err := w.appendLine(p); err != nil {
-		w.backoff()
+	for range 3 { // A replacement can itself need rotation before this write.
+		if w.file == nil {
+			w.open(false)
+			if w.file == nil {
+				break
+			}
+		}
+		err := w.prepare(int64(len(p)))
+		if err == errReopen {
+			_ = w.release()
+			continue
+		}
+		if err == nil {
+			_, err = w.write(w.file, p)
+		}
+		if err != nil {
+			_ = w.release()
+		}
+		break
 	}
 	return n, nil
 }
 
-func (w *ServiceLog) appendLine(p []byte) error {
+var errReopen = errors.New("service log changed")
+
+func (w *ServiceLog) prepare(size int64) error {
 	info, err := w.file.Stat()
-	named, lookupErr := w.root.Lstat(logName)
-	if err != nil || lookupErr != nil || !os.SameFile(info, named) {
-		_ = w.release()
-		w.open(false)
-		if w.file == nil {
-			return nil
-		}
-		info, err = w.file.Stat()
+	if err != nil {
+		return errReopen
 	}
+	// Serialize rotation only. The locked byte is 4 GiB from the start,
+	// so another process can still append while we rotate.
+	if info.Size()+size > logLimit {
+		h := windows.Handle(w.file.Fd())
+		pos := windows.Overlapped{OffsetHigh: 1}
+		err = windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &pos)
+		if err == nil {
+			defer func() { _ = windows.UnlockFileEx(h, 0, 1, 0, &pos) }()
+		} else if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return err
+		}
+	}
+	named, lookupErr := w.root.Lstat(logName)
+	if lookupErr != nil || !os.SameFile(info, named) {
+		return errReopen
+	}
+	if err != nil || info.Size()+size <= logLimit || named.Size()+size <= logLimit {
+		return nil
+	}
+	if w.rename(logName, logBackup) == nil {
+		return errReopen
+	}
+	if named.Size()+size < logLimit+logGrace {
+		return nil
+	}
+	f, err := w.openFile(logName, windows.FILE_WRITE_DATA, windows.FILE_OPEN)
 	if err != nil {
 		return err
 	}
-	next := info.Size() + int64(len(p))
-	if next > logLimit {
-		if err := w.rename(logName, logBackup); err == nil {
-			if err := w.file.Close(); err != nil {
-				return err
-			}
-			w.file, err = w.openFile(logName, windows.FILE_APPEND_DATA, windows.FILE_OPEN_IF)
-			if err != nil {
-				return err
-			}
-		} else if next >= logLimit+logGrace {
-			// A reader can temporarily prevent renaming. The append handle
-			// cannot truncate, so check the second handle before changing size.
-			f, err := w.openFile(logName, windows.FILE_WRITE_DATA, windows.FILE_OPEN)
-			if err != nil {
-				return err
-			}
-			current, err := f.Stat()
-			if err != nil || !os.SameFile(info, current) {
-				return errors.Join(os.ErrInvalid, err, f.Close())
-			}
-			if err := errors.Join(f.Truncate(0), f.Close()); err != nil {
-				return err
-			}
-		}
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) {
+		return errors.Join(os.ErrInvalid, err, f.Close())
 	}
-	n, err := w.write(w.file, p)
-	if n != len(p) && err == nil {
-		return io.ErrShortWrite
-	}
-	return err
+	return errors.Join(f.Truncate(0), f.Close())
 }
 
 func (w *ServiceLog) Close() error {
@@ -225,12 +216,8 @@ func (w *ServiceLog) Close() error {
 	return w.release()
 }
 
-func (w *ServiceLog) backoff() {
-	_ = w.release()
-	w.retry = time.Now().Add(5 * time.Second)
-}
-
 func (w *ServiceLog) release() error {
+	w.retry = time.Now().Add(5 * time.Second)
 	var err error
 	if w.file != nil {
 		err = w.file.Close()
@@ -259,10 +246,7 @@ func logAccess(f *os.File, dir bool) error {
 		flags |= windows.LABEL_SECURITY_INFORMATION
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, flags)
-	if err != nil {
-		return err
-	}
-	if sd == nil {
+	if err != nil || sd == nil {
 		return os.ErrPermission
 	}
 	owner, _, err := sd.Owner()

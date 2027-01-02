@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -255,14 +256,18 @@ func TestServiceLogDirectoryLink(t *testing.T) {
 }
 
 func TestServiceLogReopens(t *testing.T) {
-	for _, operation := range []string{"delete", "move", "remove directory", "recreate directory"} {
+	for _, operation := range []string{"delete", "move", "full replacement", "remove directory", "recreate directory"} {
 		t.Run(operation, func(t *testing.T) {
 			path := serviceLogPath(t)
 			w := startLog(t)
 			putLine(t, w, "first\n")
 			switch operation {
-			case "move":
+			case "move", "full replacement":
 				require.NoError(t, os.Rename(path, path+".saved"))
+				if operation == "full replacement" {
+					putLine(t, startLog(t), "other\n")
+					require.NoError(t, os.Truncate(path, 20<<20))
+				}
 			case "delete":
 				require.NoError(t, os.Remove(path))
 			default:
@@ -310,4 +315,39 @@ func TestServiceLogOtherProcessRotates(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "child\nparent\n", string(data))
+}
+
+func TestServiceLogSimultaneousRotation(t *testing.T) {
+	if os.Getenv("ALPAMON_LOG_CONTENDER") == "1" {
+		putLine(t, startLog(t), "other\n")
+		return
+	}
+	path := serviceLogPath(t)
+	w := startLog(t)
+	putLine(t, w, "first\n")
+	require.NoError(t, os.Truncate(path, 20<<20))
+	rename := w.rename
+	w.rename = func(from, to string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServiceLogSimultaneousRotation$")
+		cmd.Env = append(os.Environ(), "ALPAMON_LOG_CONTENDER=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return rename(from, to)
+	}
+	putLine(t, w, "rotated\n")
+	archive, err := os.Open(path + ".1")
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, archive.Close()) }()
+	line := make([]byte, 6)
+	_, err = archive.ReadAt(line, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "first\n", string(line))
+	_, err = archive.ReadAt(line, 20<<20)
+	require.NoError(t, err)
+	assert.Equal(t, "other\n", string(line))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "rotated\n", string(data))
 }

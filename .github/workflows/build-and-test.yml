@@ -555,6 +555,13 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Test the service log on Windows Server
+        shell: powershell
+        run: |
+          Write-Host (Get-CimInstance Win32_OperatingSystem).Caption
+          $env:ALPAMON_SERVICE_TEST_BINARY = (Resolve-Path 'cmd\alpamon\alpamon.exe').Path
+          go test -p 1 -v -count=1 -run '^TestWindowsServiceLog$' ./cmd/alpamon/command
+
       # Run the full suite on Windows. Packages that are Unix-only by
       # construction (user/group handlers not registered on Windows,
       # Unix shell path contracts, Unix file-mode assertions) are gated
@@ -562,13 +569,6 @@ jobs:
       # silent blanket skip. See alpamon issue #284 acceptance criteria.
       - name: Run Tests
         run: go test -v ./... -p 1
-
-      - name: Test the service log on Windows Server
-        shell: powershell
-        run: |
-          Write-Host (Get-CimInstance Win32_OperatingSystem).Caption
-          $env:ALPAMON_SERVICE_TEST_BINARY = (Resolve-Path 'cmd\alpamon\alpamon.exe').Path
-          go test -p 1 -v -count=1 -run '^TestWindowsServiceLog$' ./cmd/alpamon/command
 
       # `--version` should print the version and exit 0 regardless of
       # whether Alpamon is registered. Guards against regressions that

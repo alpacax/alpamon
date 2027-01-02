@@ -626,14 +626,58 @@ func TestFailedResponseDiagnostic(t *testing.T) {
 	old := log.Logger
 	t.Cleanup(func() { log.Logger = old })
 	var logs bytes.Buffer
-	log.Logger = zerolog.New(&logs)
+	log.Logger = zerolog.New(&logs).Level(zerolog.InfoLevel)
+	body := `{"code":"bad_1","detail":"response fixture"}`
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, "response fixture")
+		_, _ = io.WriteString(w, body)
 	}
 	reporter, _ := newTestReporter(t, handler)
 	reporter.query(t.Context(), PriorityEntry{method: http.MethodPost, url: "/report", data: "data"})
 	assert.NotContains(t, logs.String(), "response fixture")
 	assert.Contains(t, logs.String(), `"status":400`)
-	assert.Contains(t, logs.String(), `"size":16`)
+	assert.Contains(t, logs.String(), `"size":44`)
+	assert.Contains(t, logs.String(), `"code":"bad_1"`)
+	log.Logger = zerolog.New(&logs)
+	long := strings.Repeat("a", 201)
+	FailedResponse(400, []byte(long)).Msg("failure")
+	assert.Contains(t, logs.String(), protocol.Preview(long))
+	assert.NotContains(t, logs.String(), long)
+}
+
+func TestResponseFields(t *testing.T) {
+	old := log.Logger
+	t.Cleanup(func() { log.Logger = old })
+	const secret = "fixture value"
+	var output bytes.Buffer
+	log.Logger = zerolog.New(&output).Level(zerolog.InfoLevel)
+	boundary := strings.Repeat("a", 64)
+	FailedResponse(400, []byte(`{"code":"`+boundary+`","detail":"other"}`)).Msg("failure")
+	assert.Contains(t, output.String(), `"code":"`+boundary+`"`)
+	assert.NotContains(t, output.String(), "fields")
+	output.Reset()
+	FailedResponse(400, []byte(`{"name":{"code":"nested"},"invalid!":"value"}`)).Msg("failure")
+	assert.Contains(t, output.String(), `"fields":["name"]`)
+	assert.NotContains(t, output.String(), "nested")
+	for _, code := range []any{nil, 12, "", "bad code", "A", "x-", strings.Repeat("a", 65)} {
+		var logs bytes.Buffer
+		log.Logger = zerolog.New(&logs).Level(zerolog.InfoLevel)
+		body, err := json.Marshal(map[string]any{
+			"code": code, "a": secret, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6,
+			"bad-name": secret, strings.Repeat("b", 65): secret, "nested": map[string]string{"code": "hidden"},
+		})
+		require.NoError(t, err)
+		FailedResponse(400, body).Msg("failure")
+		var entry struct {
+			Fields []string `json:"fields"`
+			Code   string   `json:"code"`
+		}
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+		assert.Empty(t, entry.Code)
+		assert.Len(t, entry.Fields, 5)
+		for _, field := range entry.Fields {
+			assert.Contains(t, []string{"code", "a", "b", "c", "d", "e", "f", "nested"}, field)
+		}
+		assert.NotContains(t, logs.String(), secret)
+	}
 }

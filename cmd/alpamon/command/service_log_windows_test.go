@@ -15,7 +15,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alpacax/alpamon/v2/pkg/logger"
@@ -23,6 +25,8 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
@@ -254,4 +258,75 @@ func TestWindowsServiceLog(t *testing.T) {
 		}
 		return errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
 	}, 30*time.Second, 250*time.Millisecond)
+}
+
+type pausedServiceWriter struct {
+	mu      sync.Mutex
+	release chan struct{}
+	bytes.Buffer
+}
+
+func (w *pausedServiceWriter) Write(p []byte) (int, error) {
+	<-w.release
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Buffer.Write(p)
+}
+
+func TestServiceLogStop(t *testing.T) {
+	for _, phase := range []string{"opening", "writing"} {
+		for _, request := range []string{"stop", "closed"} {
+			t.Run(phase+"/"+request, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					old := log.Logger
+					defer func() { log.Logger = old }()
+					var early bytes.Buffer
+					log.Logger = zerolog.New(&early)
+					w := &pausedServiceWriter{release: make(chan struct{})}
+					canceled := make(chan struct{})
+					service := alpamonService(func(ready chan<- struct{}) {
+						setShutdownFunc(func() { close(canceled) })
+						defer setShutdownFunc(nil)
+						close(ready)
+						if phase == "opening" {
+							<-w.release
+						}
+						log.Logger = zerolog.New(w)
+						log.Info().Msg("starting")
+						<-canceled
+					})
+					requests := make(chan svc.ChangeRequest)
+					changes := make(chan svc.Status, 4)
+					go service.Execute(nil, requests, changes)
+					assert.Equal(t, svc.StartPending, (<-changes).State)
+					assert.Equal(t, svc.Running, (<-changes).State)
+					synctest.Wait()
+					want := "Windows Service received"
+					if request == "stop" {
+						requests <- svc.ChangeRequest{Cmd: svc.Stop}
+					} else {
+						want = "Windows Service control channel closed unexpectedly"
+						close(requests)
+					}
+					synctest.Wait()
+					select {
+					case <-canceled:
+					default:
+						assert.Fail(t, "shutdown did not start while the log was unavailable")
+					}
+					select {
+					case status := <-changes:
+						assert.Equal(t, svc.StopPending, status.State)
+					default:
+						assert.Fail(t, "missing StopPending while the log was unavailable")
+					}
+					close(w.release)
+					synctest.Wait()
+					assert.Empty(t, early.String())
+					assert.Equal(t, 1, strings.Count(w.String(), want))
+					assert.Equal(t, svc.Stopped, (<-changes).State)
+				})
+			})
+		}
+	}
 }
