@@ -401,7 +401,13 @@ session before the command finishes.
 ## Uninstall
 
 Unregistering removes the service and the local configuration. The steps
-below remove the program and keep the data in a separate folder.
+below remove the program and rename the Alpamon folder in `%ProgramData%`.
+
+Some installations store `alpamon.db` and the `identity` folder in the
+service's working directory (`%SystemRoot%\System32`). Uninstalling leaves
+both in place. When you register again, Alpamon reuses that database and
+installation identity.
+
 Run these commands one at a time in administrator PowerShell on the server.
 If `alpamon-old` already exists, choose another unused name. Stop if a command
 fails. After unregistering, check that the Alpamon Agent service is gone
@@ -416,9 +422,9 @@ Rename-Item -LiteralPath "$env:ProgramData\alpamon" -NewName 'alpamon-old'
 ```
 
 Check that both original paths are gone. In the Alpacon console, delete the
-old server if it is still listed. The renamed folder keeps the old data.
-You can leave it in place or ask your Windows administrator to remove it
-later. To reinstall, run the registration command from the console.
+old server if it is still listed. You can keep the renamed folder or ask
+your Windows administrator to remove it later. To reinstall, run the
+registration command from the console.
 
 ## Feature compatibility
 
