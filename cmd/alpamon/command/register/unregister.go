@@ -2,6 +2,7 @@ package register
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,7 +74,15 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 
 	release, err := utils.PinConfigFiles(false, configPath)
 	if err != nil {
-		return err
+		if !unregisterYes && !confirm(fmt.Sprintf("Remove local registration state at %s?", configPath)) {
+			return fmt.Errorf("aborted")
+		}
+		fmt.Printf("%v\nSkipping remote unregister. Remove the server from the Alpacon console.\n", err)
+		serviceErr := removeServiceFn()
+		if unregisterKeepConfig {
+			return serviceErr
+		}
+		return errors.Join(serviceErr, utils.RemoveLocalConfig(configPath))
 	}
 	if release == nil {
 		fmt.Printf("No registration found at %s.\n", configPath)

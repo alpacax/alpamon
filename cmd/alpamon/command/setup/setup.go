@@ -78,7 +78,7 @@ var SetupCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("%w\n%s", err, string(output))
 			}
-		} else if runtime.GOOS != "windows" {
+		} else if runtime.GOOS != "windows" || !configExists {
 			if err := utils.EnsureDirectories(); err != nil {
 				return fmt.Errorf("failed to create directories: %w", err)
 			}
@@ -95,11 +95,6 @@ var SetupCmd = &cobra.Command{
 }
 
 func writeConfig() error {
-	release, err := utils.PinConfigFiles(true, configTarget, templateFilePath)
-	if err != nil {
-		return err
-	}
-	defer release()
 	tmplData, err := os.ReadFile(templateFilePath)
 	if err != nil {
 		return fmt.Errorf("failed to read template config (%s): %w", templateFilePath, err)

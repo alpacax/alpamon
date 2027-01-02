@@ -60,30 +60,34 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			}
 			dir := filepath.Join(ConfigDir(), child)
 			require.NoError(t, os.Mkdir(dir, 0700))
-			before := descriptor(t, dir).String()
-			err := EnsureDirectories()
-			require.ErrorContains(t, err, folderMessage)
-			assert.ErrorContains(t, err, dir)
-			assert.False(t, ConfigDirSecured())
-			assert.Equal(t, before, descriptor(t, dir).String())
-			_, err = os.Stat(filepath.Join(ConfigDir(), "alpamon.conf"))
-			assert.ErrorIs(t, err, os.ErrNotExist)
+			require.NoError(t, EnsureDirectories())
+			assert.True(t, protectedConfigACL(descriptor(t, dir), true))
 		})
 	}
-	t.Run("OtherFiles", func(t *testing.T) {
+	t.Run("Owner", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, os.Mkdir(ConfigDir(), 0700))
+		users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+		require.NoError(t, err)
+		enablePrivilege(t, "SeRestorePrivilege")
+		require.NoError(t, windows.SetNamedSecurityInfo(ConfigDir(), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, users, nil, nil, nil))
+		before := descriptor(t, ConfigDir()).String()
+		require.ErrorContains(t, EnsureDirectories(), folderMessage)
+		assert.Equal(t, before, descriptor(t, ConfigDir()).String())
+		assert.False(t, ConfigDirSecured())
+	})
+	t.Run("Contents", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
 		require.NoError(t, EnsureDirectories())
-		target := filepath.Join(t.TempDir(), "other")
-		require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
-		before := descriptor(t, target).String()
-		require.NoError(t, os.Link(target, filepath.Join(DataDir(), "other")))
-		require.NoError(t, EnsureDirectories())
-		assert.Equal(t, before, descriptor(t, target).String())
-		conf := filepath.Join(ConfigDir(), "alpamon.conf")
-		require.NoError(t, os.Link(target, conf))
-		require.ErrorContains(t, SecureConfigDir(), folderMessage)
-		assert.False(t, ConfigDirSecured())
-		assert.Equal(t, before, descriptor(t, target).String())
+		for _, dir := range []string{DataDir(), RunDir(), ConfigDir()} {
+			path := filepath.Join(dir, "alpamon.conf")
+			require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+			require.NoError(t, SecureConfigDir())
+			assert.True(t, protectedConfigACL(descriptor(t, path), false))
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, "original", string(got))
+		}
 	})
 	t.Run("DirectoryLink", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
@@ -116,4 +120,18 @@ func TestWindowsInstallationDescriptor(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, test.want, protectedConfigACL(sd, true), test.sddl)
 	}
+}
+
+func enablePrivilege(t *testing.T, name string) {
+	t.Helper()
+	var token windows.Token
+	require.NoError(t, windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &token))
+	defer func() { _ = token.Close() }()
+	var luid windows.LUID
+	require.NoError(t, windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr(name), &luid))
+	privs := windows.Tokenprivileges{
+		PrivilegeCount: 1,
+		Privileges:     [1]windows.LUIDAndAttributes{{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}},
+	}
+	require.NoError(t, windows.AdjustTokenPrivileges(token, false, &privs, 0, nil, nil), "enable %s", name)
 }

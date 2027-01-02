@@ -9,9 +9,11 @@ func SecureConfigDir() error { return nil }
 // ConfigDirSecured is always true outside Windows.
 func ConfigDirSecured() bool { return true }
 
-func ensurePlatformDirectories() error { return ensureDirectoriesWithRoot("") }
+func ensurePlatformDirectories(bool) error { return ensureDirectoriesWithRoot("") }
 
 func PinConfigFiles(bool, ...string) (func(), error)  { return func() {}, nil }
 func WriteManagedConfig(string, []byte) (bool, error) { return false, nil }
 
 func PinInstallation(string) (func(), error) { return func() {}, nil }
+
+func RemoveLocalConfig(string) error { return nil }

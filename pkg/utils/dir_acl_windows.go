@@ -5,93 +5,83 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
 )
 
-// protectedDirSDDL makes Administrators the owner and grants full control to
-// SYSTEM and Administrators. Children inherit those rights instead of the
-// permissions on %ProgramData%, which allow local users to create files.
 const protectedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-
+const protectedFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
 const folderMessage = "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder."
 
-var configDirSecured atomic.Bool
+func FolderError(path string) error { return fmt.Errorf("%s: %s", path, folderMessage) }
 
-// FolderError gives the administrator a recovery action without exposing file contents.
-func FolderError(path string) error {
-	return fmt.Errorf("%s: %s", path, folderMessage)
+func folderFailure(path string, err error) error {
+	return fmt.Errorf("%w (%w)", FolderError(path), err)
 }
 
-// releasePin releases a read-only handle. There are no pending writes to flush.
 func releasePin(pin io.Closer) { _ = pin.Close() }
 
-// openConfigRoot pins the installation directory while the caller uses its files.
-// A missing directory is allowed only for callers that won't create anything.
 func openConfigRoot(create bool) (*os.Root, error) {
 	pd, err := os.OpenRoot(windowsProgramData())
 	if err != nil {
-		return nil, FolderError(ConfigDir())
+		return nil, folderFailure(ConfigDir(), err)
 	}
 	defer releasePin(pd)
 	return managedDir(pd, "alpamon", create)
 }
 
-func secureManagedDir(parent *os.Root, name string) (*os.Root, error) {
-	return managedDir(parent, name, true)
-}
-
 func managedDir(parent *os.Root, name string, create bool) (*os.Root, error) {
 	path := filepath.Join(parent.Name(), name)
 	if create {
-		f, err := openPrivate(parent, name, true, windows.FILE_CREATE)
+		f, err := openPrivate(parent, name, true, windows.FILE_CREATE, windows.FILE_TRAVERSE)
 		if err == nil {
-			if err := f.Close(); err != nil {
-				return nil, FolderError(path)
-			}
+			releasePin(f)
 		} else if !errors.Is(err, windows.STATUS_OBJECT_NAME_COLLISION) {
-			return nil, FolderError(path)
+			return nil, folderFailure(path, err)
 		}
 	}
 	before, err := parent.Lstat(name)
 	if !create && errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil || !before.IsDir() {
+	if err != nil {
+		return nil, folderFailure(path, err)
+	}
+	if !before.IsDir() {
 		return nil, FolderError(path)
 	}
-	// Pin the entry without following reparse points while obtaining the
-	// longer-lived Root. OpenRoot also denies delete sharing.
-	pin, err := openPrivate(parent, name, true, windows.FILE_OPEN)
+	pin, err := checkEntry(parent, name, before, false)
 	if err != nil {
-		return nil, FolderError(path)
+		return nil, folderFailure(path, err)
 	}
 	defer releasePin(pin)
-	if !verifiedObject(pin, before, true) {
-		return nil, FolderError(path)
-	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
-		return nil, FolderError(path)
+		return nil, folderFailure(path, err)
 	}
 	dir, err := root.Open(".")
 	if err == nil {
 		defer releasePin(dir)
-		if verifiedObject(dir, before, true) {
+		var sd *windows.SECURITY_DESCRIPTOR
+		sd, err = verifiedObject(dir, before)
+		if err == nil && protectedConfigACL(sd, true) {
 			return root, nil
 		}
 	}
 	releasePin(root)
+	if err != nil {
+		return nil, folderFailure(path, err)
+	}
 	return nil, FolderError(path)
 }
 
-// Create relative to the pinned parent so creation and ACL assignment are one operation.
-func openPrivate(root *os.Root, name string, directory bool, disposition uint32) (*os.File, error) {
+func openPrivate(root *os.Root, name string, directory bool, disposition, access uint32) (*os.File, error) {
 	if !filepath.IsLocal(name) || filepath.Base(name) != name || strings.ContainsAny(name, "/\\:") {
 		return nil, os.ErrInvalid
 	}
@@ -104,13 +94,12 @@ func openPrivate(root *os.Root, name string, directory bool, disposition uint32)
 	if err != nil {
 		return nil, err
 	}
-	sddl := "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	sddl := protectedFileSDDL
 	options := uint32(windows.FILE_NON_DIRECTORY_FILE)
-	access := uint32(windows.FILE_GENERIC_WRITE)
+	access |= windows.SYNCHRONIZE
 	if directory {
 		sddl = protectedDirSDDL
 		options = windows.FILE_DIRECTORY_FILE
-		access = windows.FILE_GENERIC_READ | windows.FILE_TRAVERSE
 	}
 	attrs := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(parent.Fd()), ObjectName: component,
 		Attributes: windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE}
@@ -119,8 +108,6 @@ func openPrivate(root *os.Root, name string, directory bool, disposition uint32)
 		if err != nil {
 			return nil, err
 		}
-	} else if !directory {
-		access = windows.FILE_GENERIC_READ
 	}
 	attrs.Length = uint32(unsafe.Sizeof(attrs))
 	var h windows.Handle
@@ -133,31 +120,114 @@ func openPrivate(root *os.Root, name string, directory bool, disposition uint32)
 	return os.NewFile(uintptr(h), filepath.Join(root.Name(), name)), nil
 }
 
-func verifiedObject(file *os.File, before os.FileInfo, directory bool) bool {
+func verifiedObject(file *os.File, before os.FileInfo) (*windows.SECURITY_DESCRIPTOR, error) {
 	info, err := file.Stat()
-	if err != nil || !os.SameFile(before, info) || info.IsDir() != directory {
-		return false
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, info) || !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, errors.New("unexpected entry")
 	}
 	h := windows.Handle(file.Fd())
 	var attr windows.ByHandleFileInformation
-	if windows.GetFileInformationByHandle(h, &attr) != nil || attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
-		(!directory && attr.NumberOfLinks != 1) {
-		return false
+	if err := windows.GetFileInformationByHandle(h, &attr); err != nil {
+		return nil, err
+	}
+	if attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || !info.IsDir() && attr.NumberOfLinks != 1 {
+		return nil, errors.New("unexpected link")
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	return protectedConfigACL(sd, directory)
+	if !managedOwner(sd) {
+		return nil, errors.New("unexpected owner")
+	}
+	return sd, nil
+}
+
+func managedOwner(sd *windows.SECURITY_DESCRIPTOR) bool {
+	owner, _, err := sd.Owner()
+	return err == nil && (owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid))
+}
+
+// checkEntry returns the pinned entry. Configuration gets a new file when its permissions differ.
+func checkEntry(root *os.Root, name string, before os.FileInfo, config bool) (*os.File, error) {
+	dir := before.IsDir()
+	if !dir && !before.Mode().IsRegular() {
+		return nil, errors.New("unexpected entry")
+	}
+	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
+	if config {
+		access |= windows.FILE_READ_DATA
+	} else {
+		access |= windows.WRITE_DAC
+	}
+	if dir {
+		access |= windows.FILE_TRAVERSE
+	}
+	f, err := openPrivate(root, name, dir, windows.FILE_OPEN, access)
+	if err != nil {
+		return nil, err
+	}
+	sd, err := verifiedObject(f, before)
+	if err != nil {
+		releasePin(f)
+		return nil, err
+	}
+	if protectedConfigACL(sd, dir) {
+		return f, nil
+	}
+	if config {
+		content, readErr := io.ReadAll(f)
+		releasePin(f)
+		if readErr != nil {
+			return nil, readErr
+		}
+		defer clear(content)
+		if err := writeConfig(root, name, content); err != nil {
+			return nil, err
+		}
+		before, err = root.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+		f, err = openPrivate(root, name, false, windows.FILE_OPEN, access)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		sddl := protectedFileSDDL
+		if dir {
+			sddl = protectedDirSDDL
+		}
+		desired, err := windows.SecurityDescriptorFromString(sddl)
+		if err == nil {
+			err = windows.SetKernelObjectSecurity(windows.Handle(f.Fd()), windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, desired)
+		}
+		if err != nil {
+			releasePin(f)
+			return nil, err
+		}
+	}
+	sd, err = verifiedObject(f, before)
+	if err != nil || !protectedConfigACL(sd, dir) {
+		releasePin(f)
+		if err == nil {
+			err = errors.New("could not confirm permissions")
+		}
+		return nil, err
+	}
+	log.Warn().Str("path", f.Name()).Msg("Restored Alpamon permissions.")
+	return f, nil
 }
 
 func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
-	owner, _, err := sd.Owner()
-	if err != nil || !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+	if !managedOwner(sd) {
 		return false
 	}
 	control, _, err := sd.Control()
-	if err != nil || (directory && control&windows.SE_DACL_PROTECTED == 0) {
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
 		return false
 	}
 	dacl, _, err := sd.DACL()
@@ -173,7 +243,7 @@ func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
 			return false
 		}
 		flags := ace.Header.AceFlags
-		if directory && flags != inherit || !directory && flags != 0 && flags != windows.INHERITED_ACE && flags != inherit {
+		if directory && flags != inherit || !directory && flags != 0 && flags != inherit {
 			return false
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
@@ -183,90 +253,106 @@ func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
 	return system && admins
 }
 
-// checkConfigFile permits absence, including an initial registration.
 func checkConfigFile(root *os.Root, name string) error {
 	before, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err == nil && before.Mode().IsRegular() {
-		f, err := openPrivate(root, name, false, windows.FILE_OPEN)
-		if err == nil {
-			defer releasePin(f)
-			if verifiedObject(f, before, false) {
-				return nil
-			}
-		}
-	}
-	return FolderError(root.Name())
-}
-
-// SecureConfigDir never creates data on startup. Its absence selects the
-// installation in the working directory, including on the next restart.
-func SecureConfigDir() error {
-	return prepareDirectories(false)
-}
-
-func ensurePlatformDirectories() error { return prepareDirectories(true) }
-
-func prepareDirectories(register bool) error {
-	release, err := pinInstallation("alpamon.conf", register)
+	path := filepath.Join(root.Name(), name)
 	if err != nil {
-		return err
+		return folderFailure(path, err)
 	}
-	release()
+	if !before.Mode().IsRegular() {
+		return FolderError(path)
+	}
+	f, err := checkEntry(root, name, before, true)
+	if err != nil {
+		return folderFailure(path, err)
+	}
+	releasePin(f)
 	return nil
 }
 
-// PinInstallation keeps the checked directory open until the agent exits.
-func PinInstallation(configName string) (func(), error) {
-	return pinInstallation(configName, false)
+func SecureConfigDir() error { return ensurePlatformDirectories(false) }
+
+func ensurePlatformDirectories(createData bool) error {
+	release, err := pinInstallation("alpamon.conf", createData)
+	if err == nil {
+		release()
+	}
+	return err
 }
 
-func pinInstallation(configName string, register bool) (func(), error) {
-	configDirSecured.Store(false)
+func PinInstallation(configName string) (func(), error) { return pinInstallation(configName, false) }
+
+func pinInstallation(configName string, createData bool) (func(), error) {
 	root, err := openConfigRoot(true)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkConfigFile(root, configName); err != nil {
-		releasePin(root)
-		return nil, err
+	if err = checkConfigFile(root, configName); err == nil {
+		err = prepareChildren(root, createData)
 	}
-	if err := prepareChildren(root, register); err != nil {
+	if err != nil {
 		releasePin(root)
 		return nil, err
 	}
 	return func() { releasePin(root) }, nil
 }
 
-func prepareChildren(root *os.Root, register bool) error {
-	run, err := secureManagedDir(root, "run")
-	if err != nil {
-		return err
+func prepareChildren(root *os.Root, createData bool) error {
+	for _, name := range []string{"data", "run", "log"} {
+		child, err := managedDir(root, name, name != "data" || createData)
+		if err != nil {
+			if name == "log" && !createData {
+				log.Warn().Err(err).Msg("Alpamon log directory unavailable.")
+				continue
+			}
+			return err
+		}
+		if child == nil {
+			continue
+		}
+		if name != "log" {
+			err = checkContents(child, name == "data")
+		}
+		releasePin(child)
+		if err != nil {
+			return err
+		}
 	}
-	defer releasePin(run)
-	logDir, logErr := secureManagedDir(root, "log")
-	if logErr != nil && register {
-		return logErr
-	}
-	if logDir != nil {
-		defer releasePin(logDir)
-	}
-	data, err := managedDir(root, "data", register)
-	if err != nil || data == nil {
-		return err
-	}
-	defer releasePin(data)
-	configDirSecured.Store(logErr == nil)
 	return nil
 }
 
-// ConfigDirSecured checks the current directories again before upgrade work.
-func ConfigDirSecured() bool {
-	if !configDirSecured.Load() {
-		return false
+func checkContents(root *os.Root, data bool) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return folderFailure(root.Name(), err)
 	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if data && strings.EqualFold(name, "identity") {
+			continue
+		}
+		before, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		path := filepath.Join(root.Name(), name)
+		if err != nil {
+			return folderFailure(path, err)
+		}
+		f, err := checkEntry(root, name, before, false)
+		if err != nil {
+			return folderFailure(path, err)
+		}
+		releasePin(f)
+	}
+	return nil
+}
+
+// ConfigDirSecured checks the current directories before upgrade work.
+func ConfigDirSecured() bool {
 	root, err := openConfigRoot(false)
 	if err != nil || root == nil {
 		return false
@@ -277,9 +363,7 @@ func ConfigDirSecured() bool {
 		if err != nil || child == nil {
 			return false
 		}
-		if err := child.Close(); err != nil {
-			return false
-		}
+		releasePin(child)
 	}
 	return checkConfigFile(root, "alpamon.conf") == nil
 }
@@ -369,17 +453,59 @@ func WriteManagedConfig(path string, content []byte) (bool, error) {
 	if err := checkConfigFile(root, name); err != nil {
 		return true, err
 	}
+	return true, writeConfig(root, name, content)
+}
+
+func writeConfig(root *os.Root, name string, content []byte) error {
 	tmp := name + ".new-" + rand.Text()
-	f, err := openPrivate(root, tmp, false, windows.FILE_CREATE)
+	f, err := openPrivate(root, tmp, false, windows.FILE_CREATE, windows.FILE_GENERIC_WRITE)
 	if err != nil {
-		return true, fmt.Errorf("create configuration: %w", err)
+		return fmt.Errorf("create configuration: %w", err)
 	}
 	defer func() { _ = root.Remove(tmp) }()
 	if _, err = f.Write(content); err == nil {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
-		return true, fmt.Errorf("write configuration: %w", err)
+		return fmt.Errorf("write configuration: %w", err)
 	}
-	return true, root.Rename(tmp, name)
+	return root.Rename(tmp, name)
+}
+
+// RemoveLocalConfig removes the local registration without reading it.
+func RemoveLocalConfig(path string) error {
+	if !strings.EqualFold(filepath.Dir(path), ConfigDir()) {
+		return FolderError(path)
+	}
+	pd, err := os.OpenRoot(windowsProgramData())
+	if err != nil {
+		return err
+	}
+	defer releasePin(pd)
+	dir, err := openPrivate(pd, "alpamon", true, windows.FILE_OPEN, windows.FILE_GENERIC_READ|windows.FILE_TRAVERSE)
+	if err != nil {
+		return err
+	}
+	defer releasePin(dir)
+	var attrs windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(windows.Handle(dir.Fd()), &attrs) != nil || attrs.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return FolderError(ConfigDir())
+	}
+	root, err := os.OpenRoot(ConfigDir())
+	if err != nil {
+		return err
+	}
+	defer releasePin(root)
+	name := filepath.Base(path)
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return FolderError(path)
+	}
+	return root.Remove(name)
 }

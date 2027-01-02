@@ -25,7 +25,7 @@ func TestWindowsInstallationUpgradeGate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, marker, got)
 	require.NoError(t, os.Rename(utils.DataDir(), utils.DataDir()+".prior"))
-	require.NoError(t, os.Mkdir(utils.DataDir(), 0700))
+	require.NoError(t, os.WriteFile(utils.DataDir(), nil, 0600))
 	_, err = LoadPending()
 	assert.ErrorIs(t, err, ErrStateDirInsecure)
 	assert.ErrorIs(t, WritePending(marker), ErrStateDirInsecure)

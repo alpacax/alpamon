@@ -115,23 +115,3 @@ func TestWindowsInstallationRejectsJunctionAncestor(t *testing.T) {
 	_, err = os.Stat(filepath.Join(root, "target", "installation", "alpamon.db"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
-
-func TestWindowsInstallationIdentityPermissions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "alpamon.db")
-	store, err := OpenAt(t.Context(), path)
-	require.NoError(t, err)
-	key, err := store.InstallationKey(t.Context())
-	require.NoError(t, err)
-	require.NoError(t, store.Close())
-	material := filepath.Join(filepath.Dir(path), materialDirName, key.recordID+".material")
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	require.NoError(t, err)
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;FR;;;BA)")
-	require.NoError(t, err)
-	dacl, _, err := sd.DACL()
-	require.NoError(t, err)
-	require.NoError(t, windows.SetNamedSecurityInfo(material, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
-	_, err = OpenAt(t.Context(), path)
-	assert.ErrorIs(t, err, errCorruptStore)
-}

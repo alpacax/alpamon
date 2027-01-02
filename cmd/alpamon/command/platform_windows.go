@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/windows/svc/eventlog"
 )
 
 // platformCommands returns no subcommands: tunnel-daemon is Unix-only, since
@@ -68,23 +70,50 @@ func openConfiguredStore(ctx context.Context, configPath string) (*identity.Stor
 	if !strings.EqualFold(filepath.Dir(configPath), utils.ConfigDir()) {
 		return identity.Open(ctx)
 	}
-	// Recovery applies to the Alpamon folder. The service's working
-	// directory may be a Windows system directory.
 	path, err := db.Path()
 	if err != nil {
-		return nil, utils.FolderError(utils.ConfigDir())
+		return nil, err
 	}
-	// Only registration initializes a new system store. Never silently
-	// initialize an empty working-directory store on an installed server.
-	if !strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			return nil, utils.FolderError(utils.ConfigDir())
+	if strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			working, err := filepath.Abs(filepath.Base(path))
+			if err != nil {
+				return nil, err
+			}
+			_, pending := os.Lstat(filepath.Join(utils.DataDir(), "upgrade.pending"))
+			_, old := os.Lstat(working)
+			_, identityErr := os.Lstat(filepath.Join(utils.DataDir(), "identity"))
+			if errors.Is(identityErr, os.ErrNotExist) && (!errors.Is(pending, os.ErrNotExist) || !errors.Is(old, os.ErrNotExist)) {
+				path = working
+			}
 		}
 	}
-	store, err := identity.OpenAt(ctx, path)
-	if err != nil && !errors.Is(err, identity.ErrAlreadyRunning) && ctx.Err() == nil {
-		return nil, utils.FolderError(utils.ConfigDir())
+	if !strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) || err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
+			return nil, utils.FolderError(utils.ConfigDir())
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return store, err
+	return identity.OpenAt(ctx, path)
+}
+
+func reportServiceFailure(err error) {
+	if !runningAsWindowsService() {
+		return
+	}
+	const source = "Alpamon"
+	_ = eventlog.InstallAsEventCreate(source, eventlog.Error)
+	events, openErr := eventlog.Open(source)
+	if openErr != nil {
+		log.Error().Err(openErr).Msg("Cannot open the Windows Application log.")
+		return
+	}
+	defer func() { _ = events.Close() }()
+	message := fmt.Sprintf("Alpamon could not start. %v See https://docs.alpacax.com/reference/platforms/windows/", err)
+	if writeErr := events.Error(100, message); writeErr != nil {
+		log.Error().Err(writeErr).Msg("Cannot record service startup error.")
+	}
 }

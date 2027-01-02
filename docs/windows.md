@@ -361,26 +361,21 @@ session before the command finishes.
 
 ## Uninstall
 
-There is no dedicated uninstaller; the footprint is small and cleanup
-is three commands. Run from elevated PowerShell:
+Run these commands one at a time in administrator PowerShell on the server.
+If `alpamon-old` already exists, choose another unused name. Stop if a command
+fails. If Windows reports a folder is in use, restart Windows and retry the
+command that failed.
 
 ```powershell
-Stop-Service alpamon -ErrorAction SilentlyContinue
-sc.exe delete alpamon
-
-Remove-Item -Recurse -Force "$env:ProgramFiles\alpamon"  -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force "$env:ProgramData\alpamon"   -ErrorAction SilentlyContinue
+& "$env:ProgramFiles\alpamon\alpamon.exe" unregister --yes
+[IO.Directory]::Delete("$env:ProgramFiles\alpamon", $true)
+Rename-Item -LiteralPath "$env:ProgramData\alpamon" -NewName 'alpamon-old'
 ```
 
-Order matters: stop the service and unregister it from the SCM *before*
-deleting the binary. Otherwise `Remove-Item` will fail with a sharing
-violation because `alpamon.exe` is held open by the still-running
-service.
-
-The commands above leave the server record on the Alpacon side. To drop
-it as part of teardown, run `alpamon unregister` **first** (it deletes
-the remote record and the service), then `Remove-Item` the directories
-above. Otherwise delete the server from the Alpacon console separately.
+Check that both original paths are gone. In the Alpacon console, delete the
+old server if it is still listed. The renamed folder keeps the old data.
+You can leave it in place or ask your Windows administrator to remove it
+later. To reinstall, run the registration command from the console.
 
 ## Feature compatibility
 
@@ -455,6 +450,7 @@ recovery log.
 | `failed to create destination ... the process cannot access the file because it is being used by another process` | Existing `alpamon` service still holds the binary open (only seen when running `alpamon register` directly, not via `install.ps1`) | `Stop-Service alpamon` before rerunning, or use `install.ps1` which stops the service automatically |
 | `Install failed; attempting to restart previously-running alpamon service` (warning from `install.ps1`) | Download, checksum, extract, or `register` failed after the service was stopped | Read the preceding error for the root cause; the previously-running service is restarted on a best-effort basis, so the host is back in its prior state |
 | `connect to service manager: access is denied` | Non-elevated session, or Group Policy blocking SCM access | Elevate; if policy-blocked, contact your domain admin |
-| Service enters `StartPending` and never reaches `Running` | Bad config file, missing network, or dispatcher panic at startup | Inspect `%ProgramData%\alpamon\log\alpamon.log`; the crash reason is logged before SCM times the service out |
+| Service enters `StartPending` and never reaches `Running` | Bad config file, missing network, or dispatcher panic at startup | Open Event Viewer → Windows Logs → Application and look for Alpamon event 100 |
+| Service stops with Alpamon event 100 | Startup check failed | Follow the instructions for the entry named in the event, then run `Start-Service alpamon` in administrator PowerShell |
 | `alpamon.exe.old` lingering after upgrade | Normal: deletion is scheduled for next service start | `Restart-Service alpamon` to force the cleanup |
 | SmartScreen blocks the downloaded binary | No Authenticode signature on the archive yet | Unblock the specific file via `Unblock-File`, or use `install.ps1` which triggers the run outside of the zone-taint flow |

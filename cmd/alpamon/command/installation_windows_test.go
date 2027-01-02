@@ -72,7 +72,7 @@ func TestWindowsInstallationRestart(t *testing.T) {
 			material := filepath.Join(idPath, entries[0].Name())
 			require.NoError(t, os.Remove(material))
 			stopped, err := openConfiguredStore(ctx, conf)
-			require.ErrorContains(t, err, utils.ConfigDir()+": Alpamon cannot verify this folder's permissions.")
+			require.ErrorContains(t, err, "corrupt protected identity store")
 			assert.Nil(t, stopped)
 			entries, err = os.ReadDir(idPath)
 			require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestWindowsInstallationStartup(t *testing.T) {
 	}
 	t.Run("Unverified", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
-		require.NoError(t, os.Mkdir(utils.ConfigDir(), 0700))
+		require.NoError(t, os.WriteFile(utils.ConfigDir(), nil, 0600))
 		release, err := utils.PinInstallation(name + ".conf")
 		require.ErrorContains(t, err, utils.ConfigDir())
 		assert.ErrorContains(t, err, "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder.")

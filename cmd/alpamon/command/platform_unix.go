@@ -54,3 +54,5 @@ func restartAgent() {
 func openConfiguredStore(ctx context.Context, _ string) (*identity.Store, error) {
 	return identity.Open(ctx)
 }
+
+func reportServiceFailure(error) {}

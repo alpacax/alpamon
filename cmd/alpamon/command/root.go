@@ -121,6 +121,7 @@ func runAgent(ready chan<- struct{}) {
 	// SYSTEM and Administrators only. No-op elsewhere.
 	releaseConfig, err := utils.PinInstallation(name + ".conf")
 	if err != nil {
+		reportServiceFailure(err)
 		log.Error().Err(err).Msg("Cannot start Alpamon.")
 		os.Exit(utils.StartupExitCode(err))
 	}
@@ -300,6 +301,7 @@ func reportInstallationError(err error) {
 		_, _ = fmt.Fprintln(os.Stderr, "Alpamon is already running for this installation")
 		return
 	}
+	reportServiceFailure(err)
 	log.Error().Err(err).Msg("Failed to open installation identity store")
 }
 

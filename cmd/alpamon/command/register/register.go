@@ -166,6 +166,9 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	defer release()
+	if err := utils.SecureConfigDir(); err != nil {
+		return err
+	}
 
 	// 0b. With --force, capture the existing registration up front: the parsed
 	// [server] block (to retire the old remote record) and the raw config bytes

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"github.com/alpacax/alpamon/v2/pkg/utils"
@@ -100,9 +101,35 @@ func checkOwnerSecurity(handle windows.Handle, path string) error {
 		return fmt.Errorf("%w: %q", errProtectedOwnerMismatch, path)
 	}
 	if !utils.OwnerOnlyFileACL(sd) {
-		return errCorruptStore
+		return fmt.Errorf("%w: permissions on %s have changed. %s", errCorruptStore, filepath.Clean(path), identityRecovery(sd, owner, path))
 	}
 	return nil
+}
+
+func identityRecovery(sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, path string) string {
+	const fallback = "Have an administrator restore the original owner-only permissions before restarting Alpamon."
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil || dacl.AceCount != 2 {
+		return fallback
+	}
+	var extra *windows.SID
+	var found bool
+	for i := uint32(0); i < 2; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(dacl, i, &ace) != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return fallback
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if windows.EqualSid(owner, sid) {
+			found = true
+		} else {
+			extra = sid
+		}
+	}
+	if !found || extra == nil {
+		return fallback
+	}
+	return fmt.Sprintf("Restore the permissions in administrator PowerShell, then start Alpamon again. Run icacls.exe '%s' /remove:g '*%s' /L", strings.ReplaceAll(filepath.Clean(path), "'", "''"), extra.String())
 }
 
 func commitProtectedFile(root *os.Root, tmp, name string) error {
