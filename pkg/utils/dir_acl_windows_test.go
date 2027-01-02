@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,7 +28,7 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 		require.True(t, ConfigDirSecured())
 		for _, dir := range []string{ConfigDir(), DataDir(), RunDir(), LogDir()} {
 			sd := descriptor(t, dir)
-			assert.True(t, protectedConfigACL(sd, true), "%s: %s", dir, sd.String())
+			assert.True(t, protectedConfigACL(sd, true, installationRoot), "%s: %s", dir, sd.String())
 			owner, _, err := sd.Owner()
 			require.NoError(t, err)
 			assert.True(t, owner.IsWellKnown(windows.WinBuiltinAdministratorsSid))
@@ -40,7 +41,7 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			got, err := os.ReadFile(conf)
 			require.NoError(t, err)
 			assert.Equal(t, body, string(got))
-			assert.True(t, protectedConfigACL(descriptor(t, conf), false))
+			assert.True(t, protectedConfigACL(descriptor(t, conf), false, configuration))
 		}
 		before := descriptor(t, ConfigDir()).String()
 		require.NoError(t, SecureConfigDir())
@@ -61,7 +62,7 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			dir := filepath.Join(ConfigDir(), child)
 			require.NoError(t, os.Mkdir(dir, 0700))
 			require.NoError(t, EnsureDirectories())
-			assert.True(t, protectedConfigACL(descriptor(t, dir), true))
+			assert.True(t, protectedConfigACL(descriptor(t, dir), true, managedChild))
 		})
 	}
 	t.Run("Owner", func(t *testing.T) {
@@ -83,11 +84,66 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			path := filepath.Join(dir, "alpamon.conf")
 			require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
 			require.NoError(t, SecureConfigDir())
-			assert.True(t, protectedConfigACL(descriptor(t, path), false))
+			assert.True(t, protectedConfigACL(descriptor(t, path), false, managedChild))
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
 			assert.Equal(t, "original", string(got))
 		}
+	})
+	t.Run("Runtime", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, EnsureDirectories())
+		for _, dir := range []string{RunDir(), DataDir()} {
+			t.Chdir(dir)
+			listener, err := net.Listen("unix", "local")
+			require.NoError(t, err)
+			err = SecureConfigDir()
+			require.NoError(t, listener.Close())
+			if dir == RunDir() {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, filepath.Join(dir, "local"))
+			}
+		}
+	})
+	t.Run("AdditionalConfiguration", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, EnsureDirectories())
+		file := filepath.Join(ConfigDir(), "extra.CONF")
+		require.NoError(t, os.WriteFile(file, []byte("settings"), 0600))
+		sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;BA)")
+		require.NoError(t, err)
+		acl, _, err := sd.DACL()
+		require.NoError(t, err)
+		require.NoError(t, windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+		before, err := os.Stat(file)
+		require.NoError(t, err)
+		require.NoError(t, os.Mkdir(filepath.Join(ConfigDir(), "unused.conf"), 0700))
+		release, err := PinInstallation()
+		require.NoError(t, err)
+		release()
+		after, err := os.Stat(file)
+		require.NoError(t, err)
+		assert.False(t, os.SameFile(before, after))
+		assert.True(t, protectedConfigACL(descriptor(t, file), false, configuration))
+		got, err := os.ReadFile(file)
+		require.NoError(t, err)
+		assert.Equal(t, "settings", string(got))
+	})
+	t.Run("RemovedEntry", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, EnsureDirectories())
+		root, err := os.OpenRoot(RunDir())
+		require.NoError(t, err)
+		defer releasePin(root)
+		require.NoError(t, root.WriteFile("trial.pid", nil, 0600))
+		before, err := root.Lstat("trial.pid")
+		require.NoError(t, err)
+		require.NoError(t, root.Remove("trial.pid"))
+		f, err := checkEntry(root, "trial.pid", before, runEntry)
+		assert.ErrorIs(t, err, errEntryGone)
+		assert.Nil(t, f)
 	})
 	t.Run("DirectoryLink", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
@@ -103,6 +159,16 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 }
 
 func TestWindowsInstallationDescriptor(t *testing.T) {
+	inherited, err := windows.SecurityDescriptorFromString("O:BAD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)")
+	require.NoError(t, err)
+	assert.False(t, protectedConfigACL(inherited, true, installationRoot))
+	assert.True(t, protectedConfigACL(inherited, true, managedChild))
+	file, err := windows.SecurityDescriptorFromString("O:SYD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)")
+	require.NoError(t, err)
+	assert.True(t, protectedConfigACL(file, false, runEntry))
+	extra, err := windows.SecurityDescriptorFromString("O:SYD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FR;;;BU)")
+	require.NoError(t, err)
+	assert.False(t, protectedConfigACL(extra, false, runEntry))
 	for _, test := range []struct {
 		sddl string
 		want bool
@@ -118,7 +184,7 @@ func TestWindowsInstallationDescriptor(t *testing.T) {
 	} {
 		sd, err := windows.SecurityDescriptorFromString(test.sddl)
 		require.NoError(t, err)
-		assert.Equal(t, test.want, protectedConfigACL(sd, true), test.sddl)
+		assert.Equal(t, test.want, protectedConfigACL(sd, true, installationRoot), test.sddl)
 	}
 }
 

@@ -185,12 +185,6 @@ func (p *Plugin) run() int {
 		return utils.StartupExitCode(err)
 	}
 
-	release, err := utils.PinInstallation(p.Name + ".conf")
-	if err != nil {
-		log.Error().Err(err).Msg("Cannot open plugin configuration.")
-		return utils.StartupExitCode(err)
-	}
-	defer release()
 	pidFilePath, err := pidfile.WritePID(pidfile.FilePath(p.Name))
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "Failed to create PID file.", err.Error())

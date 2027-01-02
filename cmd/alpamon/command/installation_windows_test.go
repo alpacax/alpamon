@@ -111,7 +111,7 @@ func TestWindowsInstallationStartup(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, managed)
 			}
-			release, err := utils.PinInstallation(name + ".conf")
+			release, err := utils.PinInstallation()
 			require.NoError(t, err)
 			defer release()
 			assert.Equal(t, want, config.LoadConfig(files, wsPath, controlWsPath).ConfigPath)
@@ -120,7 +120,7 @@ func TestWindowsInstallationStartup(t *testing.T) {
 	t.Run("Unverified", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
 		require.NoError(t, os.WriteFile(utils.ConfigDir(), nil, 0600))
-		release, err := utils.PinInstallation(name + ".conf")
+		release, err := utils.PinInstallation()
 		require.ErrorContains(t, err, utils.ConfigDir())
 		assert.ErrorContains(t, err, "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder.")
 		assert.Nil(t, release)

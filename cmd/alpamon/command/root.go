@@ -119,7 +119,7 @@ func runAgent(ready chan<- struct{}) {
 
 	// On Windows, keep the configuration and data directories writable by
 	// SYSTEM and Administrators only. No-op elsewhere.
-	releaseConfig, err := utils.PinInstallation(name + ".conf")
+	releaseConfig, err := utils.PinInstallation()
 	if err != nil {
 		reportServiceFailure(err)
 		log.Error().Err(err).Msg("Cannot start Alpamon.")

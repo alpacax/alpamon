@@ -156,18 +156,24 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// create points at a stable path. No-op on Linux/macOS, where
 	// apt/brew already handled placement.
 	if relaunched, err := ensureInstalledFn(); err != nil {
-		return err
+		return utils.InstallationCommandError(err)
 	} else if relaunched {
 		return nil
 	}
 
 	release, err := utils.PinConfigFiles(true, configPath)
 	if err != nil {
-		return err
+		return utils.InstallationCommandError(err)
 	}
 	defer release()
+	// A duplicate registration needs only the verified configuration.
+	if !force {
+		if err := ensureNotAlreadyRegistered(); err != nil {
+			return err
+		}
+	}
 	if err := utils.SecureConfigDir(); err != nil {
-		return err
+		return utils.InstallationCommandError(err)
 	}
 
 	// 0b. With --force, capture the existing registration up front: the parsed
@@ -200,14 +206,6 @@ func runRegister(cmd *cobra.Command, args []string) error {
 				priorReg = srv
 			}
 			oldSSLVerify, oldCACert = config.ReadSSL(configPath)
-		}
-	}
-
-	// 1. Reject a re-register when a live config already exists (skipped under
-	// --force, which intentionally replaces an existing registration).
-	if !force {
-		if err := ensureNotAlreadyRegistered(); err != nil {
-			return err
 		}
 	}
 
@@ -260,7 +258,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// rollback compensation restores the previous config under --force, or removes
 	// the freshly written one otherwise.
 	if err := writeConfigFileFn(resp); err != nil {
-		return fmt.Errorf("failed to create config file: %w", err)
+		return utils.InstallationCommandError(fmt.Errorf("failed to create config file: %w", err))
 	}
 	if force && oldConf != nil {
 		rollbacks = append(rollbacks, func() error {
@@ -272,7 +270,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// 8. Create required directories
 	if err := ensureDirectoriesFn(oldConf != nil); err != nil {
-		return fmt.Errorf("failed to create directories: %w", err)
+		return utils.InstallationCommandError(fmt.Errorf("failed to create directories: %w", err))
 	}
 
 	if priorReg != nil {

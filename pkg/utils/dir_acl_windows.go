@@ -11,8 +11,11 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const protectedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -20,6 +23,36 @@ const protectedFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
 const folderMessage = "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder."
 
 func FolderError(path string) error { return fmt.Errorf("%s: %s", path, folderMessage) }
+
+// InstallationCommandError suggests stopping a running service only for a sharing conflict.
+func InstallationCommandError(cause error) error {
+	if !errors.Is(cause, windows.ERROR_SHARING_VIOLATION) && !errors.Is(cause, windows.STATUS_SHARING_VIOLATION) {
+		return cause
+	}
+	manager, err := mgr.Connect()
+	if err != nil {
+		return cause
+	}
+	defer func() { _ = manager.Disconnect() }()
+	service, err := manager.OpenService(svcdef.ServiceName)
+	if err != nil {
+		return cause
+	}
+	defer func() { _ = service.Close() }()
+	status, err := service.Query()
+	if err != nil || status.State != svc.Running {
+		return cause
+	}
+	return installationInUse{cause}
+}
+
+type installationInUse struct{ cause error }
+
+func (e installationInUse) Unwrap() error { return e.cause }
+
+func (installationInUse) Error() string {
+	return "Stop the Alpamon service first (Stop-Service alpamon), then run this command again."
+}
 
 func folderFailure(path string, err error) error {
 	return fmt.Errorf("%w (%w)", FolderError(path), err)
@@ -33,10 +66,19 @@ func openConfigRoot(create bool) (*os.Root, error) {
 		return nil, folderFailure(ConfigDir(), err)
 	}
 	defer releasePin(pd)
-	return managedDir(pd, "alpamon", create)
+	return managedDir(pd, "alpamon", create, installationRoot)
 }
 
-func managedDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+type entryKind uint8
+
+const (
+	installationRoot entryKind = iota
+	managedChild
+	runEntry
+	configuration
+)
+
+func managedDir(parent *os.Root, name string, create bool, kind entryKind) (*os.Root, error) {
 	path := filepath.Join(parent.Name(), name)
 	if create {
 		f, err := openPrivate(parent, name, true, windows.FILE_CREATE, windows.FILE_TRAVERSE)
@@ -56,7 +98,7 @@ func managedDir(parent *os.Root, name string, create bool) (*os.Root, error) {
 	if !before.IsDir() {
 		return nil, FolderError(path)
 	}
-	pin, err := checkEntry(parent, name, before, false)
+	pin, err := checkEntry(parent, name, before, kind)
 	if err != nil {
 		return nil, folderFailure(path, err)
 	}
@@ -69,8 +111,8 @@ func managedDir(parent *os.Root, name string, create bool) (*os.Root, error) {
 	if err == nil {
 		defer releasePin(dir)
 		var sd *windows.SECURITY_DESCRIPTOR
-		sd, err = verifiedObject(dir, before)
-		if err == nil && protectedConfigACL(sd, true) {
+		sd, err = verifiedObject(dir, before, kind)
+		if err == nil && protectedConfigACL(sd, true, kind) {
 			return root, nil
 		}
 	}
@@ -120,12 +162,12 @@ func openPrivate(root *os.Root, name string, directory bool, disposition, access
 	return os.NewFile(uintptr(h), filepath.Join(root.Name(), name)), nil
 }
 
-func verifiedObject(file *os.File, before os.FileInfo) (*windows.SECURITY_DESCRIPTOR, error) {
+func verifiedObject(file *os.File, before os.FileInfo, kind entryKind) (*windows.SECURITY_DESCRIPTOR, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(before, info) || !info.IsDir() && !info.Mode().IsRegular() {
+	if !os.SameFile(before, info) || info.Mode().Type() != before.Mode().Type() {
 		return nil, errors.New("unexpected entry")
 	}
 	h := windows.Handle(file.Fd())
@@ -133,7 +175,10 @@ func verifiedObject(file *os.File, before os.FileInfo) (*windows.SECURITY_DESCRI
 	if err := windows.GetFileInformationByHandle(h, &attr); err != nil {
 		return nil, err
 	}
-	if attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || !info.IsDir() && attr.NumberOfLinks != 1 {
+	// File.Stat reads the reparse tag from this handle. Only AF_UNIX has ModeSocket.
+	socket := kind == runEntry && info.Mode().Type() == os.ModeSocket
+	reparse := attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	if reparse != socket || !info.IsDir() && attr.NumberOfLinks != 1 {
 		return nil, errors.New("unexpected link")
 	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
@@ -152,13 +197,14 @@ func managedOwner(sd *windows.SECURITY_DESCRIPTOR) bool {
 }
 
 // checkEntry returns the pinned entry. Configuration gets a new file when its permissions differ.
-func checkEntry(root *os.Root, name string, before os.FileInfo, config bool) (*os.File, error) {
+func checkEntry(root *os.Root, name string, before os.FileInfo, kind entryKind) (*os.File, error) {
 	dir := before.IsDir()
-	if !dir && !before.Mode().IsRegular() {
+	socket := kind == runEntry && before.Mode().Type() == os.ModeSocket
+	if !dir && !before.Mode().IsRegular() && !socket {
 		return nil, errors.New("unexpected entry")
 	}
 	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
-	if config {
+	if kind == configuration {
 		access |= windows.FILE_READ_DATA
 	} else {
 		access |= windows.WRITE_DAC
@@ -167,18 +213,21 @@ func checkEntry(root *os.Root, name string, before os.FileInfo, config bool) (*o
 		access |= windows.FILE_TRAVERSE
 	}
 	f, err := openPrivate(root, name, dir, windows.FILE_OPEN, access)
+	if entryGone(err) {
+		return nil, errEntryGone
+	}
 	if err != nil {
 		return nil, err
 	}
-	sd, err := verifiedObject(f, before)
+	sd, err := verifiedObject(f, before, kind)
 	if err != nil {
 		releasePin(f)
 		return nil, err
 	}
-	if protectedConfigACL(sd, dir) {
+	if protectedConfigACL(sd, dir, kind) {
 		return f, nil
 	}
-	if config {
+	if kind == configuration {
 		content, readErr := io.ReadAll(f)
 		releasePin(f)
 		if readErr != nil {
@@ -210,8 +259,8 @@ func checkEntry(root *os.Root, name string, before os.FileInfo, config bool) (*o
 			return nil, err
 		}
 	}
-	sd, err = verifiedObject(f, before)
-	if err != nil || !protectedConfigACL(sd, dir) {
+	sd, err = verifiedObject(f, before, kind)
+	if err != nil || !protectedConfigACL(sd, dir, kind) {
 		releasePin(f)
 		if err == nil {
 			err = errors.New("could not confirm permissions")
@@ -222,12 +271,13 @@ func checkEntry(root *os.Root, name string, before os.FileInfo, config bool) (*o
 	return f, nil
 }
 
-func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
+func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool, kind entryKind) bool {
 	if !managedOwner(sd) {
 		return false
 	}
 	control, _, err := sd.Control()
-	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+	inherited := control&windows.SE_DACL_PROTECTED == 0
+	if err != nil || inherited && kind == installationRoot {
 		return false
 	}
 	dacl, _, err := sd.DACL()
@@ -243,6 +293,12 @@ func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
 			return false
 		}
 		flags := ace.Header.AceFlags
+		if inherited {
+			if flags&windows.INHERITED_ACE == 0 {
+				return false
+			}
+			flags &^= windows.INHERITED_ACE
+		}
 		if directory && flags != inherit || !directory && flags != 0 && flags != inherit {
 			return false
 		}
@@ -255,7 +311,7 @@ func protectedConfigACL(sd *windows.SECURITY_DESCRIPTOR, directory bool) bool {
 
 func checkConfigFile(root *os.Root, name string) error {
 	before, err := root.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
+	if entryGone(err) {
 		return nil
 	}
 	path := filepath.Join(root.Name(), name)
@@ -265,7 +321,10 @@ func checkConfigFile(root *os.Root, name string) error {
 	if !before.Mode().IsRegular() {
 		return FolderError(path)
 	}
-	f, err := checkEntry(root, name, before, true)
+	f, err := checkEntry(root, name, before, configuration)
+	if errors.Is(err, errEntryGone) {
+		return nil
+	}
 	if err != nil {
 		return folderFailure(path, err)
 	}
@@ -276,33 +335,52 @@ func checkConfigFile(root *os.Root, name string) error {
 func SecureConfigDir() error { return ensurePlatformDirectories(false) }
 
 func ensurePlatformDirectories(createData bool) error {
-	release, err := pinInstallation("alpamon.conf", createData)
+	root, err := pinInstallation(createData)
 	if err == nil {
-		release()
+		releasePin(root)
 	}
 	return err
 }
 
-func PinInstallation(configName string) (func(), error) { return pinInstallation(configName, false) }
+func PinInstallation() (func(), error) {
+	root, err := pinInstallation(false)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		log.Warn().Err(err).Msg("Could not list additional configuration files.")
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.EqualFold(name, "alpamon.conf") || !strings.EqualFold(filepath.Ext(name), ".conf") {
+			continue
+		}
+		if err := checkConfigFile(root, name); err != nil {
+			log.Warn().Err(err).Msg("Could not verify additional configuration file.")
+		}
+	}
+	return func() { releasePin(root) }, nil
+}
 
-func pinInstallation(configName string, createData bool) (func(), error) {
+func pinInstallation(createData bool) (*os.Root, error) {
 	root, err := openConfigRoot(true)
 	if err != nil {
 		return nil, err
 	}
-	if err = checkConfigFile(root, configName); err == nil {
+	if err = checkConfigFile(root, "alpamon.conf"); err == nil {
 		err = prepareChildren(root, createData)
 	}
 	if err != nil {
 		releasePin(root)
 		return nil, err
 	}
-	return func() { releasePin(root) }, nil
+	return root, nil
 }
 
 func prepareChildren(root *os.Root, createData bool) error {
 	for _, name := range []string{"data", "run", "log"} {
-		child, err := managedDir(root, name, name != "data" || createData)
+		child, err := managedDir(root, name, name != "data" || createData, managedChild)
 		if err != nil {
 			if name == "log" && !createData {
 				log.Warn().Err(err).Msg("Alpamon log directory unavailable.")
@@ -314,7 +392,11 @@ func prepareChildren(root *os.Root, createData bool) error {
 			continue
 		}
 		if name != "log" {
-			err = checkContents(child, name == "data")
+			kind := managedChild
+			if name == "run" {
+				kind = runEntry
+			}
+			err = checkContents(child, kind)
 		}
 		releasePin(child)
 		if err != nil {
@@ -324,25 +406,35 @@ func prepareChildren(root *os.Root, createData bool) error {
 	return nil
 }
 
-func checkContents(root *os.Root, data bool) error {
+var errEntryGone = errors.New("entry disappeared before opening")
+
+func entryGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.STATUS_OBJECT_NAME_NOT_FOUND) ||
+		errors.Is(err, windows.STATUS_NO_SUCH_FILE) || errors.Is(err, windows.STATUS_DELETE_PENDING)
+}
+
+func checkContents(root *os.Root, kind entryKind) error {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return folderFailure(root.Name(), err)
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if data && strings.EqualFold(name, "identity") {
+		if kind == managedChild && strings.EqualFold(name, "identity") {
 			continue
 		}
 		before, err := root.Lstat(name)
-		if errors.Is(err, os.ErrNotExist) {
+		if entryGone(err) {
 			continue
 		}
 		path := filepath.Join(root.Name(), name)
 		if err != nil {
 			return folderFailure(path, err)
 		}
-		f, err := checkEntry(root, name, before, false)
+		f, err := checkEntry(root, name, before, kind)
+		if errors.Is(err, errEntryGone) {
+			continue
+		}
 		if err != nil {
 			return folderFailure(path, err)
 		}
@@ -359,7 +451,7 @@ func ConfigDirSecured() bool {
 	}
 	defer releasePin(root)
 	for _, name := range []string{"data", "run", "log"} {
-		child, err := managedDir(root, name, false)
+		child, err := managedDir(root, name, false, managedChild)
 		if err != nil || child == nil {
 			return false
 		}
