@@ -117,13 +117,18 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
 			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
-		before, err := os.Stat(file)
+		// Root.Lstat captures the file ID now. On Windows os.Stat can defer
+		// that lookup until SameFile runs, after the replacement.
+		root, err := os.OpenRoot(ConfigDir())
+		require.NoError(t, err)
+		defer releasePin(root)
+		before, err := root.Lstat(filepath.Base(file))
 		require.NoError(t, err)
 		require.NoError(t, os.Mkdir(filepath.Join(ConfigDir(), "unused.conf"), 0700))
 		release, err := PinInstallation()
 		require.NoError(t, err)
 		release()
-		after, err := os.Stat(file)
+		after, err := root.Lstat(filepath.Base(file))
 		require.NoError(t, err)
 		assert.False(t, os.SameFile(before, after))
 		assert.True(t, protectedConfigACL(descriptor(t, file), false, configuration))
