@@ -16,40 +16,41 @@ import (
 func TestWindowsInstallationRegistration(t *testing.T) {
 	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
 	detectPlatformFn = func() (string, error) { return "windows", nil }
-	ensureDirectoriesFn = prepareInstallation
+	ensureDirectoriesFn = ensureDirectories
 	rights := func(t *testing.T, path string) string {
 		t.Helper()
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 		require.NoError(t, err)
 		return sd.String()
 	}
-	for _, stage := range []string{"Install", "Reinstall", "Force", "Upgrade", "Restart"} {
-		t.Run(stage, func(t *testing.T) {
-			switch stage {
-			case "Install":
-				require.NoError(t, runRegister(testCmd(), nil))
-			case "Reinstall":
-				require.NoError(t, runUnregister(testCmd(), nil))
-				require.NoError(t, runRegister(testCmd(), nil))
-			case "Force":
-				force = true
-				require.NoError(t, runRegister(testCmd(), nil))
-			case "Upgrade", "Restart":
-				require.NoError(t, utils.SecureConfigDir())
-			}
-			release, err := utils.PinConfigFiles(false, cfg)
-			require.NoError(t, err)
-			defer release()
-			require.FileExists(t, cfg)
-			assert.True(t, utils.ConfigDirSecured())
-			for _, path := range []string{utils.ConfigDir(), cfg} {
-				acl := rights(t, path)
-				assert.Contains(t, acl, ";;;BA)")
-				assert.Contains(t, acl, ";;;SY)")
-				assert.Equal(t, 2, strings.Count(acl, "("))
-			}
-		})
+	check := func(stage string) {
+		t.Helper()
+		release, err := utils.PinConfigFiles(false, cfg)
+		require.NoError(t, err, stage)
+		defer release()
+		require.FileExists(t, cfg, stage)
+		assert.True(t, utils.ConfigDirSecured(), stage)
+		for _, path := range []string{utils.ConfigDir(), cfg} {
+			acl := rights(t, path)
+			assert.Contains(t, acl, ";;;BA)", stage)
+			assert.Contains(t, acl, ";;;SY)", stage)
+			assert.Equal(t, 2, strings.Count(acl, "("), stage)
+		}
 	}
+	require.NoError(t, runRegister(testCmd(), nil))
+	check("install")
+	require.NoError(t, runUnregister(testCmd(), nil))
+	require.NoError(t, runRegister(testCmd(), nil))
+	check("reinstall")
+	force = true
+	require.NoError(t, runRegister(testCmd(), nil))
+	check("force")
+	require.NoError(t, utils.SecureConfigDir())
+	check("upgrade")
+	release, err := utils.PinInstallation()
+	require.NoError(t, err)
+	defer release()
+	check("restart")
 }
 
 func TestWindowsInstallationExistingDirectory(t *testing.T) {
@@ -70,14 +71,48 @@ func TestWindowsInstallationExistingDirectory(t *testing.T) {
 }
 
 func TestWindowsInstallationForceWithoutData(t *testing.T) {
-	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
-	ensureDirectoriesFn = prepareInstallation
-	detectPlatformFn = func() (string, error) { return "windows", nil }
-	require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
-	force = true
-	require.NoError(t, runRegister(testCmd(), nil))
-	require.FileExists(t, cfg)
-	_, err := os.Lstat(utils.DataDir())
-	assert.ErrorIs(t, err, os.ErrNotExist)
-	assert.False(t, utils.ConfigDirSecured())
+	for _, state := range []string{"Absent", "Existing", "Empty", "Directory", "Identity"} {
+		t.Run(state, func(t *testing.T) {
+			var deleted []string
+			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
+			detectPlatformFn = func() (string, error) { return "windows", nil }
+			require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
+			store := filepath.Join(t.TempDir(), "alpamon.db")
+			ensureDirectoriesFn = func(replacing bool) error {
+				require.True(t, replacing)
+				return ensureReplacementDirectories(filepath.Dir(store))
+			}
+			switch state {
+			case "Existing":
+				require.NoError(t, os.WriteFile(store, []byte("fixture"), 0600))
+			case "Empty":
+				require.NoError(t, os.WriteFile(store, nil, 0600))
+			case "Directory":
+				require.NoError(t, os.Mkdir(store, 0700))
+			case "Identity":
+				dir := filepath.Join(filepath.Dir(store), "identity")
+				require.NoError(t, os.Mkdir(dir, 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.material"), []byte("fixture"), 0600))
+			}
+			force = true
+			err := runRegister(testCmd(), nil)
+			if state == "Empty" || state == "Directory" || state == "Identity" {
+				require.ErrorContains(t, err, store)
+				assert.Equal(t, []string{"new-id"}, deleted)
+				data, readErr := os.ReadFile(cfg)
+				require.NoError(t, readErr)
+				assert.Contains(t, string(data), "old-id")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, []string{"old-id"}, deleted)
+			}
+			if state == "Absent" {
+				assert.DirExists(t, utils.DataDir())
+				assert.True(t, utils.ConfigDirSecured())
+			} else {
+				_, err = os.Lstat(utils.DataDir())
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
 }

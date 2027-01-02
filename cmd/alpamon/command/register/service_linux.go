@@ -16,7 +16,7 @@ const alpamonBinPath = "/usr/bin/alpamon"
 
 var logPath = filepath.Join(utils.LogDir(), "alpamon.log")
 
-func ensureDirectories() error {
+func ensureDirectories(_ bool) error {
 	if utils.HasSystemd() {
 		if output, err := exec.Command("systemd-tmpfiles", "--create", "alpamon.conf").CombinedOutput(); err != nil {
 			return fmt.Errorf("tmpfiles creation failed: %w\n%s", err, string(output))

@@ -55,7 +55,7 @@ var (
 	// and exists so a detection failure can be injected on any host.
 	ensureInstalledFn   = ensureInstalled
 	writeConfigFileFn   = writeConfigFile
-	ensureDirectoriesFn = prepareInstallation
+	ensureDirectoriesFn = ensureDirectories
 	startServiceFn      = startService
 	stopServiceFn       = stopService
 	removeServiceFn     = removeService
@@ -142,38 +142,29 @@ func init() {
 	_ = RegisterCmd.MarkFlagRequired("token")
 }
 
-func prepareInstallation(replacing bool) error {
-	// An existing registration may keep its database outside data.
-	if replacing && runtime.GOOS == "windows" {
-		return utils.SecureConfigDir()
-	}
-	return ensureDirectories()
-}
-
 func runRegister(cmd *cobra.Command, args []string) error {
 	// 0. On Windows, place the binary in %ProgramFiles%\alpamon and
 	// re-exec from there so the Service Manager entry we're about to
 	// create points at a stable path. No-op on Linux/macOS, where
 	// apt/brew already handled placement.
 	if relaunched, err := ensureInstalledFn(); err != nil {
-		return utils.InstallationCommandError(err)
+		return err
 	} else if relaunched {
 		return nil
 	}
 
 	release, err := utils.PinConfigFiles(true, configPath)
 	if err != nil {
-		return utils.InstallationCommandError(err)
+		return err
 	}
 	defer release()
-	// A duplicate registration needs only the verified configuration.
 	if !force {
 		if err := ensureNotAlreadyRegistered(); err != nil {
 			return err
 		}
 	}
 	if err := utils.SecureConfigDir(); err != nil {
-		return utils.InstallationCommandError(err)
+		return err
 	}
 
 	// 0b. With --force, capture the existing registration up front: the parsed
@@ -258,7 +249,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	// rollback compensation restores the previous config under --force, or removes
 	// the freshly written one otherwise.
 	if err := writeConfigFileFn(resp); err != nil {
-		return utils.InstallationCommandError(fmt.Errorf("failed to create config file: %w", err))
+		return fmt.Errorf("failed to create config file: %w", err)
 	}
 	if force && oldConf != nil {
 		rollbacks = append(rollbacks, func() error {
@@ -270,7 +261,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 
 	// 8. Create required directories
 	if err := ensureDirectoriesFn(oldConf != nil); err != nil {
-		return utils.InstallationCommandError(fmt.Errorf("failed to create directories: %w", err))
+		return fmt.Errorf("failed to create directories: %w", err)
 	}
 
 	if priorReg != nil {

@@ -108,6 +108,10 @@ func checkOwnerSecurity(handle windows.Handle, path string) error {
 
 func identityRecovery(sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, path string) string {
 	const fallback = "Have an administrator restore the original owner-only permissions before restarting Alpamon."
+	control, _, err := sd.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return fallback
+	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil || dacl.AceCount != 2 {
 		return fallback
@@ -117,6 +121,11 @@ func identityRecovery(sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, path 
 	for i := uint32(0); i < 2; i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if windows.GetAce(dacl, i, &ace) != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return fallback
+		}
+		const fullControl = 0x1f01ff
+		const inherit = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
+		if flags := ace.Header.AceFlags; ace.Mask != fullControl || flags != 0 && flags != inherit {
 			return fallback
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
@@ -129,7 +138,7 @@ func identityRecovery(sd *windows.SECURITY_DESCRIPTOR, owner *windows.SID, path 
 	if !found || extra == nil {
 		return fallback
 	}
-	return fmt.Sprintf("Restore the permissions in administrator PowerShell, then start Alpamon again. Run icacls.exe '%s' /remove:g '*%s' /L", strings.ReplaceAll(filepath.Clean(path), "'", "''"), extra.String())
+	return fmt.Sprintf("%s If you received the extra grant, run this command in administrator PowerShell.\nicacls.exe '%s' /remove:g '*%s' /L", fallback, strings.ReplaceAll(filepath.Clean(path), "'", "''"), extra.String())
 }
 
 func commitProtectedFile(root *os.Root, tmp, name string) error {

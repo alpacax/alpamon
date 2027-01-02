@@ -18,6 +18,27 @@ func descriptor(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
 	return sd
 }
 
+func addInstallationGrant(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	sddl := protectedFileSDDL
+	if info.IsDir() {
+		sddl = protectedDirSDDL
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	sd, err := windows.SecurityDescriptorFromString(sddl + "(A;;FR;;;" + user.User.Sid.String() + ")")
+	require.NoError(t, err)
+	acl, _, err := sd.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	before, _, err := descriptor(t, path).DACL()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, before.AceCount)
+}
+
 func TestWindowsInstallationPermissions(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		t.Skip("requires an elevated installer")
@@ -61,6 +82,7 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			}
 			dir := filepath.Join(ConfigDir(), child)
 			require.NoError(t, os.Mkdir(dir, 0700))
+			addInstallationGrant(t, dir)
 			require.NoError(t, EnsureDirectories())
 			assert.True(t, protectedConfigACL(descriptor(t, dir), true, managedChild))
 		})
@@ -80,11 +102,23 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 	t.Run("Contents", func(t *testing.T) {
 		t.Setenv("ProgramData", t.TempDir())
 		require.NoError(t, EnsureDirectories())
-		for _, dir := range []string{DataDir(), RunDir(), ConfigDir()} {
-			path := filepath.Join(dir, "alpamon.conf")
+		archive := filepath.Join(LogDir(), "archive")
+		require.NoError(t, os.Mkdir(archive, 0700))
+		for _, path := range []string{
+			filepath.Join(DataDir(), "state"),
+			filepath.Join(RunDir(), "agent.pid"),
+			filepath.Join(ConfigDir(), "alpamon.conf"),
+			filepath.Join(ConfigDir(), "alpamon.conf.bak.1"),
+			filepath.Join(ConfigDir(), "settings"),
+			filepath.Join(LogDir(), "alpamon.log"),
+			filepath.Join(archive, "previous.log"),
+		} {
 			require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
-			require.NoError(t, SecureConfigDir())
-			assert.True(t, protectedConfigACL(descriptor(t, path), false, managedChild))
+			addInstallationGrant(t, path)
+			release, err := PinInstallation()
+			require.NoError(t, err)
+			release()
+			assert.True(t, protectedConfigACL(descriptor(t, path), false, managedChild), path)
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
 			assert.Equal(t, "original", string(got))
@@ -111,14 +145,8 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 		require.NoError(t, EnsureDirectories())
 		file := filepath.Join(ConfigDir(), "extra.CONF")
 		require.NoError(t, os.WriteFile(file, []byte("settings"), 0600))
-		sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;BA)")
-		require.NoError(t, err)
-		acl, _, err := sd.DACL()
-		require.NoError(t, err)
-		require.NoError(t, windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
-			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
-		// Root.Lstat captures the file ID now. On Windows os.Stat can defer
-		// that lookup until SameFile runs, after the replacement.
+		addInstallationGrant(t, file)
+		// On Windows os.Stat can defer the file ID lookup until after replacement.
 		root, err := os.OpenRoot(ConfigDir())
 		require.NoError(t, err)
 		defer releasePin(root)

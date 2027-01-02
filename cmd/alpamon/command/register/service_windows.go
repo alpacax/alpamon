@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
+	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -34,8 +36,27 @@ func defaultInstallBinPath() string {
 	return filepath.Join(installDir(), installExeName)
 }
 
-func ensureDirectories() error {
-	return utils.EnsureDirectories()
+func ensureDirectories(replacing bool) error {
+	if !replacing {
+		return utils.EnsureDirectories()
+	}
+	// SCM starts Alpamon in the system directory, regardless of the installer's working directory.
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	return ensureReplacementDirectories(system)
+}
+
+func ensureReplacementDirectories(workingDir string) error {
+	path, err := db.InstallationPath(workingDir, updater.MarkerPath())
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return utils.EnsureDirectories()
+	}
+	return utils.SecureConfigDir()
 }
 
 func startService() error {

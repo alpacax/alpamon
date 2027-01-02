@@ -6,8 +6,6 @@ package utils
 // create the directories with root ownership and restrictive modes.
 func SecureConfigDir() error { return nil }
 
-func InstallationCommandError(err error) error { return err }
-
 // ConfigDirSecured is always true outside Windows.
 func ConfigDirSecured() bool { return true }
 

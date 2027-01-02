@@ -363,8 +363,10 @@ session before the command finishes.
 
 Run these commands one at a time in administrator PowerShell on the server.
 If `alpamon-old` already exists, choose another unused name. Stop if a command
-fails. If Windows reports a folder is in use, restart Windows and retry the
-command that failed.
+fails. After unregistering, check that the Alpamon Agent service is gone
+in Services. If it remains, have a Windows administrator remove the service
+before deleting the program folder. If Windows reports a folder is in use,
+restart Windows and retry the command that failed.
 
 ```powershell
 & "$env:ProgramFiles\alpamon\alpamon.exe" unregister --yes
@@ -436,10 +438,10 @@ To tail the log live:
 Get-Content "$env:ProgramData\alpamon\log\alpamon.log" -Wait -Tail 50
 ```
 
-The Windows Event Log is **not** currently a sink—failures that
-happen before the log file is open (for example, missing config file)
-are reported to stdout and, under SCM, mirrored to the service
-recovery log.
+If the service cannot verify the installation folder or open the installation
+identity store, check the Windows Application log for Alpamon event 100.
+If another process holds the installation lock, Alpamon exits without
+writing this event. Other startup failures may also have no Alpamon event.
 
 ## Troubleshooting
 
@@ -447,10 +449,10 @@ recovery log.
 |---|---|---|
 | `install.ps1 must be run from an elevated (Administrator) PowerShell` | Non-elevated session | Right-click PowerShell → Run as Administrator |
 | `failed to create install directory: access is denied` during `register` | Non-elevated session (same root cause) | As above |
-| `failed to create destination ... the process cannot access the file because it is being used by another process` | Existing `alpamon` service still holds the binary open (only seen when running `alpamon register` directly, not via `install.ps1`) | `Stop-Service alpamon` before rerunning, or use `install.ps1` which stops the service automatically |
+| `create destination` followed by `is in use` during registration | Another process has the installed executable open | If the Alpamon service is running, run `Stop-Service alpamon` in administrator PowerShell and retry. Otherwise, close the program using the file and retry. |
 | `Install failed; attempting to restart previously-running alpamon service` (warning from `install.ps1`) | Download, checksum, extract, or `register` failed after the service was stopped | Read the preceding error for the root cause; the previously-running service is restarted on a best-effort basis, so the host is back in its prior state |
 | `connect to service manager: access is denied` | Non-elevated session, or Group Policy blocking SCM access | Elevate; if policy-blocked, contact your domain admin |
-| Service enters `StartPending` and never reaches `Running` | Bad config file, missing network, or dispatcher panic at startup | Open Event Viewer → Windows Logs → Application and look for Alpamon event 100 |
+| Service stays in `StartPending` or stops without Alpamon event 100 | The service could not finish starting | Check the Service Control Manager events in Event Viewer → Windows Logs → System. Verify the configuration and network connection. |
 | Service stops with Alpamon event 100 | Startup check failed | Follow the instructions for the entry named in the event, then run `Start-Service alpamon` in administrator PowerShell |
 | `alpamon.exe.old` lingering after upgrade | Normal: deletion is scheduled for next service start | `Restart-Service alpamon` to force the cleanup |
 | SmartScreen blocks the downloaded binary | No Authenticode signature on the archive yet | Unblock the specific file via `Unblock-File`, or use `install.ps1` which triggers the run outside of the zone-taint flow |

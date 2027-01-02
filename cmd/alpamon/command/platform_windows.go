@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +12,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/agent"
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
@@ -70,32 +70,16 @@ func openConfiguredStore(ctx context.Context, configPath string) (*identity.Stor
 	if !strings.EqualFold(filepath.Dir(configPath), utils.ConfigDir()) {
 		return identity.Open(ctx)
 	}
-	path, err := db.Path()
+	working, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
-	if strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
-		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-			working, err := filepath.Abs(filepath.Base(path))
-			if err != nil {
-				return nil, err
-			}
-			_, pending := os.Lstat(filepath.Join(utils.DataDir(), "upgrade.pending"))
-			_, old := os.Lstat(working)
-			_, identityErr := os.Lstat(filepath.Join(utils.DataDir(), "identity"))
-			if errors.Is(identityErr, os.ErrNotExist) && (!errors.Is(pending, os.ErrNotExist) || !errors.Is(old, os.ErrNotExist)) {
-				path = working
-			}
-		}
+	path, err := db.InstallationPath(working, updater.MarkerPath())
+	if err != nil {
+		return nil, err
 	}
-	if !strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) || err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
-			return nil, utils.FolderError(utils.ConfigDir())
-		}
-		if err != nil {
-			return nil, err
-		}
+	if path == "" {
+		return nil, utils.FolderError(utils.ConfigDir())
 	}
 	return identity.OpenAt(ctx, path)
 }

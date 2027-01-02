@@ -50,7 +50,7 @@ var SetupCmd = &cobra.Command{
 
 		release, err := utils.PinConfigFiles(true, configTarget, templateFilePath)
 		if err != nil {
-			return utils.InstallationCommandError(err)
+			return err
 		}
 		defer release()
 		var isOverwrite bool
@@ -80,13 +80,13 @@ var SetupCmd = &cobra.Command{
 			}
 		} else if runtime.GOOS != "windows" || !configExists {
 			if err := utils.EnsureDirectories(); err != nil {
-				return utils.InstallationCommandError(fmt.Errorf("failed to create directories: %w", err))
+				return fmt.Errorf("failed to create directories: %w", err)
 			}
 		}
 
 		err = writeConfig()
 		if err != nil {
-			return utils.InstallationCommandError(err)
+			return err
 		}
 
 		fmt.Println("Configuration file successfully updated.")

@@ -8,6 +8,7 @@ import (
 	"github.com/alpacax/alpamon/v2/pkg/config"
 	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/updater"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,7 @@ func TestWindowsInstallationRestart(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		t.Skip("requires an elevated installer")
 	}
-	for _, layout := range []string{"data", "working"} {
+	for _, layout := range []string{"data", "working", "pending"} {
 		t.Run(layout, func(t *testing.T) {
 			t.Setenv("ProgramData", t.TempDir())
 			t.Chdir(t.TempDir())
@@ -39,12 +40,19 @@ func TestWindowsInstallationRestart(t *testing.T) {
 			key, err := store.InstallationKey(ctx)
 			require.NoError(t, err)
 			require.NoError(t, store.Close())
-			before, err := os.Stat(path)
+			root, err := os.OpenRoot(filepath.Dir(path))
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, root.Close()) }()
+			before, err := root.Lstat(filepath.Base(path))
 			require.NoError(t, err)
 			idPath := filepath.Join(filepath.Dir(path), "identity")
 			sd, err := windows.GetNamedSecurityInfo(idPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 			require.NoError(t, err)
 			require.True(t, utils.OwnerOnlyFileACL(sd))
+			if layout == "pending" {
+				require.NoError(t, utils.EnsureDirectories())
+				require.NoError(t, os.WriteFile(updater.MarkerPath(), []byte("fixture"), 0600))
+			}
 			for _, stage := range []string{"upgrade", "restart"} {
 				require.NoError(t, utils.SecureConfigDir(), stage)
 				reopened, err := openConfiguredStore(ctx, conf)
@@ -53,19 +61,26 @@ func TestWindowsInstallationRestart(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, reopened.Close())
 				assert.Equal(t, key.PublicKey, current.PublicKey, stage)
-				got, err := db.Path()
-				require.NoError(t, err)
-				assert.Equal(t, path, got)
-				after, err := os.Stat(got)
+				if layout == "pending" {
+					if stage == "upgrade" {
+						require.NoError(t, updater.ClearPending())
+					}
+					_, err := os.Lstat(filepath.Join(utils.DataDir(), filepath.Base(path)))
+					assert.ErrorIs(t, err, os.ErrNotExist)
+				} else {
+					got, err := db.Path()
+					require.NoError(t, err)
+					assert.Equal(t, path, got)
+				}
+				after, err := root.Lstat(filepath.Base(path))
 				require.NoError(t, err)
 				assert.True(t, os.SameFile(before, after))
-				assert.Equal(t, layout == "data", utils.ConfigDirSecured())
+				assert.Equal(t, layout != "working", utils.ConfigDirSecured())
 			}
 			afterSD, err := windows.GetNamedSecurityInfo(idPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 			require.NoError(t, err)
 			assert.Equal(t, sd.String(), afterSD.String())
 
-			// A journal without its material must never yield a fresh identity.
 			entries, err := os.ReadDir(idPath)
 			require.NoError(t, err)
 			require.Len(t, entries, 1)

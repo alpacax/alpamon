@@ -11,11 +11,8 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/alpacax/alpamon/v2/pkg/svcdef"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/svc"
-	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const protectedDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -23,36 +20,6 @@ const protectedFileSDDL = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"
 const folderMessage = "Alpamon cannot verify this folder's permissions. Have an administrator set it aside, then retry with a clean folder."
 
 func FolderError(path string) error { return fmt.Errorf("%s: %s", path, folderMessage) }
-
-// InstallationCommandError suggests stopping a running service only for a sharing conflict.
-func InstallationCommandError(cause error) error {
-	if !errors.Is(cause, windows.ERROR_SHARING_VIOLATION) && !errors.Is(cause, windows.STATUS_SHARING_VIOLATION) {
-		return cause
-	}
-	manager, err := mgr.Connect()
-	if err != nil {
-		return cause
-	}
-	defer func() { _ = manager.Disconnect() }()
-	service, err := manager.OpenService(svcdef.ServiceName)
-	if err != nil {
-		return cause
-	}
-	defer func() { _ = service.Close() }()
-	status, err := service.Query()
-	if err != nil || status.State != svc.Running {
-		return cause
-	}
-	return installationInUse{cause}
-}
-
-type installationInUse struct{ cause error }
-
-func (e installationInUse) Unwrap() error { return e.cause }
-
-func (installationInUse) Error() string {
-	return "Stop the Alpamon service first (Stop-Service alpamon), then run this command again."
-}
 
 func folderFailure(path string, err error) error {
 	return fmt.Errorf("%w (%w)", FolderError(path), err)
@@ -74,6 +41,8 @@ type entryKind uint8
 const (
 	installationRoot entryKind = iota
 	managedChild
+	topEntry
+	logEntry
 	runEntry
 	configuration
 )
@@ -175,7 +144,7 @@ func verifiedObject(file *os.File, before os.FileInfo, kind entryKind) (*windows
 	if err := windows.GetFileInformationByHandle(h, &attr); err != nil {
 		return nil, err
 	}
-	// File.Stat reads the reparse tag from this handle. Only AF_UNIX has ModeSocket.
+	// File.Stat maps the AF_UNIX reparse tag to ModeSocket on this handle.
 	socket := kind == runEntry && info.Mode().Type() == os.ModeSocket
 	reparse := attr.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 	if reparse != socket || !info.IsDir() && attr.NumberOfLinks != 1 {
@@ -196,7 +165,7 @@ func managedOwner(sd *windows.SECURITY_DESCRIPTOR) bool {
 	return err == nil && (owner.IsWellKnown(windows.WinLocalSystemSid) || owner.IsWellKnown(windows.WinBuiltinAdministratorsSid))
 }
 
-// checkEntry returns the pinned entry. Configuration gets a new file when its permissions differ.
+// checkEntry returns a handle the caller must keep open while using the entry.
 func checkEntry(root *os.Root, name string, before os.FileInfo, kind entryKind) (*os.File, error) {
 	dir := before.IsDir()
 	socket := kind == runEntry && before.Mode().Type() == os.ModeSocket
@@ -335,7 +304,7 @@ func checkConfigFile(root *os.Root, name string) error {
 func SecureConfigDir() error { return ensurePlatformDirectories(false) }
 
 func ensurePlatformDirectories(createData bool) error {
-	root, err := pinInstallation(createData)
+	root, err := pinInstallation(createData, false)
 	if err == nil {
 		releasePin(root)
 	}
@@ -343,33 +312,24 @@ func ensurePlatformDirectories(createData bool) error {
 }
 
 func PinInstallation() (func(), error) {
-	root, err := pinInstallation(false)
+	root, err := pinInstallation(false, true)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		log.Warn().Err(err).Msg("Could not list additional configuration files.")
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.EqualFold(name, "alpamon.conf") || !strings.EqualFold(filepath.Ext(name), ".conf") {
-			continue
-		}
-		if err := checkConfigFile(root, name); err != nil {
-			log.Warn().Err(err).Msg("Could not verify additional configuration file.")
-		}
+	if err := checkContents(root, topEntry); err != nil {
+		releasePin(root)
+		return nil, err
 	}
 	return func() { releasePin(root) }, nil
 }
 
-func pinInstallation(createData bool) (*os.Root, error) {
+func pinInstallation(createData, startup bool) (*os.Root, error) {
 	root, err := openConfigRoot(true)
 	if err != nil {
 		return nil, err
 	}
 	if err = checkConfigFile(root, "alpamon.conf"); err == nil {
-		err = prepareChildren(root, createData)
+		err = prepareChildren(root, createData, startup)
 	}
 	if err != nil {
 		releasePin(root)
@@ -378,7 +338,7 @@ func pinInstallation(createData bool) (*os.Root, error) {
 	return root, nil
 }
 
-func prepareChildren(root *os.Root, createData bool) error {
+func prepareChildren(root *os.Root, createData, startup bool) error {
 	for _, name := range []string{"data", "run", "log"} {
 		child, err := managedDir(root, name, name != "data" || createData, managedChild)
 		if err != nil {
@@ -391,12 +351,15 @@ func prepareChildren(root *os.Root, createData bool) error {
 		if child == nil {
 			continue
 		}
-		if name != "log" {
-			kind := managedChild
-			if name == "run" {
-				kind = runEntry
+		switch name {
+		case "data":
+			err = checkContents(child, managedChild)
+		case "run":
+			err = checkContents(child, runEntry)
+		case "log":
+			if startup {
+				err = checkContents(child, logEntry)
 			}
-			err = checkContents(child, kind)
 		}
 		releasePin(child)
 		if err != nil {
@@ -420,6 +383,34 @@ func checkContents(root *os.Root, kind entryKind) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if kind == topEntry {
+			if strings.EqualFold(name, "alpamon.conf") {
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(name), ".conf") {
+				if err := checkConfigFile(root, name); err != nil {
+					log.Warn().Err(err).Msg("Could not verify additional configuration file.")
+				}
+				continue
+			}
+			if entry.IsDir() {
+				continue
+			}
+		}
+		if kind == logEntry && entry.IsDir() {
+			child, err := managedDir(root, name, false, managedChild)
+			if err != nil {
+				return err
+			}
+			if child != nil {
+				err = checkContents(child, logEntry)
+				releasePin(child)
+				if err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if kind == managedChild && strings.EqualFold(name, "identity") {
 			continue
 		}
@@ -443,7 +434,8 @@ func checkContents(root *os.Root, kind entryKind) error {
 	return nil
 }
 
-// ConfigDirSecured checks the current directories before upgrade work.
+// ConfigDirSecured checks permissions for a pinned upgrade. It may repair
+// directory permissions or replace alpamon.conf to restore its permissions.
 func ConfigDirSecured() bool {
 	root, err := openConfigRoot(false)
 	if err != nil || root == nil {
@@ -531,7 +523,7 @@ func PinConfigFiles(create bool, paths ...string) (func(), error) {
 	return func() { releasePin(root) }, nil
 }
 
-// WriteManagedConfig leaves configuration outside ProgramData to the ordinary writer.
+// WriteManagedConfig handles only files directly in ConfigDir.
 func WriteManagedConfig(path string, content []byte) (bool, error) {
 	if !strings.EqualFold(filepath.Dir(path), ConfigDir()) {
 		return false, nil
@@ -564,7 +556,7 @@ func writeConfig(root *os.Root, name string, content []byte) error {
 	return root.Rename(tmp, name)
 }
 
-// RemoveLocalConfig removes the local registration without reading it.
+// RemoveLocalConfig deletes the configuration file without reading it.
 func RemoveLocalConfig(path string) error {
 	if !strings.EqualFold(filepath.Dir(path), ConfigDir()) {
 		return FolderError(path)
