@@ -46,22 +46,30 @@ func RestorePrevious(pinProgram func(string) (func(), error)) error {
 	if !strings.EqualFold(current, filepath.Join(os.Getenv("ProgramFiles"), "alpamon", "alpamon.exe")) {
 		return errors.New("unexpected Windows service path")
 	}
-	previous := current + ".old"
-	p, _ := LoadPending()
+	p, markerErr := LoadPending()
 	if p != nil && (p.Method != MethodBinary || !versionsEqual(p.ToVersion, version.Version)) {
 		return errors.New("upgrade marker does not match this update")
 	}
-	if _, err := os.Lstat(previous); errors.Is(err, os.ErrNotExist) {
-		previous = current + rollbackSuffix
-	}
-	release, err := pinProgram(previous)
+	previous := current + ".old"
+	release, err := pinPrevious(pinProgram, previous, current)
 	if err != nil {
-		return err
+		// A confirmed update can leave a backup behind. An unreadable
+		// marker still permits the verified sibling if the marker exists.
+		if p == nil {
+			if markerErr == nil {
+				return err
+			}
+			if _, statErr := os.Lstat(MarkerPath()); statErr != nil {
+				return err
+			}
+		}
+		previous = current + rollbackSuffix
+		release, err = pinPrevious(pinProgram, previous, current)
+		if err != nil {
+			return err
+		}
 	}
 	defer release()
-	if err := checkPrevious(previous, current); err != nil {
-		return err
-	}
 	if err := restoreBinary(previous, current); err != nil {
 		return err
 	}
@@ -73,6 +81,18 @@ func RestorePrevious(pinProgram func(string) (func(), error)) error {
 		}
 	}
 	return nil
+}
+
+func pinPrevious(pinProgram func(string) (func(), error), previous, current string) (func(), error) {
+	release, err := pinProgram(previous)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPrevious(previous, current); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 func checkPrevious(previous, current string) error {

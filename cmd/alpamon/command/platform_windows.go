@@ -25,6 +25,13 @@ import (
 
 func init() {
 	setup.PrepareAgentDirectories = register.EnsureServiceDirectories
+	utils.CheckInstallationIdentity = func() (string, error) {
+		path, err := installationPath()
+		if err != nil || path == "" {
+			return "", err
+		}
+		return path, identity.CheckPermissions(filepath.Dir(path))
+	}
 }
 
 // platformCommands returns no subcommands: tunnel-daemon is Unix-only, since
@@ -74,15 +81,19 @@ func restartAgent() {
 	os.Exit(0)
 }
 
+func installationPath() (string, error) {
+	working, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return db.InstallationPath(working, updater.MarkerPath())
+}
+
 func openConfiguredStore(ctx context.Context, configPath string) (*identity.Store, error) {
 	if !strings.EqualFold(filepath.Dir(configPath), utils.ConfigDir()) {
 		return identity.Open(ctx)
 	}
-	working, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	path, err := db.InstallationPath(working, updater.MarkerPath())
+	path, err := installationPath()
 	if err != nil {
 		return nil, err
 	}

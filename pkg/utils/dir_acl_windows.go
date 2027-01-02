@@ -326,12 +326,18 @@ func ensurePlatformDirectories(createData bool) error {
 	return err
 }
 
+// The agent supplies the store check so utilities and plugins need no database dependency.
+var CheckInstallationIdentity func() (string, error)
+
 func PinInstallation() (func(), error) {
 	root, err := pinInstallation(false, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkContents(root, topEntry); err != nil {
+	if err = checkContents(root, topEntry); err == nil && CheckInstallationIdentity != nil {
+		_, err = CheckInstallationIdentity()
+	}
+	if err != nil {
 		releasePin(root)
 		return nil, err
 	}
@@ -440,6 +446,30 @@ func checkListedEntry(root *os.Root, entry fs.DirEntry, kind entryKind) error {
 	return checkFile(root, name, kind)
 }
 
+// PrepareUpgradeState creates a missing marker directory only for a targeted
+// request on a server with an existing working-directory store. Startup and
+// ordinary updates must not create a data directory.
+func PrepareUpgradeState() error {
+	if _, err := os.Lstat(DataDir()); !errors.Is(err, os.ErrNotExist) || CheckInstallationIdentity == nil {
+		return nil
+	}
+	root, err := openConfigRoot(false)
+	if err != nil || root == nil {
+		return err
+	}
+	defer releasePin(root)
+	path, err := CheckInstallationIdentity()
+	if err != nil || path == "" {
+		return err
+	}
+	data, err := managedDir(root, "data", true, managedChild)
+	if err != nil {
+		return err
+	}
+	releasePin(data)
+	return nil
+}
+
 // ConfigDirSecured checks permissions for a pinned upgrade. It may repair
 // directory permissions or replace alpamon.conf to restore its permissions.
 func ConfigDirSecured() bool {
@@ -448,7 +478,7 @@ func ConfigDirSecured() bool {
 		return false
 	}
 	defer releasePin(root)
-	for _, name := range []string{"data", "run", "log"} {
+	for _, name := range []string{"data", "run"} {
 		child, err := managedDir(root, name, false, managedChild)
 		if err != nil || child == nil {
 			return false

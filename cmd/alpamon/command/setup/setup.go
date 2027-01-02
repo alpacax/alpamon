@@ -52,7 +52,7 @@ var SetupCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Starting %s setup...\n", name)
 
-		release, err := utils.PinConfigFiles(true, configTarget, templateFilePath)
+		release, err := utils.PinConfigFiles(true, configTarget)
 		if err != nil {
 			return err
 		}
@@ -75,6 +75,11 @@ var SetupCmd = &cobra.Command{
 			}
 		}
 
+		releaseTemplate, err := utils.PinConfigFiles(true, templateFilePath)
+		if err != nil {
+			return err
+		}
+		defer releaseTemplate()
 		fmt.Println("Applying a new configuration automatically...")
 
 		if utils.HasSystemd() {

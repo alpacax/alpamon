@@ -3,6 +3,7 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +64,41 @@ func createProtectedFile(root *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(handle), fullPath), nil
+}
+
+// CheckPermissions checks existing identity entries without taking the store
+// lock, creating files or reading key material.
+func CheckPermissions(root string) error {
+	path := filepath.Join(root, materialDirName)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	files, err := openExistingFiles(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = files.Close() }()
+	entries, err := fs.ReadDir(files.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		info, err := files.Lstat(entry.Name())
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errCorruptStore
+		}
+		file, err := files.Open(entry.Name())
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(checkProtected(file, info, false), file.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkProtected(file *os.File, before os.FileInfo, directory bool) error {

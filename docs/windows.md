@@ -304,6 +304,10 @@ If the check fails, the running agent stays connected. Use the path in
 the command result to [repair the installation](#repair-the-installation)
 before trying again.
 
+If Alpamon keeps its database and identity in the service's working
+directory, both kinds of update leave them there. A targeted update
+can create the data folder to record the update in progress.
+
 The service checks the folder again at startup. Leave `alpamon.exe.old`
 in place until that check finishes. If the check fails after an update,
 Alpamon restores the previous program when it can verify the copy and
@@ -409,11 +413,17 @@ both in place. When you register again, Alpamon reuses that database and
 installation identity.
 
 Run these commands one at a time in administrator PowerShell on the server.
-If `alpamon-old` already exists, choose another unused name. Stop if a command
-fails. After unregistering, check that the Alpamon Agent service is gone
-in Services. If it remains, have a Windows administrator remove the service
-before deleting the program folder. If Windows reports a folder is in use,
-restart Windows and retry the command that failed.
+If `alpamon-old` already exists, choose another unused name. If
+`%ProgramData%\alpamon` is a file, add `--keep-config` to the first command.
+If unregister already removed the service but failed to remove the
+configuration, rerun that command with `--keep-config`. The rename below
+preserves the file or folder for an administrator to review.
+
+Stop if a command still fails. After unregistering, open Services and check
+that the Alpamon Agent service is gone. If it remains, have a Windows
+administrator remove the service before deleting the program folder. If
+Windows reports a folder is in use, restart Windows and retry the command
+that failed.
 
 ```powershell
 & "$env:ProgramFiles\alpamon\alpamon.exe" unregister --yes

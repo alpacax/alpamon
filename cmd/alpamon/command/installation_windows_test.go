@@ -81,6 +81,15 @@ func TestWindowsInstallationRestart(t *testing.T) {
 				assert.True(t, os.SameFile(before, after))
 				assert.Equal(t, layout != "working", utils.ConfigDirSecured())
 			}
+			if layout == "working" {
+				require.NoError(t, updater.CheckNoPending(nil, time.Now()))
+				require.True(t, utils.ConfigDirSecured())
+				selected, err := installationPath()
+				require.NoError(t, err)
+				assert.Equal(t, path, selected)
+				_, err = os.Stat(filepath.Join(utils.DataDir(), filepath.Base(path)))
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
 			afterSD, err := windows.GetNamedSecurityInfo(idPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 			require.NoError(t, err)
 			assert.Equal(t, sd.String(), afterSD.String())
@@ -163,4 +172,41 @@ func TestWindowsInstallationRecoveryWindow(t *testing.T) {
 		assert.True(t, waitForRecovery(ctx))
 		assert.Equal(t, time.Second, time.Since(start))
 	})
+}
+
+func TestWindowsInstallationIdentityPermissions(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	t.Chdir(t.TempDir())
+	require.NoError(t, utils.EnsureDirectories())
+	store, err := identity.Open(t.Context())
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, store.Close()) }()
+	_, err = store.InstallationKey(t.Context())
+	require.NoError(t, err)
+	dir := filepath.Join(utils.DataDir(), "identity")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	file := filepath.Join(dir, entries[0].Name())
+	check := func() error {
+		release, err := utils.PinInstallation()
+		if release != nil {
+			release()
+		}
+		return err
+	}
+	require.NoError(t, check())
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;FR;;;BA)")
+	require.NoError(t, err)
+	acl, _, err := sd.DACL()
+	require.NoError(t, err)
+	require.NoError(t, windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil))
+	before, err := windows.GetNamedSecurityInfo(file, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	require.ErrorContains(t, check(), file)
+	after, err := windows.GetNamedSecurityInfo(file, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	assert.Equal(t, before.String(), after.String())
 }

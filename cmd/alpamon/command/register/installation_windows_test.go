@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/pkg/db"
 	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,10 @@ import (
 )
 
 func TestWindowsInstallationRegistration(t *testing.T) {
+	working := t.TempDir()
+	previous := serviceDirectory
+	serviceDirectory = func() (string, error) { return working, nil }
+	t.Cleanup(func() { serviceDirectory = previous })
 	cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", nil))
 	detectPlatformFn = func() (string, error) { return "windows", nil }
 	ensureDirectoriesFn = ensureDirectories
@@ -118,7 +123,7 @@ func TestWindowsInstallationForceWithoutData(t *testing.T) {
 }
 
 func TestWindowsInstallationRegistrationStore(t *testing.T) {
-	for _, state := range []string{"Identity", "EmptyDatabase", "EmptyWithIdentity", "NoConfig", "EmptyConfig"} {
+	for _, state := range []string{"Identity", "IdentityFile", "EmptyDatabase", "EmptyWithIdentity", "NoConfig", "EmptyConfig"} {
 		t.Run(state, func(t *testing.T) {
 			var deleted []string
 			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
@@ -132,7 +137,7 @@ func TestWindowsInstallationRegistrationStore(t *testing.T) {
 			dir := working
 			var original []byte
 			switch state {
-			case "Identity", "EmptyDatabase", "EmptyWithIdentity":
+			case "Identity", "IdentityFile", "EmptyDatabase", "EmptyWithIdentity":
 				require.NoError(t, utils.EnsureDirectories())
 				dir = utils.DataDir()
 				require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
@@ -148,7 +153,12 @@ func TestWindowsInstallationRegistrationStore(t *testing.T) {
 				require.NoError(t, os.Mkdir(identity, 0700))
 				require.NoError(t, os.WriteFile(filepath.Join(identity, "fixture.material"), []byte("fixture"), 0600))
 			}
-			if state != "Identity" {
+			if state == "IdentityFile" {
+				client, err := db.Open(t.Context(), store)
+				require.NoError(t, err)
+				require.NoError(t, client.Close())
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "identity"), nil, 0600))
+			} else if state != "Identity" {
 				require.NoError(t, os.WriteFile(store, nil, 0600))
 			}
 

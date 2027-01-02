@@ -124,7 +124,6 @@ func runAgent(ready chan<- struct{}) {
 		os.Exit(utils.StartupExitCode(err))
 	}
 	defer releaseConfig()
-	updater.CleanupStaleOld()
 	pidFilePath := pidfile.FilePath(name)
 	var settings config.Settings
 	installation, err := openDaemonInstallation(ctx, func(ctx context.Context) (*identity.Store, error) {
@@ -139,6 +138,7 @@ func runAgent(ready chan<- struct{}) {
 		}
 		os.Exit(1)
 	}
+	updater.CleanupStaleOld()
 	client, err := installation.Client()
 	if err != nil {
 		reportInstallationError(err)

@@ -22,6 +22,8 @@ func TestWindowsInstallationUpgradeGate(t *testing.T) {
 	marker.StartedAt, marker.Deadline = time.Unix(100, 0).UTC(), time.Unix(400, 0).UTC()
 	require.NoError(t, WritePending(marker))
 	require.NoError(t, utils.SecureConfigDir())
+	require.NoError(t, os.Rename(utils.LogDir(), utils.LogDir()+".prior"))
+	require.NoError(t, os.WriteFile(utils.LogDir(), nil, 0600))
 	got, err := LoadPending()
 	require.NoError(t, err)
 	assert.Equal(t, marker, got)

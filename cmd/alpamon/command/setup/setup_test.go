@@ -90,3 +90,22 @@ func TestWriteConfig_GivenSymlink_WhenWritten_ThenTheLinkIsReplacedAndItsTargetS
 	require.NoError(t, err)
 	assert.Equal(t, "old", string(content), "the key must not reach a file outside the config directory")
 }
+
+func TestWindowsInstallationKeepConfig(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows setup")
+	}
+	input, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	previous := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = previous; assert.NoError(t, input.Close()) })
+	useConfigPaths(t, "unused")
+	require.NoError(t, os.WriteFile(configTarget, []byte("existing"), 0600))
+	require.NoError(t, os.Remove(templateFilePath))
+	require.NoError(t, os.Mkdir(templateFilePath, 0700))
+	require.NoError(t, SetupCmd.RunE(SetupCmd, nil))
+	data, err := os.ReadFile(configTarget)
+	require.NoError(t, err)
+	assert.Equal(t, "existing", string(data))
+}

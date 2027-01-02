@@ -50,6 +50,9 @@ const staleMarkerAge = 1 * time.Hour
 // not be secured. A marker long past its deadline is discarded instead of
 // blocking.
 func CheckNoPending(sm ServiceManager, now time.Time) error {
+	if err := utils.PrepareUpgradeState(); err != nil {
+		return err
+	}
 	existing, err := LoadPending()
 	if err != nil || existing == nil {
 		return err
