@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,13 +46,11 @@ func FailedResponse(status int, body []byte) *zerolog.Event {
 	if json.Unmarshal(reply["code"], &code) == nil && responseIdentifier.MatchString(code) {
 		return event.Str("code", code)
 	}
-	var fields []string
-	for name := range reply {
-		if responseIdentifier.MatchString(name) && len(fields) < 5 {
-			fields = append(fields, name)
-		}
-	}
-	return event.Strs("fields", fields)
+	fields := slices.DeleteFunc(slices.Collect(maps.Keys(reply)), func(name string) bool {
+		return !responseIdentifier.MatchString(name)
+	})
+	slices.Sort(fields)
+	return event.Strs("fields", fields[:min(5, len(fields))])
 }
 
 func NewReporter(index int, session *Session) *Reporter {

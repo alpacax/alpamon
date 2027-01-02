@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,7 @@ func TestServiceLogStartupFailure(t *testing.T) {
 		t.Skip("needs administrator access")
 	}
 	for _, tc := range []struct{ name, diagnostic string }{
+		{"fatal config", "failed to load config file"},
 		{"identity", "Failed to open installation identity store"},
 		{"pid", "Failed to create PID file"},
 	} {
@@ -50,10 +52,13 @@ func TestServiceLogStartupFailure(t *testing.T) {
 			t.Setenv("ProgramData", t.TempDir())
 			require.NoError(t, utils.EnsureDirectories())
 			conf := "[server]\nurl = http://127.0.0.1\nid = sample\nkey = test-value\n"
+			if tc.name == "fatal config" {
+				conf = "[server]\nkey test-value\n"
+			}
 			require.NoError(t, os.WriteFile(filepath.Join(utils.ConfigDir(), "alpamon.conf"), []byte(conf), 0600))
 			if tc.name == "identity" {
 				require.NoError(t, os.WriteFile(filepath.Join(utils.DataDir(), "identity"), nil, 0600))
-			} else {
+			} else if tc.name == "pid" {
 				require.NoError(t, os.WriteFile(pidfile.FilePath("alpamon"), []byte(strconv.Itoa(os.Getpid())), 0600))
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -274,6 +279,7 @@ func (w *pausedServiceWriter) Write(p []byte) (int, error) {
 }
 
 func TestServiceLogStop(t *testing.T) {
+	t.Run("stalled", testStalledServiceStop)
 	for _, phase := range []string{"opening", "writing"} {
 		for _, request := range []string{"stop", "closed"} {
 			t.Run(phase+"/"+request, func(t *testing.T) {
@@ -329,4 +335,83 @@ func TestServiceLogStop(t *testing.T) {
 			})
 		}
 	}
+}
+
+func testStalledServiceStop(t *testing.T) {
+	t.Setenv("ProgramData", t.TempDir())
+	w := utils.NewServiceLog()
+	defer func() { assert.NoError(t, w.Close()) }()
+	old := log.Logger
+	defer func() { log.Logger = old }()
+	entered, release := make(chan struct{}), make(chan struct{})
+	// Inject a stalled file operation without exposing the writer hook outside tests.
+	field := reflect.ValueOf(w).Elem().FieldByName("write")
+	reflect.NewAt(field.Type(), field.Addr().UnsafePointer()).Elem().Set(reflect.ValueOf(func(f *os.File, p []byte) (int, error) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+		return f.Write(p)
+	}))
+	log.Logger = zerolog.New(w)
+	stop := make(chan struct{})
+	service := alpamonService(func(ready chan<- struct{}) {
+		setShutdownFunc(func() { close(stop) })
+		defer setShutdownFunc(nil)
+		close(ready)
+		<-stop
+		for range 20 {
+			log.Info().Msg("stopping")
+		}
+	})
+	requests := make(chan svc.ChangeRequest, 1)
+	changes := make(chan svc.Status, 4)
+	done := make(chan struct{})
+	go func() {
+		service.Execute(nil, requests, changes)
+		close(done)
+	}()
+	require.Equal(t, svc.StartPending, (<-changes).State)
+	require.Equal(t, svc.Running, (<-changes).State)
+	first := make(chan struct{})
+	go func() {
+		log.Info().Msg("starting")
+		close(first)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("file writer did not start")
+	}
+	written, closed := make(chan struct{}), make(chan struct{})
+	go func() {
+		n, err := w.Write([]byte("later"))
+		assert.NoError(t, err)
+		assert.Equal(t, 5, n)
+		close(written)
+	}()
+	go func() {
+		assert.NoError(t, w.Close())
+		close(closed)
+	}()
+	requests <- svc.ChangeRequest{Cmd: svc.Stop}
+	assert.Equal(t, svc.StopPending, (<-changes).State)
+	deadline := time.Now().Add(time.Second)
+	for name, c := range map[string]chan struct{}{
+		"initial write": first, "Write": written, "Close": closed, "service stop": done,
+	} {
+		select {
+		case <-c:
+		case <-time.After(time.Until(deadline)):
+			assert.Failf(t, "service log timeout", "%s blocked behind the stalled log", name)
+		}
+	}
+	close(release)
+	<-first
+	<-written
+	<-closed
+	<-done
+	assert.Equal(t, svc.Stopped, (<-changes).State)
 }

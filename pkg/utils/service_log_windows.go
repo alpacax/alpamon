@@ -1,10 +1,12 @@
 package utils
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -12,6 +14,7 @@ import (
 )
 
 const (
+	logWait   = 100 * time.Millisecond
 	logName   = "alpamon.log"
 	logBackup = logName + ".1"
 	logLimit  = 20 << 20
@@ -19,25 +22,68 @@ const (
 	logSDDL   = protectedDirSDDL + "S:(ML;;NW;;;HI)"
 )
 
-// ServiceLog keeps a directory open across rotations. SCM can briefly
-// overlap two processes, so only Windows decides where to append.
+// ServiceLog drops lines when the file is unavailable or a write stalls.
+// One goroutine owns the handles, including after a caller times out.
 type ServiceLog struct {
-	mu        sync.Mutex
-	root      *os.Root
-	dir, file *os.File
-	retry     time.Time
-	closed    bool
-	rename    func(string, string) error
-	write     func(*os.File, []byte) (int, error)
+	work       chan func()
+	stop, done chan struct{}
+	closeOnce  sync.Once
+	until      atomic.Pointer[time.Time]
+	closeErr   error
+	root       *os.Root
+	dir, file  *os.File
+	retry      time.Time
+	rename     func(string, string) error
+	write      func(*os.File, []byte) (int, error)
 }
 
 // NewServiceLog returns a best-effort writer even when the log is unavailable.
 func NewServiceLog() *ServiceLog {
-	w := &ServiceLog{write: (*os.File).Write}
-	// A separate directory can fail its checks before the walk reaches log.
-	// The full startup check still runs before processing upgrade state.
-	w.open(SecureConfigDir() == nil)
+	w := &ServiceLog{write: (*os.File).Write, work: make(chan func()), stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case task := <-w.work:
+				task()
+			case <-w.stop:
+				w.closeErr = w.release()
+				close(w.done)
+				return
+			}
+		}
+	}()
+	w.submit(time.Now().Add(logWait), func() { w.open(SecureConfigDir() == nil) })
 	return w
+}
+
+func (w *ServiceLog) stalled() bool {
+	until := w.until.Load()
+	return until != nil && !time.Now().Before(*until)
+}
+
+func (w *ServiceLog) submit(until time.Time, task func()) {
+	done := make(chan struct{})
+	timeout := time.After(time.Until(until))
+	select {
+	case <-w.stop:
+		return
+	case <-timeout:
+		return
+	case w.work <- func() {
+		w.until.Store(&until)
+		select {
+		case <-w.stop:
+		default:
+			task()
+		}
+		w.until.Store(nil)
+		close(done)
+	}:
+	}
+	select {
+	case <-done:
+	case <-timeout:
+	}
 }
 
 func (w *ServiceLog) open(aclApplied bool) {
@@ -134,64 +180,79 @@ func (w *ServiceLog) openFile(name string, access, disposition uint32) (*os.File
 }
 
 func (w *ServiceLog) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	n := len(p)
-	if w.closed || w.file == nil && time.Now().Before(w.retry) {
-		return n, nil
+	if w.stalled() {
+		return len(p), nil
 	}
-	if n > logLimit {
-		p = append(p[:logLimit-1:logLimit-1], '\n')
+	until := time.Now().Add(logWait)
+	line := bytes.Clone(p[:min(len(p), logLimit)])
+	if len(p) > logLimit {
+		line[logLimit-1] = '\n'
+	}
+	w.submit(until, func() { w.appendLine(line, until) })
+	return len(p), nil
+}
+
+func (w *ServiceLog) appendLine(p []byte, until time.Time) {
+	if w.file == nil && time.Now().Before(w.retry) {
+		return
 	}
 	for range 3 { // A replacement can itself need rotation before this write.
 		if w.file == nil {
 			w.open(false)
-			if w.file == nil {
-				break
-			}
 		}
-		err := w.prepare(int64(len(p)))
-		if err == errReopen {
-			_ = w.release()
-			continue
+		if w.file == nil {
+			return
+		}
+		err := w.writeLine(p)
+		for errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			time.Sleep(min(5*time.Millisecond, time.Until(until)))
+			if !time.Now().Before(until) {
+				return
+			}
+			err = w.writeLine(p)
 		}
 		if err == nil {
-			_, err = w.write(w.file, p)
+			return
 		}
-		if err != nil {
-			_ = w.release()
+		_ = w.release()
+		if err != errReopen {
+			return
 		}
-		break
 	}
-	return n, nil
 }
 
 var errReopen = errors.New("service log changed")
 
-func (w *ServiceLog) prepare(size int64) error {
+func (w *ServiceLog) writeLine(p []byte) error {
+	size := int64(len(p))
 	info, err := w.file.Stat()
 	if err != nil {
 		return errReopen
 	}
-	// Serialize rotation only. The locked byte is 4 GiB from the start,
-	// so another process can still append while we rotate.
+	// The byte at 4 GiB coordinates rotations without overlapping log data.
 	if info.Size()+size > logLimit {
 		h := windows.Handle(w.file.Fd())
 		pos := windows.Overlapped{OffsetHigh: 1}
 		err = windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &pos)
-		if err == nil {
-			defer func() { _ = windows.UnlockFileEx(h, 0, 1, 0, &pos) }()
-		} else if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		if err != nil {
 			return err
 		}
+		defer func() { _ = windows.UnlockFileEx(h, 0, 1, 0, &pos) }()
 	}
 	named, lookupErr := w.root.Lstat(logName)
 	if lookupErr != nil || !os.SameFile(info, named) {
 		return errReopen
 	}
-	if err != nil || info.Size()+size <= logLimit || named.Size()+size <= logLimit {
-		return nil
+	if info.Size()+size > logLimit && named.Size()+size > logLimit {
+		if err := w.rotate(named, size); err != nil {
+			return err
+		}
 	}
+	_, err = w.write(w.file, p)
+	return err
+}
+
+func (w *ServiceLog) rotate(named os.FileInfo, size int64) error {
 	if w.rename(logName, logBackup) == nil {
 		return errReopen
 	}
@@ -203,17 +264,22 @@ func (w *ServiceLog) prepare(size int64) error {
 		return err
 	}
 	current, err := f.Stat()
-	if err != nil || !os.SameFile(info, current) {
+	if err != nil || !os.SameFile(named, current) {
 		return errors.Join(os.ErrInvalid, err, f.Close())
 	}
 	return errors.Join(f.Truncate(0), f.Close())
 }
 
 func (w *ServiceLog) Close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.closed = true
-	return w.release()
+	w.closeOnce.Do(func() { close(w.stop) })
+	if !w.stalled() {
+		select {
+		case <-w.done:
+			return w.closeErr
+		case <-time.After(logWait):
+		}
+	}
+	return nil
 }
 
 func (w *ServiceLog) release() error {

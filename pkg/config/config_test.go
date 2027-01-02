@@ -178,29 +178,37 @@ func TestExplicitTLSVerification(t *testing.T) {
 
 func TestBadConfigDiagnostic(t *testing.T) {
 	if path := os.Getenv("ALPAMON_TEST_BAD_CONFIG"); path != "" {
-		if _, err := os.ReadFile(path); err != nil {
+		if os.Getenv("ALPAMON_TEST_READ_FAILURE") == "1" {
+			_, err := os.ReadFile(path)
+			require.Error(t, err)
 			configLoadFailure(path, err)
 		}
 		LoadConfig([]string{path}, "/ws", "/control")
 		return
 	}
-	check := func(path, cause string) {
+	check := func(path string, readFailure bool, messages ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBadConfigDiagnostic$")
 		cmd.Env = append(os.Environ(), "ALPAMON_TEST_BAD_CONFIG="+path)
+		if readFailure {
+			cmd.Env = append(cmd.Env, "ALPAMON_TEST_READ_FAILURE=1")
+		}
 		out, err := cmd.CombinedOutput()
 		var exit *exec.ExitError
 		require.ErrorAs(t, err, &exit)
 		assert.Equal(t, 1, exit.ExitCode())
-		assert.Contains(t, string(out), "failed to load config file")
-		assert.Contains(t, string(out), cause)
+		for _, msg := range messages {
+			assert.Contains(t, string(out), msg)
+		}
 		assert.NotContains(t, string(out), "example-malformed-line")
 	}
 	path := filepath.Join(t.TempDir(), "alpamon.conf")
+	check(path, false, "No valid config file found.")
+	// A selected file can disappear between the stat and the read.
 	_, err := os.ReadFile(path)
 	var pathErr *os.PathError
 	require.ErrorAs(t, err, &pathErr)
-	check(path, pathErr.Err.Error())
+	check(path, true, "failed to load config file", pathErr.Err.Error())
 	require.NoError(t, os.WriteFile(path, []byte("[server]\nkey example-malformed-line\n"), 0600))
-	check(path, "ini.ErrDelimiterNotFound")
+	check(path, false, "failed to load config file", "ini.ErrDelimiterNotFound")
 }

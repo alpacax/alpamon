@@ -674,10 +674,7 @@ func TestResponseFields(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
 		assert.Empty(t, entry.Code)
-		assert.Len(t, entry.Fields, 5)
-		for _, field := range entry.Fields {
-			assert.Contains(t, []string{"code", "a", "b", "c", "d", "e", "f", "nested"}, field)
-		}
+		assert.Equal(t, []string{"a", "b", "c", "code", "d"}, entry.Fields)
 		assert.NotContains(t, logs.String(), secret)
 	}
 }

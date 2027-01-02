@@ -2,13 +2,13 @@ package utils
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,36 +318,67 @@ func TestServiceLogOtherProcessRotates(t *testing.T) {
 }
 
 func TestServiceLogSimultaneousRotation(t *testing.T) {
-	if os.Getenv("ALPAMON_LOG_CONTENDER") == "1" {
-		putLine(t, startLog(t), "other\n")
-		return
-	}
+	testContendedRotation(t, 20<<20, false)
+}
+
+func TestServiceLogBusyTruncation(t *testing.T) {
+	testContendedRotation(t, 21<<20, true)
+}
+
+func testContendedRotation(t *testing.T, size int64, blocked bool) {
 	path := serviceLogPath(t)
-	w := startLog(t)
-	putLine(t, w, "first\n")
-	require.NoError(t, os.Truncate(path, 20<<20))
-	rename := w.rename
-	w.rename = func(from, to string) error {
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServiceLogSimultaneousRotation$")
-		cmd.Env = append(os.Environ(), "ALPAMON_LOG_CONTENDER=1")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", out)
+	owner, other := startLog(t), startLog(t)
+	putLine(t, owner, "first\n")
+	require.NoError(t, os.Truncate(path, size))
+	var accepted atomic.Int32
+	other.write = func(f *os.File, p []byte) (int, error) {
+		accepted.Add(1)
+		return f.Write(p)
+	}
+	entered, release, written := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	rename := owner.rename
+	owner.rename = func(from, to string) error {
+		close(entered)
+		<-release
+		if blocked {
+			return windows.ERROR_SHARING_VIOLATION
+		}
 		return rename(from, to)
 	}
-	putLine(t, w, "rotated\n")
-	archive, err := os.Open(path + ".1")
-	require.NoError(t, err)
-	defer func() { assert.NoError(t, archive.Close()) }()
-	line := make([]byte, 6)
-	_, err = archive.ReadAt(line, 0)
-	require.NoError(t, err)
-	assert.Equal(t, "first\n", string(line))
-	_, err = archive.ReadAt(line, 20<<20)
-	require.NoError(t, err)
-	assert.Equal(t, "other\n", string(line))
+	owner.write = func(f *os.File, p []byte) (int, error) {
+		defer close(written)
+		return f.Write(p)
+	}
+	go func() { _, _ = owner.Write([]byte("owner\n")) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("rotation did not start")
+	}
+	putLine(t, other, "competing\n")
+	close(release)
+	select {
+	case <-written:
+	case <-time.After(time.Second):
+		t.Fatal("rotation did not finish")
+	}
+	require.Eventually(t, func() bool { return other.until.Load() == nil }, time.Second, time.Millisecond)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	assert.Equal(t, "rotated\n", string(data))
+	assert.Equal(t, int(accepted.Load()), strings.Count(string(data), "competing\n"), "an accepted line disappeared")
+	assert.Zero(t, accepted.Load(), "a busy lock must drop the line")
+	assert.Equal(t, "owner\n", string(data))
+	putLine(t, other, "after\n")
+	data, err = os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "owner\nafter\n", string(data))
+	if !blocked {
+		archive, err := os.Open(path + ".1")
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, archive.Close()) }()
+		line := make([]byte, 6)
+		_, err = archive.ReadAt(line, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "first\n", string(line))
+	}
 }
