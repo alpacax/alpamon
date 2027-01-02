@@ -157,7 +157,7 @@ func TestWindowsInstallationPermissions(t *testing.T) {
 			release, err := PinInstallation()
 			require.NoError(t, err)
 			release()
-			assert.Regexp(t, `"level":"warn".*optional\.txt`, logs.String())
+			assert.Regexp(t, `"level":"warn".*"error":".*optional\.txt`, logs.String())
 			assert.Equal(t, before, descriptor(t, unavailable).String())
 			assert.True(t, protectedConfigACL(descriptor(t, later), false, managedChild))
 		})

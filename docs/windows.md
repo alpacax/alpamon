@@ -298,7 +298,7 @@ downloads the latest release archive from `packages.alpacax.com`,
 verifies the SHA-256 checksum, swaps the running binary, and restarts
 under the Service Control Manager.
 
-Alpamon 2.14.0 checks the installation folder before replacing the
+Alpamon 2.14.0 and later check the installation folder before replacing the
 program, whether you specify a version or request the latest release.
 If the check fails, the running agent stays connected. Use the path in
 the command result to [repair the installation](#repair-the-installation)

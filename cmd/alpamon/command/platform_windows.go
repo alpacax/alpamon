@@ -98,8 +98,14 @@ func recoverInstallation(ctx context.Context, cause error) bool {
 		serviceEvent(fmt.Sprintf("Alpamon could not start. %v Previous program unavailable (%v). Repair the installation and run Start-Service alpamon.", cause, err))
 		return false
 	}
-	serviceEvent(fmt.Sprintf("Alpamon rolled back the update. Have an administrator check permissions on %s before retrying.", utils.UpdateCheckEntry(cause)))
-	return waitForRecovery(ctx)
+	message := fmt.Sprintf("Alpamon rolled back the update. Have an administrator check permissions on %s before retrying.", utils.UpdateCheckEntry(cause))
+	serviceEvent(message)
+	if waitForRecovery(ctx) {
+		return true
+	}
+	// Windows may still be registering a new source during the first write.
+	serviceEvent(message)
+	return ctx.Err() != nil
 }
 
 func waitForRecovery(ctx context.Context) bool {

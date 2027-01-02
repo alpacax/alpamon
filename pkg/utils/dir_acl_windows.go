@@ -404,7 +404,7 @@ func checkContents(root *os.Root, kind entryKind) error {
 			if kind != topEntry && kind != logEntry {
 				return err
 			}
-			log.Warn().Str("path", filepath.Join(root.Name(), entry.Name())).Msg("Could not verify optional Alpamon entry.")
+			log.Warn().Err(err).Str("path", filepath.Join(root.Name(), entry.Name())).Msg("Could not verify optional Alpamon entry.")
 		}
 	}
 	return nil

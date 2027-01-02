@@ -118,7 +118,7 @@ func TestWindowsInstallationForceWithoutData(t *testing.T) {
 }
 
 func TestWindowsInstallationRegistrationStore(t *testing.T) {
-	for _, state := range []string{"Identity", "EmptyDatabase", "NoConfig", "EmptyConfig"} {
+	for _, state := range []string{"Identity", "EmptyDatabase", "EmptyWithIdentity", "NoConfig", "EmptyConfig"} {
 		t.Run(state, func(t *testing.T) {
 			var deleted []string
 			cfg := withRecoveryTestEnv(t, mockRegisterServer("new-id", &deleted))
@@ -132,7 +132,7 @@ func TestWindowsInstallationRegistrationStore(t *testing.T) {
 			dir := working
 			var original []byte
 			switch state {
-			case "Identity", "EmptyDatabase":
+			case "Identity", "EmptyDatabase", "EmptyWithIdentity":
 				require.NoError(t, utils.EnsureDirectories())
 				dir = utils.DataDir()
 				require.NoError(t, writeConfigFile(&RegisterResponse{ID: "old-id", Key: "fixture"}))
@@ -143,16 +143,22 @@ func TestWindowsInstallationRegistrationStore(t *testing.T) {
 				require.NoError(t, os.WriteFile(cfg, nil, 0600))
 			}
 			store := filepath.Join(dir, "alpamon.db")
-			if state == "Identity" {
+			if state == "Identity" || state == "EmptyWithIdentity" {
 				identity := filepath.Join(dir, "identity")
 				require.NoError(t, os.Mkdir(identity, 0700))
 				require.NoError(t, os.WriteFile(filepath.Join(identity, "fixture.material"), []byte("fixture"), 0600))
-			} else {
+			}
+			if state != "Identity" {
 				require.NoError(t, os.WriteFile(store, nil, 0600))
 			}
 
 			force = true
 			err := runRegister(testCmd(), nil)
+			if state == "EmptyDatabase" {
+				require.NoError(t, err)
+				assert.Equal(t, []string{"old-id"}, deleted)
+				return
+			}
 			assert.ErrorContains(t, err, store)
 			assert.Equal(t, []string{"new-id"}, deleted)
 			got, err := os.ReadFile(cfg)

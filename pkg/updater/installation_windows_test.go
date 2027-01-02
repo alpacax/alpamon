@@ -53,28 +53,23 @@ func TestWindowsInstallationBeforeUpdate(t *testing.T) {
 	assert.Zero(t, release.requests())
 }
 
-func TestWindowsInstallationProgramSwap(t *testing.T) {
+func TestWindowsInstallationRestore(t *testing.T) {
 	current := filepath.Join(t.TempDir(), "alpamon.exe")
-	old, backup := current+".old", current+rollbackSuffix
+	old := current + ".old"
 	require.NoError(t, os.WriteFile(current, []byte("current"), 0600))
+	require.Error(t, restoreBinary(old, current))
+	data, err := os.ReadFile(current)
+	require.NoError(t, err)
+	assert.Equal(t, "current", string(data))
+
 	require.NoError(t, os.WriteFile(old, []byte("previous"), 0600))
-	require.NoError(t, os.WriteFile(backup, []byte("backup"), 0600))
-	check := func(path, want string) {
-		t.Helper()
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		assert.Equal(t, want, string(data))
-	}
-	// An occupied destination prevents the second move.
-	require.Error(t, swapPrograms(backup, current))
-	check(current, "current")
-	check(old, "previous")
-	check(backup, "backup")
-	_, err := os.Stat(current + ".new")
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.NoError(t, swapPrograms(old, current))
-	check(current, "previous")
-	check(old, "current")
-	_, err = os.Stat(current + ".new")
+	require.NoError(t, restoreBinary(old, current))
+	data, err = os.ReadFile(current)
+	require.NoError(t, err)
+	assert.Equal(t, "previous", string(data))
+	_, err = os.Lstat(old)
 	assert.ErrorIs(t, err, os.ErrNotExist)
+	data, err = os.ReadFile(current + ".failed")
+	require.NoError(t, err)
+	assert.Equal(t, "current", string(data))
 }

@@ -17,6 +17,12 @@ func InstallationPath(workingDir, marker string) (string, error) {
 		path := filepath.Join(dir, dbFileName)
 		info, err := os.Lstat(path)
 		if err == nil {
+			if dir == utils.DataDir() && info.Mode().IsRegular() && info.Size() == 0 {
+				// A first start can stop before SQLite writes its header.
+				if _, err := os.Lstat(filepath.Join(dir, "identity")); errors.Is(err, os.ErrNotExist) {
+					return path, nil
+				}
+			}
 			if !info.Mode().IsRegular() || info.Size() == 0 {
 				return "", fmt.Errorf("expected a nonempty database file at %s", path)
 			}

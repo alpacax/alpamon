@@ -7,26 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
 
 	"github.com/alpacax/alpamon/v2/pkg/version"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows"
 )
 
-// restoreBinary puts the rollback copy back in place. The running executable
-// cannot be overwritten, so it is moved aside to ".old" first, as the swap
-// does; CleanupStaleOld removes it on the next start.
+const failedSuffix = ".failed"
+
+// Keep a failed program out of the names eligible for recovery.
 func restoreBinary(rollbackPath, currentPath string) error {
-	oldPath := currentPath + ".old"
-	_ = os.Remove(oldPath)
-	if err := moveFileEx(currentPath, oldPath, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
+	failedPath := currentPath + failedSuffix
+	if err := moveFileEx(currentPath, failedPath, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
 		return fmt.Errorf("failed to move running binary aside: %w", err)
 	}
+	// As during an update, the service path is briefly empty between moves.
 	if err := moveFileEx(rollbackPath, currentPath, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
-		if rbErr := moveFileEx(oldPath, currentPath, windows.MOVEFILE_REPLACE_EXISTING); rbErr != nil {
+		if rbErr := moveFileEx(failedPath, currentPath, windows.MOVEFILE_REPLACE_EXISTING); rbErr != nil {
 			// Last resort so a binary is always in place: copy, not move.
-			if cpErr := copyFile(oldPath, currentPath, 0o755); cpErr != nil {
+			if cpErr := copyFile(failedPath, currentPath, 0o755); cpErr != nil {
 				return fmt.Errorf("failed to restore the previous binary (%v), to put the current one back (%v) and to copy it back (%v)", err, rbErr, cpErr)
 			}
 		}
@@ -52,8 +51,8 @@ func RestorePrevious(pinProgram func(string) (func(), error)) error {
 	if p != nil && (p.Method != MethodBinary || !versionsEqual(p.ToVersion, version.Version)) {
 		return errors.New("upgrade marker does not match this update")
 	}
-	if _, err := os.Lstat(previous); errors.Is(err, os.ErrNotExist) && p != nil {
-		previous = p.RollbackPath
+	if _, err := os.Lstat(previous); errors.Is(err, os.ErrNotExist) {
+		previous = current + rollbackSuffix
 	}
 	release, err := pinProgram(previous)
 	if err != nil {
@@ -63,7 +62,7 @@ func RestorePrevious(pinProgram func(string) (func(), error)) error {
 	if err := checkPrevious(previous, current); err != nil {
 		return err
 	}
-	if err := swapPrograms(previous, current); err != nil {
+	if err := restoreBinary(previous, current); err != nil {
 		return err
 	}
 	if p != nil {
@@ -94,41 +93,6 @@ func checkPrevious(previous, current string) error {
 	}
 	if before == now {
 		return errors.New("the previous program matches the current one")
-	}
-	return nil
-}
-
-// Windows keeps the running image open. Commit all three moves together
-// so an interrupted restore leaves a program at the service path. Closing
-// the last transaction handle without committing rolls back every move.
-func swapPrograms(previous, current string) error {
-	ktm := windows.NewLazySystemDLL("ktmw32.dll")
-	create, commit := ktm.NewProc("CreateTransaction"), ktm.NewProc("CommitTransaction")
-	move := windows.NewLazySystemDLL("kernel32.dll").NewProc("MoveFileTransactedW")
-	if err := errors.Join(create.Find(), commit.Find(), move.Find()); err != nil {
-		return err
-	}
-	tx, _, err := create.Call(0, 0, 0, 0, 0, 0, 0)
-	if windows.Handle(tx) == windows.InvalidHandle {
-		return err
-	}
-	defer func() { _ = windows.CloseHandle(windows.Handle(tx)) }()
-	stage := current + ".new"
-	for _, pair := range [][2]string{{previous, stage}, {current, current + ".old"}, {stage, current}} {
-		from, err := windows.UTF16PtrFromString(pair[0])
-		if err != nil {
-			return err
-		}
-		to, err := windows.UTF16PtrFromString(pair[1])
-		if err != nil {
-			return err
-		}
-		if ok, _, err := move.Call(uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)), 0, 0, 0, tx); ok == 0 {
-			return err
-		}
-	}
-	if ok, _, err := commit.Call(tx); ok == 0 {
-		return err
 	}
 	return nil
 }
