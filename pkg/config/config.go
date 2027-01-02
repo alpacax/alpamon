@@ -100,7 +100,7 @@ func LoadConfig(configFiles []string, wsPath string, controlWsPath string) Setti
 
 	iniData, err := ini.Load(validConfigFile)
 	if err != nil {
-		log.Fatal().Err(err).Msgf("failed to load config file %s.", validConfigFile)
+		log.Fatal().Msgf("failed to load config file %s.", validConfigFile)
 	}
 
 	verify, explicit, _ := readSSL(iniData)

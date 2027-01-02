@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,11 @@ func TestSecondDaemonRefusedAtPIDGateBeforeSockets(t *testing.T) {
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit, "%s", output)
 	assert.Equal(t, 1, exit.ExitCode())
-	assert.Contains(t, string(output), "Failed to create PID file pidfile already exists")
+	var event map[string]string
+	require.NoError(t, json.Unmarshal(output, &event))
+	assert.Equal(t, "error", event["level"])
+	assert.Equal(t, "Failed to create PID file", event["message"])
+	assert.Contains(t, event["error"], "pidfile already exists")
 	for _, path := range []string{"auth.sock", "logs.sock", filepath.Join("second", "alpamon-identity.lock")} {
 		_, err := os.Lstat(filepath.Join(runtimeDir, path))
 		assert.ErrorIs(t, err, os.ErrNotExist, path)
@@ -75,7 +80,10 @@ func TestSharedInstallationStartsOneDaemon(t *testing.T) {
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit)
 	assert.Equal(t, 1, exit.ExitCode())
-	assert.Equal(t, "Alpamon is already running for this installation\n", string(output))
+	var event map[string]string
+	require.NoError(t, json.Unmarshal(output, &event))
+	assert.Equal(t, "error", event["level"])
+	assert.Equal(t, "Alpamon is already running for this installation", event["message"])
 	_, err = os.Stat(filepath.Join(filepath.Dir(path), "test.pid"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }

@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/alpacax/alpamon/v2/internal/protocol"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -617,4 +620,20 @@ func TestReporter_GivenReportThatPanics_WhenProcessed_ThenTheReporterGoesOnAfter
 
 		assert.Equal(t, panicPause, time.Since(start), "a reporter that always panics must not spin")
 	})
+}
+
+func TestFailedResponseDiagnostic(t *testing.T) {
+	old := log.Logger
+	t.Cleanup(func() { log.Logger = old })
+	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs)
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, "response fixture")
+	}
+	reporter, _ := newTestReporter(t, handler)
+	reporter.query(t.Context(), PriorityEntry{method: http.MethodPost, url: "/report", data: "data"})
+	assert.NotContains(t, logs.String(), "response fixture")
+	assert.Contains(t, logs.String(), `"status":400`)
+	assert.Contains(t, logs.String(), `"size":16`)
 }

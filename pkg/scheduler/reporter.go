@@ -130,11 +130,7 @@ func (r *Reporter) query(ctx context.Context, entry PriorityEntry) {
 	} else if utils.IsSuccessStatusCode(statusCode) {
 		success = true
 	} else {
-		if statusCode == http.StatusBadRequest {
-			log.Error().Err(err).Msgf("%s %s: %d Bad Request: %s", entry.method, entry.url, statusCode, resp)
-		} else {
-			log.Error().Msgf("%s %s: %d %s.", entry.method, entry.url, statusCode, resp)
-		}
+		log.Error().Int("status", statusCode).Int("size", len(resp)).Msgf("%s %s", entry.method, entry.url)
 		success = false
 	}
 

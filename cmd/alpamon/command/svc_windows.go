@@ -1,9 +1,11 @@
 package command
 
 import (
+	"io"
 	"sync"
 
 	"github.com/alpacax/alpamon/v2/pkg/svcdef"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/windows/svc"
 )
@@ -51,6 +53,8 @@ func triggerShutdown() {
 		f()
 	}
 }
+
+func openServiceLog() io.WriteCloser { return utils.NewServiceLog() }
 
 // runningAsWindowsService reports whether the current process was
 // launched by the Windows Service Control Manager.

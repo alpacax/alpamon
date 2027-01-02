@@ -3,7 +3,7 @@ package command
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -100,12 +100,15 @@ func runAgent(ready chan<- struct{}) {
 	setupSignalHandler(ctxManager)
 	setShutdownFunc(ctxManager.Shutdown)
 	defer setShutdownFunc(nil)
+	var serviceLog io.WriteCloser
 	if ready != nil {
 		close(ready)
+		serviceLog = openServiceLog()
 	}
-
-	// Logger
-	logger.InitLogger()
+	if serviceLog != nil {
+		defer func() { _ = serviceLog.Close() }()
+	}
+	logger.InitLogger(serviceLog)
 
 	// On Windows, clean up any ".old" binary left behind by a prior
 	// self-update before the new process takes over. No-op on Unix.
@@ -279,7 +282,7 @@ func runAgent(ready chan<- struct{}) {
 func openDaemonInstallation(ctx context.Context, open func(context.Context) (*identity.Store, error), pidPath string) (*identity.Store, error) {
 	pidPath, err := pidfile.WritePID(pidPath)
 	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, "Failed to create PID file", err.Error())
+		log.Error().Err(err).Msg("Failed to create PID file")
 		return nil, err
 	}
 	store, err := open(ctx)
@@ -295,7 +298,7 @@ func openDaemonInstallation(ctx context.Context, open func(context.Context) (*id
 
 func reportInstallationError(err error) {
 	if errors.Is(err, identity.ErrAlreadyRunning) {
-		_, _ = fmt.Fprintln(os.Stderr, "Alpamon is already running for this installation")
+		log.Error().Msg("Alpamon is already running for this installation")
 		return
 	}
 	log.Error().Err(err).Msg("Failed to open installation identity store")

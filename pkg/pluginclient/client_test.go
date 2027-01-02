@@ -238,21 +238,34 @@ func TestRunForever_BacksOffWhenTheServerDropsEachConnectionAtOnce(t *testing.T)
 }
 
 func TestHandleMessage_LogsOnlyAPreviewOfAnUnknownQuery(t *testing.T) {
-	previous := log.Logger
-	t.Cleanup(func() { log.Logger = previous })
+	previous, level := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() { log.Logger = previous; zerolog.SetGlobalLevel(level) })
 	var logs bytes.Buffer
 	log.Logger = zerolog.New(&logs)
 	query := strings.Repeat("q", 1<<20)
 	msg, err := json.Marshal(map[string]string{"query": query})
 	require.NoError(t, err)
-
-	outcome := (&Client{}).handleMessage(context.Background(), msg)
-
-	assert.Equal(t, outcomeContinue, outcome)
-	var entry map[string]any
-	require.NoError(t, json.Unmarshal(bytes.TrimSpace(logs.Bytes()), &entry))
-	assert.Equal(t, "Invalid query type", entry["message"])
-	assert.Equal(t, protocol.Preview(query), entry["query"])
+	for _, tc := range []struct {
+		input        []byte
+		msg, preview string
+	}{
+		{msg, "Invalid query type", query},
+		{[]byte("invalid input"), "Failed to unmarshal command", "invalid input"},
+		{[]byte(`{"query":"config_updated","plugin_config_id":[123456]}`), "Bad config_updated payload", "123456"},
+	} {
+		logs.Reset()
+		zerolog.SetGlobalLevel(zerolog.InfoLevel)
+		assert.Equal(t, outcomeContinue, (&Client{}).handleMessage(t.Context(), tc.input))
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+		assert.Equal(t, tc.msg, entry["message"])
+		assert.EqualValues(t, len(tc.input), entry["size"])
+		assert.NotContains(t, logs.String(), protocol.Preview(tc.preview))
+		logs.Reset()
+		zerolog.SetGlobalLevel(zerolog.DebugLevel)
+		(&Client{}).handleMessage(t.Context(), tc.input)
+		assert.Contains(t, logs.String(), protocol.Preview(tc.preview))
+	}
 }
 
 func TestHandleMessage_LogsOnlyAPreviewOfTheReconnectReason(t *testing.T) {

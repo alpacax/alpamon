@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -173,4 +174,21 @@ func TestExplicitTLSVerification(t *testing.T) {
 			assert.NotContains(t, output.String(), warning)
 		}
 	}
+}
+
+func TestBadConfigDiagnostic(t *testing.T) {
+	if path := os.Getenv("ALPAMON_TEST_BAD_CONFIG"); path != "" {
+		LoadConfig([]string{path}, "/ws", "/control")
+		return
+	}
+	path := filepath.Join(t.TempDir(), "alpamon.conf")
+	require.NoError(t, os.WriteFile(path, []byte("[server]\nkey example-malformed-line\n"), 0600))
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBadConfigDiagnostic$")
+	cmd.Env = append(os.Environ(), "ALPAMON_TEST_BAD_CONFIG="+path)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 1, exit.ExitCode())
+	assert.Contains(t, string(out), "failed to load config file")
+	assert.NotContains(t, string(out), "example-malformed-line")
 }

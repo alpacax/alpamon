@@ -119,7 +119,7 @@ func (r *Receiver) Handle(ctx context.Context, pluginConfigID string) {
 
 	var env Envelope
 	if err := json.Unmarshal([]byte(cfg.ConfigText), &env); err != nil {
-		log.Error().Err(err).Msg("Failed to decode config envelope")
+		log.Error().Type("error", err).Int("size", len(cfg.ConfigText)).Msg("Failed to decode config envelope")
 		r.reportError(pluginConfigID, "envelope decode: "+err.Error())
 		return
 	}
@@ -144,16 +144,11 @@ func (r *Receiver) fetch(id string) (*configResponse, error) {
 		return nil, err
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		// Cap the response body included in the error. Without a
-		// cap a 50 MB upstream error page would land in alpacon-
-		// server's DB and the local log; the truncated preview is
-		// enough to diagnose the typical 4xx/5xx text response.
-		return nil, fmt.Errorf("unexpected status %d from %s: %s",
-			statusCode, url, truncateUTF8(string(body), maxBodyPreviewBytes))
+		return nil, fmt.Errorf("unexpected status %d from %s (%d bytes)", statusCode, url, len(body))
 	}
 	var resp configResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
+		return nil, fmt.Errorf("decode response (%d bytes): %T", len(body), err)
 	}
 	return &resp, nil
 }
@@ -187,11 +182,6 @@ func (r *Receiver) reportApplied(id, hash string) {
 // produces an invalid UTF-8 sequence either.
 const maxReportedErrorBytes = 2048
 
-// maxBodyPreviewBytes caps the upstream response body folded into a
-// fetch error. 512 bytes is enough to identify a 4xx/5xx response
-// shape without flooding the receiver's log + server DB.
-const maxBodyPreviewBytes = 512
-
 // truncateUTF8 caps s at maxBytes bytes, then pulls the boundary
 // back to the previous rune start so the result is valid UTF-8.
 // Returns the original string when len(s) <= maxBytes.
@@ -221,7 +211,7 @@ func (r *Receiver) post(id string, payload any) {
 		log.Error().
 			Int("status", statusCode).
 			Str("id", id).
-			Str("body", string(body)).
+			Int("size", len(body)).
 			Msg("Unexpected status reporting config apply")
 	}
 }

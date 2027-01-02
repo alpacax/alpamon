@@ -754,8 +754,8 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 
 	msg, err := protocol.ParseMessage(message)
 	if err != nil {
-		log.Warn().Err(err).Int("size", len(message)).Str("preview", protocol.Preview(message)).
-			Msg("Inappropriate message.")
+		log.Warn().Type("error", err).Int("size", len(message)).Msg("Inappropriate message.")
+		log.Debug().Str("preview", protocol.Preview(message)).Msg("Rejected message")
 		return outcomeContinue
 	}
 
@@ -827,9 +827,9 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 
 		data, err := msg.Command.ParseCommandData()
 		if err != nil {
-			// An overflowing number makes the error quote the literal whole, so it is cut too.
-			log.Warn().Str("error", protocol.Preview(err.Error())).Int("size", len(message)).
-				Str("preview", protocol.Preview(message)).Msg("Failed to parse command data.")
+			// A decoding error can quote the input.
+			log.Warn().Type("error", err).Int("size", len(message)).Msg("Failed to parse command data.")
+			log.Debug().Str("preview", protocol.Preview(message)).Msg("Rejected command data")
 			return outcomeContinue
 		}
 
@@ -849,7 +849,8 @@ func (wc *WebsocketClient) commandRequestHandler(message []byte) handlerOutcome 
 		log.Debug().Str("reason", protocol.Preview(msg.Reason)).Msg("Reconnect requested.")
 		return outcomeReconnect
 	default:
-		log.Warn().Int("size", len(message)).Str("query", protocol.Preview(msg.Query)).Msg("Not implemented query.")
+		log.Warn().Int("size", len(message)).Msg("Not implemented query.")
+		log.Debug().Str("query", protocol.Preview(msg.Query)).Msg("Unknown query")
 	}
 
 	return outcomeContinue
