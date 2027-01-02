@@ -10,144 +10,110 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestRestrictTreeACL_CoversExistingChildren(t *testing.T) {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated token: the restricted ACL admits only SYSTEM and Administrators")
-	}
-	root := t.TempDir()
-	data := filepath.Join(root, "data")
-	require.NoError(t, os.Mkdir(data, 0o700))
-	// A pre-existing child with its own explicit ACE for local users.
-	users, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;BU)")
-	require.NoError(t, err)
-	dacl, _, err := users.DACL()
-	require.NoError(t, err)
-	require.NoError(t, windows.SetNamedSecurityInfo(data, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil))
-
-	require.NoError(t, restrictTreeACL(root))
-	sd, err := windows.GetNamedSecurityInfo(data, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	assert.NotContains(t, sd.String(), ";;;BU)")
-}
-
-func TestRestrictTreeACL_PreservesOnlyInstallationIdentityDir(t *testing.T) {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated token")
-	}
-	root := t.TempDir()
-	store := filepath.Join(root, "data", "identity")
-	unrelated := filepath.Join(root, "other", "identity")
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	require.NoError(t, err)
-	ownerOnly, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")")
-	require.NoError(t, err)
-	dacl, _, err := ownerOnly.DACL()
-	require.NoError(t, err)
-	for _, path := range []string{store, unrelated} {
-		require.NoError(t, os.MkdirAll(path, 0o700))
-		require.NoError(t, windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			user.User.Sid, nil, dacl, nil))
-	}
-	require.NoError(t, restrictTreeACL(root, store))
-	storeSD, err := windows.GetNamedSecurityInfo(store, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	assert.True(t, OwnerOnlyFileACL(storeSD))
-	otherSD, err := windows.GetNamedSecurityInfo(unrelated, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	assert.False(t, OwnerOnlyFileACL(otherSD))
-}
-
-func TestRestrictTreeACLValidatesProtectedDirectoryContents(t *testing.T) {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated token")
-	}
-	root := t.TempDir()
-	store := filepath.Join(root, "identity")
-	require.NoError(t, os.Mkdir(store, 0o700))
-	path := filepath.Join(store, "data")
-	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	require.NoError(t, err)
-	for _, item := range []struct{ path, acl string }{
-		// Protect the file before changing the directory's inherited ACLs.
-		{path, "D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;GR;;;BU)"},
-		{store, "D:P(A;;FA;;;" + user.User.Sid.String() + ")"},
-	} {
-		sd, err := windows.SecurityDescriptorFromString(item.acl)
-		require.NoError(t, err)
-		dacl, _, err := sd.DACL()
-		require.NoError(t, err)
-		require.NoError(t, windows.SetNamedSecurityInfo(item.path, windows.SE_FILE_OBJECT,
-			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			user.User.Sid, nil, dacl, nil), "%s", item.path)
-	}
-	assert.ErrorContains(t, restrictTreeACL(root, store), "invalid access control on protected identity file")
-}
-
-// enablePrivilege enables name on the process token, failing the test when it
-// cannot.
-func enablePrivilege(t *testing.T, name string) {
+func descriptor(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
 	t.Helper()
-	var token windows.Token
-	require.NoError(t, windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &token))
-	defer func() { _ = token.Close() }()
-	var luid windows.LUID
-	require.NoError(t, windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr(name), &luid))
-	privs := windows.Tokenprivileges{
-		PrivilegeCount: 1,
-		Privileges:     [1]windows.LUIDAndAttributes{{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}},
-	}
-	require.NoError(t, windows.AdjustTokenPrivileges(token, false, &privs, 0, nil, nil), "enable %s", name)
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	return sd
 }
 
-// TestRestrictTreeACL_TakesOwnership pre-creates an entry owned by a
-// non-administrative principal and checks the step takes ownership back.
-// It runs on every elevated token and skips only on an unelevated one.
-func TestRestrictTreeACL_TakesOwnership(t *testing.T) {
+func TestWindowsInstallationPermissions(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated token")
+		t.Skip("requires an elevated installer")
 	}
-	root := t.TempDir()
-	child := filepath.Join(root, "data")
-	require.NoError(t, os.Mkdir(child, 0o700))
-	users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
-	require.NoError(t, err)
-	// Giving an entry an owner the caller is not needs the restore
-	// privilege, which an elevated token holds but has disabled.
-	enablePrivilege(t, "SeRestorePrivilege")
-	require.NoError(t, windows.SetNamedSecurityInfo(child, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, users, nil, nil, nil),
-		"pre-create an entry owned by Users")
-
-	require.NoError(t, restrictTreeACL(root))
-	sd, err := windows.GetNamedSecurityInfo(child, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	owner, _, err := sd.Owner()
-	require.NoError(t, err)
-	assert.True(t, owner.IsWellKnown(windows.WinBuiltinAdministratorsSid), "owner is %s", owner)
+	t.Run("CreateAndReopen", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, EnsureDirectories())
+		require.True(t, ConfigDirSecured())
+		for _, dir := range []string{ConfigDir(), DataDir(), RunDir(), LogDir()} {
+			sd := descriptor(t, dir)
+			assert.True(t, protectedConfigACL(sd, true), "%s: %s", dir, sd.String())
+			owner, _, err := sd.Owner()
+			require.NoError(t, err)
+			assert.True(t, owner.IsWellKnown(windows.WinBuiltinAdministratorsSid))
+		}
+		conf := filepath.Join(ConfigDir(), "alpamon.conf")
+		for _, body := range []string{"first", "second", "first"} {
+			managed, err := WriteManagedConfig(conf, []byte(body))
+			require.NoError(t, err)
+			require.True(t, managed)
+			got, err := os.ReadFile(conf)
+			require.NoError(t, err)
+			assert.Equal(t, body, string(got))
+			assert.True(t, protectedConfigACL(descriptor(t, conf), false))
+		}
+		before := descriptor(t, ConfigDir()).String()
+		require.NoError(t, SecureConfigDir())
+		assert.Equal(t, before, descriptor(t, ConfigDir()).String())
+		release, err := PinConfigFiles(false, conf)
+		require.NoError(t, err)
+		defer release()
+		assert.Error(t, os.Rename(ConfigDir(), ConfigDir()+".other"))
+	})
+	for _, child := range []string{"", "data", "run", "log"} {
+		t.Run("Existing/"+child, func(t *testing.T) {
+			t.Setenv("ProgramData", t.TempDir())
+			if child != "" {
+				root, err := openConfigRoot(true)
+				require.NoError(t, err)
+				require.NoError(t, root.Close())
+			}
+			dir := filepath.Join(ConfigDir(), child)
+			require.NoError(t, os.Mkdir(dir, 0700))
+			before := descriptor(t, dir).String()
+			err := EnsureDirectories()
+			require.ErrorContains(t, err, folderMessage)
+			assert.ErrorContains(t, err, dir)
+			assert.False(t, ConfigDirSecured())
+			assert.Equal(t, before, descriptor(t, dir).String())
+			_, err = os.Stat(filepath.Join(ConfigDir(), "alpamon.conf"))
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+	t.Run("OtherFiles", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		require.NoError(t, EnsureDirectories())
+		target := filepath.Join(t.TempDir(), "other")
+		require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
+		before := descriptor(t, target).String()
+		require.NoError(t, os.Link(target, filepath.Join(DataDir(), "other")))
+		require.NoError(t, EnsureDirectories())
+		assert.Equal(t, before, descriptor(t, target).String())
+		conf := filepath.Join(ConfigDir(), "alpamon.conf")
+		require.NoError(t, os.Link(target, conf))
+		require.ErrorContains(t, SecureConfigDir(), folderMessage)
+		assert.False(t, ConfigDirSecured())
+		assert.Equal(t, before, descriptor(t, target).String())
+	})
+	t.Run("DirectoryLink", func(t *testing.T) {
+		t.Setenv("ProgramData", t.TempDir())
+		target := t.TempDir()
+		before := descriptor(t, target).String()
+		require.NoError(t, os.Symlink(target, ConfigDir()))
+		require.ErrorContains(t, EnsureDirectories(), folderMessage)
+		entries, err := os.ReadDir(target)
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+		assert.Equal(t, before, descriptor(t, target).String())
+	})
 }
 
-func TestRestrictDirACL(t *testing.T) {
-	if !windows.GetCurrentProcessToken().IsElevated() {
-		t.Skip("needs an elevated token: the restricted ACL admits only SYSTEM and Administrators")
+func TestWindowsInstallationDescriptor(t *testing.T) {
+	for _, test := range []struct {
+		sddl string
+		want bool
+	}{
+		{protectedDirSDDL, true},
+		{"O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", true},
+		{"O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false},
+		{"O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false},
+		{"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;BU)", false},
+		{"O:BAD:P(A;OICI;FA;;;SY)(A;;FA;;;BA)", false},
+		{"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;SY)", false},
+		{"O:BAD:P(A;OICI;FR;;;SY)(A;OICI;FA;;;BA)", false},
+	} {
+		sd, err := windows.SecurityDescriptorFromString(test.sddl)
+		require.NoError(t, err)
+		assert.Equal(t, test.want, protectedConfigACL(sd, true), test.sddl)
 	}
-	dir := t.TempDir()
-	require.NoError(t, restrictDirACL(dir))
-
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	control, _, err := sd.Control()
-	require.NoError(t, err)
-	assert.NotZero(t, control&windows.SE_DACL_PROTECTED, "inheritance from the parent is blocked")
-	sddl := sd.String()
-	assert.Contains(t, sddl, ";;;SY)")
-	assert.Contains(t, sddl, ";;;BA)")
-	assert.NotContains(t, sddl, ";;;BU)", "no access for local users")
-
-	// A file created inside inherits the restricted ACL.
-	f := filepath.Join(dir, "child")
-	require.NoError(t, os.WriteFile(f, []byte("x"), 0o600))
-	child, err := windows.GetNamedSecurityInfo(f, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	require.NoError(t, err)
-	assert.NotContains(t, child.String(), ";;;BU)")
 }

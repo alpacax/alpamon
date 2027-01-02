@@ -71,6 +71,17 @@ func runUnregister(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
+	release, err := utils.PinConfigFiles(false, configPath)
+	if err != nil {
+		return err
+	}
+	if release == nil {
+		fmt.Printf("No registration found at %s.\n", configPath)
+		fmt.Println("If a stale server still shows in the Alpacon console, remove it there.")
+		return clearLocalSudoPolicy()
+	}
+	defer release()
+
 	// Genuinely nothing to do only when there is no local config (or just an
 	// empty size-0 placeholder). A present-but-malformed config still needs
 	// local cleanup so the host can re-register. A non-not-exist stat error

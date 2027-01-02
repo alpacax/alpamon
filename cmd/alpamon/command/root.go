@@ -119,17 +119,19 @@ func runAgent(ready chan<- struct{}) {
 
 	// On Windows, keep the configuration and data directories writable by
 	// SYSTEM and Administrators only. No-op elsewhere.
-	if err := utils.SecureConfigDir(); err != nil {
-		log.Error().Err(err).Msg("Failed to restrict the alpamon directory ACL; pinned upgrades are disabled.")
+	releaseConfig, err := utils.PinInstallation(name + ".conf")
+	if err != nil {
+		log.Error().Err(err).Msg("Cannot start Alpamon.")
+		os.Exit(utils.StartupExitCode(err))
 	}
-
+	defer releaseConfig()
 	pidFilePath := pidfile.FilePath(name)
 	var settings config.Settings
 	installation, err := openDaemonInstallation(ctx, func(ctx context.Context) (*identity.Store, error) {
 		log.Info().Msgf("Starting alpamon... (version: %s)", version.Version)
 		settings = config.LoadConfig(config.Files(name), wsPath, controlWsPath)
 		config.InitSettings(settings)
-		return identity.Open(ctx)
+		return openConfiguredStore(ctx, settings.ConfigPath)
 	}, pidFilePath)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {

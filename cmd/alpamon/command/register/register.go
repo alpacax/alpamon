@@ -55,7 +55,7 @@ var (
 	// and exists so a detection failure can be injected on any host.
 	ensureInstalledFn   = ensureInstalled
 	writeConfigFileFn   = writeConfigFile
-	ensureDirectoriesFn = ensureDirectories
+	ensureDirectoriesFn = prepareInstallation
 	startServiceFn      = startService
 	stopServiceFn       = stopService
 	removeServiceFn     = removeService
@@ -142,6 +142,14 @@ func init() {
 	_ = RegisterCmd.MarkFlagRequired("token")
 }
 
+func prepareInstallation(replacing bool) error {
+	// An existing registration may keep its database outside data.
+	if replacing && runtime.GOOS == "windows" {
+		return utils.SecureConfigDir()
+	}
+	return ensureDirectories()
+}
+
 func runRegister(cmd *cobra.Command, args []string) error {
 	// 0. On Windows, place the binary in %ProgramFiles%\alpamon and
 	// re-exec from there so the Service Manager entry we're about to
@@ -152,6 +160,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	} else if relaunched {
 		return nil
 	}
+
+	release, err := utils.PinConfigFiles(true, configPath)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// 0b. With --force, capture the existing registration up front: the parsed
 	// [server] block (to retire the old remote record) and the raw config bytes
@@ -254,7 +268,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	}
 
 	// 8. Create required directories
-	if err := ensureDirectoriesFn(); err != nil {
+	if err := ensureDirectoriesFn(oldConf != nil); err != nil {
 		return fmt.Errorf("failed to create directories: %w", err)
 	}
 

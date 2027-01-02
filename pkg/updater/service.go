@@ -38,6 +38,9 @@ func guardResultPath() string { return MarkerPath() + ".guard" }
 // It goes through the same checks as the marker: one handle, no links, a
 // regular file with the expected owner, bounded size.
 func readGuardResult(unit string) GuardState {
+	if !stateDirSecureFn() {
+		return GuardNotRun
+	}
 	data, err := readStateFile(guardResultPath())
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {

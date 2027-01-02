@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/template"
 
@@ -47,6 +48,11 @@ var SetupCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Starting %s setup...\n", name)
 
+		release, err := utils.PinConfigFiles(true, configTarget, templateFilePath)
+		if err != nil {
+			return err
+		}
+		defer release()
 		var isOverwrite bool
 		configExists := fileExists(configTarget)
 
@@ -72,13 +78,13 @@ var SetupCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("%w\n%s", err, string(output))
 			}
-		} else {
+		} else if runtime.GOOS != "windows" {
 			if err := utils.EnsureDirectories(); err != nil {
 				return fmt.Errorf("failed to create directories: %w", err)
 			}
 		}
 
-		err := writeConfig()
+		err = writeConfig()
 		if err != nil {
 			return err
 		}
@@ -89,6 +95,11 @@ var SetupCmd = &cobra.Command{
 }
 
 func writeConfig() error {
+	release, err := utils.PinConfigFiles(true, configTarget, templateFilePath)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tmplData, err := os.ReadFile(templateFilePath)
 	if err != nil {
 		return fmt.Errorf("failed to read template config (%s): %w", templateFilePath, err)
@@ -114,9 +125,10 @@ func writeConfig() error {
 		return nil
 	}
 
-	err = os.MkdirAll(filepath.Dir(configTarget), 0755)
-	if err != nil {
-		return fmt.Errorf("failed to create config directory: %w", err)
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(filepath.Dir(configTarget), 0755); err != nil {
+			return fmt.Errorf("failed to create config directory: %w", err)
+		}
 	}
 	if err := utils.SecureConfigDir(); err != nil {
 		return fmt.Errorf("failed to secure config directory: %w", err)

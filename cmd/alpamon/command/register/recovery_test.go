@@ -15,6 +15,7 @@ import (
 	"github.com/alpacax/alpamon/v2/internal/sudopolicy"
 	"github.com/alpacax/alpamon/v2/pkg/cloud"
 	"github.com/alpacax/alpamon/v2/pkg/config"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,7 +50,13 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	cfg := filepath.Join(t.TempDir(), "alpamon.conf")
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("ProgramData", dir)
+		require.NoError(t, utils.SecureConfigDir())
+		dir = utils.ConfigDir()
+	}
+	cfg := filepath.Join(dir, "alpamon.conf")
 
 	// Snapshot everything we mutate.
 	var (
@@ -101,7 +108,7 @@ func withRecoveryTestEnv(t *testing.T, handler http.HandlerFunc) string {
 	// os.Exit on Windows, so it MUST be stubbed for hermetic, cross-platform tests.
 	ensureInstalledFn = func() (bool, error) { return false, nil }
 	writeConfigFileFn = writeConfigFile
-	ensureDirectoriesFn = func() error { return nil }
+	ensureDirectoriesFn = func(bool) error { return nil }
 	startServiceFn = func() error { return nil }
 	stopServiceFn = func() error { return nil }
 	removeServiceFn = func() error { return nil }
@@ -305,7 +312,7 @@ func TestRunRegister_ForceRestoresOldConfigWhenDirSetupFails(t *testing.T) {
 	force = true
 	// writeConfigFile (real) succeeds and replaces the config with new-id; the
 	// next step then fails, so the rollback must restore the old config.
-	ensureDirectoriesFn = func() error { return errors.New("mkdir failed") }
+	ensureDirectoriesFn = func(bool) error { return errors.New("mkdir failed") }
 
 	err := runRegister(testCmd(), nil)
 	require.Error(t, err)

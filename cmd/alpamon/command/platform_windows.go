@@ -1,11 +1,18 @@
 package command
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strings"
 
 	"github.com/alpacax/alpamon/v2/pkg/agent"
+	"github.com/alpacax/alpamon/v2/pkg/db"
+	"github.com/alpacax/alpamon/v2/pkg/identity"
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -55,4 +62,29 @@ func restartAgent() {
 		return
 	}
 	os.Exit(0)
+}
+
+func openConfiguredStore(ctx context.Context, configPath string) (*identity.Store, error) {
+	if !strings.EqualFold(filepath.Dir(configPath), utils.ConfigDir()) {
+		return identity.Open(ctx)
+	}
+	// Recovery applies to the Alpamon folder. The service's working
+	// directory may be a Windows system directory.
+	path, err := db.Path()
+	if err != nil {
+		return nil, utils.FolderError(utils.ConfigDir())
+	}
+	// Only registration initializes a new system store. Never silently
+	// initialize an empty working-directory store on an installed server.
+	if !strings.EqualFold(filepath.Dir(path), utils.DataDir()) {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil, utils.FolderError(utils.ConfigDir())
+		}
+	}
+	store, err := identity.OpenAt(ctx, path)
+	if err != nil && !errors.Is(err, identity.ErrAlreadyRunning) && ctx.Err() == nil {
+		return nil, utils.FolderError(utils.ConfigDir())
+	}
+	return store, err
 }

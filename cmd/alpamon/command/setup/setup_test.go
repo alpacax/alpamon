@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/alpacax/alpamon/v2/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -15,9 +16,13 @@ func useConfigPaths(t *testing.T, template string) {
 	target, source := configTarget, templateFilePath
 	t.Cleanup(func() { configTarget, templateFilePath = target, source })
 	root := t.TempDir()
-	t.Setenv("ProgramData", root) // writeConfig restricts the ACL of the directory below it on Windows
+	t.Setenv("ProgramData", root)
 	dir := filepath.Join(root, "alpamon")
-	require.NoError(t, os.Mkdir(dir, 0o700))
+	if runtime.GOOS == "windows" {
+		require.NoError(t, utils.SecureConfigDir())
+	} else {
+		require.NoError(t, os.Mkdir(dir, 0o700))
+	}
 	configTarget, templateFilePath = filepath.Join(dir, "alpamon.conf"), filepath.Join(dir, "alpamon.config.tmpl")
 	require.NoError(t, os.WriteFile(templateFilePath, []byte(template), 0o600))
 	t.Setenv("ALPACON_URL", "https://alpacon.example.com")

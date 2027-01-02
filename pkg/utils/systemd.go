@@ -78,7 +78,7 @@ func getAlpamonDirs() []alpamonDir {
 // and root:root ownership matching configs/tmpfile.conf.
 // Replaces systemd-tmpfiles when systemd is unavailable.
 func EnsureDirectories() error {
-	return ensureDirectoriesWithRoot("")
+	return ensurePlatformDirectories()
 }
 
 func ensureDirectoriesWithRoot(root string) error {
