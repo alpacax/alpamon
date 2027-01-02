@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -32,14 +33,25 @@ func startLog(t *testing.T) *ServiceLog {
 	t.Helper()
 	w := NewServiceLog()
 	t.Cleanup(func() { require.NoError(t, w.Close()) })
+	waitForLogIdle(t, w)
 	return w
 }
 
-func putLine(t *testing.T, w io.Writer, line string) {
+// The caller can time out before the file operation finishes. Wait before
+// inspecting the file or changing the next operation in a test.
+func waitForLogIdle(t *testing.T, w *ServiceLog) {
+	t.Helper()
+	if w.until.Load() != nil {
+		require.Eventually(t, func() bool { return w.until.Load() == nil }, 5*time.Second, time.Millisecond)
+	}
+}
+
+func putLine(t *testing.T, w *ServiceLog, line string) {
 	t.Helper()
 	n, err := io.WriteString(w, line)
 	require.NoError(t, err)
 	require.Equal(t, len(line), n)
+	waitForLogIdle(t, w)
 }
 
 func checkLogACL(t *testing.T, path string) {
@@ -362,7 +374,6 @@ func testContendedRotation(t *testing.T, size int64, blocked bool) {
 	case <-time.After(time.Second):
 		t.Fatal("rotation did not finish")
 	}
-	require.Eventually(t, func() bool { return other.until.Load() == nil }, time.Second, time.Millisecond)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, int(accepted.Load()), strings.Count(string(data), "competing\n"), "an accepted line disappeared")
@@ -381,4 +392,89 @@ func testContendedRotation(t *testing.T, size int64, blocked bool) {
 		require.NoError(t, err)
 		assert.Equal(t, "first\n", string(line))
 	}
+}
+
+func TestServiceLogSmallWritesDuringTruncation(t *testing.T) {
+	const largeSize = 2 << 20
+	if os.Getenv("ALPAMON_TEST_TRUNCATE") == "1" {
+		w := startLog(t)
+		w.rename = func(string, string) error {
+			// Pause after the size check until the other process has tried a short write.
+			_, _ = os.Stdout.WriteString("!")
+			_, _ = io.ReadFull(os.Stdin, make([]byte, 1))
+			return windows.ERROR_SHARING_VIOLATION
+		}
+		putLine(t, w, strings.Repeat("L", largeSize-1)+"\n")
+		return
+	}
+
+	path := serviceLogPath(t)
+	w := startLog(t)
+	require.NoError(t, os.Truncate(path, (20<<20)-128))
+	var accepted bytes.Buffer
+	w.write = func(f *os.File, p []byte) (int, error) {
+		n, err := f.Write(p)
+		accepted.Write(p[:n])
+		return n, err
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServiceLogSmallWritesDuringTruncation$")
+	cmd.Env = append(os.Environ(), "ALPAMON_TEST_TRUNCATE=1")
+	cmd.Stderr = os.Stderr
+	ready, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	resume, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	signal := make([]byte, 1)
+	_, err = io.ReadFull(ready, signal)
+	require.NoError(t, err)
+	require.Equal(t, "!", string(signal))
+	for i := range 5 {
+		putLine(t, w, fmt.Sprintf("before-%d\n", i))
+	}
+	_, err = resume.Write(signal)
+	require.NoError(t, err)
+	require.NoError(t, resume.Close())
+	for i := range 100 {
+		putLine(t, w, fmt.Sprintf("during-%d\n", i))
+	}
+	require.NoError(t, cmd.Wait())
+	var after strings.Builder
+	for i := range 100 {
+		line := fmt.Sprintf("after-%d\n", i)
+		putLine(t, w, line)
+		after.WriteString(line)
+	}
+	require.NoError(t, w.Close())
+	select {
+	case <-w.done:
+	case <-time.After(time.Second):
+		t.Fatal("file writer did not finish")
+	}
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(data), largeSize)
+	assert.Equal(t, accepted.String(), string(data[largeSize:]), "truncation erased an accepted short write")
+	require.GreaterOrEqual(t, len(data), largeSize+after.Len())
+	assert.Equal(t, after.String(), string(data[len(data)-after.Len():]))
+}
+
+func TestServiceLogWriteCost(t *testing.T) {
+	path := serviceLogPath(t)
+	w := startLog(t)
+	line := bytes.Repeat([]byte("x"), 127)
+	line = append(line, '\n')
+	const count = 2000
+	start := time.Now()
+	for range count {
+		_, _ = w.Write(line)
+	}
+	elapsed := time.Since(start)
+	waitForLogIdle(t, w)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, count*len(line), info.Size())
+	t.Logf("%d sequential 128-byte writes, mean %s per write", count, elapsed/count)
 }

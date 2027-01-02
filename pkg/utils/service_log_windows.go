@@ -224,20 +224,20 @@ func (w *ServiceLog) appendLine(p []byte, until time.Time) {
 var errReopen = errors.New("service log changed")
 
 func (w *ServiceLog) writeLine(p []byte) error {
+	// A short append must also wait while another process rotates or
+	// truncates the file. Lock one byte at 4 GiB, beyond the log data.
+	h := windows.Handle(w.file.Fd())
+	pos := windows.Overlapped{OffsetHigh: 1}
+	err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &pos)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = windows.UnlockFileEx(h, 0, 1, 0, &pos) }()
+
 	size := int64(len(p))
 	info, err := w.file.Stat()
 	if err != nil {
 		return errReopen
-	}
-	// The byte at 4 GiB coordinates rotations without overlapping log data.
-	if info.Size()+size > logLimit {
-		h := windows.Handle(w.file.Fd())
-		pos := windows.Overlapped{OffsetHigh: 1}
-		err = windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &pos)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = windows.UnlockFileEx(h, 0, 1, 0, &pos) }()
 	}
 	named, lookupErr := w.root.Lstat(logName)
 	if lookupErr != nil || !os.SameFile(info, named) {
